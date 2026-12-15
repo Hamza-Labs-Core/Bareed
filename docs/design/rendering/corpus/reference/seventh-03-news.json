@@ -1,0 +1,90 @@
+{
+ "width": 680,
+ "height": 140,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 239.5,
+     "y": 9,
+     "w": 201,
+     "h": 36
+    },
+    {
+     "x": 272.7,
+     "y": 48,
+     "w": 134.58,
+     "h": 15
+    }
+   ],
+   "link": false,
+   "text": "Saturday PostDECEMBER • WEEK 2",
+   "tag": "center",
+   "x": 239.5,
+   "y": 9,
+   "w": 201,
+   "h": 54,
+   "box": {
+    "x": 16,
+    "y": 16,
+    "w": 648,
+    "h": 127
+   },
+   "size": 32,
+   "color": "#993344"
+  },
+  {
+   "lines": [
+    {
+     "x": 179.47,
+     "y": 85,
+     "w": 321.06,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Meet the makers behind the winter collection.",
+   "tag": "p",
+   "x": 179.47,
+   "y": 85,
+   "w": 321.06,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 83,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 286.63,
+     "y": 123,
+     "w": 106.73,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Read the issue",
+   "tag": "center",
+   "x": 286.63,
+   "y": 123,
+   "w": 106.73,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 16,
+    "w": 648,
+    "h": 127
+   },
+   "size": 16,
+   "color": "#0000ee"
+  }
+ ],
+ "paints": [],
+ "paper": null
+}

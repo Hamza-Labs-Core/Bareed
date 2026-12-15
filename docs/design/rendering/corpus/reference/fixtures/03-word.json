@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 16,
+     "w": 40.91,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Hi Jo,",
    "tag": "p",
    "x": 8,
@@ -20,6 +29,15 @@
    "color": "#214766"
   },
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 50,
+     "w": 217.59,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "The revised floor plan is ready.",
    "tag": "p",
    "x": 8,
@@ -36,6 +54,21 @@
    "color": "#214766"
   },
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 84,
+     "w": 64.92,
+     "h": 17
+    },
+    {
+     "x": 8,
+     "y": 102,
+     "w": 32.91,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Regards,Sam",
    "tag": "p",
    "x": 8,

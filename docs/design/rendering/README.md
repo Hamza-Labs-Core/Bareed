@@ -1,14 +1,17 @@
 # Reader rendering checks
 
-The 23 fixtures include synthetic messages and adapted open-source email templates. Each PNG in [before](before/) and [after](after/) uses the corresponding HTML file in [fixtures](fixtures/). The [Chrome reference](browser.png) shows the first twelve messages, left to right in numeric order, in 600 px viewports with JavaScript and network access disabled. The desktop reader uses its own font metrics and adapts the foreground to the current theme.
+The 23 fixtures include synthetic messages and adapted open-source email templates. Each PNG in [after](after/) is the reader showing the corresponding HTML file in [fixtures](fixtures/). Captures of earlier renderers are in the history of this folder, not in the tree. The [Chrome reference](browser.png) shows the first twelve messages, left to right in numeric order, in 600 px viewports with JavaScript and network access disabled. The desktop reader uses its own font metrics and adapts the foreground to the current theme.
 
 Run the headless capture from the repository root in PowerShell.
 
 ```powershell
-$env:BAREED_RENDER_DIR = 'docs/design/rendering/after'
+$env:BAREED_RENDER_DIR = 'C:\temp\bareed-render'
+$env:BAREED_RENDER_WIDTH = '1328'   # a reading pane of 680 px, the width of the browser references
 cargo test --release --locked -j 4 render_reader_fixtures
-Remove-Item Env:BAREED_RENDER_DIR
+Remove-Item Env:BAREED_RENDER_DIR, Env:BAREED_RENDER_WIDTH
 ```
+
+The directory receives every fixture and every corpus page, and the pages of the seventh review in the dark theme as well. The fixtures in [after](after/) are copied from it. The pairs in [side](side/) put the reader's pane beside the browser's screenshot of the same page.
 
 The test opens a fresh temporary RocksDB data directory per message, passes both sanitized copies through the mailbox view, resolves local images only, and snapshots the Slint software window. It never launches the installed app or opens the default profile.
 
@@ -27,7 +30,7 @@ The test opens a fresh temporary RocksDB data directory per message, passes both
 | 16 | Nested painted frames, half-width feature beside a sibling, hidden content and a start-aligned button in a centered table |
 | 17 | Bordered band, an inset card in a column, and a child backdrop after an earlier paragraph |
 
-Without an output directory the test runs fixtures 05, 10, 13, 16, 17 and 23 and the corpus page `review-09-borders` in a 1500 x 1400 window. With one it saves every fixture and every page of the [corpus](corpus/SOURCES.md). It no longer probes pixels for expected positions: positions are held to the browser by the gate below. It checks that Slint paints each uniquely coloured box inside the rectangle the layout gave it, and that no page reaches past the pane. The before images use the renderer from `055ab6d` with the fixtures at `37481a8`. See the [regression evidence](regressions.md) for measurements and review cases.
+Without an output directory the test runs fixtures 05, 10, 13, 16, 17 and 23 and the corpus page `review-09-borders` in a 1500 x 1400 window. With one it saves every fixture and every page of the [corpus](corpus/SOURCES.md). It no longer probes pixels for expected positions: positions are held to the browser by the gate below. It checks that Slint paints each uniquely coloured box inside the rectangle the layout gave it, and that no page reaches past the pane. See the [regression evidence](regressions.md) for measurements and review cases.
 
 ## Layout and the browser gate
 
@@ -35,7 +38,7 @@ The reader does not embed a web engine. `src/pictures/mail` sanitizes the messag
 
 The subset is the one HTML mail uses: block flow with collapsing margins, automatic table layout with pixel and percentage columns, spans and spacing, lines of text with pictures and inline blocks, floated and `align`ed tables that sit side by side, and `width`, `max-width`, `min-width`, `height`, padding, borders, radius and backgrounds on any box. It follows the HTML attributes mail still relies on (`align`, `valign`, `bgcolor`, `cellpadding`, `cellspacing`, `width`, `height`, `<center>`, `<font>`). Simple element and class selectors are applied. One level of `screen`, `all` and `min-width` media rules is evaluated against a fixed 1024 pixel desktop width, so the desktop variant of a responsive template is kept. Hybrid templates still respond to the pane, because their columns are sized by `max-width`. A fixed-width message wider than the pane is shown smaller and whole. The engine has no positioning, floats around text, flexbox, grid or merged rows.
 
-Every page of the [corpus](corpus/SOURCES.md) and every fixture has a reference in [corpus/reference](corpus/reference/): the rectangle of each picture, each run of text and each painted box, captured once from headless Edge at 680 CSS pixels. The gate lays the same page out with the same fonts and fails when an edge is more than 4 pixels, or 2 percent of the box's size, away from the browser's. It runs in the ordinary test suite and needs no browser.
+Every page of the [corpus](corpus/SOURCES.md) and every fixture has a reference in [corpus/reference](corpus/reference/): the rectangle of each picture and each painted box, and every line of every run of text with its size and colour, captured once from headless Edge at 680 CSS pixels. The gate lays the same page out with the same fonts and fails when an edge is more than 4 pixels, or 2 percent of the box's size, away from the browser's, when a run breaks into a different number of lines, when a size or a colour differs, or when either side shows something the other does not. [What the gate checks](corpus/SOURCES.md#what-the-gate-checks) has the rules. It runs in the ordinary test suite and needs no browser.
 
 ```powershell
 cargo test --release --locked -j 4 the_layout_matches_the_browser -- --nocapture

@@ -1,0 +1,180 @@
+{
+ "width": 680,
+ "height": 302,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 18,
+     "w": 174.3,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Can you confirm Friday?",
+   "tag": "div",
+   "x": 16,
+   "y": 18,
+   "w": 174.3,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 16,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 62,
+     "w": 255.97,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 84,
+     "w": 243.91,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 106,
+     "w": 144.97,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 150,
+     "w": 107.64,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 194,
+     "w": 307.03,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "---------- Forwarded message ---------From: June <june@example.test>Subject: Studio keysSee you at ten.On Mon, Sam <sam@example.test> wrote:",
+   "tag": "div",
+   "x": 16,
+   "y": 62,
+   "w": 307.03,
+   "h": 149,
+   "box": {
+    "x": 16,
+    "y": 60,
+    "w": 648,
+    "h": 242
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 32.2,
+     "y": 216,
+     "w": 101.42,
+     "h": 17
+    },
+    {
+     "x": 32.2,
+     "y": 238,
+     "w": 145.86,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "I can open up.On Sun, June wrote:",
+   "tag": "blockquote",
+   "x": 32.2,
+   "y": 216,
+   "w": 145.86,
+   "h": 39,
+   "box": {
+    "x": 22.75,
+    "y": 214,
+    "w": 641.25,
+    "h": 88
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 48.41,
+     "y": 260,
+     "w": 127.19,
+     "h": 17
+    },
+    {
+     "x": 48.41,
+     "y": 282,
+     "w": 96.06,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Is the studio free?Thanks, June",
+   "tag": "blockquote",
+   "x": 48.41,
+   "y": 260,
+   "w": 127.19,
+   "h": 39,
+   "box": {
+    "x": 38.95,
+    "y": 258,
+    "w": 625.05,
+    "h": 44
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 22.75,
+   "y": 214,
+   "w": 641.25,
+   "h": 88,
+   "tag": "blockquote",
+   "bg": null,
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    1
+   ],
+   "stroke": "#cccccc",
+   "radius": 0
+  },
+  {
+   "x": 38.95,
+   "y": 258,
+   "w": 625.05,
+   "h": 44,
+   "tag": "blockquote",
+   "bg": null,
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    1
+   ],
+   "stroke": "#cccccc",
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

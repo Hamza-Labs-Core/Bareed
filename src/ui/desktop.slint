@@ -24,8 +24,8 @@ export struct MailItem {
     kind:int, x:float, y:float, w:float, h:float,
     background:color, radius:float, border:float, stroke:color, backdrop:image, repeat:int,
     text:styled-text, label:string, link:string, family:string, size:float, weight:int,
-    italic:bool, tracking:float, factor:float, nowrap:bool, align:int,
-    light:color, dark:color, authored:bool, picture:image, failed:bool,
+    italic:bool, tracking:float, factor:float, nowrap:bool, charwrap:bool, align:int,
+    light:color, dark:color, authored:bool, link-light:color, link-dark:color, picture:image, failed:bool,
 }
 export struct MailPage { items:[MailItem], height:float }
 // A laid out message is one block with a page. Other blocks are plain
@@ -515,11 +515,15 @@ component MailCanvas inherits Rectangle {
     in property <bool> junk-message;
     callback open-link(string);
     callback resized(length);
+    // Where the page is in the window, so that what is being read can be
+    // kept in place when the page above it changes.
+    callback moved(length);
     min-width:0px;
     height:page.height * 1px;
     clip:true;
     init => { root.resized(self.width); }
     changed width => { root.resized(self.width); }
+    changed absolute-position => { root.moved(self.absolute-position.y); }
     for item in page.items: Rectangle {
         x:item.x * 1px; y:item.y * 1px; width:item.w * 1px; height:item.h * 1px;
         if item.kind == 0: Rectangle {
@@ -534,22 +538,46 @@ component MailCanvas inherits Rectangle {
                 image-fit:preserve; horizontal-alignment:left; vertical-alignment:top;
             }
             if item.link != "": TouchArea {
+                accessible-role:button; accessible-label:item.label;
                 enabled:!root.junk-message; mouse-cursor:pointer;
+                accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
                 clicked => { root.open-link(item.link); }
             }
         }
-        if item.kind == 1: Text {
+        // A run of text that is not a link is read-only text the reader can
+        // select and copy. It follows the line height the layout gave it.
+        if item.kind == 1 && item.link == "": Rectangle {
+            accessible-role:text; accessible-label:item.label;
+            TextInput {
+                width:parent.width; height:parent.height;
+                text:item.label; read-only:true; single-line:false;
+                accessible-role:none;
+                color:Colors.dark ? item.dark : item.light;
+                selection-background-color:Colors.accent; selection-foreground-color:Colors.paper;
+                text-cursor-width:0px;
+                font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
+                font-italic:item.italic; letter-spacing:item.tracking * 1px;
+                line-height-factor:item.factor;
+                wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
+                horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+                vertical-alignment:center;
+            }
+        }
+        if item.kind == 1 && item.link != "": Text {
             width:parent.width; height:parent.height;
             text:item.label;
-            color:root.junk-message && item.link != "" ? Colors.muted : Colors.dark ? item.dark : item.light;
+            color:root.junk-message ? Colors.muted
+                : item.charwrap && !item.authored ? Colors.accent
+                : item.charwrap ? (Colors.dark ? item.link-dark : item.link-light)
+                : Colors.dark ? item.dark : item.light;
             font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
             font-italic:item.italic; letter-spacing:item.tracking * 1px;
             line-height-factor:item.factor;
-            wrap:item.nowrap ? no-wrap : word-wrap;
+            wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
             horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
             vertical-alignment:center;
-            accessible-role:text; accessible-label:item.label;
-            if item.link != "": TouchArea {
+            accessible-role:none;
+            TouchArea {
                 accessible-role:button; accessible-label:item.label;
                 enabled:!root.junk-message; mouse-cursor:pointer;
                 accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
@@ -559,7 +587,9 @@ component MailCanvas inherits Rectangle {
         if item.kind == 2: StyledText {
             width:parent.width; height:parent.height;
             text:item.text; default-color:Colors.dark ? item.dark : item.light;
-            link-color:root.junk-message ? Colors.muted : item.authored ? self.default-color : Colors.accent;
+            link-color:root.junk-message ? Colors.muted
+                : !item.authored ? Colors.accent
+                : Colors.dark ? item.link-dark : item.link-light;
             default-font-family:item.family; default-font-size:item.size * 1px;
             horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
             vertical-alignment:center; selectable:true;
@@ -577,7 +607,9 @@ component MailCanvas inherits Rectangle {
                 color:Colors.muted; font-size:11px; horizontal-alignment:center;
             }
             if item.link != "" && item.picture.width > 0: TouchArea {
+                accessible-role:button; accessible-label:item.label;
                 enabled:!root.junk-message; mouse-cursor:pointer;
+                accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
                 clicked => { root.open-link(item.link); }
             }
         }
@@ -608,6 +640,15 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> body-blocks;
     // The reading pane reports its width so the message is laid out for it.
     callback mail-width(length);
+    // How far the top of the open message is above the top of the pane.
+    callback mail-scrolled(length);
+    // The page above what is being read grew or shrank by this much: the
+    // pane scrolls with it so that the reader's place stays put.
+    in property <length> mail-shift;
+    in property <int> mail-shift-tick;
+    // Room where the picture bar was, kept while the message stays open so
+    // that allowing pictures moves nothing.
+    in property <bool> picture-room;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
     out property <string> picture-menu-command: flyout.length > 0 && flyout[0] == "Compose"
@@ -1900,7 +1941,9 @@ export component Desktop inherits Window {
                             }
                         }
                     }
-                    ScrollView{content-width:self.width;vertical-stretch:1;
+                    reading := ScrollView{content-width:self.width;vertical-stretch:1;
+                        property <int> shift-tick: root.mail-shift-tick;
+                        changed shift-tick => { self.content-y = min(0px, self.content-y - root.mail-shift); }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
@@ -2030,6 +2073,7 @@ export component Desktop inherits Window {
                                 action1 => { root.cmd("Download pictures"); }
                                 action2 => { root.cmd("Always allow pictures"); }
                             }
+                            if root.focus-open && root.picture-room && !root.blocked-pictures && !root.failed-pictures: Rectangle { height:30px; }
                             if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: InfoBar {
                                 message: @tr("Some pictures couldn't be downloaded");
                                 rtl: root.rtl;
@@ -2043,6 +2087,7 @@ export component Desktop inherits Window {
                                         page:block.page; junk-message:root.junk-message;
                                         open-link(url) => { root.open-link(url); }
                                         resized(width) => { root.mail-width(width); }
+                                        moved(y) => { root.mail-scrolled(reading.absolute-position.y - y); }
                                     }
                                     if block.doc == 0 && block.has-text: StyledText {
                                         text:block.text; default-color:Colors.body;

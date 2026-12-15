@@ -123,11 +123,24 @@ fn the_layout_matches_the_browser_on_every_corpus_template() {
         "review-09-borders",
         "review-10-rtl",
         "review-12-typography",
+        "seventh-01-gmail",
+        "seventh-02-outlook",
+        "seventh-03-news",
+        "seventh-04-receipt",
+        "seventh-05-rtl",
+        "seventh-06-url",
+        "seventh-08-code",
+        "seventh-09-dark",
+        "seventh-10-legal",
     ] {
         let o = outcomes.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("{name} has no reference"));
         assert!(o.total > 0, "{name} compares nothing");
     }
-    assert!(outcomes.len() >= 50, "only {} gate cases were found", outcomes.len());
+    assert!(outcomes.len() >= 59, "only {} gate cases were found", outcomes.len());
+    // Every line of text, every picture and every painted box is compared.
+    // Fewer comparisons means a reference lost its lines or its boxes.
+    let compared: usize = outcomes.iter().map(|o| o.total).sum();
+    assert!(compared >= 1800, "only {compared} comparisons were made");
     let failing: Vec<String> = outcomes
         .iter()
         .filter(|o| o.failed > 0)
@@ -136,20 +149,73 @@ fn the_layout_matches_the_browser_on_every_corpus_template() {
     assert!(failing.is_empty(), "the layout left the browser's:\n{}", failing.join("\n"));
 }
 
+fn judged(body: &str, reference: serde_json::Value) -> gate::Outcome {
+    let laid = lay(body);
+    gate::compare("case", &laid.page, &laid.leaves, &reference, &mut gate::shaper(&root()))
+}
+
 #[test]
 fn the_gate_notices_a_box_that_moved() {
-    let reference: serde_json::Value = serde_json::json!({
-        "images": [],
-        "texts": [{"text": "Moved", "tag": "td", "x": 40.0, "y": 0.0, "w": 44.0, "h": 16.0}],
-        "paints": [{"x": 0.0, "y": 0.0, "w": 300.0, "h": 20.0, "tag": "td", "bg": "#336699", "border": [0, 0, 0, 0]}],
-    });
-    let laid = lay(&format!(
-        r##"{TABLE} width="600"><tr><td bgcolor="#336699" style="font-size:14px;line-height:20px">Moved</td></tr></table>"##
-    ));
-    let outcome = gate::compare("moved", &laid.page, &laid.leaves, &reference);
-    assert_eq!(outcome.total, 2);
-    assert_eq!(outcome.failed, 2, "{:?}", outcome.notes);
-    assert!(outcome.worst >= 40., "{}", outcome.worst);
+    let body = format!(r##"{TABLE} width="600"><tr><td bgcolor="#336699" style="font-size:14px;line-height:20px;color:#ffffff">Moved</td></tr></table>"##);
+    let text = |x: f32| serde_json::json!({"text": "Moved", "x": x, "y": 2.0, "w": 43.6, "h": 16.0, "size": 14, "color": "#ffffff"});
+    let paint = |w: f32| serde_json::json!({"x": 0.0, "y": 0.0, "w": w, "h": 20.0, "tag": "td", "bg": "#336699", "border": [0, 0, 0, 0]});
+    let reference = |x: f32, w: f32| serde_json::json!({"height": 20, "images": [], "texts": [text(x)], "paints": [paint(w)]});
+    let right = judged(&body, reference(0., 600.));
+    assert_eq!((right.failed, right.total), (0, 5), "{:?}", right.notes);
+    let moved = judged(&body, reference(40., 300.));
+    assert_eq!(moved.failed, 2, "{:?}", moved.notes);
+    assert!(moved.worst >= 40., "{}", moved.worst);
+}
+
+#[test]
+fn seventh_03_an_edge_eight_pixels_out_fails_a_tolerance_of_four() {
+    // A box a hundred wide that moved four pixels and grew four.
+    let body = r##"<div style="margin-left:4px;width:104px;height:50px;background:#336699;font-size:14px;line-height:20px">Box</div>"##;
+    let ink = lay(body).text("Box").ink;
+    let reference = |x: f32, w: f32| {
+        serde_json::json!({"height": 50, "images": [],
+            "texts": [{"text": "Box", "x": ink[0], "y": ink[1], "w": ink[2], "h": ink[3]}],
+            "paints": [{"x": x, "y": 0.0, "w": w, "h": 50.0, "tag": "div", "bg": "#336699", "border": [0, 0, 0, 0]}]})
+    };
+    let right = judged(body, reference(4., 104.));
+    assert_eq!(right.failed, 0, "{:?}", right.notes);
+    let out = judged(body, reference(0., 100.));
+    assert_eq!(out.failed, 1, "{:?}", out.notes);
+    assert_eq!(out.worst, 8.);
+}
+
+#[test]
+fn seventh_03_a_word_answers_for_itself_once_and_from_its_own_place() {
+    let words = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+    let body = format!(r#"{TABLE} width="600"><tr><td style="font-size:14px;line-height:20px">{words}</td></tr></table><div style="font-size:0">INVISIBLE IN BROWSER</div>"#);
+    let laid = lay(&body);
+    assert!(laid.leaves.iter().all(|l| !l.label.contains("INVISIBLE")), "text of no size is not shown");
+    let word = |text: &str, x: f32, y: f32| serde_json::json!({"text": text, "x": x, "y": y, "w": 40.0, "h": 16.0});
+    // Three spans the browser saw somewhere else, and one of them twice.
+    let out = judged(&body, serde_json::json!({"images": [], "paints": [],
+        "texts": [word("gamma", 300., 20.), word("omega", 10., 0.), word("gamma", 500., 0.), word("gamma", 9., 9.)]}));
+    let notes = out.notes.join("\n");
+    assert!(notes.contains(r#"text "gamma" line 1: ours 71,2 47x16 browser 300,20 40x16"#), "{notes}");
+    assert!(notes.contains(r#"text "omega" line 1: ours"#), "{notes}");
+    assert!(notes.contains(r#"text "gamma": missing"#), "the run says gamma twice, not three times:\n{notes}");
+    assert!(notes.contains("text only we show"), "the words nobody asked about are ours alone:\n{notes}");
+    assert_eq!(out.failed, out.total, "{notes}");
+}
+
+#[test]
+fn seventh_03_what_only_we_show_and_what_we_colour_or_size_differently_fails() {
+    let body = r##"<p style="margin:0;font-size:14px;line-height:20px;color:#aa0000">Red words</p><div style="width:50px;height:10px;background:#00aa00"></div>"##;
+    let text = |size: f32, colour: &str| serde_json::json!({"text": "Red words", "x": 0.0, "y": 2.0, "w": 66.2, "h": 16.0, "size": size, "color": colour});
+    let green = serde_json::json!({"x": 0.0, "y": 20.0, "w": 50.0, "h": 10.0, "tag": "div", "bg": "#00aa00", "border": [0, 0, 0, 0]});
+    let right = judged(body, serde_json::json!({"height": 30, "images": [], "texts": [text(14., "#aa0000")], "paints": [green]}));
+    assert_eq!(right.failed, 0, "{:?}", right.notes);
+    let out = judged(body, serde_json::json!({"height": 60, "images": [], "texts": [text(18., "#0000aa")], "paints": []}));
+    let notes = out.notes.join("\n");
+    for wanted in ["14 px, the browser has 18 px", "#aa0000, the browser has #0000aa", "a box only we paint: Some(00aa00)", "content ends at 30, the browser's at 60"] {
+        assert!(notes.contains(wanted), "{wanted}:\n{notes}");
+    }
+    let hidden = judged(body, serde_json::json!({"height": 30, "images": [], "texts": [], "paints": [green]}));
+    assert!(hidden.notes.join("\n").contains(r#"text only we show: "redwords""#), "{:?}", hidden.notes);
 }
 
 // 1. Hybrid and MJML columns.
@@ -692,4 +758,214 @@ fn a_heavier_face_seen_first_does_not_lend_its_metrics_to_bold_text() {
     shaper.metrics(&font(900));
     let after = shaper.metrics(&font(700)).factor(18., 18.);
     assert!((alone - after).abs() < 0.001, "bold line-height factor alone {alone:.3}, after a black run {after:.3}");
+}
+
+// Seventh review.
+
+const BARE: &str = r#"<table cellpadding="0" cellspacing="0" border="0""#;
+
+fn finite(page: &Page) -> bool {
+    page.height.is_finite()
+        && page.items.iter().all(|i| {
+            [i.x, i.y, i.w, i.h, i.factor, i.style.size]
+                .iter()
+                .chain(&i.ink)
+                .chain(&i.border)
+                .all(|v| v.is_finite())
+        })
+}
+
+#[test]
+fn seventh_02_percentage_columns_that_ask_for_everything_keep_finite_geometry() {
+    let inner = format!(r#"{BARE}><tr><td width="100%">a</td><td>b</td></tr></table>"#);
+    let mid = format!(r#"{BARE}><tr><td width="1%">{inner}</td><td>c</td></tr></table>"#);
+    let laid = lay(&format!(r#"{BARE}><tr><td>{mid}</td><td>zed</td><td>why</td></tr></table>"#));
+    assert!(finite(&laid.page), "a coordinate is not a number");
+    for word in ["zed", "why"] {
+        let item = laid.text(word);
+        let right = item.ink[0] + item.ink[2];
+        assert!(item.ink[0] >= 0. && right <= gate::WIDTH + 1., "{word} from {} to {right}", item.ink[0]);
+    }
+}
+
+#[test]
+fn seventh_02_random_markup_always_lays_out_with_finite_geometry() {
+    let mut shaper = gate::shaper(&root());
+    let mut seed: u64 = 0x9e3779b97f4a7c15;
+    let mut rnd = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let tags = [
+        "div", "table", "tr", "td", "th", "span", "a", "p", "center", "font", "img", "br", "li", "ul", "ol",
+        "blockquote", "h1", "pre", "b", "tbody",
+    ];
+    let props = [
+        "width:", "height:", "padding:", "margin:", "font-size:", "line-height:", "letter-spacing:", "max-width:",
+        "min-width:", "min-height:", "border:", "border-width:", "border-spacing:", "float:", "display:",
+        "text-align:", "direction:", "white-space:", "vertical-align:", "border-radius:", "box-sizing:", "overflow:",
+        "visibility:", "background:", "word-break:", "font:",
+    ];
+    let values = [
+        "0", "-5px", "1e30px", "4096px", "100%", "1000%", "-1000%", "10em", "100em", "0.0001px", "auto",
+        "inline-block", "table-cell", "table", "block", "left", "right", "center", "rtl", "nowrap", "8", "0.1", "nan",
+        "inf", "3.4e38", "calc(100% - 10px)", "1px solid red", "border-box", "hidden", "#ff0000 url(https://e.test/x)",
+        "table-row", "none", "pre", "break-all", "900 99em/0 monospace",
+    ];
+    let attrs = [
+        "width=\"", "height=\"", "colspan=\"", "rowspan=\"", "cellpadding=\"", "cellspacing=\"", "align=\"", "dir=\"",
+        "size=\"",
+    ];
+    let avals = ["0", "65535", "100%", "1%", "99999999", "-1", "64", "center", "rtl", "auto", "7", "1e9", "50%"];
+    for iteration in 0..600 {
+        let mut html = String::new();
+        let mut open: Vec<&str> = vec![];
+        for _ in 0..10 + rnd(300) {
+            match rnd(10) {
+                0..=4 => {
+                    let tag = tags[rnd(tags.len())];
+                    let mut style = String::new();
+                    for _ in 0..rnd(5) {
+                        style.push_str(props[rnd(props.len())]);
+                        style.push_str(values[rnd(values.len())]);
+                        style.push(';');
+                    }
+                    let mut a = String::new();
+                    for _ in 0..rnd(3) {
+                        a.push(' ');
+                        a.push_str(attrs[rnd(attrs.len())]);
+                        a.push_str(avals[rnd(avals.len())]);
+                        a.push('"');
+                    }
+                    let extra = match tag {
+                        "img" => format!(r#" src="cid:{}x{}""#, rnd(3000), rnd(3000)),
+                        "a" => r#" href="https://e.test/""#.to_string(),
+                        _ => String::new(),
+                    };
+                    html.push_str(&format!(r#"<{tag}{a}{extra} style="{style}">"#));
+                    if !matches!(tag, "img" | "br") {
+                        open.push(tag);
+                    }
+                }
+                5..=7 => html.push_str(["word ", "مرحبا ", "x", "&nbsp;", "loooooooooooooooooooooooong ", "a\n  b\t"][rnd(6)]),
+                _ => {
+                    if let Some(t) = open.pop() {
+                        html.push_str(&format!("</{t}>"));
+                    }
+                }
+            }
+        }
+        let copy = crate::provider::mime::picture_html(&html);
+        let Some((tree, leaves)) = tree::parse(&copy) else {
+            continue;
+        };
+        let page = engine::layout(&tree, &leaves, &mut shaper, &sized, [240., 680., 1200.][iteration % 3]);
+        assert!(finite(&page), "case {iteration} has a coordinate that is not a number:\n{html}");
+    }
+}
+
+#[test]
+fn seventh_04_preformatted_text_keeps_its_lines_its_spaces_and_a_fixed_pitch() {
+    let laid = lay(concat!(
+        r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><p>Build report</p>"#,
+        "<pre style=\"padding:12px;background:#edf1f4;font:14px monospace\">def send(job):\n    if job.ready:\n",
+        "        return \"ok\"\n\nNAME      TIME\ncompile   12s\ntest       4s</pre><p>All checks passed.</p></div>"
+    ));
+    let leaf = laid.leaf("def send");
+    assert_eq!(
+        leaf.label,
+        "def send(job):\n    if job.ready:\n        return \"ok\"\n\nNAME      TIME\ncompile   12s\ntest       4s"
+    );
+    assert_eq!(leaf.style.family(), "monospace");
+    assert_eq!(leaf.style.size, 14.);
+    let item = laid.text("def send");
+    let line = item.h / 7.;
+    assert!(item.nowrap && (15. ..=18.).contains(&line), "seven lines, each {line} tall");
+    // The panel is its seven lines and 12 px of padding on each side.
+    near("panel height", laid.paint(0xedf1f4).h, item.h + 24.);
+    // A line longer than the pane wraps there: the page is not widened,
+    // which would shrink the whole message to fit it.
+    let wide = lay(&format!("<pre>{}</pre>", "x".repeat(300)));
+    let long = wide.text("xxx");
+    assert!(!long.nowrap && long.h > 30. && long.x + long.w <= gate::WIDTH + 0.5, "{} by {}", long.w, long.h);
+    // `pre-wrap` keeps the line breaks and still wraps.
+    let wrapped = lay(&format!("<div style=\"white-space:pre-wrap;width:200px\">first\nsecond {}</div>", "word ".repeat(40)));
+    assert!(wrapped.leaf("first").label.starts_with("first\nsecond"), "{:?}", wrapped.leaf("first").label);
+    assert!(wrapped.text("first").h > 40. && wrapped.text("first").w <= 201.);
+}
+
+#[test]
+fn seventh_05_text_over_a_blocked_background_picture_is_judged_against_what_is_painted() {
+    let html = r##"<html><body><table width="600"><tr><td background="https://e.test/hero.jpg" style="padding:20px;font-size:16px">Headline over a hero picture</td></tr><tr><td background="https://e.test/dark.jpg" bgcolor="#102030" style="color:#ffffff">White on a fallback colour</td></tr></table></body></html>"##;
+    let blocked = lay_with(html, gate::WIDTH, &|_| Picture::Absent);
+    let headline = blocked.text("Headline");
+    assert!(headline.bare, "the picture behind the headline is not painted");
+    let ink = headline.style.ink_on(DARK_PAPER, !headline.bare);
+    assert!(tree::contrast(ink, DARK_PAPER) >= 3., "#{ink:06x} on the dark pane");
+    assert_eq!(headline.style.ink_on(LIGHT_PAPER, !headline.bare), 0x2c2a31);
+    let fallback = blocked.text("White on a fallback");
+    assert_eq!(fallback.style.ink_on(DARK_PAPER, !fallback.bare), 0xffffff, "the author's colour stays on the author's fallback");
+    // Once the picture is painted, the author's colours stand again.
+    let shown = lay_with(html, gate::WIDTH, &|leaf| if leaf.style.is_backdrop { Picture::Sized(600., 200.) } else { Picture::Absent });
+    let headline = shown.text("Headline");
+    assert!(!headline.bare);
+    assert_eq!(headline.style.ink_on(DARK_PAPER, !headline.bare), 0x000000);
+}
+
+#[test]
+fn seventh_05_a_link_that_only_inherits_a_colour_keeps_the_link_colour() {
+    let laid = lay(concat!(
+        r#"<div style="font-size:9px;line-height:12px;color:#777777">You received this update. "#,
+        r#"<a href="https://example.test/leave">Unsubscribe</a></div>"#,
+        r#"<p style="color:#777777"><a href="https://example.test/a" style="color:#cc0000">Authored red</a></p>"#,
+    ));
+    assert_eq!(laid.leaf("Unsubscribe").style.link_fg, None, "grey is the paragraph's colour, not the link's");
+    assert_eq!(laid.leaf("Authored red").style.link_fg, Some(0xcc0000));
+}
+
+#[test]
+fn seventh_06_a_font_size_compounded_through_nesting_stays_in_range() {
+    let deep = |css: &str, depth: usize| lay(&format!("{}big text here{}", format!(r#"<div style="{css}">"#).repeat(depth), "</div>".repeat(depth)));
+    for depth in [3, 20, 45] {
+        let laid = deep("font-size:10em", depth);
+        assert_eq!(laid.leaf("big text").style.size, 160., "depth {depth}");
+        assert!(finite(&laid.page));
+    }
+    assert_eq!(deep("font-size:1000%;padding:2em", 30).leaf("big text").style.size, 160.);
+    assert_eq!(deep("font-size:0.5em", 30).leaf("big text").style.size, 1.);
+    // A size of nothing is the usual way to hide a preheader. It shows nothing.
+    let hidden = lay(r#"<p>Micro<span style="font-size:0">HIDDEN</span>soft</p><div style="font-size:0px">GONE<div style="font-size:14px">Back</div></div>"#);
+    assert!(hidden.leaves.iter().all(|l| !l.label.contains("HIDDEN") && !l.label.contains("GONE")));
+    assert_eq!(hidden.leaf("Back").style.size, 14.);
+}
+
+#[test]
+fn seventh_07_a_flood_of_line_breaks_does_not_make_an_endless_page() {
+    let laid = lay(&format!("<table><tr><td>first{}last</td></tr></table>", "<br>".repeat(100_000)));
+    assert!(laid.text("last").y > laid.text("first").y);
+    assert!(laid.page.height < 4000., "{} px of empty lines", laid.page.height);
+}
+
+#[test]
+fn seventh_09_break_all_fills_each_line_like_the_browser() {
+    let url = format!("https://files.example.test/share/{}", "aB27fZ90".repeat(19));
+    let laid = lay(&format!(
+        r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><p>Your file is ready.</p><div style="overflow-wrap:anywhere;word-break:break-all"><a href="{url}">{url}</a></div><p>Thanks</p></div>"#
+    ));
+    let item = laid.text("https://files");
+    near("three lines of 22", item.h, 66.);
+    assert!(laid.leaf("https://files").style.break_all);
+    // Without `break-all` the browser also breaks after the last slash first.
+    let normal = lay(&format!(r#"<div style="font-size:16px;line-height:22px;padding:16px;overflow-wrap:anywhere">{url}</div>"#));
+    near("four lines of 22", normal.text("https://files").h, 88.);
+}
+
+#[test]
+fn seventh_10_a_right_to_left_list_number_carries_its_direction() {
+    let laid = lay(r#"<div dir="rtl" lang="ar"><ol><li>افتح الحساب الآن</li><li>ادفع قبل الجمعة</li></ol></div><ol><li>Left to right</li></ol>"#);
+    let markers: Vec<&str> = laid.page.items.iter().filter(|i| i.kind == Kind::Marker).map(|i| i.marker.as_str()).collect();
+    // A right-to-left mark makes the full stop follow the digit on its left.
+    assert_eq!(markers, ["\u{200f}1.", "\u{200f}2.", "1."]);
 }

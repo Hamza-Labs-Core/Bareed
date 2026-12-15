@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 70,
+     "y": 132,
+     "w": 322.97,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "A paragraph with its own margin inside the pink box.",
    "tag": "p",
    "x": 70,
@@ -20,6 +29,21 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 60,
+     "y": 236,
+     "w": 287.13,
+     "h": 16
+    },
+    {
+     "x": 60,
+     "y": 256,
+     "w": 140.08,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "The maximum width is the content box, so this box is 340 pixels wide.",
    "tag": "div",
    "x": 60,

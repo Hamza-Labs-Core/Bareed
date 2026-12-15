@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 358,
+     "y": 20,
+     "w": 188.3,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "First in source, right on screen",
    "tag": "td",
    "x": 358,
@@ -20,6 +29,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 78,
+     "y": 20,
+     "w": 200.02,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Second in source, left on screen",
    "tag": "td",
    "x": 78,
@@ -36,6 +54,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 278,
+     "y": 76,
+     "w": 272.41,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "A nested table aligned right at its own width.",
    "tag": "td",
    "x": 278,
@@ -52,6 +79,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 79.25,
+     "y": 138,
+     "w": 82.08,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "جدول بلا عرض",
    "tag": "td",
    "x": 79.25,
@@ -68,6 +104,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 138,
+     "w": 55.25,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "stays left",
    "tag": "td",
    "x": 8,

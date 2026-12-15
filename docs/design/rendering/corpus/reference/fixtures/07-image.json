@@ -11,6 +11,15 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 217.7,
+     "y": 88,
+     "w": 244.58,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Sunrise Club · Trail opens at dawn",
    "tag": "p",
    "x": 217.7,

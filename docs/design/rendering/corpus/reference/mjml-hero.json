@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 199.97,
+     "y": 81,
+     "w": 280.05,
+     "h": 41
+    }
+   ],
+   "link": false,
    "text": "Winter timetable",
    "tag": "div",
    "x": 199.97,
@@ -20,6 +29,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 291.2,
+     "y": 164,
+     "w": 97.58,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "See the changes",
    "tag": "a",
    "x": 291.2,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 333,
+     "w": 510.23,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Services on the coast line run every thirty minutes from the first of the month.",
    "tag": "div",
    "x": 65,
@@ -52,6 +79,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 395,
+     "w": 140.91,
+     "h": 15
+    }
+   ],
+   "link": false,
    "text": "Check before you travel.",
    "tag": "div",
    "x": 65,

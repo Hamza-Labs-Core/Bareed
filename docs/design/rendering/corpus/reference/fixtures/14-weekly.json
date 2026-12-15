@@ -53,6 +53,21 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 245.56,
+     "y": 31,
+     "w": 188.86,
+     "h": 17
+    },
+    {
+     "x": 247.5,
+     "y": 63,
+     "w": 185,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Your weekly career updateFind your next opportunity",
    "tag": "p",
    "x": 245.56,
@@ -69,6 +84,15 @@
    "color": "#344863"
   },
   {
+   "lines": [
+    {
+     "x": 225.31,
+     "y": 112,
+     "w": 229.38,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Unlock the Hidden Job Market",
    "tag": "a",
    "x": 225.31,
@@ -85,6 +109,15 @@
    "color": "#0649b1"
   },
   {
+   "lines": [
+    {
+     "x": 149.39,
+     "y": 166,
+     "w": 381.2,
+     "h": 26
+    }
+   ],
+   "link": false,
    "text": "What everyone's reading right now",
    "tag": "h2",
    "x": 149.39,
@@ -101,6 +134,15 @@
    "color": "#0050e0"
   },
   {
+   "lines": [
+    {
+     "x": 315.55,
+     "y": 417,
+     "w": 48.91,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Career",
    "tag": "span",
    "x": 315.55,
@@ -117,6 +159,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 275.97,
+     "y": 472,
+     "w": 128.06,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Grow Your Career",
    "tag": "p",
    "x": 275.97,
@@ -133,6 +184,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 315.98,
+     "y": 580,
+     "w": 48.03,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Advice",
    "tag": "span",
    "x": 315.98,
@@ -149,6 +209,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 282.63,
+     "y": 635,
+     "w": 114.73,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Job Search Tips",
    "tag": "p",
    "x": 282.63,

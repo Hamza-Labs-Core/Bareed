@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 192.19,
+     "y": 84,
+     "w": 295.63,
+     "h": 31
+    }
+   ],
+   "link": false,
    "text": "Harbour lights festival",
    "tag": "td",
    "x": 192.19,
@@ -20,6 +29,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 274.64,
+     "y": 150,
+     "w": 130.72,
+     "h": 16
+    }
+   ],
+   "link": true,
    "text": "See the programme",
    "tag": "a",
    "x": 274.64,
@@ -36,6 +54,15 @@
    "color": "#1c2733"
   },
   {
+   "lines": [
+    {
+     "x": 80,
+     "y": 287,
+     "w": 391.58,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Three evenings of music on the quay, starting Friday at six.",
    "tag": "td",
    "x": 80,

@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 275.31,
+     "y": 29,
+     "w": 129.36,
+     "h": 27
+    }
+   ],
+   "link": false,
    "text": "Field Notes",
    "tag": "td",
    "x": 275.31,
@@ -20,6 +29,15 @@
    "color": "#145846"
   },
   {
+   "lines": [
+    {
+     "x": 60.41,
+     "y": 61,
+     "w": 391.84,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "May dispatch · The first swifts are back over the marsh.",
    "tag": "td",
    "x": 60.41,

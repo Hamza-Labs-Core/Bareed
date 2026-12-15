@@ -14,6 +14,21 @@ pub(crate) struct Font {
     pub(crate) weight: i32,
     pub(crate) italic: bool,
     pub(crate) tracking: f32,
+    /// A line may end between any two letters.
+    pub(crate) break_all: bool,
+}
+
+/// A CSS generic family name.
+fn generic(name: &str) -> Option<GenericFamily> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "monospace" => GenericFamily::Monospace,
+        "serif" => GenericFamily::Serif,
+        "sans-serif" => GenericFamily::SansSerif,
+        "cursive" => GenericFamily::Cursive,
+        "fantasy" => GenericFamily::Fantasy,
+        "system-ui" => GenericFamily::SystemUi,
+        _ => return None,
+    })
 }
 
 /// Vertical metrics of the primary face as fractions of the font size.
@@ -49,10 +64,15 @@ pub(crate) struct Shaper {
     forced: Vec<String>,
     scale: f32,
     metrics: HashMap<(String, i32, bool), Metrics>,
+    /// Runs shaped so far.
+    pub(crate) shapes: usize,
 }
 
 pub(crate) struct Shaped {
     layouts: Vec<parley::Layout<()>>,
+    /// The text of each paragraph, for the browser comparison.
+    #[cfg(test)]
+    texts: Vec<String>,
     scale: f32,
     pub(crate) min: f32,
     pub(crate) max: f32,
@@ -67,7 +87,56 @@ pub(crate) struct Wrapped {
     pub(crate) last: f32,
 }
 
+/// A character of broken text: its line and its extent along that line.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placed {
+    pub(crate) c: char,
+    pub(crate) line: usize,
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+}
+
 impl Shaped {
+    /// Every character in reading order with its place once the text is
+    /// broken at `width`. The gate compares these with a browser's lines.
+    #[cfg(test)]
+    pub(crate) fn placed(&mut self, width: Option<f32>) -> Vec<Placed> {
+        let mut out = Vec::new();
+        let mut base = 0;
+        for (layout, text) in self.layouts.iter_mut().zip(&self.texts) {
+            layout.break_all_lines(width.map(|w| (w + 0.5) * self.scale));
+            let mut found: Vec<(usize, Placed)> = Vec::new();
+            let mut lines = 0;
+            for (k, line) in layout.lines().enumerate() {
+                lines = k + 1;
+                let mut x = 0f32;
+                for run in line.runs() {
+                    for cluster in run.visual_clusters() {
+                        let range = cluster.text_range();
+                        let to = x + cluster.advance();
+                        for (at, c) in text.get(range.clone()).unwrap_or("").char_indices() {
+                            found.push((
+                                range.start + at,
+                                Placed {
+                                    c,
+                                    line: base + k,
+                                    from: x / self.scale,
+                                    to: to / self.scale,
+                                },
+                            ));
+                        }
+                        x = to;
+                    }
+                }
+            }
+            found.sort_by_key(|f| f.0);
+            out.extend(found.into_iter().map(|f| f.1));
+            base += lines.max(1);
+        }
+        out
+    }
+
     pub(crate) fn wrap(&mut self, width: Option<f32>) -> Wrapped {
         let mut out = Wrapped::default();
         for layout in &mut self.layouts {
@@ -113,14 +182,17 @@ impl Shaper {
             forced: forced.iter().map(|f| f.to_string()).collect(),
             scale: if scale > 0. { scale } else { 1. },
             metrics: HashMap::new(),
+            shapes: 0,
         }
     }
 
     fn build(&mut self, text: &str, spans: &[styled_text::FormattedSpan], font: &Font, anywhere: bool) -> parley::Layout<()> {
         let mut names: Vec<FontFamilyName> = Vec::new();
         if self.forced.is_empty() {
-            if !font.family.is_empty() {
-                names.push(FontFamilyName::named(font.family.as_str()));
+            match generic(&font.family) {
+                Some(family) => names.push(FontFamilyName::Generic(family)),
+                None if !font.family.is_empty() => names.push(FontFamilyName::named(font.family.as_str())),
+                None => {}
             }
         } else {
             names.extend(self.forced.iter().map(|f| FontFamilyName::named(f.as_str())));
@@ -143,7 +215,11 @@ impl Shaper {
             FontStyle::Normal
         }));
         builder.push_default(StyleProperty::FontSize(font.size));
-        builder.push_default(StyleProperty::WordBreak(WordBreak::Normal));
+        builder.push_default(StyleProperty::WordBreak(if font.break_all {
+            WordBreak::BreakAll
+        } else {
+            WordBreak::Normal
+        }));
         builder.push_default(StyleProperty::OverflowWrap(if anywhere {
             OverflowWrap::Anywhere
         } else {
@@ -167,8 +243,11 @@ impl Shaper {
     }
 
     pub(crate) fn shape(&mut self, paragraphs: &[StyledTextParagraph], font: &Font) -> Shaped {
+        self.shapes += 1;
         let mut shaped = Shaped {
             layouts: Vec::with_capacity(paragraphs.len()),
+            #[cfg(test)]
+            texts: paragraphs.iter().map(|p| p.text.to_string()).collect(),
             scale: self.scale,
             min: 0.,
             max: 0.,
@@ -184,6 +263,18 @@ impl Shaper {
             shaped.layouts.push(layout);
         }
         shaped
+    }
+
+    /// The family Slint is asked for. It takes a family by name only, so a
+    /// generic family is named as the face this machine uses for it.
+    pub(crate) fn concrete(&mut self, family: &str) -> String {
+        let Some(wanted) = generic(family) else {
+            return family.to_string();
+        };
+        let found = self.fcx.collection.generic_families(wanted).next();
+        found
+            .and_then(|id| self.fcx.collection.family_name(id).map(str::to_owned))
+            .unwrap_or_default()
     }
 
     pub(crate) fn metrics(&mut self, font: &Font) -> Metrics {

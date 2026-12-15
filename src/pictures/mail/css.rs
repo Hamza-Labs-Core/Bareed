@@ -296,7 +296,16 @@ fn property(name: &str, value: &str) -> Option<String> {
         "float" if matches!(v, "left" | "right" | "none") => Some(value),
         "box-sizing" if matches!(v, "border-box" | "content-box") => Some(value),
         "table-layout" if matches!(v, "fixed" | "auto") => Some(value),
-        "white-space" => Some(if matches!(v, "nowrap" | "pre") { "nowrap" } else { "normal" }.into()),
+        "white-space" => Some(
+            match v {
+                "nowrap" => "nowrap",
+                "pre" => "pre",
+                "pre-wrap" | "pre-line" | "break-spaces" => "pre-wrap",
+                _ => "normal",
+            }
+            .into(),
+        ),
+        "word-break" => Some(if v == "break-all" { "break-all" } else { "normal" }.into()),
         "text-transform" if matches!(v, "uppercase" | "none" | "lowercase" | "capitalize") => Some(value),
         "font-style" => Some(if matches!(v, "italic" | "oblique") { "italic" } else { "normal" }.into()),
         "dir" | "direction" if matches!(v, "ltr" | "rtl") => Some(value),
@@ -408,6 +417,44 @@ fn property(name: &str, value: &str) -> Option<String> {
     }
 }
 
+/// The `font` shorthand: style and weight, then the size with an optional
+/// line height, then the families. What it leaves out goes back to normal.
+fn font(value: &str) -> Vec<String> {
+    let (mut style, mut weight, mut size, mut leading) = ("normal", "normal".to_string(), None, "normal".to_string());
+    let mut words = value.split_ascii_whitespace();
+    for word in words.by_ref() {
+        let lower = word.to_ascii_lowercase();
+        let (first, second) = lower.split_once('/').unwrap_or((lower.as_str(), ""));
+        match first {
+            "italic" | "oblique" => style = "italic",
+            "bold" | "bolder" | "lighter" => weight = first.to_string(),
+            "normal" | "small-caps" => {}
+            // A bare hundred before the size is a weight.
+            _ if second.is_empty() && weight == "normal" && number(first).is_some_and(|n| (100..=900).contains(&n) && n % 100 == 0) => {
+                weight = first.to_string()
+            }
+            _ => {
+                if property("font-size", first).is_some() {
+                    size = Some(first.to_string());
+                    if !second.is_empty() {
+                        leading = second.to_string();
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // Without a size and a family the declaration is not valid.
+    let family = words.collect::<Vec<_>>().join(" ");
+    let (Some(size), Some(family)) = (size, property("font-family", &family)) else {
+        return Vec::new();
+    };
+    [("font-style", style), ("font-weight", &weight), ("font-size", &size), ("line-height", &leading), ("font-family", &family)]
+        .into_iter()
+        .filter_map(|(k, v)| property(k, v).map(|v| format!("{k}:{v}")))
+        .collect()
+}
+
 fn declarations(css: &str) -> String {
     parse_declarations(css, false)
 }
@@ -502,6 +549,8 @@ fn parse_declarations(css: &str, recover: bool) -> String {
                             }
                         }
                     }
+                } else if key == "font" {
+                    out.extend(font(value));
                 } else if let Some(v) = property(&key, value) {
                     out.push(format!("{key}:{v}"));
                 }

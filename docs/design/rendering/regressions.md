@@ -6,6 +6,67 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Seventh review of `c2f3505`: selection, a stricter gate and everyday mail
+
+Two reviewers read `c2f3505` and both said fix. Their probes are kept as tests, and nine of the messages one of them wrote are now corpus pages (`seventh-01-gmail` to `seventh-10-legal`) with browser references.
+
+| # | Finding | Test | Failed with | Now |
+| --- | --- | --- | --- | --- |
+| 1 | A run with an authored line height was a Slint `Text`, which cannot be selected. On a receipt and a quoted reply most text copied nothing | `seventh_01_every_run_of_text_on_a_receipt_and_a_quoted_reply_can_be_copied`, `seventh_01_a_run_with_a_line_height_is_text_the_reader_can_select`, `seventh_01_a_link_box_and_a_linked_picture_say_what_they_are` | The reviewer's probe on `c2f3505`: a drag and Ctrl+C copied `"Invoic"` from the rich header and `""` from the description, Shipping, Total paid and both quoted paragraphs | Every run that is not a link is read-only text: it selects, and Ctrl+C copies. Link boxes and linked pictures are buttons named by the words of the link, or by its address |
+| 2 | Percentage columns that reach 100% were scaled by `f32::MAX / 4`. Nested, that became infinite and then not a number, and text vanished | `seventh_02_percentage_columns_that_ask_for_everything_keep_finite_geometry`, `seventh_02_random_markup_always_lays_out_with_finite_geometry` | `a coordinate is not a number`, and on case 196 of the random markup | The scale is bounded, every number that leaves the engine is finite (asserted in debug builds, zeroed otherwise), and 600 random messages lay out finite at three widths |
+| 3 | The gate passed what it should not have | `seventh_03_an_edge_eight_pixels_out_fails_a_tolerance_of_four`, `seventh_03_a_word_answers_for_itself_once_and_from_its_own_place`, `seventh_03_what_only_we_show_and_what_we_colour_or_size_differently_fails` | The old gate accepted all three | See [the gate, honestly](#the-gate-honestly) |
+| 4 | `<pre>` collapsed to one proportional line | `seventh_04_preformatted_text_keeps_its_lines_its_spaces_and_a_fixed_pitch`, `seventh_04_preformatted_text_is_painted_in_a_fixed_pitch_face_line_by_line` | label `"def send(job): if job.ready: return \"ok\" NAME TIME compile 12s test 4s"` | Seven lines, their spaces, a fixed-pitch face at 13 px, tabs to eight columns. `white-space: pre-wrap` and the `font` shorthand are followed too. A line longer than the pane wraps there |
+| 5 | Text over a background picture that is blocked was black on the dark pane. A grey footer's link lost the link colour | `seventh_05_text_over_a_blocked_background_picture_is_judged_against_what_is_painted`, `seventh_05_text_over_a_picture_that_is_not_painted_is_readable_on_the_pane`, `seventh_05_a_link_that_only_inherits_a_colour_keeps_the_link_colour`, `seventh_05_a_footer_link_keeps_the_link_colour_unless_the_link_is_coloured` | `the picture behind the headline is not painted`; link colour `Some(7829367)`, the paragraph's grey | Ink is chosen against what is painted: the picture when it is shown, the fallback colour or the pane when it is not. A link takes the author's colour only when the author coloured the link |
+| 6 | `em` and `%` sizes multiplied through nesting without limit | `seventh_06_a_font_size_compounded_through_nesting_stays_in_range` | size `16000.0` three levels deep | The computed size is kept between 1 and 160 px. Below half a pixel the text is hidden, as authors intend |
+| 7 | A resize shaped every run again on each half pixel. A flood of `<br>` made a page 1.8 million pixels tall | `seventh_07_a_pane_being_resized_shapes_no_text_again`, `seventh_07_a_slow_layout_rests_between_widths_and_a_quick_one_does_not`, `seventh_07_a_flood_of_line_breaks_does_not_make_an_endless_page` | `1800024 px of empty lines` | Shaped text is kept with the open message and only its lines are broken again. A layout that took more than 4 ms rests for three times its cost, at most 120 ms, and then lays out once for the newest width. At most 24 empty lines follow each other |
+| 8 | Allowing pictures moved the text up 45 px when the bar left. A picture that says only its width pushed the text down when it arrived | `seventh_08_allowing_pictures_of_a_declared_size_moves_nothing`, `seventh_08_a_picture_arriving_above_the_reader_leaves_their_place_alone`, `seventh_08_the_readers_place_is_found_again_when_a_picture_arrives_above_it` | The reviewer measured the text below a 360 x 180 picture at screen y 520, then 475 | The bar's room stays while the message is open. When the page above the reader's place changes, the pane scrolls by as much. See [what still moves](#what-still-moves) |
+| 9 | A long address under `word-break: break-all` took four lines where the browser takes three | `seventh_09_break_all_fills_each_line_like_the_browser`, `seventh_09_a_long_address_breaks_where_the_layout_broke_it` | `three lines of 22: 88 instead of 66` | `word-break: break-all` is followed by the layout and by the paint: such a run is one plain run that wraps at any character |
+| 10 | In a right-to-left list the full stop sat on the wrong side of the number | `seventh_10_a_right_to_left_list_number_carries_its_direction` | markers `["1.", "2.", "1."]` with no direction | The marker of a right-to-left list starts with a right-to-left mark, so it reads `.1` as in the browser |
+| 11 | `before/` was the same pictures as `after/` | | | Removed. `after/` is the reader at this commit |
+| 12 | Background pictures are fetched | | | See the note below |
+
+The full release suite passed all 949 tests with `cargo test --release --locked -j 2 -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded`.
+
+Finding 1 and finding 8 are tests of the window. They were written with the fix: the reviewer's own run on `c2f3505` is the failing run quoted for them. The other failing runs are from this branch before each fix.
+
+**Background pictures are now loaded.** A picture named by a `background` attribute or by CSS `background` or `background-image` is fetched and painted under the same policy as an `<img>`: nothing before the policy allows it, never over plain `http`, and never for junk. Earlier versions named such pictures and did not load them. This is a change readers will see, and one for the release notes: a message can now cause one more kind of request once its pictures are allowed.
+
+Side by side with the browser, both 680 px wide: [preformatted code](side/seventh-pre.png), [the long address](side/seventh-url.png), [the right-to-left list](side/seventh-rtl-list.png), [the legal footer, light and dark](side/seventh-legal-footer.png), [the receipt](side/seventh-receipt.png) and [the quoted reply](side/seventh-quoted-reply.png). Pictures allowed while the message is open: [declared size](side/seventh-picture-jump-sized.png) and [scrolled past a picture that says only its width](side/seventh-picture-jump-scrolled.png).
+
+### The gate, honestly
+
+The gate of the sixth round made 645 comparisons over 50 pages and all of them passed. A reviewer showed why that said less than it seemed. It compared left, top, width and height separately, so a box 4 px over and 4 px wider passed with its right edge 8 px out. A run of text passed if its words appeared anywhere inside a larger run. One run could answer for many references. Nothing was said about text or paint that only the reader showed, or about size or colour, and a run was one rectangle however many lines it had.
+
+It now compares edges, every line of every run, sizes, colours, border widths, radius, the paper and the content height, and counts what only one side shows ([the rules](corpus/SOURCES.md#what-the-gate-checks)). The references were captured again with the lines, sizes and colours the browser used.
+
+| | Pages | Comparisons | Failing | Worst edge |
+| --- | --- | --- | --- | --- |
+| Sixth round's gate, sixth round's engine | 50 | 645 | 0 | 3.9 px |
+| Strict gate, first run on this branch | 59 | 1,807 | 79 on 37 pages | 34.1 px |
+| Strict gate now | 59 | 1,809 | 0 | 3.9 px |
+
+What the 79 were:
+
+- **Real differences, fixed in the engine.** Preformatted lines (`seventh-08-code`: `line 2: ours 28,98 72x16 browser 28,98 88x16`), the long address, and the default colour of a rule (`<hr>`), which was `#9a9a9a` where the browser draws `#808080`.
+- **The reader's own choices, now written down as exemptions.** Most of the 79: text with no authored colour is the reader's ink `#2c2a31` where the browser has black (`#2c2a31, the browser has #000000`), and a link with no authored colour is the reader's link colour. These are counted as equal on purpose, and only these.
+- **The comparison itself.** The page's own canvas was matched as if it were a box of the message, and the content height left out a wrapper painted at the top (`fixture-02-invite`: 34.1 px). Both were the gate's bookkeeping, not the layout, and are corrected in the gate.
+
+Coverage, for the pages the review named: `fixture-19-foundation` went from 15 comparisons to 45, `fixture-18-cerberus` from 15 to 36, `fixture-03-word` from 3 to 11, `fixture-05-receipt` from 7 to 22 and `fixture-11-privacy` from 2 to 7. The last three have no painted box in the browser either: what is compared there is every line of text, the paper and the height, and a box the reader painted would now fail. The gate test also fails if fewer than 1,800 comparisons are made, so a reference cannot quietly lose its lines.
+
+The tolerance is unchanged at 4 px or 2 percent. The worst edge anywhere is 3.9 px, on `review-08-inline-images`, where a line of text beside inline pictures is 3.9 px narrower than the browser's.
+
+### What still moves
+
+- A picture that declares only a width has no height until its bytes arrive, and nothing may be fetched to learn it before the policy allows. The first time such a picture loads, what is below it moves down. If the reader has scrolled past it, the pane scrolls by the same amount and their place stays. If the picture is in view, the text below it moves: that is the picture appearing. Opened again in the same session, the room is kept from the first frame.
+- The room of the picture bar is kept for the reading in which pictures were allowed. It is not kept when the message is opened again, where no bar was shown.
+
+### What a reader cannot do yet
+
+- A selection does not cross from one run to the next. Slint has no selection across elements, so each run is selected and copied on its own, as before this branch for every element.
+- The words of a link that is drawn as a button, and of a long address that breaks anywhere, are a click target and cannot be dragged over. Links inside ordinary text are selectable.
+- A long address painted as a plain run is link-coloured and clickable but not underlined: Slint's plain text has no underline.
+- A preformatted line longer than the pane wraps. A browser would let it run past the edge and scroll.
+
 ## Sixth review of `f384cea`: layout engine and browser gate
 
 Five rounds of fixes to the projection of HTML onto Slint layouts kept trading one template for another, because nothing measured the result against a browser. This round replaces the projection with a layout engine in Rust (see [README](README.md#layout-and-the-browser-gate)) and holds it to [reference boxes](corpus/reference/) captured from headless Edge. The renderer at `f384cea` produced no geometry outside Slint, so it cannot be run through the gate. Its column below is what the reviewers measured in the app. The first-run column is the rewritten engine before any of its browser differences were fixed, which is where every gate case started.
@@ -103,7 +164,7 @@ The reader now evaluates the picture policy from the store while it reads the me
 
 ## Fifth review of `055ab6d`
 
-Test commit `37481a8` ran the new reproductions and the previous round through the sanitized reader. The baseline reported `17 passed; 26 failed`. The release build produced zero Rust warnings. An initial full suite run missed the unrelated unread-count cancellation deadline (256.35ms against 250ms). The unchanged suite passed all 963 tests with `RUST_TEST_THREADS=4` and `cargo test --release --locked -j 4 -- --include-ignored`. The two checks in item 18 already passed after moving them to the final row model. The remaining results below show the failing assertions and verified values. Colors use RGBA hexadecimal. For the new corpus compare the [baseline](before/), [updated captures](after/) and [offline browser references](browser/). See [template provenance and licenses](README.md#responsive-corpus).
+Test commit `37481a8` ran the new reproductions and the previous round through the sanitized reader. The baseline reported `17 passed; 26 failed`. The release build produced zero Rust warnings. An initial full suite run missed the unrelated unread-count cancellation deadline (256.35ms against 250ms). The unchanged suite passed all 963 tests with `RUST_TEST_THREADS=4` and `cargo test --release --locked -j 4 -- --include-ignored`. The two checks in item 18 already passed after moving them to the final row model. The remaining results below show the failing assertions and verified values. Colors use RGBA hexadecimal. For the new corpus compare the baseline (in this folder's history), [updated captures](after/) and [offline browser references](browser/). See [template provenance and licenses](README.md#responsive-corpus).
 
 ```powershell
 cargo test --locked -j 4 -- fifth:: fourth:: render_reader_fixtures --nocapture
@@ -157,7 +218,7 @@ The baseline at `aea2ef7` adds only tests, a synthetic HTML fixture and baseline
 cargo test --locked -j 4 -- fourth:: render_reader_fixtures --nocapture
 ```
 
-The baseline reported `0 passed; 18 failed`. After the fixes all 103 focused tests pass. The release build produced zero Rust warnings. The full release suite passed all 936 tests, including ignored tests. The previous sixteen PNGs are byte-identical to their baseline captures. Compare [fixture 17 before](before/17-surfaces.png) with [fixture 17 after](after/17-surfaces.png).
+The baseline reported `0 passed; 18 failed`. After the fixes all 103 focused tests pass. The release build produced zero Rust warnings. The full release suite passed all 936 tests, including ignored tests. The previous sixteen PNGs are byte-identical to their baseline captures. Compare fixture 17 before (in this folder's history) with [fixture 17 after](after/17-surfaces.png).
 
 | Case | Observed failure | Verified after |
 | --- | --- | --- |
@@ -186,7 +247,7 @@ The box tree distinguishes the outer band, the column that fixes the row identit
 
 The earlier sixteen-image comparison is available at `41f3125`. Run the snapshot command at `62fa808` for the first baseline. Its nine layout tests and one fixture test reported `0 passed; 10 failed`. The additional tests at `e05d854` ran against the same renderer and reported `0 passed; 9 failed` for `neon3_`. All 86 focused checks now pass, including three additional edge cases and the full-window interim comparison. The release build had zero warnings. The full run with ignored tests enabled reported `919 passed; 0 failed; 0 ignored`. All sixteen release PNGs matched their focused captures byte for byte.
 
-[See the nested frames before](before/16-frames.png) and [after](after/16-frames.png). Measurements below use the Windows software renderer.
+See the nested frames before (in this folder's history) and [after](after/16-frames.png). Measurements below use the Windows software renderer.
 
 ### How the reader handles boxes
 

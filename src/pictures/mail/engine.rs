@@ -37,6 +37,8 @@ pub(crate) struct Item {
     pub(crate) align: i32,
     /// The rectangle the glyphs cover, for the browser comparison.
     pub(crate) ink: [f32; 4],
+    /// The text lies over a background picture that is not painted.
+    pub(crate) bare: bool,
 }
 
 /// What is known about a picture when the page is laid out.
@@ -51,6 +53,9 @@ pub(crate) enum Picture {
     /// It could not be loaded. It keeps a place that says so.
     Failed,
 }
+
+/// The widest any box can ask to be. Sums of a few of these stay finite.
+const BIG: f32 = 1_000_000.;
 
 /// Room for the words that stand in for a picture that failed.
 const FAILED: (f32, f32) = (160., 24.);
@@ -173,7 +178,20 @@ fn font(s: &Style) -> Font {
         weight: s.weight,
         italic: s.italic,
         tracking: s.tracking,
+        break_all: s.break_all,
     }
+}
+
+/// A run of text as it will be painted.
+pub(crate) fn shape(shaper: &mut Shaper, leaf: &Leaf) -> Shaped {
+    // A plain run is painted from its label with one weight.
+    // Rich text carries its own bold spans.
+    let rich = !leaf.plain();
+    let text = if rich { &leaf.text } else { &leaf.label };
+    let paragraphs = paragraphs(text, rich);
+    let mut f = font(&leaf.style);
+    f.weight = if rich { 400 } else { leaf.weight() };
+    shaper.shape(&paragraphs, &f)
 }
 
 fn px(len: Len) -> f32 {
@@ -218,7 +236,13 @@ impl<'a> Engine<'a> {
         }
     }
 
-    pub(crate) fn page(mut self, tree: &Tree, width: f32) -> Page {
+    #[cfg(test)]
+    pub(crate) fn page(self, tree: &Tree, width: f32) -> Page {
+        self.run(tree, width).0
+    }
+
+    /// The page, and the shaped text to lay it out again at another width.
+    fn run(mut self, tree: &Tree, width: f32) -> (Page, HashMap<usize, Shaped>) {
         let placed = self.element(&tree.root, width, None, false);
         let left = px(tree.root.style.margin[3]);
         self.shift(0, left, placed.mt);
@@ -232,10 +256,43 @@ impl<'a> Engine<'a> {
                 first.h = height;
             }
         }
-        Page {
-            items: self.items,
-            height,
+        // Text over a background picture that is not painted is read
+        // against whatever is painted there instead.
+        for k in 0..self.items.len() {
+            if self.items[k].kind == Kind::Text && self.items[k].style.over_image {
+                let (x, y) = (self.items[k].x + self.items[k].w / 2., self.items[k].y + self.items[k].h / 2.);
+                let behind = self.items[..k].iter().rev().find(|p| {
+                    p.kind == Kind::Paint && p.style.backdrop > 0 && x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h
+                });
+                let painted = behind.is_some_and(|p| {
+                    matches!((self.natural)(&self.leaves[p.style.backdrop - 1]), Picture::Sized(..))
+                });
+                self.items[k].bare = !painted;
+            }
         }
+        // Every number that reaches the screen is a number.
+        let mut height = height;
+        let sound = |v: &mut f32| {
+            debug_assert!(v.is_finite(), "the layout produced {v}");
+            if !v.is_finite() {
+                *v = 0.;
+            }
+        };
+        sound(&mut height);
+        for item in &mut self.items {
+            for v in [&mut item.x, &mut item.y, &mut item.w, &mut item.h, &mut item.factor] {
+                sound(v);
+            }
+            item.ink.iter_mut().for_each(sound);
+            item.border.iter_mut().for_each(sound);
+        }
+        (
+            Page {
+                items: self.items,
+                height,
+            },
+            self.shaped,
+        )
     }
 
     fn shift(&mut self, from: usize, dx: f32, dy: f32) {
@@ -281,15 +338,7 @@ impl<'a> Engine<'a> {
 
     fn shaped(&mut self, id: usize) -> &mut Shaped {
         if !self.shaped.contains_key(&id) {
-            let leaf = &self.leaves[id - 1];
-            // A plain run is painted from its label with one weight.
-            // Rich text carries its own bold spans.
-            let rich = !leaf.plain();
-            let text = if rich { &leaf.text } else { &leaf.label };
-            let paragraphs = paragraphs(text, rich);
-            let mut f = font(&leaf.style);
-            f.weight = if rich { 400 } else { leaf.weight() };
-            let shaped = self.shaper.shape(&paragraphs, &f);
+            let shaped = shape(self.shaper, &self.leaves[id - 1]);
             self.shaped.insert(id, shaped);
         }
         self.shaped.get_mut(&id).unwrap()
@@ -406,6 +455,8 @@ impl<'a> Engine<'a> {
             }
             (min + extra, max + extra)
         };
+        // Nothing is wider than this, whatever percentages ask for.
+        let found = (found.0.min(BIG).max(0.), found.1.min(BIG).max(0.));
         self.widths.insert(el.id, found);
         found
     }
@@ -424,7 +475,8 @@ impl<'a> Engine<'a> {
                 Node::Leaf(id) => {
                     let leaf = &self.leaves[*id - 1];
                     let (a, b) = if leaf.src.is_empty() {
-                        let nowrap = leaf.style.nowrap;
+                        // Preformatted lines wrap at the pane rather than widen the page.
+                        let nowrap = leaf.style.nowrap && !leaf.style.pre;
                         let shaped = self.shaped(*id);
                         (if nowrap { shaped.max } else { shaped.min }, shaped.max)
                     } else {
@@ -986,7 +1038,8 @@ impl<'a> Engine<'a> {
                             _ => 0,
                         };
                         let own_side = leaf.rtl != style.rtl && s.align == 0 && line.atoms.is_empty();
-                        if s.nowrap || !own_side && max <= room + 0.5 && (!line.atoms.is_empty() || max <= width + 0.5) && self.shaped(*id).wrap(None).lines <= 1 {
+                        let verbatim = s.pre && s.nowrap;
+                        if s.nowrap && !verbatim || !own_side && max <= room + 0.5 && (!line.atoms.is_empty() || max <= width + 0.5) && self.shaped(*id).wrap(None).lines <= 1 {
                             // A short run sits on the line like a word.
                             let w = max.ceil() + 1.;
                             self.items.push(Item {
@@ -1018,7 +1071,11 @@ impl<'a> Engine<'a> {
                             if !line.atoms.is_empty() {
                                 baseline = Some(self.finish(&mut line, style, width, &mut y, strut));
                             }
-                            let wrapped = self.shaped(*id).wrap(Some(width));
+                            // Preformatted lines end where the author ended
+                            // them, while they fit in the pane.
+                            let verbatim = verbatim && max <= width + 0.5;
+                            let wrapped = self.shaped(*id).wrap(if verbatim { None } else { Some(width) });
+                            let align = if s.pre && s.nowrap { 0 } else { align };
                             let n = wrapped.lines.max(1);
                             let free = (width - wrapped.width).max(0.);
                             let x = match align {
@@ -1030,12 +1087,13 @@ impl<'a> Engine<'a> {
                                 kind: Kind::Text,
                                 x: 0.,
                                 y,
-                                w: width,
+                                w: if verbatim { width.max(wrapped.width.ceil() + 1.) } else { width },
                                 h: n as f32 * l,
                                 leaf: s.leaf,
                                 style: s,
                                 link: leaf.link.clone(),
                                 factor,
+                                nowrap: verbatim,
                                 align,
                                 ink: [x, y + (l - glyphs) / 2., wrapped.width, (n - 1) as f32 * l + glyphs],
                                 ..Default::default()
@@ -1252,7 +1310,7 @@ impl<'a> Engine<'a> {
             if percent < 100. && rest > 0. {
                 scaled = scaled.max(rest * 100. / (100. - percent));
             } else if rest > 0. {
-                scaled = f32::MAX / 4.;
+                scaled = BIG;
             }
             max = max.max(scaled);
         }
@@ -1516,6 +1574,7 @@ impl<'a> Engine<'a> {
 
 }
 
+#[cfg(test)]
 pub(crate) fn layout(
     tree: &Tree,
     leaves: &[Leaf],
@@ -1524,4 +1583,22 @@ pub(crate) fn layout(
     width: f32,
 ) -> Page {
     Engine::new(leaves, shaper, natural).page(tree, width)
+}
+
+/// The same, keeping the shaped text between calls. Shaping is most of the
+/// cost of a layout and does not depend on the width, so a pane that is
+/// being resized shapes nothing again.
+pub(crate) fn layout_again(
+    tree: &Tree,
+    leaves: &[Leaf],
+    shaper: &mut Shaper,
+    natural: &dyn Fn(&Leaf) -> Picture,
+    width: f32,
+    shaped: &mut HashMap<usize, Shaped>,
+) -> Page {
+    let mut engine = Engine::new(leaves, shaper, natural);
+    engine.shaped = std::mem::take(shaped);
+    let (page, kept) = engine.run(tree, width);
+    *shaped = kept;
+    page
 }

@@ -29,6 +29,15 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 282.05,
+     "y": 8,
+     "w": 115.89,
+     "h": 12
+    }
+   ],
+   "link": false,
    "text": "Shipping is free at $39+",
    "tag": "div",
    "x": 282.05,
@@ -45,6 +54,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 251.3,
+     "y": 30,
+     "w": 177.41,
+     "h": 27
+    }
+   ],
+   "link": false,
    "text": "Orchard Market",
    "tag": "td",
    "x": 251.3,
@@ -61,6 +79,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 165.83,
+     "y": 78,
+     "w": 103.14,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Nuts & Seeds",
    "tag": "td",
    "x": 165.83,
@@ -74,9 +101,18 @@
     "h": 34
    },
    "size": 16,
-   "color": "#000000"
+   "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 286.97,
+     "y": 78,
+     "w": 55.14,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Sweets",
    "tag": "td",
    "x": 286.97,
@@ -90,9 +126,18 @@
     "h": 34
    },
    "size": 16,
-   "color": "#ffffff"
+   "color": "#0000ee"
   },
   {
+   "lines": [
+    {
+     "x": 360.11,
+     "y": 78,
+     "w": 36.45,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Gifts",
    "tag": "td",
    "x": 360.11,
@@ -106,9 +151,18 @@
     "h": 34
    },
    "size": 16,
-   "color": "#ffffff"
+   "color": "#0000ee"
   },
   {
+   "lines": [
+    {
+     "x": 414.56,
+     "y": 78,
+     "w": 99.59,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Greatest Hits",
    "tag": "td",
    "x": 414.56,
@@ -122,9 +176,18 @@
     "h": 34
    },
    "size": 16,
-   "color": "#ffffff"
+   "color": "#0000ee"
   },
   {
+   "lines": [
+    {
+     "x": 286.63,
+     "y": 285,
+     "w": 106.75,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Send a gift box",
    "tag": "td",
    "x": 286.63,
@@ -141,6 +204,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 250.19,
+     "y": 416,
+     "w": 179.63,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Orchard Market, Portland",
    "tag": "td",
    "x": 250.19,

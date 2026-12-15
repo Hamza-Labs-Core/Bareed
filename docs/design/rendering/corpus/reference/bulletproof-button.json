@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 80,
+     "y": 62,
+     "w": 372.42,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Your export is ready. The link stays valid for seven days.",
    "tag": "td",
    "x": 80,
@@ -20,6 +29,15 @@
    "color": "#333333"
   },
   {
+   "lines": [
+    {
+     "x": 128.27,
+     "y": 125,
+     "w": 105.45,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "Download export",
    "tag": "a",
    "x": 128.27,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 258.64,
+     "y": 197,
+     "w": 162.7,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Centred call to action",
    "tag": "a",
    "x": 258.64,
@@ -52,6 +79,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 426.83,
+     "y": 271,
+     "w": 144.17,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Padded table button",
    "tag": "a",
    "x": 426.83,

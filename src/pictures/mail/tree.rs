@@ -61,6 +61,8 @@ pub(crate) enum Leading {
 }
 
 pub(crate) const DEFAULT_SIZE: f32 = 16.;
+const MIN_SIZE: f32 = 1.;
+const MAX_SIZE: f32 = 160.;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Style {
@@ -123,6 +125,10 @@ pub(crate) struct Style {
     pub(crate) authored: bool,
     pub(crate) upper: bool,
     pub(crate) nowrap: bool,
+    /// White space and line breaks are kept as written.
+    pub(crate) pre: bool,
+    /// `word-break: break-all`: a line may end between any two letters.
+    pub(crate) break_all: bool,
     /// Inherited explicit HTML `dir` attribute or CSS `direction`.
     pub dir: Option<HtmlDir>,
     pub(crate) rtl: bool,
@@ -186,6 +192,8 @@ impl Default for Style {
             authored: false,
             upper: false,
             nowrap: false,
+            pre: false,
+            break_all: false,
             dir: None,
             rtl: false,
             row_dir: None,
@@ -216,7 +224,7 @@ fn luminance(rgb: u32) -> f64 {
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
 }
 
-fn contrast(a: u32, b: u32) -> f64 {
+pub(crate) fn contrast(a: u32, b: u32) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -225,10 +233,16 @@ impl Style {
     /// The colour text is painted in. An author's colour on the author's own
     /// surface stands unless it cannot be read at all. On the reader's own
     /// paper a colour has to be readable in the current theme.
+    #[cfg(test)]
     pub(crate) fn ink(&self, paper: u32) -> u32 {
+        self.ink_on(paper, true)
+    }
+
+    /// The same, knowing whether the picture behind the text is painted.
+    pub(crate) fn ink_on(&self, paper: u32, picture: bool) -> u32 {
         let style = self;
         let themed = if paper == LIGHT_PAPER { 0x2c2a31 } else { 0xe0dce8 };
-        match (style.bg, style.over_image) {
+        match (style.bg, style.over_image && picture) {
             // Nobody can measure contrast against a picture.
             (_, true) => style.fg.unwrap_or(0),
             (Some(bg), _) => {
@@ -269,6 +283,12 @@ impl Style {
 
     pub(crate) fn border(&self) -> [f32; 4] {
         std::array::from_fn(|i| if self.lines[i] { self.widths[i] } else { 0. })
+    }
+
+    fn monospace(&mut self) {
+        let mut family = [0; 64];
+        family[..9].copy_from_slice(b"monospace");
+        self.family = Some(family);
     }
 
     pub(crate) fn family(&self) -> &str {
@@ -464,7 +484,11 @@ impl Style {
             }
             "box-sizing" => self.border_box = value == "border-box",
             "table-layout" => self.fixed = value == "fixed",
-            "white-space" => self.nowrap = value == "nowrap",
+            "white-space" => {
+                self.nowrap = matches!(value, "nowrap" | "pre");
+                self.pre = matches!(value, "pre" | "pre-wrap");
+            }
+            "word-break" => self.break_all = value == "break-all",
             "text-transform" => self.upper = value == "uppercase",
             "font-style" => self.italic = value == "italic",
             "line-height" => {
@@ -572,6 +596,8 @@ impl Style {
             attributed: parent.attributed,
             upper: parent.upper,
             nowrap: parent.nowrap,
+            pre: parent.pre,
+            break_all: parent.break_all,
             dir: parent.dir,
             rtl: parent.rtl,
             row_dir: parent.row_dir,
@@ -591,6 +617,8 @@ impl Style {
                 "h5" => 0.83,
                 "h6" => 0.67,
                 "small" | "sub" | "sup" => 0.83,
+                // A browser's fixed-pitch default is 13 px beside 16 px text.
+                "pre" if !parent.pre => 0.8125,
                 _ => 1.,
             };
         dirs.explicit = false;
@@ -610,6 +638,9 @@ impl Style {
                 font(&mut self, v.trim())
             }
         });
+        // Relative sizes multiply through nesting. A size of nothing hides
+        // text, as authors intend; anything else stays in a sane range.
+        self.size = if self.size < 0.5 { 0. } else { self.size.clamp(MIN_SIZE, MAX_SIZE) };
         let size = self.size;
         let em = |n: f32| Len::Px(n * size);
         self.display = match name {
@@ -668,9 +699,15 @@ impl Style {
                 self.margin = [Len::Px(8.), Len::Auto, Len::Px(8.), Len::Auto];
                 self.widths = [1.; 4];
                 self.lines = [true; 4];
-                self.stroke = [Some(0x9a9a9a); 4];
+                self.stroke = [Some(0x808080); 4];
             }
             "a" => self.button = false,
+            "pre" => {
+                self.pre = true;
+                self.nowrap = true;
+                self.margin = [em(1.), Len::Px(0.), em(1.), Len::Px(0.)];
+                self.monospace();
+            }
             _ => {}
         }
         for attr in &tag.attrs {
@@ -786,7 +823,13 @@ impl Leaf {
     /// can follow an authored line height exactly.
     pub(crate) fn plain(&self) -> bool {
         let unformatted = self.text == self.label || self.strong();
-        self.native() || !self.is_markdown || self.style.leading != Leading::Normal && unformatted
+        self.native() || self.style.break_all || !self.is_markdown || self.style.leading != Leading::Normal && unformatted
+    }
+
+    /// A link that may break anywhere. Only a plain run breaks where the
+    /// layout broke it.
+    pub(crate) fn breaks(&self) -> bool {
+        !self.link.is_empty() && self.style.break_all
     }
 
     /// Weight of a plain run.
@@ -823,6 +866,11 @@ struct Flow {
     active_link: String,
     link: String,
     link_fg: Option<u32>,
+    /// The text colour around the link that is open.
+    link_base: Option<u32>,
+    /// The run is preformatted: `raw` holds it as written.
+    verbatim: bool,
+    raw: String,
     stack: Vec<Open>,
     dirs: Dirs,
     html: String,
@@ -842,6 +890,39 @@ struct Flow {
     boxes: usize,
     spacers: usize,
     body: Style,
+}
+
+/// Empty lines in a row. Nobody writes more; a flood of them is a
+/// mistake or an attack and would only make an endless page.
+const MAX_BREAKS: usize = 24;
+
+/// Preformatted text as written: its line breaks and its spaces, with tabs
+/// taken to the next multiple of eight columns.
+fn preformatted(raw: &str) -> String {
+    let raw = crate::bidi::strip_bidi_controls(raw).replace("\r\n", "\n").replace('\r', "\n");
+    // The line break after `<pre>` is markup, as are those before `</pre>`.
+    let raw = raw.strip_prefix('\n').unwrap_or(&raw).trim_end_matches('\n');
+    let mut out = String::with_capacity(raw.len());
+    let mut column = 0;
+    for c in raw.chars() {
+        match c {
+            '\n' => {
+                out.push(c);
+                column = 0;
+            }
+            '\t' => {
+                let n = 8 - column % 8;
+                out.extend(std::iter::repeat_n(' ', n));
+                column += n;
+            }
+            c if c.is_control() => {}
+            _ => {
+                out.push(c);
+                column += 1;
+            }
+        }
+    }
+    out
 }
 
 const INLINE: &[&str] = &[
@@ -865,7 +946,13 @@ impl Flow {
         }
         // Direction overrides can make a link or a file name read as
         // something else. None reaches the screen.
-        let label = crate::bidi::strip_bidi_controls(&crate::rich::caption(&self.html));
+        let verbatim = std::mem::take(&mut self.verbatim);
+        let raw = std::mem::take(&mut self.raw);
+        let label = if verbatim {
+            preformatted(&raw)
+        } else {
+            crate::bidi::strip_bidi_controls(&crate::rich::caption(&self.html))
+        };
         let link = std::mem::take(&mut self.link);
         let link_fg = self.link_fg.take();
         let run = self.run.take();
@@ -875,9 +962,13 @@ impl Flow {
             style.button = current.button;
             // The whole run is one link only if no other text preceded it.
             style.link_fg = link_fg;
-            style.space_before = self.lead;
-            style.space_after = self.space;
-            let md = crate::rich::weighted_markdown(&self.html, style.bold());
+            style.space_before = self.lead && !verbatim;
+            style.space_after = self.space && !verbatim;
+            let md = if verbatim {
+                None
+            } else {
+                crate::rich::weighted_markdown(&self.html, style.bold())
+            };
             let is_markdown = md.is_some();
             let mut text = md
                 .map(|md| crate::bidi::strip_bidi_controls(&md))
@@ -903,7 +994,7 @@ impl Flow {
             };
             // Breaks around the text are not part of it: they end lines.
             if self.breaks > 0 {
-                self.nodes.push(Node::Break(style, self.breaks));
+                self.nodes.push(Node::Break(style, self.breaks.min(MAX_BREAKS)));
             }
             style.leaf = self.leaves.len() + 1;
             self.nodes.push(Node::Leaf(style.leaf));
@@ -920,7 +1011,7 @@ impl Flow {
                 self.nodes.push(Node::Break(style, self.trail));
             }
         } else if self.breaks > 0 || self.blank {
-            self.nodes.push(Node::Break(run.unwrap_or(current), self.breaks.max(1)));
+            self.nodes.push(Node::Break(run.unwrap_or(current), self.breaks.clamp(1, MAX_BREAKS)));
         } else if self.space {
             self.nodes.push(Node::Space(current));
         }
@@ -956,11 +1047,57 @@ impl Flow {
         Some(())
     }
 
+    fn line_break(&mut self) -> Option<()> {
+        if self.current().hidden {
+        } else if self.verbatim {
+            self.raw.push('\n');
+        } else if self.inked {
+            // One break stays inside the text. A second one
+            // leaves an empty line, which the text cannot hold.
+            self.html.push_str("<br>");
+            self.trail += 1;
+            if self.trail == 2 {
+                self.flush(None)?;
+            }
+        } else {
+            self.breaks += 1;
+        }
+        Some(())
+    }
+
     fn push(&mut self, token: Token) -> Option<()> {
         match token {
             Token::CharacterTokens(t) => {
                 let style = self.current();
-                if style.hidden {
+                // Text of no size shows nothing and takes no room.
+                if style.hidden || style.size <= 0. {
+                    return Some(());
+                }
+                if style.pre && style.nowrap {
+                    if !self.verbatim && self.run.is_some() {
+                        self.flush(None)?;
+                    }
+                    if self.run.is_none() {
+                        self.run = Some(style);
+                        self.link = self.active_link.clone();
+                    }
+                    self.verbatim = true;
+                    self.raw.push_str(&t);
+                    return Some(());
+                }
+                if self.verbatim {
+                    self.flush(None)?;
+                }
+                if style.pre && t.contains('\n') {
+                    // `pre-wrap` keeps the author's line breaks and still wraps.
+                    for (n, line) in t.split('\n').enumerate() {
+                        if n > 0 {
+                            self.line_break()?;
+                        }
+                        if !line.is_empty() {
+                            self.push(Token::CharacterTokens(line.replace('\r', "").into()))?;
+                        }
+                    }
                     return Some(());
                 }
                 if let Some(HtmlDir::Auto(id)) = style.dir {
@@ -987,7 +1124,9 @@ impl Flow {
                     } else if self.link != self.active_link {
                         self.link.clear();
                     }
-                    if !self.active_link.is_empty() && self.link_fg.is_none() {
+                    // A link has a colour of its own only if it does not
+                    // merely inherit the colour of the text around it.
+                    if !self.active_link.is_empty() && self.link_fg.is_none() && style.fg != self.link_base {
                         self.link_fg = style.fg;
                     }
                     self.inked = true;
@@ -1022,18 +1161,7 @@ impl Flow {
                         self.flush(Some((src, image, alt)))?;
                     }
                 } else if name == "br" {
-                    if self.current().hidden {
-                    } else if self.inked {
-                        // One break stays inside the text. A second one
-                        // leaves an empty line, which the text cannot hold.
-                        self.html.push_str("<br>");
-                        self.trail += 1;
-                        if self.trail == 2 {
-                            self.flush(None)?;
-                        }
-                    } else {
-                        self.breaks += 1;
-                    }
+                    self.line_break()?;
                 } else if name == "hr" {
                     // A rule has no end tag and no content.
                     let style = self.current().child(&tag, &mut self.dirs);
@@ -1115,7 +1243,9 @@ impl Flow {
                             marker = match self.lists.last_mut() {
                                 Some(Some(n)) => {
                                     *n += 1;
-                                    format!("{}.", *n - 1)
+                                    // In a right-to-left list the full stop follows the
+                                    // digits on their left. The mark gives the run that direction.
+                                    format!("{}{}.", if style.rtl { "\u{200f}" } else { "" }, *n - 1)
                                 }
                                 _ => "\u{2022}".into(),
                             }
@@ -1127,6 +1257,7 @@ impl Flow {
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
                         link = crate::rich::url(&a.value).unwrap_or_default();
                         self.active_link = link.clone();
+                        self.link_base = self.current().fg;
                         if !boxed {
                             open = format!(
                                 "<a href=\"{}\">",

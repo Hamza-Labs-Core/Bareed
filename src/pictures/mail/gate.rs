@@ -5,13 +5,16 @@
 //! template: every picture, every run of text and every painted box with its
 //! rectangle at a 680 pixel viewport. Both sides use the bundled gate fonts.
 use super::engine::{self, Item, Kind, Page};
-use super::text::Shaper;
+use super::text::{Placed, Shaper};
 use super::tree::{self, Leaf};
 use parley::fontique;
 use serde_json::Value;
 use std::path::Path;
 
 pub(crate) const WIDTH: f32 = 680.;
+
+/// The reader's text colour on its light paper, where a browser has black.
+const READER_INK: u32 = 0x2c2a31;
 
 /// A rectangle edge may be off by four pixels or two percent.
 fn tolerance(reference: f32) -> f32 {
@@ -56,7 +59,7 @@ pub(crate) fn page(html: &str, shaper: &mut Shaper, width: f32) -> Option<(Page,
 }
 
 /// The browser joins an element's text nodes without the line breaks we keep.
-fn normal(text: &str) -> String {
+fn normal(text: &str) -> Vec<char> {
     text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 
@@ -64,14 +67,18 @@ fn rect(v: &Value) -> [f32; 4] {
     ["x", "y", "w", "h"].map(|k| v[k].as_f64().unwrap_or(0.) as f32)
 }
 
-/// Distance between rectangles and whether every edge is within tolerance.
+/// The largest distance between matching edges, and whether every edge is
+/// within tolerance. Edges are compared, not sizes: a box that moved four
+/// pixels and grew four has a right edge eight pixels away.
 fn distance(ours: [f32; 4], theirs: [f32; 4]) -> (f32, bool) {
+    let edges = |r: [f32; 4]| [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+    let (a, b) = (edges(ours), edges(theirs));
     let mut worst = 0f32;
     let mut ok = true;
     for k in 0..4 {
-        let d = (ours[k] - theirs[k]).abs();
+        let d = (a[k] - b[k]).abs();
         worst = worst.max(d);
-        // Positions are judged against the size along the same axis.
+        // An edge is judged against the size along its own axis.
         ok &= d <= tolerance(theirs[2 + k % 2]);
     }
     (worst, ok)
@@ -81,7 +88,108 @@ fn hex(v: &Value) -> Option<u32> {
     u32::from_str_radix(v.as_str()?.trim_start_matches('#'), 16).ok()
 }
 
-pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Value) -> Outcome {
+/// One of our runs of text with the place of every character.
+struct Run<'a> {
+    item: &'a Item,
+    chars: Vec<Placed>,
+    taken: Vec<bool>,
+    /// Where the ink of each line starts and how wide it is.
+    lines: Vec<(f32, f32)>,
+}
+
+impl<'a> Run<'a> {
+    fn new(item: &'a Item, leaf: &Leaf, shaper: &mut Shaper) -> Self {
+        let mut shaped = engine::shape(shaper, leaf);
+        let placed = shaped.placed(if item.nowrap { None } else { Some(item.w) });
+        let count = placed.iter().map(|p| p.line + 1).max().unwrap_or(1);
+        let mut lines = vec![(f32::MAX, f32::MIN); count];
+        let mut chars = Vec::new();
+        // Preformatted lines keep the room of their spaces, as the browser's do.
+        let verbatim = item.style.pre && item.nowrap;
+        for p in placed {
+            if verbatim {
+                lines[p.line] = (0., lines[p.line].1.max(p.to));
+            }
+            if p.c.is_whitespace() {
+                continue;
+            }
+            let line = &mut lines[p.line];
+            *line = (line.0.min(p.from), line.1.max(p.to));
+            chars.extend(p.c.to_lowercase().map(|c| Placed { c, ..p }));
+        }
+        let lines = lines.into_iter().map(|(from, to)| if to >= from { (from, to - from) } else { (0., 0.) }).collect();
+        Self {
+            item,
+            taken: vec![false; chars.len()],
+            chars,
+            lines,
+        }
+    }
+
+    fn says(&self, from: usize, wanted: &[char]) -> bool {
+        self.chars.len() >= from + wanted.len()
+            && (0..wanted.len()).all(|k| self.chars[from + k].c == wanted[k] && !self.taken[from + k])
+    }
+
+    /// The glyph box on each line of the characters `from..to`.
+    fn boxes(&self, from: usize, to: usize) -> Vec<[f32; 4]> {
+        let n = self.lines.len() as f32;
+        let leading = self.item.h / n;
+        let glyphs = self.item.ink[3] - (n - 1.) * leading;
+        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+        for p in &self.chars[from..to] {
+            let (start, width) = self.lines[p.line];
+            let free = (self.item.w - width).max(0.);
+            let x = self.item.x
+                + match self.item.align {
+                    _ if self.item.nowrap => 0.,
+                    1 => free / 2.,
+                    2 => free,
+                    _ => 0.,
+                }
+                - start;
+            let (from, to) = if self.item.style.pre && self.item.nowrap {
+                (start, start + width)
+            } else {
+                (p.from, p.to)
+            };
+            match out.iter_mut().find(|l| l.0 == p.line) {
+                Some(line) => *line = (p.line, line.1.min(x + from), line.2.max(x + to)),
+                None => out.push((p.line, x + from, x + to)),
+            }
+        }
+        out.sort_by_key(|l| l.0);
+        out.into_iter()
+            .map(|(line, from, to)| [from, self.item.ink[1] + line as f32 * leading, to - from, glyphs])
+            .collect()
+    }
+}
+
+/// Boxes on the same row of text become one, as the browser reports them.
+fn rows(mut boxes: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    boxes.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    for b in boxes {
+        let mid = b[1] + b[3] / 2.;
+        match out.last_mut().filter(|l| mid > l[1] && mid < l[1] + l[3]) {
+            Some(l) => {
+                let (right, bottom) = ((l[0] + l[2]).max(b[0] + b[2]), (l[1] + l[3]).max(b[1] + b[3]));
+                *l = [l[0].min(b[0]), l[1].min(b[1]), 0., 0.];
+                l[2] = right - l[0];
+                l[3] = bottom - l[1];
+            }
+            None => out.push(b),
+        }
+    }
+    out
+}
+
+/// The body's own paint, which covers the whole page.
+fn canvas(page: &Page, item: &Item) -> bool {
+    std::ptr::eq(item, &page.items[0]) && item.x == 0. && item.y == 0. && item.w >= WIDTH - 1. && item.h >= page.height - 1.
+}
+
+pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Value, shaper: &mut Shaper) -> Outcome {
     let mut out = Outcome {
         name: name.into(),
         worst: 0.,
@@ -89,6 +197,7 @@ pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Valu
         total: 0,
         notes: Vec::new(),
     };
+    let show = |r: [f32; 4]| format!("{:.0},{:.0} {:.0}x{:.0}", r[0], r[1], r[2], r[3]);
     let judge = |out: &mut Outcome, what: String, ours: Option<[f32; 4]>, theirs: [f32; 4]| {
         out.total += 1;
         match ours {
@@ -97,25 +206,27 @@ pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Valu
                 out.worst = out.worst.max(d);
                 if !ok {
                     out.failed += 1;
-                    out.notes.push(format!(
-                        "{what}: ours {:.0},{:.0} {:.0}x{:.0} browser {:.0},{:.0} {:.0}x{:.0}",
-                        ours[0], ours[1], ours[2], ours[3], theirs[0], theirs[1], theirs[2], theirs[3]
-                    ));
+                    out.notes.push(format!("{what}: ours {} browser {}", show(ours), show(theirs)));
                 }
             }
             None => {
                 out.failed += 1;
                 out.worst = out.worst.max(theirs[2].max(theirs[3]));
-                out.notes.push(format!(
-                    "{what}: missing, browser {:.0},{:.0} {:.0}x{:.0}",
-                    theirs[0], theirs[1], theirs[2], theirs[3]
-                ));
+                out.notes.push(format!("{what}: missing, browser {}", show(theirs)));
             }
         }
     };
+    let wrong = |out: &mut Outcome, ok: bool, note: String| {
+        out.total += 1;
+        if !ok {
+            out.failed += 1;
+            out.notes.push(note);
+        }
+    };
     // Pictures keep their document order.
-    let pictures: Vec<&Item> = page.items.iter().filter(|i| i.kind == Kind::Image).collect();
-    for (n, theirs) in reference["images"].as_array().into_iter().flatten().enumerate() {
+    let pictures: Vec<&Item> = page.items.iter().filter(|i| i.kind == Kind::Image && (i.w > 1.5 || i.h > 1.5)).collect();
+    let theirs = reference["images"].as_array().cloned().unwrap_or_default();
+    for (n, theirs) in theirs.iter().enumerate() {
         // The browser measures a picture with its own border and padding.
         let ours = pictures.get(n).map(|i| {
             let (b, p) = (i.style.border(), i.style.padding);
@@ -128,87 +239,126 @@ pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Valu
         });
         judge(&mut out, format!("image {n}"), ours, rect(theirs));
     }
-    // A run of text is found by what it says.
-    let texts: Vec<(&Item, String)> = page
+    for extra in pictures.iter().skip(theirs.len()) {
+        wrong(&mut out, false, format!("a picture only we show: {}", show([extra.x, extra.y, extra.w, extra.h])));
+    }
+    // A run of text is found by what it says. Every character of ours can
+    // answer for one character of the browser's, once.
+    let mut runs: Vec<Run> = page
         .items
         .iter()
-        .filter(|i| i.kind == Kind::Text)
-        .map(|i| (i, normal(&leaves[i.leaf - 1].label)))
+        .filter(|i| i.kind == Kind::Text && i.style.size > 0.)
+        .map(|i| Run::new(i, &leaves[i.leaf - 1], shaper))
         .collect();
-    let mut used = vec![false; texts.len()];
     for theirs in reference["texts"].as_array().into_iter().flatten() {
         let wanted = normal(theirs["text"].as_str().unwrap_or(""));
         if wanted.is_empty() {
             continue;
         }
-        let r = rect(theirs);
-        let label: String = wanted.chars().take(28).collect();
-        let exact = (0..texts.len()).find(|k| !used[*k] && texts[*k].1.eq_ignore_ascii_case(&wanted));
-        if let Some(k) = exact {
-            used[k] = true;
-            judge(&mut out, format!("text {label:?}"), Some(texts[k].0.ink), r);
-            continue;
+        let label: String = wanted.iter().take(28).collect();
+        // The whole of one run, a part of one run, or several whole runs in a row.
+        let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+        if let Some(k) = (0..runs.len()).find(|k| runs[*k].chars.len() == wanted.len() && runs[*k].says(0, &wanted)) {
+            parts.push((k, 0, wanted.len()));
+        } else if let Some((k, at)) = (0..runs.len()).find_map(|k| {
+            let last = runs[k].chars.len().checked_sub(wanted.len())?;
+            (0..=last).find(|at| runs[k].says(*at, &wanted)).map(|at| (k, at))
+        }) {
+            parts.push((k, at, at + wanted.len()));
+        } else {
+            let mut at = 0;
+            for k in 0..runs.len() {
+                let n = runs[k].chars.len();
+                if at < wanted.len() && n > 0 && n <= wanted.len() - at && runs[k].says(0, &wanted[at..at + n]) {
+                    parts.push((k, 0, n));
+                    at += n;
+                }
+            }
+            if at != wanted.len() {
+                parts.clear();
+            }
         }
-        // The browser reports each element's text. One of our runs may hold several.
-        let part = (0..texts.len()).find(|k| texts[*k].1.to_lowercase().contains(&wanted.to_lowercase()));
-        match part {
-            Some(k) => {
-                used[k] = true;
-                let ink = texts[k].0.ink;
-                let inside = r[0] + tolerance(r[2]) >= ink[0]
-                    && r[0] + r[2] <= ink[0] + ink[2] + tolerance(r[2])
-                    && r[1] + tolerance(r[3]) >= ink[1]
-                    && r[1] + r[3] <= ink[1] + ink[3] + tolerance(r[3]);
+        let lines: Vec<[f32; 4]> = match theirs["lines"].as_array() {
+            Some(lines) if !lines.is_empty() => lines.iter().map(rect).collect(),
+            _ => vec![rect(theirs)],
+        };
+        let Some(first) = parts.first().map(|p| p.0) else {
+            for line in &lines {
+                judge(&mut out, format!("text {label:?}"), None, *line);
+            }
+            continue;
+        };
+        let mut boxes = Vec::new();
+        for (k, from, to) in &parts {
+            boxes.extend(runs[*k].boxes(*from, *to));
+            runs[*k].taken[*from..*to].fill(true);
+        }
+        let ours = rows(boxes);
+        if ours.len() != lines.len() {
+            wrong(&mut out, false, format!("text {label:?}: {} lines, the browser has {}", ours.len(), lines.len()));
+        }
+        for (n, line) in lines.iter().enumerate().take(ours.len()) {
+            judge(&mut out, format!("text {label:?} line {}", n + 1), Some(ours[n]), *line);
+        }
+        let item = runs[first].item;
+        if let Some(size) = theirs["size"].as_f64() {
+            let ours = item.style.size;
+            wrong(&mut out, (ours - size as f32).abs() <= 0.5, format!("text {label:?}: {ours} px, the browser has {size} px"));
+        }
+        // A link without a colour of its own takes the reader's link colour.
+        let reader_link = theirs["link"].as_bool() == Some(true) && item.style.link_fg.is_none();
+        if let Some(colour) = hex(&theirs["color"]).filter(|_| !reader_link) {
+            let ours = item.style.ink_on(tree::LIGHT_PAPER, !item.bare);
+            // The reader replaces a colour only where it could not be read,
+            // and text nobody coloured is written in the reader's own ink.
+            let unreadable = match item.style.bg {
+                Some(bg) => tree::contrast(colour, bg) < 1.35,
+                None => tree::contrast(colour, tree::LIGHT_PAPER) < 3.,
+            };
+            let own_ink = item.style.fg.is_none() && item.style.bg.is_none() && colour == 0 && ours == READER_INK;
+            if ours != colour && !unreadable && !own_ink {
+                wrong(&mut out, false, format!("text {label:?}: #{ours:06x}, the browser has #{colour:06x}"));
+            } else {
                 out.total += 1;
-                if !inside {
-                    out.failed += 1;
-                    let d = (r[0] - ink[0]).abs().max((r[1] - ink[1]).abs());
-                    out.worst = out.worst.max(d);
-                    out.notes.push(format!(
-                        "text {label:?}: ours {:.0},{:.0} {:.0}x{:.0} does not hold browser {:.0},{:.0} {:.0}x{:.0}",
-                        ink[0], ink[1], ink[2], ink[3], r[0], r[1], r[2], r[3]
-                    ));
-                }
             }
-            None => {
-                // Or the browser's element spans several of our runs.
-                let parts: Vec<usize> = (0..texts.len())
-                    .filter(|k| !used[*k] && !texts[*k].1.is_empty() && wanted.contains(&texts[*k].1))
-                    .collect();
-                let covered: usize = parts.iter().map(|k| texts[*k].1.len()).sum();
-                if covered * 10 < wanted.len() * 9 {
-                    judge(&mut out, format!("text {label:?}"), None, r);
-                    continue;
-                }
-                let mut union = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-                for k in parts {
-                    used[k] = true;
-                    let ink = texts[k].0.ink;
-                    union = [
-                        union[0].min(ink[0]),
-                        union[1].min(ink[1]),
-                        union[2].max(ink[0] + ink[2]),
-                        union[3].max(ink[1] + ink[3]),
-                    ];
-                }
-                let ours = [union[0], union[1], union[2] - union[0], union[3] - union[1]];
-                judge(&mut out, format!("text {label:?}"), Some(ours), r);
-            }
+        }
+    }
+    for run in &runs {
+        let left: String = run.chars.iter().zip(&run.taken).filter(|(_, t)| !**t).map(|(p, _)| p.c).take(28).collect();
+        if !left.is_empty() {
+            let i = run.item;
+            wrong(&mut out, false, format!("text only we show: {left:?} at {}", show(i.ink)));
         }
     }
     // A painted box is found by its colour, then by the nearest rectangle.
     let paints: Vec<&Item> = page.items.iter().filter(|i| i.kind == Kind::Paint).collect();
     let mut used = vec![false; paints.len()];
+    // The body paints the canvas. The browser reports it as the paper.
+    // A wrapper in the paper's colour that fills the page may be the canvas too.
+    let body = paints.first().is_some_and(|p| canvas(page, p));
+    if let Some(p) = paints.first().filter(|_| body) {
+        if let Some(paper) = hex(&reference["paper"]).filter(|_| p.style.own_bg.is_some()) {
+            wrong(&mut out, p.style.own_bg == Some(paper), format!("paper {:06x?}, the browser has #{paper:06x}", p.style.own_bg));
+        }
+    }
     for theirs in reference["paints"].as_array().into_iter().flatten() {
         let r = rect(theirs);
         let bg = hex(&theirs["bg"]);
-        let bordered = theirs["border"].as_array().is_some_and(|b| b.iter().any(|w| w.as_f64().unwrap_or(0.) > 0.));
-        if bg.is_none() && !bordered {
+        let border: Vec<f32> = theirs["border"].as_array().into_iter().flatten().map(|w| w.as_f64().unwrap_or(0.) as f32).collect();
+        let bordered = border.iter().any(|w| *w > 0.);
+        let image = theirs["image"].as_bool() == Some(true);
+        if bg.is_none() && !bordered && !image {
             continue;
         }
         let mut best: Option<(usize, f32)> = None;
-        for (k, ours) in paints.iter().enumerate() {
-            if used[k] || bg.is_some() && ours.style.own_bg != bg || bg.is_none() && !ours.border.iter().any(|b| *b > 0.) {
+        // The canvas comes last: a box of its own is the better answer.
+        for (k, ours) in paints.iter().enumerate().skip(1).chain(paints.iter().enumerate().take(1)) {
+            let same = match bg {
+                Some(_) => ours.style.own_bg == bg,
+                None if bordered => ours.style.own_bg.is_none() && ours.border.iter().any(|b| *b > 0.),
+                None => ours.style.own_bg.is_none() && ours.style.backdrop > 0,
+            };
+            if used[k] || !same {
                 continue;
             }
             let (d, _) = distance([ours.x, ours.y, ours.w, ours.h], r);
@@ -219,16 +369,61 @@ pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Valu
         let what = format!(
             "{} {}",
             theirs["tag"].as_str().unwrap_or("box"),
-            theirs["bg"].as_str().unwrap_or("border")
+            theirs["bg"].as_str().unwrap_or(if bordered { "border" } else { "picture" })
         );
-        match best {
-            Some((k, _)) => {
-                used[k] = true;
-                let p = paints[k];
-                judge(&mut out, what, Some([p.x, p.y, p.w, p.h]), r);
-            }
-            None => judge(&mut out, what, None, r),
+        let Some((k, _)) = best else {
+            judge(&mut out, what, None, r);
+            continue;
+        };
+        used[k] = true;
+        let p = paints[k];
+        judge(&mut out, what.clone(), Some([p.x, p.y, p.w, p.h]), r);
+        if bordered {
+            let same = (0..4).all(|side| (p.border[side] - border.get(side).copied().unwrap_or(0.)).abs() <= 0.6);
+            wrong(&mut out, same, format!("{what}: borders {:?}, the browser has {border:?}", p.border));
+            let side = border.iter().position(|w| *w > 0.).unwrap_or(0);
+            let stroke = hex(&theirs["stroke"]);
+            wrong(
+                &mut out,
+                stroke.is_none() || p.style.stroke[side] == stroke,
+                format!("{what}: stroke {:06x?}, the browser has {stroke:06x?}", p.style.stroke[side]),
+            );
         }
+        let cap = r[2].min(r[3]) / 2.;
+        let radius = (theirs["radius"].as_f64().unwrap_or(0.) as f32).min(cap);
+        if radius > 0. || p.style.radius > 0. {
+            let ours = p.style.radius.min(cap);
+            wrong(&mut out, (ours - radius).abs() <= 1., format!("{what}: radius {ours}, the browser has {radius}"));
+        }
+    }
+    for (k, p) in paints.iter().enumerate() {
+        let visible = p.style.own_bg.is_some() || p.style.backdrop > 0 || p.border.iter().any(|b| *b > 0.);
+        if used[k] || !visible || p.w < 1. || p.h < 1. || k == 0 && body {
+            continue;
+        }
+        wrong(
+            &mut out,
+            false,
+            format!("a box only we paint: {:06x?} at {}", p.style.own_bg, show([p.x, p.y, p.w, p.h])),
+        );
+    }
+    // The page ends where its last content ends.
+    if let Some(height) = reference["height"].as_f64() {
+        let bottom = page
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(k, i)| match i.kind {
+                Kind::Text => i.style.size > 0.,
+                Kind::Image => i.w > 1.5 || i.h > 1.5,
+                Kind::Paint => !(*k == 0 && canvas(page, i)) && (i.style.own_bg.is_some() || i.style.backdrop > 0 || i.border.iter().any(|b| *b > 0.)),
+                Kind::Marker => false,
+            })
+            .map(|(_, i)| if i.kind == Kind::Text { i.ink[1] + i.ink[3] } else { i.y + i.h })
+            .fold(0f32, f32::max);
+        let d = (bottom - height as f32).abs();
+        out.worst = out.worst.max(d);
+        wrong(&mut out, d <= tolerance(height as f32), format!("content ends at {bottom:.0}, the browser's at {height:.0}"));
     }
     out
 }
@@ -270,7 +465,7 @@ pub(crate) fn run(root: &Path, only: Option<&str>) -> Vec<Outcome> {
         let html = std::fs::read_to_string(&path).unwrap();
         let reference: Value = serde_json::from_str(&std::fs::read_to_string(&reference).unwrap()).unwrap();
         outcomes.push(match page(&html, &mut shaper, WIDTH) {
-            Some((page, leaves)) => compare(&name, &page, &leaves, &reference),
+            Some((page, leaves)) => compare(&name, &page, &leaves, &reference, &mut shaper),
             None => Outcome {
                 name,
                 worst: f32::MAX,

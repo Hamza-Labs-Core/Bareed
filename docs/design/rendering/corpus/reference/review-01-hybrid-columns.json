@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 60,
+     "y": 22,
+     "w": 205.44,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "First hybrid column holds a table.",
    "tag": "td",
    "x": 60,
@@ -20,6 +29,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 350,
+     "y": 22,
+     "w": 225.7,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Second hybrid column holds a table.",
    "tag": "td",
    "x": 350,
@@ -36,6 +54,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 58,
+     "y": 80,
+     "w": 74.7,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Narrow side",
    "tag": "td",
    "x": 58,
@@ -52,6 +79,21 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 218,
+     "y": 80,
+     "w": 325.3,
+     "h": 16
+    },
+    {
+     "x": 218,
+     "y": 100,
+     "w": 39.69,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "The wide side keeps its own three hundred and sixty pixels.",
    "tag": "td",
    "x": 218,
@@ -68,6 +110,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 119.95,
+     "y": 170,
+     "w": 140.08,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Column in a div parent",
    "tag": "td",
    "x": 119.95,
@@ -84,6 +135,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 400.5,
+     "y": 170,
+     "w": 179,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Its neighbour in the same div",
    "tag": "td",
    "x": 400.5,

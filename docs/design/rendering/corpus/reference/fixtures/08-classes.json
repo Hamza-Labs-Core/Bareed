@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 239.33,
+     "y": 24,
+     "w": 201.34,
+     "h": 25
+    }
+   ],
+   "link": false,
    "text": "Workshop confirmed",
    "tag": "div",
    "x": 239.33,
@@ -20,6 +29,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 78,
+     "w": 132.73,
+     "h": 14
+    }
+   ],
+   "link": false,
    "text": "Booking 447 · Print room",
    "tag": "p",
    "x": 8,

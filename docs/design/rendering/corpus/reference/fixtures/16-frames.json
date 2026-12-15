@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 142.55,
+     "y": 146,
+     "w": 134.91,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Weekend selection",
    "tag": "td",
    "x": 142.55,
@@ -20,6 +29,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 182.42,
+     "y": 459,
+     "w": 55.14,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Feature",
    "tag": "td",
    "x": 182.42,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 418.86,
+     "y": 459,
+     "w": 102.27,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Also this week",
    "tag": "td",
    "x": 418.86,
@@ -52,6 +79,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 88,
+     "y": 656,
+     "w": 106.73,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Read the issue",
    "tag": "a",
    "x": 88,

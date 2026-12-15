@@ -17,6 +17,15 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 583.77,
+     "y": 21,
+     "w": 46.23,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "HERO",
    "tag": "p",
    "x": 583.77,
@@ -33,6 +42,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 109,
+     "w": 217.31,
+     "h": 38
+    }
+   ],
+   "link": false,
    "text": "Hi, Elijah Baily",
    "tag": "h1",
    "x": 66,
@@ -49,6 +67,21 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 165.2,
+     "w": 530.22,
+     "h": 22
+    },
+    {
+     "x": 66,
+     "y": 197.2,
+     "w": 364.66,
+     "h": 22
+    }
+   ],
+   "link": false,
    "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Nisi impedit sapiente delectus molestias quia.",
    "tag": "p",
    "x": 66,
@@ -65,6 +98,21 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 77,
+     "y": 546.2,
+     "w": 450.88,
+     "h": 17
+    },
+    {
+     "x": 77,
+     "y": 567,
+     "w": 430.45,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Veniam assumenda, praesentium qui vitae voluptate dolores. Click it!",
    "tag": "p",
    "x": 77,
@@ -81,6 +129,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 626.8,
+     "w": 303.34,
+     "h": 33
+    }
+   ],
+   "link": false,
    "text": "Title Ipsum This is a note.",
    "tag": "h2",
    "x": 66,
@@ -97,6 +154,51 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 675.8,
+     "w": 539.78,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 696.59,
+     "w": 532.72,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 717.39,
+     "w": 509.58,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 738.19,
+     "w": 459.75,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 758.98,
+     "w": 537.22,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 779.78,
+     "w": 535.41,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 800.58,
+     "w": 160.98,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Nisi repellat, harum. Quas nobis id aut, aspernatur, sequi tempora laborum corporis cum debitis, ullam, dolorem dolore quisquam aperiam! Accusantium, ullam, nesciunt. Lorem ipsum dolor sit amet, consectetur adipisicing elit. Ducimus consequuntur commodi, aut sed, quas quam optio accusantium recusandae nesciunt, architecto veritatis. Voluptatibus sunt esse dolor ipsum voluptates, assumenda quisquam.",
    "tag": "p",
    "x": 66,
@@ -113,6 +215,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 86,
+     "y": 842.38,
+     "w": 87.81,
+     "h": 22
+    }
+   ],
+   "link": true,
    "text": "Click Me!",
    "tag": "a",
    "x": 86,
@@ -129,6 +240,15 @@
    "color": "#fefefe"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 925.38,
+     "w": 147.83,
+     "h": 21
+    }
+   ],
+   "link": false,
    "text": "Connect With Us:",
    "tag": "h5",
    "x": 66,
@@ -145,6 +265,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 970.08,
+     "w": 47.13,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Twitter",
    "tag": "th",
    "x": 66,
@@ -158,9 +287,18 @@
     "h": 40.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 1010.88,
+     "w": 70.27,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Facebook",
    "tag": "th",
    "x": 66,
@@ -174,9 +312,18 @@
     "h": 40.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 1051.67,
+     "w": 65.39,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Google +",
    "tag": "th",
    "x": 66,
@@ -190,9 +337,18 @@
     "h": 40.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 348,
+     "y": 925.38,
+     "w": 107.73,
+     "h": 21
+    }
+   ],
+   "link": false,
    "text": "Contact Info:",
    "tag": "h5",
    "x": 348,
@@ -209,6 +365,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 348,
+     "y": 960.08,
+     "w": 154.8,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Phone: 408-341-0600",
    "tag": "p",
    "x": 348,
@@ -225,6 +390,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 348,
+     "y": 990.88,
+     "w": 205.69,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Email: foundation@zurb.com",
    "tag": "p",
    "x": 348,
@@ -241,6 +415,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 227.52,
+     "y": 1108.47,
+     "w": 43.56,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Terms",
    "tag": "th",
    "x": 227.52,
@@ -254,9 +437,18 @@
     "h": 40.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 291.08,
+     "y": 1108.47,
+     "w": 52.45,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Privacy",
    "tag": "th",
    "x": 291.08,
@@ -270,9 +462,18 @@
     "h": 40.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 363.53,
+     "y": 1108.47,
+     "w": 88.94,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Unsubscribe",
    "tag": "th",
    "x": 363.53,
@@ -286,7 +487,7 @@
     "h": 40.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   }
  ],
  "paints": [

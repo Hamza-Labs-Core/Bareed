@@ -11,6 +11,15 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 254.95,
+     "y": 27,
+     "w": 170.09,
+     "h": 38
+    }
+   ],
+   "link": false,
    "text": "The Insider",
    "tag": "h1",
    "x": 254.95,
@@ -27,6 +36,27 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 299.2,
+     "w": 534.69,
+     "h": 22
+    },
+    {
+     "x": 66,
+     "y": 331.2,
+     "w": 513.66,
+     "h": 22
+    },
+    {
+     "x": 66,
+     "y": 363.2,
+     "w": 37.81,
+     "h": 22
+    }
+   ],
+   "link": false,
    "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Ipsa itaque illo doloribus soluta expedita dolores commodi fuga odit.",
    "tag": "p",
    "x": 66,
@@ -43,6 +73,33 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 401.2,
+     "w": 539.8,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 422,
+     "w": 478.44,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 442.8,
+     "w": 516.72,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 463.59,
+     "w": 119.16,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Architecto reiciendis eos magni deleniti accusamus tempore, consectetur! Maxime amet, exercitationem nihil fugit eius esse voluptatum ab incidunt minima, saepe reiciendis ipsum.",
    "tag": "p",
    "x": 66,
@@ -59,6 +116,33 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 494.39,
+     "w": 539.8,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 515.19,
+     "w": 478.44,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 535.98,
+     "w": 516.72,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 556.78,
+     "w": 119.16,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Architecto reiciendis eos magni deleniti accusamus tempore, consectetur! Maxime amet, exercitationem nihil fugit eius esse voluptatum ab incidunt minima, saepe reiciendis ipsum.",
    "tag": "p",
    "x": 66,
@@ -75,6 +159,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 588.58,
+     "w": 157.42,
+     "h": 27
+    }
+   ],
+   "link": false,
    "text": "More Reading:",
    "tag": "h4",
    "x": 66,
@@ -91,6 +184,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 106,
+     "y": 634.78,
+     "w": 200.08,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Lorem Ipsum Dolor Sit Amet",
    "tag": "li",
    "x": 106,
@@ -104,9 +206,18 @@
     "h": 20.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 106,
+     "y": 655.58,
+     "w": 200.08,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Lorem Ipsum Dolor Sit Amet",
    "tag": "li",
    "x": 106,
@@ -120,9 +231,18 @@
     "h": 20.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 106,
+     "y": 676.38,
+     "w": 200.08,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Lorem Ipsum Dolor Sit Amet",
    "tag": "li",
    "x": 106,
@@ -136,9 +256,18 @@
     "h": 20.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 340,
+     "y": 588.58,
+     "w": 141.42,
+     "h": 27
+    }
+   ],
+   "link": false,
    "text": "Get Involved:",
    "tag": "h4",
    "x": 340,
@@ -155,6 +284,15 @@
    "color": "#0a0a0a"
   },
   {
+   "lines": [
+    {
+     "x": 380,
+     "y": 634.78,
+     "w": 70.27,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Facebook",
    "tag": "li",
    "x": 380,
@@ -168,9 +306,18 @@
     "h": 20.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 380,
+     "y": 655.58,
+     "w": 47.13,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Twitter",
    "tag": "li",
    "x": 380,
@@ -184,9 +331,18 @@
     "h": 20.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 380,
+     "y": 676.38,
+     "w": 71.14,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Instagram",
    "tag": "li",
    "x": 380,
@@ -200,9 +356,24 @@
     "h": 20.8
    },
    "size": 16,
-   "color": "#0a0a0a"
+   "color": "#2199e8"
   },
   {
+   "lines": [
+    {
+     "x": 66,
+     "y": 731.17,
+     "w": 489.38,
+     "h": 15
+    },
+    {
+     "x": 66,
+     "y": 752.97,
+     "w": 72.58,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "You received this email because you're signed up to get updates from us. Click here to unsubscribe.",
    "tag": "p",
    "x": 66,
@@ -215,8 +386,8 @@
     "w": 548,
     "h": 43.59
    },
-   "size": 16,
-   "color": "#0a0a0a"
+   "size": 12.8,
+   "color": "#cacaca"
   }
  ],
  "paints": [

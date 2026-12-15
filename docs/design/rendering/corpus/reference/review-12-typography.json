@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 88,
+     "y": 69,
+     "w": 361.91,
+     "h": 33
+    }
+   ],
+   "link": false,
    "text": "A heading of normal weight",
    "tag": "h1",
    "x": 88,
@@ -20,6 +29,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 88,
+     "y": 118,
+     "w": 265.17,
+     "h": 20
+    }
+   ],
+   "link": false,
    "text": "A third level heading, also normal",
    "tag": "h3",
    "x": 88,
@@ -36,6 +54,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 88,
+     "y": 153,
+     "w": 323.92,
+     "h": 25
+    }
+   ],
+   "link": false,
    "text": "A bold heading for comparison",
    "tag": "h2",
    "x": 88,
@@ -52,6 +79,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 98,
+     "y": 204,
+     "w": 186.78,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "The border was reset to none.",
    "tag": "div",
    "x": 98,

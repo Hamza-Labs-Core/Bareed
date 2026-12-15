@@ -1,0 +1,114 @@
+{
+ "width": 680,
+ "height": 167,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 18,
+     "w": 72.94,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Approved.",
+   "tag": "p",
+   "x": 16,
+   "y": 18,
+   "w": 72.94,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 16,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 68,
+     "w": 227.91,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 90,
+     "w": 248.72,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 112,
+     "w": 182.3,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "From: Lee <lee@example.test>Sent: Tuesday, 15 December 2026Subject: Winter schedule",
+   "tag": "div",
+   "x": 16,
+   "y": 68,
+   "w": 248.72,
+   "h": 61,
+   "box": {
+    "x": 16,
+    "y": 60,
+    "w": 648,
+    "h": 72
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 150,
+     "w": 174.33,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Please review the dates.",
+   "tag": "p",
+   "x": 16,
+   "y": 150,
+   "w": 174.33,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 148,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 16,
+   "y": 60,
+   "w": 648,
+   "h": 72,
+   "tag": "div",
+   "bg": null,
+   "image": false,
+   "border": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "stroke": "#adb9ca",
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

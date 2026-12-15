@@ -23,6 +23,21 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 291.84,
+     "w": 225.03,
+     "h": 20
+    },
+    {
+     "x": 65,
+     "y": 309.84,
+     "w": 54.03,
+     "h": 20
+    }
+   ],
+   "link": false,
    "text": "Herons return to the lower marsh",
    "tag": "div",
    "x": 65,
@@ -39,6 +54,27 @@
    "color": "#1f4d3a"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 351.84,
+     "w": 235.03,
+     "h": 16
+    },
+    {
+     "x": 65,
+     "y": 373.84,
+     "w": 220.25,
+     "h": 16
+    },
+    {
+     "x": 65,
+     "y": 395.84,
+     "w": 147.88,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Six pairs were counted on the eastern bank this week, the highest number since the survey began.",
    "tag": "div",
    "x": 65,
@@ -55,6 +91,15 @@
    "color": "#444444"
   },
   {
+   "lines": [
+    {
+     "x": 142.66,
+     "y": 444.84,
+     "w": 94.67,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "Read the survey",
    "tag": "a",
    "x": 142.66,
@@ -71,6 +116,21 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 365,
+     "y": 291.84,
+     "w": 190.03,
+     "h": 20
+    },
+    {
+     "x": 365,
+     "y": 309.84,
+     "w": 68.02,
+     "h": 20
+    }
+   ],
+   "link": false,
    "text": "Reed cutting starts on Monday",
    "tag": "div",
    "x": 365,
@@ -87,6 +147,21 @@
    "color": "#1f4d3a"
   },
   {
+   "lines": [
+    {
+     "x": 365,
+     "y": 351.84,
+     "w": 215.56,
+     "h": 16
+    },
+    {
+     "x": 365,
+     "y": 373.84,
+     "w": 216.36,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "Volunteers are welcome from nine. Bring gloves and waterproof boots.",
    "tag": "div",
    "x": 365,
@@ -103,6 +178,15 @@
    "color": "#444444"
   },
   {
+   "lines": [
+    {
+     "x": 467.95,
+     "y": 422.84,
+     "w": 44.09,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "Sign up",
    "tag": "a",
    "x": 467.95,
@@ -119,6 +203,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 197.45,
+     "y": 529.44,
+     "w": 285.08,
+     "h": 14
+    }
+   ],
+   "link": false,
    "text": "You receive this because you joined the marsh group.",
    "tag": "div",
    "x": 197.45,

@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 50,
+     "y": 32,
+     "w": 147.06,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "A column with two runs.",
    "tag": "p",
    "x": 50,
@@ -20,6 +29,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 62,
+     "y": 74,
+     "w": 153.31,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "The bordered single cell.",
    "tag": "td",
    "x": 62,
@@ -36,6 +54,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 350,
+     "y": 32,
+     "w": 112.84,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "The other column.",
    "tag": "td",
    "x": 350,
@@ -52,6 +79,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 141,
+     "w": 233.25,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "A table inside a painted, bordered div.",
    "tag": "td",
    "x": 65,
@@ -68,6 +104,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 211,
+     "w": 219.5,
+     "h": 16
+    }
+   ],
+   "link": false,
    "text": "A rounded table over a painted cell.",
    "tag": "td",
    "x": 65,

@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 275.28,
+     "y": 50,
+     "w": 129.42,
+     "h": 27
+    }
+   ],
+   "link": false,
    "text": "Open studio",
    "tag": "p",
    "x": 275.28,
@@ -20,6 +29,15 @@
    "color": "#303f94"
   },
   {
+   "lines": [
+    {
+     "x": 268.86,
+     "y": 102,
+     "w": 142.27,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Friday at six · Pier 8",
    "tag": "p",
    "x": 268.86,

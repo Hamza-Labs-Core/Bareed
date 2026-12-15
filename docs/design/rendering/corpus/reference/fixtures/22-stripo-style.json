@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 80,
+     "y": 70,
+     "w": 197.67,
+     "h": 25
+    }
+   ],
+   "link": false,
    "text": "Weekend selection",
    "tag": "p",
    "x": 80,
@@ -20,6 +29,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 80,
+     "y": 118,
+     "w": 298.36,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "A guide to the season's best new releases",
    "tag": "p",
    "x": 80,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 304.41,
+     "y": 224,
+     "w": 71.17,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Shop now",
    "tag": "td",
    "x": 304.41,
@@ -49,7 +76,7 @@
     "h": 42
    },
    "size": 16,
-   "color": "#000000"
+   "color": "#ffffff"
   }
  ],
  "paints": [

@@ -2325,6 +2325,7 @@ impl Workspace {
         self.structured_text = None;
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
+        ui.set_picture_room(false);
         ui.set_trusted_pictures(false);
         ui.set_failed_pictures(false);
         ui.set_known_sender(false);
@@ -2502,6 +2503,7 @@ impl Workspace {
             if !keep_pictures {
                 self.picture_version = None;
                 ui.set_blocked_pictures(false);
+                ui.set_picture_room(false);
                 ui.set_trusted_pictures(false);
                 ui.set_failed_pictures(false);
                 ui.set_known_sender(false);
@@ -6876,10 +6878,18 @@ mod view_tests {
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::Model;
 
+    thread_local! {
+        /// What the reader last copied.
+        static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
     struct Headless;
     impl slint::platform::Platform for Headless {
         fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+        fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
+            COPIED.with(|copied| *copied.borrow_mut() = text.to_owned());
         }
     }
 
@@ -7323,7 +7333,9 @@ mod view_tests {
             let job = v.picture_job.take().expect("fixture must reach the picture worker");
             crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
             v.ui.set_dark(name.contains("dark"));
-            let (width, height) = (1500usize, 1400usize);
+            // A capture to set beside the browser's asks for the browser's width.
+            let width = std::env::var("BAREED_RENDER_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1500usize);
+            let height = 1400usize;
             v.ui.window().set_size(slint::PhysicalSize::new(width as u32, height as u32));
             v.ui.show().unwrap();
             // The pane reports its width, and the message is laid out for it.
@@ -7338,6 +7350,20 @@ mod view_tests {
                     image::ColorType::Rgba8,
                 )
                 .unwrap();
+            }
+            // The pages a review wrote are kept in the dark theme as well.
+            if let Some(out) = out.as_ref().filter(|_| name.starts_with("seventh-") && !name.contains("dark")) {
+                v.ui.set_dark(true);
+                let dark = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::Path::new(out).join(format!("{name}-dark.png")),
+                    dark.as_bytes(),
+                    dark.width(),
+                    dark.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.set_dark(false);
             }
             let rows = v.ui.get_body_blocks();
             assert_eq!(rows.row_count(), 1, "{name} is one laid out page");
@@ -7393,6 +7419,186 @@ mod view_tests {
         }
         assert!(failures.is_empty(), "{failures:#?}");
         assert!(checked >= 12, "only {checked} painted boxes were compared with the layout");
+    }
+
+    /// A message from a file of the corpus, open in a window.
+    fn reading(html: &str, size: (u32, u32)) -> View {
+        use slint::ComponentHandle;
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let safe = crate::provider::mime::safe_html(html);
+        mail["body"]["content"] = json!(crate::rich::plain(&safe));
+        mail["html"] = json!(safe);
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        let job = v.picture_job.take().expect("the message reaches the picture worker");
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        v.picture_job = Some(job);
+        v.ui.window().set_size(slint::PhysicalSize::new(size.0, size.1));
+        v.ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        v
+    }
+
+    fn canvas(v: &View) -> (slint::LogicalPosition, Vec<crate::MailItem>) {
+        use i_slint_backend_testing::ElementHandle;
+        let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
+        let row = v.ui.get_body_blocks().row_data(0).unwrap();
+        (canvas.absolute_position(), crate::pictures::mail::items(&row))
+    }
+
+    /// Drag across a run of text and copy.
+    fn copied(v: &View, origin: slint::LogicalPosition, item: &crate::MailItem) -> String {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let window = v.ui.window();
+        let at = |x: f32| slint::LogicalPosition::new(origin.x + item.x + x, origin.y + item.y + item.h.min(20.) / 2.);
+        let button = PointerEventButton::Left;
+        COPIED.with(|copied| copied.borrow_mut().clear());
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(1.) });
+        window.dispatch_event(WindowEvent::PointerPressed { position: at(1.), button });
+        for step in 1..=20 {
+            window.dispatch_event(WindowEvent::PointerMoved { position: at(1. + (item.w - 2.) * step as f32 / 20.) });
+        }
+        window.dispatch_event(WindowEvent::PointerReleased { position: at(item.w - 1.), button });
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        window.dispatch_event(WindowEvent::KeyPressed { text: "c".into() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: "c".into() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        COPIED.with(|copied| copied.borrow().clone())
+    }
+
+    /// The reviewers' clipboard probe: a drag across a run and Ctrl+C. On
+    /// the receipt and the quoted reply most text has an authored line
+    /// height, and that text copied nothing.
+    #[test]
+    fn seventh_01_every_run_of_text_on_a_receipt_and_a_quoted_reply_can_be_copied() {
+        for name in ["seventh-04-receipt", "seventh-01-gmail"] {
+            let html = std::fs::read_to_string(format!("docs/design/rendering/corpus/{name}.html")).unwrap();
+            let v = reading(&html, (1500, 1400));
+            let (origin, items) = canvas(&v);
+            let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+            let (mut runs, mut silent) = (0, vec![]);
+            for item in items.iter().filter(|i| (i.kind == 1 && i.link.is_empty() || i.kind == 2) && i.w >= 12.) {
+                if origin.y + item.y + item.h > 1390. {
+                    continue;
+                }
+                runs += 1;
+                let got = copied(&v, origin, item);
+                if squeezed(&got).is_empty() || item.kind == 1 && !squeezed(&item.label).contains(&squeezed(&got)) {
+                    silent.push(format!("{:?} copied {got:?}", item.label));
+                }
+            }
+            assert!(silent.is_empty(), "{name}: {silent:#?}");
+            assert!(runs >= 5, "{name}: only {runs} runs of text were tried");
+            // The runs the reviewers named: text with an authored line height.
+            assert!(items.iter().any(|i| i.kind == 1 && i.link.is_empty() && i.factor != 1.), "{name} has no such run");
+        }
+    }
+
+    #[test]
+    fn seventh_01_a_link_box_and_a_linked_picture_say_what_they_are() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        let html = r##"<table><tr><td><a href="https://shop.example.test/go" style="display:block;background:#123456;padding:10px 24px;color:#ffffff;text-decoration:none;line-height:20px">Shop the sale</a></td></tr><tr><td><a href="https://shop.example.test/lookbook"><img src="https://img.example.test/look.png" width="200" height="100" alt="" style="display:block"></a></td></tr></table>"##;
+        let mut v = reading(html, (1200, 800));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (200, 100));
+        slint::platform::update_timers_and_animations();
+        let (_, items) = canvas(&v);
+        let boxed = items.iter().find(|i| i.kind == 0 && !i.link.is_empty()).expect("the button is a box with a link");
+        assert_eq!(boxed.label, "Shop the sale");
+        let picture = items.iter().find(|i| i.kind == 3).unwrap();
+        assert_eq!((picture.link.as_str(), picture.label.as_str()), ("https://shop.example.test/lookbook", "https://shop.example.test/lookbook"));
+        for (label, least) in [("Shop the sale", 2), ("https://shop.example.test/lookbook", 1)] {
+            let buttons = ElementHandle::find_by_accessible_label(&v.ui, label)
+                .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .count();
+            assert!(buttons >= least, "{label}: {buttons} buttons say so");
+        }
+    }
+
+    const NEWS: &str = r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><p>Studio news</p><img IMG style="display:block" src="https://img.example.test/hero.png"><p>Below the picture</p>REST</div>"#;
+
+    /// With BAREED_RENDER_DIR set, the window as it is now.
+    fn shot(v: &View, name: &str) {
+        use slint::ComponentHandle;
+        let Some(out) = std::env::var_os("BAREED_RENDER_DIR") else { return };
+        std::fs::create_dir_all(&out).unwrap();
+        slint::platform::update_timers_and_animations();
+        let buf = v.ui.window().take_snapshot().unwrap();
+        image::save_buffer(std::path::Path::new(&out).join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8)
+            .unwrap();
+    }
+
+    /// Where a run is in the window, from where the page is and where the
+    /// layout put the run on it. It need not be in view.
+    fn place_of(v: &View, label: &str) -> f32 {
+        use slint::ComponentHandle;
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        let (origin, items) = canvas(v);
+        let item = items.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("{label} is on the page"));
+        origin.y + item.y
+    }
+
+    fn top_of(v: &View, label: &str) -> f32 {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        ElementHandle::find_by_accessible_label(&v.ui, label).next().unwrap_or_else(|| panic!("{label} is on the page")).absolute_position().y
+    }
+
+    /// Allowing pictures took the bar away and everything under it moved
+    /// up 45 pixels, though the picture's room was already kept.
+    #[test]
+    fn seventh_08_allowing_pictures_of_a_declared_size_moves_nothing() {
+        let html = NEWS.replace("IMG", r#"width="360" height="180""#).replace("REST", "");
+        let mut v = reading(&html, (1200, 900));
+        assert!(v.ui.get_blocked_pictures());
+        let before = top_of(&v, "Below the picture");
+        shot(&v, "jump-sized-blocked");
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+        assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
+        let after = top_of(&v, "Below the picture");
+        shot(&v, "jump-sized-allowed");
+        assert!((after - before).abs() < 0.5, "the text was at {before} and is at {after}");
+        // The room is for this reading only.
+        v.w.clear_detail(&v.ui);
+        assert!(!v.ui.get_picture_room());
+    }
+
+    /// A picture that only says its width has no height to keep room for.
+    /// When it arrives above what is being read, the pane scrolls with it.
+    #[test]
+    fn seventh_08_a_picture_arriving_above_the_reader_leaves_their_place_alone() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        // Rows of a table are runs of their own. Paragraphs that follow each other are one run.
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = NEWS.replace("IMG", r#"width="360""#).replace("REST", &format!("<table>{rows}</table>"));
+        let mut v = reading(&html, (1200, 700));
+        let job = v.picture_job.take().unwrap();
+        let start = place_of(&v, "Row number 7");
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..3 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        let before = place_of(&v, "Row number 7");
+        assert!(before < start - 100., "the pane scrolled: {start} then {before}");
+        shot(&v, "jump-width-scrolled-blocked");
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
+        let after = place_of(&v, "Row number 7");
+        shot(&v, "jump-width-scrolled-allowed");
+        let (_, items) = canvas(&v);
+        let picture = items.iter().find(|i| i.kind == 3).expect("the picture is shown");
+        assert_eq!((picture.w, picture.h), (360., 180.));
+        assert!(
+            (after - before).abs() < 1.,
+            "the reader's place was at {before} and is at {after}; the message is {} above the pane",
+            crate::pictures::mail::offset()
+        );
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";

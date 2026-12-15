@@ -2871,7 +2871,15 @@ fn install(
         return;
     }
     if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
-        ui.set_body_blocks(crate::workspace::model(mail::rows(blocks)));
+        let rows = mail::rows(blocks);
+        // A picture arriving above what is being read pushes it down: the
+        // pane scrolls by as much, and the reader's place stays put.
+        let moved = mail::anchor(&ui.get_body_blocks(), &rows);
+        ui.set_body_blocks(crate::workspace::model(rows));
+        if moved != 0. {
+            ui.set_mail_shift(moved);
+            ui.set_mail_shift_tick(ui.get_mail_shift_tick().wrapping_add(1));
+        }
         ui.set_text_next(false);
     } else {
         if structured && w.structured_text.is_none() {
@@ -2905,6 +2913,13 @@ pub(crate) fn install_with_banner(
             }
         }
     }
+    // The bar leaves when pictures are allowed. Its room stays while the
+    // message is open, so the text under it does not jump up.
+    if banner.blocked {
+        ui.set_picture_room(false);
+    } else if ui.get_blocked_pictures() {
+        ui.set_picture_room(true);
+    }
     ui.set_blocked_pictures(banner.blocked);
     ui.set_trusted_pictures(banner.trusted);
     ui.set_known_sender(banner.known_sender);
@@ -2928,6 +2943,33 @@ pub(crate) fn render_granted_fixture(w: &mut crate::workspace::Workspace, ui: &D
         }
     }
     install(w, ui, version(&job.html, &blocks), structured, blocks);
+}
+
+/// The picture worker's answer once the reader allowed pictures.
+#[cfg(test)]
+pub(crate) fn render_allowed_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request, size: (u32, u32)) {
+    let (mut blocks, structured) = (job.prepared.blocks.clone(), job.prepared.structured);
+    // No size: the answer that comes before any picture has loaded.
+    if size.0 > 0 {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([20, 90, 160, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        for b in blocks.iter_mut().filter(|b| https(&b.src)) {
+            b.pixels = CachedImage::new(bytes.get_ref());
+        }
+    }
+    let banner = BannerState {
+        blocked: false,
+        trusted: false,
+        known_sender: false,
+        sender: String::new(),
+        block_reason: "",
+        is_junk: false,
+        failed_pictures: false,
+        enriched_policy: None,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }
 
 #[cfg(test)]

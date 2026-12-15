@@ -68,11 +68,22 @@ function probe() {
   let group = null;
   const flush = () => {
     if (group && group.text.trim() && group.w > 0 && group.h > 0) {
-      const s = getComputedStyle(group.el);
+      // One box per line: the gate holds every line to its place, not only the block.
+      const lines = [];
+      for (const r of group.rects.sort((a, b) => a.top - b.top || a.left - b.left)) {
+        const last = lines[lines.length - 1];
+        const mid = (r.top + r.bottom) / 2;
+        if (last && mid > last.top && mid < last.bottom) {
+          last.left = Math.min(last.left, r.left); last.right = Math.max(last.right, r.right);
+          last.top = Math.min(last.top, r.top); last.bottom = Math.max(last.bottom, r.bottom);
+        } else lines.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      }
       out.texts.push({
+        lines: lines.map((l) => ({ x: +l.left.toFixed(2), y: +l.top.toFixed(2), w: +(l.right - l.left).toFixed(2), h: +(l.bottom - l.top).toFixed(2) })),
+        link: group.link,
         text: group.text.replace(/\s+/g, ' ').trim(), tag: group.el.tagName.toLowerCase(),
         x: +group.x.toFixed(2), y: +group.y.toFixed(2), w: +group.w.toFixed(2), h: +group.h.toFixed(2),
-        box: rect(group.el.getBoundingClientRect()), size: parseFloat(s.fontSize), color: hex(s.color),
+        box: rect(group.el.getBoundingClientRect()), size: group.size, color: group.color,
       });
     }
     group = null;
@@ -86,10 +97,14 @@ function probe() {
     const el = container(node);
     if (!group || group.el !== el) {
       flush();
-      group = { el, text: '', x: Infinity, y: Infinity, r: -Infinity, b: -Infinity, w: 0, h: 0 };
+      // Size and colour are those of the first glyphs, which a link or a span may set.
+      const own = getComputedStyle(node.parentElement);
+      group = { el, text: '', rects: [], link: false, size: parseFloat(own.fontSize), color: hex(own.color), x: Infinity, y: Infinity, r: -Infinity, b: -Infinity, w: 0, h: 0 };
     }
     group.text += node.nodeValue;
+    group.link = group.link || !!node.parentElement.closest('a[href]');
     for (const r of rects) {
+      group.rects.push({ left: r.left, right: r.right, top: r.top + scrollY, bottom: r.bottom + scrollY });
       group.x = Math.min(group.x, r.left);
       group.y = Math.min(group.y, r.top + scrollY);
       group.r = Math.max(group.r, r.right);

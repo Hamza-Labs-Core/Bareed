@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 16,
+     "w": 211.08,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Your proof is ready for review.",
    "tag": "p",
    "x": 8,
@@ -20,6 +29,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 302.34,
+     "y": 62,
+     "w": 75.31,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "View proof",
    "tag": "a",
    "x": 302.34,

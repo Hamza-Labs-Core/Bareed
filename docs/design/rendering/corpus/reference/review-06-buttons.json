@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 238.05,
+     "y": 103,
+     "w": 203.89,
+     "h": 31
+    }
+   ],
+   "link": false,
    "text": "A sized hero cell",
    "tag": "h1",
    "x": 238.05,
@@ -20,6 +29,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 296.66,
+     "y": 169,
+     "w": 86.67,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "Show me how",
    "tag": "a",
    "x": 296.66,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 78,
+     "y": 331,
+     "w": 160.03,
+     "h": 17
+    }
+   ],
+   "link": true,
    "text": "Inky button stays left",
    "tag": "a",
    "x": 78,
@@ -52,6 +79,15 @@
    "color": "#fefefe"
   },
   {
+   "lines": [
+    {
+     "x": 471.45,
+     "y": 393.8,
+     "w": 124.55,
+     "h": 16
+    }
+   ],
+   "link": true,
    "text": "Right aligned button",
    "tag": "a",
    "x": 471.45,

@@ -11,6 +11,15 @@
  ],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 229.25,
+     "y": 28,
+     "w": 221.48,
+     "h": 27
+    }
+   ],
+   "link": false,
    "text": "The Saturday edition",
    "tag": "div",
    "x": 229.25,
@@ -27,6 +36,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 279.66,
+     "w": 97.7,
+     "h": 20
+    }
+   ],
+   "link": false,
    "text": "Hello World!",
    "tag": "div",
    "x": 65,
@@ -43,6 +61,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 65,
+     "y": 317.66,
+     "w": 309.75,
+     "h": 15
+    }
+   ],
+   "link": false,
    "text": "Three ideas for your weekend, delivered every Friday.",
    "tag": "div",
    "x": 65,
@@ -59,6 +86,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 295.55,
+     "y": 361.66,
+     "w": 88.91,
+     "h": 15
+    }
+   ],
+   "link": true,
    "text": "Open the guide",
    "tag": "a",
    "x": 295.55,

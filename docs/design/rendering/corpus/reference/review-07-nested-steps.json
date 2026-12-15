@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 230,
+     "y": 71,
+     "w": 174.16,
+     "h": 15
+    }
+   ],
+   "link": false,
    "text": "Innermost text at the last step.",
    "tag": "td",
    "x": 230,

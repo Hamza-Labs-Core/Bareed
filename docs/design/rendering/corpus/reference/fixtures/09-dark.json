@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 28,
+     "y": 28,
+     "w": 126.3,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Night shift bulletin",
    "tag": "div",
    "x": 28,
@@ -20,6 +29,15 @@
    "color": "#e3edf7"
   },
   {
+   "lines": [
+    {
+     "x": 28,
+     "y": 66,
+     "w": 200.16,
+     "h": 22
+    }
+   ],
+   "link": false,
    "text": "Gate B opens at 22:00",
    "tag": "p",
    "x": 28,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 8,
+     "y": 145,
+     "w": 157.39,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Remember your pass.",
    "tag": "p",
    "x": 8,

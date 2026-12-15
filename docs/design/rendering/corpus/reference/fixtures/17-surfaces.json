@@ -4,6 +4,15 @@
  "images": [],
  "texts": [
   {
+   "lines": [
+    {
+     "x": 109,
+     "y": 37,
+     "w": 125.13,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Weekend reading",
    "tag": "td",
    "x": 109,
@@ -20,6 +29,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 109,
+     "y": 59,
+     "w": 200.08,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Two stories from the archive",
    "tag": "td",
    "x": 109,
@@ -36,6 +54,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 99,
+     "y": 159,
+     "w": 78.27,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Field notes",
    "tag": "p",
    "x": 99,
@@ -52,6 +79,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 99,
+     "y": 193,
+     "w": 92.47,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Early arrivals",
    "tag": "p",
    "x": 99,
@@ -68,6 +104,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 418.86,
+     "y": 176,
+     "w": 102.27,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Also this week",
    "tag": "td",
    "x": 418.86,
@@ -84,6 +129,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 83,
+     "y": 283,
+     "w": 122.72,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "From the orchard",
    "tag": "p",
    "x": 83,
@@ -100,6 +154,15 @@
    "color": "#000000"
   },
   {
+   "lines": [
+    {
+     "x": 99,
+     "y": 349,
+     "w": 88.02,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "First harvest",
    "tag": "p",
    "x": 99,
@@ -116,6 +179,15 @@
    "color": "#ffffff"
   },
   {
+   "lines": [
+    {
+     "x": 99,
+     "y": 383,
+     "w": 123.61,
+     "h": 17
+    }
+   ],
+   "link": false,
    "text": "Meet the growers",
    "tag": "p",
    "x": 99,

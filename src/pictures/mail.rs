@@ -93,9 +93,27 @@ struct Seen {
 struct Shown {
     doc: Arc<Document>,
     seen: HashMap<usize, Seen>,
+    /// The text as shaped for one window scale. Shaping does not depend on
+    /// the width, so a pane being resized only breaks the lines again.
+    shaped: RefCell<(f32, HashMap<usize, text::Shaped>)>,
 }
 
 impl Shown {
+    /// What a link box or a linked picture is called: the words of the
+    /// link, or else where it leads.
+    fn named(&self, link: &str) -> String {
+        let words: Vec<&str> = self
+            .doc
+            .leaves
+            .iter()
+            .filter(|leaf| leaf.link == link && leaf.src.is_empty())
+            .map(|leaf| leaf.label.trim())
+            .filter(|label| !label.is_empty())
+            .collect();
+        let name = if words.is_empty() { link.to_owned() } else { words.join(" ") };
+        name.chars().take(160).collect()
+    }
+
     fn picture(&self, leaf: &tree::Leaf) -> Picture {
         match self.seen.get(&leaf.style.leaf) {
             // A tracking pixel is never worth a place on the page.
@@ -168,6 +186,34 @@ struct Screen {
     /// Width of the reading pane and the window's scale, as last reported.
     width: f32,
     scale: f32,
+    /// How far the top of the open message is above the top of the pane.
+    offset: f32,
+    pace: Pace,
+    /// A width reported while a slow layout was resting.
+    waiting: Option<f32>,
+}
+
+/// A layout that takes long is not started again for every pixel of a
+/// drag: the pane rests for a few times what the last one took, and then
+/// lays out once for the newest width.
+#[derive(Default)]
+struct Pace {
+    cost: std::time::Duration,
+    at: Option<std::time::Instant>,
+}
+
+impl Pace {
+    /// Layouts faster than this are done at once.
+    const QUICK: std::time::Duration = std::time::Duration::from_millis(4);
+    const LONGEST: std::time::Duration = std::time::Duration::from_millis(120);
+
+    /// How long to rest before the next layout. Zero: now.
+    fn rest(&self, now: std::time::Instant) -> std::time::Duration {
+        let Some(at) = self.at.filter(|_| self.cost > Self::QUICK) else {
+            return std::time::Duration::ZERO;
+        };
+        (at + (self.cost * 3).min(Self::LONGEST)).saturating_duration_since(now)
+    }
 }
 
 thread_local! {
@@ -177,7 +223,11 @@ thread_local! {
         shaper: None,
         width: DEFAULT_WIDTH,
         scale: 1.,
+        offset: 0.,
+        pace: Pace::default(),
+        waiting: None,
     });
+    static LATER: slint::Timer = slint::Timer::default();
 }
 
 /// Used until the reading pane has reported its width.
@@ -217,7 +267,14 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         if screen.shown.len() >= KEPT {
             screen.shown.pop_front();
         }
-        screen.shown.push_back((id, Rc::new(Shown { doc, seen })));
+        screen.shown.push_back((
+            id,
+            Rc::new(Shown {
+                doc,
+                seen,
+                shaped: RefCell::new((0., HashMap::new())),
+            }),
+        ));
         id
     });
     let page = page(id);
@@ -235,7 +292,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
 
 /// The reading pane reports its width. Lay the shown messages out again
 /// when it changed.
-pub(crate) fn resize(ui: &crate::Desktop, width: f32) {
+pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
     use slint::ComponentHandle;
     let scale = ui.window().scale_factor();
     let changed = SCREEN.with(|screen| {
@@ -248,7 +305,7 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) {
         changed && width >= 1.
     });
     if !changed {
-        return;
+        return false;
     }
     for rows in [ui.get_body_blocks(), ui.get_preview_blocks()] {
         for index in 0..rows.row_count() {
@@ -258,6 +315,59 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) {
             }
         }
     }
+    true
+}
+
+/// Lay out for the newest width, and remember what it cost.
+fn settle(ui: &crate::Desktop) {
+    let Some(width) = SCREEN.with(|screen| screen.borrow_mut().waiting.take()) else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    if resize(ui, width) {
+        let done = std::time::Instant::now();
+        SCREEN.with(|screen| {
+            screen.borrow_mut().pace = Pace {
+                cost: done - start,
+                at: Some(done),
+            }
+        });
+    }
+}
+
+/// How far the pane has to scroll for the reader's place to stay where it
+/// is when `new` replaces `old`: the first run of text in view is found
+/// again, and the answer is how far it moved. Zero when the top of the
+/// message is in view, where nothing above the reader can move.
+pub(crate) fn anchor(old: &ModelRc<crate::BodyBlock>, new: &[crate::BodyBlock]) -> f32 {
+    let offset = SCREEN.with(|screen| screen.borrow().offset);
+    let (Some(old), Some(new)) = (old.iter().find(|row| row.doc > 0), new.iter().find(|row| row.doc > 0)) else {
+        return 0.;
+    };
+    if offset <= 0. {
+        return 0.;
+    }
+    let runs = |row: &crate::BodyBlock| -> Vec<crate::MailItem> {
+        row.page.items.iter().filter(|i| (i.kind == 1 || i.kind == 2) && !i.label.is_empty()).collect()
+    };
+    let (before, after) = (runs(&old), runs(new));
+    let Some(place) = (0..before.len())
+        .filter(|k| before[*k].y + before[*k].h > offset)
+        .min_by(|a, b| before[*a].y.total_cmp(&before[*b].y))
+    else {
+        return 0.;
+    };
+    // The same words may be said more than once: the nth is the nth.
+    let nth = before[..place].iter().filter(|i| i.label == before[place].label).count();
+    let Some(now) = after.iter().filter(|i| i.label == before[place].label).nth(nth) else {
+        return 0.;
+    };
+    let moved = now.y - before[place].y;
+    if moved.abs() < 0.5 {
+        0.
+    } else {
+        moved
+    }
 }
 
 /// Connect the reading pane's width to the layout.
@@ -265,10 +375,29 @@ pub(crate) fn wire(ui: &crate::Desktop) {
     use slint::ComponentHandle;
     let weak = ui.as_weak();
     ui.on_mail_width(move |width| {
-        if let Some(ui) = weak.upgrade() {
-            resize(&ui, width);
+        let Some(ui) = weak.upgrade() else { return };
+        let rest = SCREEN.with(|screen| {
+            let mut screen = screen.borrow_mut();
+            screen.waiting = Some(width);
+            screen.pace.rest(std::time::Instant::now())
+        });
+        // Tests look at the page right after they size the window.
+        if rest.is_zero() || cfg!(test) {
+            settle(&ui);
+        } else {
+            let weak = ui.as_weak();
+            LATER.with(|later| {
+                if !later.running() {
+                    later.start(slint::TimerMode::SingleShot, rest, move || {
+                        if let Some(ui) = weak.upgrade() {
+                            settle(&ui);
+                        }
+                    });
+                }
+            });
         }
     });
+    ui.on_mail_scrolled(|offset| SCREEN.with(|screen| screen.borrow_mut().offset = offset));
 }
 
 fn color(rgb: u32) -> slint::Color {
@@ -287,7 +416,7 @@ fn base(item: &Item, kind: i32) -> crate::MailItem {
 }
 
 /// Turn engine items into what Slint paints.
-fn paint(shown: &Shown, page: &engine::Page) -> Vec<crate::MailItem> {
+fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<crate::MailItem> {
     let mut out = Vec::with_capacity(page.items.len());
     for item in &page.items {
         let s = &item.style;
@@ -309,6 +438,7 @@ fn paint(shown: &Shown, page: &engine::Page) -> Vec<crate::MailItem> {
                         stroke: color(stroke(0)),
                         backdrop: backdrop.unwrap_or_default(),
                         repeat: s.repeat,
+                        label: if item.link.is_empty() { Default::default() } else { shown.named(&item.link).into() },
                         link: item.link.as_str().into(),
                         ..base(item, 0)
                     });
@@ -343,12 +473,14 @@ fn paint(shown: &Shown, page: &engine::Page) -> Vec<crate::MailItem> {
                     .and_then(|leaf| slint::StyledText::from_markdown(&leaf.text).ok());
                 let label = leaf.map(|leaf| leaf.label.as_str()).unwrap_or(&item.marker);
                 let weight = leaf.map(|leaf| leaf.weight()).unwrap_or(s.weight);
+                let mut linked = *s;
+                linked.fg = s.link_fg.or(s.fg);
                 out.push(crate::MailItem {
                     kind: if rich.is_some() { 2 } else { 1 },
                     text: rich.unwrap_or_default(),
                     label: label.into(),
-                    link: leaf.filter(|leaf| leaf.native()).map(|leaf| leaf.link.as_str()).unwrap_or("").into(),
-                    family: s.family().into(),
+                    link: leaf.filter(|leaf| leaf.native() || leaf.breaks()).map(|leaf| leaf.link.as_str()).unwrap_or("").into(),
+                    family: shaper.concrete(s.family()).into(),
                     size: s.size,
                     weight: if weight > 0 { weight } else { 400 },
                     italic: s.italic,
@@ -356,9 +488,16 @@ fn paint(shown: &Shown, page: &engine::Page) -> Vec<crate::MailItem> {
                     factor: if item.factor > 0. { item.factor } else { 1. },
                     nowrap: item.nowrap,
                     align: item.align,
-                    light: color(s.ink(tree::LIGHT_PAPER)),
-                    dark: color(s.ink(tree::DARK_PAPER)),
-                    authored: s.fg.is_some() || s.bg.is_some() || s.over_image,
+                    charwrap: s.break_all,
+                    // The picture behind the text is only a backdrop while
+                    // it is painted.
+                    light: color(s.ink_on(tree::LIGHT_PAPER, !item.bare)),
+                    dark: color(s.ink_on(tree::DARK_PAPER, !item.bare)),
+                    // A link keeps the reader's link colour unless the
+                    // author coloured the link itself or the paper under it.
+                    authored: s.link_fg.is_some() || s.bg.is_some() || s.over_image && !item.bare,
+                    link_light: color(linked.ink_on(tree::LIGHT_PAPER, !item.bare)),
+                    link_dark: color(linked.ink_on(tree::DARK_PAPER, !item.bare)),
                     ..base(item, 1)
                 });
             }
@@ -371,7 +510,12 @@ fn paint(shown: &Shown, page: &engine::Page) -> Vec<crate::MailItem> {
                         .map(|image| slint::Image::from_rgba8(image.pixels.clone()))
                         .unwrap_or_default(),
                     failed: seen.is_some_and(|seen| seen.failed),
-                    label: leaf.label.as_str().into(),
+                    // A linked picture without a description says where it leads.
+                    label: if leaf.label.trim().is_empty() && !item.link.is_empty() {
+                        shown.named(&item.link).into()
+                    } else {
+                        leaf.label.as_str().into()
+                    },
                     link: item.link.as_str().into(),
                     radius: s.radius,
                     ..base(item, 3)
@@ -389,7 +533,11 @@ fn engine_page(screen: &mut Screen, shown: &Shown, width: f32, scale: f32) -> en
     }
     let shaper = &mut screen.shaper.as_mut().unwrap().1;
     let natural = |leaf: &tree::Leaf| shown.picture(leaf);
-    engine::layout(&shown.doc.tree, &shown.doc.leaves, shaper, &natural, width)
+    let mut kept = shown.shaped.borrow_mut();
+    if kept.0 != scale {
+        *kept = (scale, HashMap::new());
+    }
+    engine::layout_again(&shown.doc.tree, &shown.doc.leaves, shaper, &natural, width, &mut kept.1)
 }
 
 /// A message of fixed width that is wider than the pane is shown smaller
@@ -413,7 +561,7 @@ fn page(id: i32) -> crate::MailPage {
         // A pane narrower than a phone has no sensible mail layout.
         let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
         let page = engine_page(&mut screen, &shown, width, scale);
-        let mut items = paint(&shown, &page);
+        let mut items = paint(&shown, &page, &mut screen.shaper.as_mut().unwrap().1);
         let fit = fit(&page, width);
         if fit < 1. {
             for item in &mut items {
@@ -432,6 +580,12 @@ fn page(id: i32) -> crate::MailPage {
             items: ModelRc::from(Rc::new(VecModel::from(items))),
         }
     })
+}
+
+/// How far the open message is scrolled, for tests.
+#[cfg(test)]
+pub(crate) fn offset() -> f32 {
+    SCREEN.with(|screen| screen.borrow().offset)
 }
 
 /// Items of a shown message, for tests.
@@ -489,6 +643,149 @@ mod shown {
         let place = items(&again[0]).into_iter().find(|i| i.kind == 3).unwrap();
         assert_eq!((place.w, place.h), (600., 300.));
         assert_eq!(place.picture.size().width, 0, "room, not pixels");
+    }
+
+    #[test]
+    fn seventh_01_a_run_with_a_line_height_is_text_the_reader_can_select() {
+        i_slint_backend_testing::init_no_event_loop();
+        let row = &rows(layout(r#"<table><tr><td style="font-size:14px;line-height:22px">Ethiopia Guji, 250 g <a href="https://shop.example.test/order">order</a></td></tr><tr><td style="line-height:22px">Shipping</td></tr></table>"#).unwrap())[0];
+        let runs = texts(row);
+        // Selectable either way: read-only text, or rich text.
+        let plain = runs.iter().find(|i| i.label == "Shipping").unwrap();
+        assert_eq!((plain.kind, plain.link.as_str()), (1, ""));
+        assert!(runs.iter().all(|i| i.kind == 2 || i.link.is_empty()), "only a button is not selectable");
+    }
+
+    #[test]
+    fn seventh_04_preformatted_text_is_painted_in_a_fixed_pitch_face_line_by_line() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let code = "<pre>def send(job):\n    if job.ready:\n        return \"ok\"</pre>";
+        let row = &rows(layout(&format!(r#"<div style="padding:8px">{code}</div>"#)).unwrap())[0];
+        let run = texts(row).into_iter().find(|i| i.label.contains("job.ready")).unwrap();
+        assert_eq!(run.label.as_str(), "def send(job):\n    if job.ready:\n        return \"ok\"");
+        assert!(run.kind == 1 && run.nowrap, "painted as written, line by line");
+        // Slint takes a family by name: the generic one is named.
+        assert!(!run.family.is_empty() && run.family != "monospace", "{:?}", run.family);
+        // A line longer than the pane wraps. The message is not shrunk to fit it.
+        let long = format!(r#"<div style="font-size:14px"><p style="font-size:14px">Log</p><pre>{}</pre></div>"#, "request=accepted ".repeat(30));
+        let row = &rows(layout(&long).unwrap())[0];
+        let shown = texts(row);
+        assert_eq!(shown.iter().find(|i| i.label == "Log").unwrap().size, 14.);
+        let run = shown.iter().find(|i| i.label.contains("request")).unwrap();
+        assert!(!run.nowrap && run.x + run.w <= 680.5 && run.h > 30., "{} wide, {} high", run.w, run.h);
+    }
+
+    #[test]
+    fn seventh_05_text_over_a_picture_that_is_not_painted_is_readable_on_the_pane() {
+        i_slint_backend_testing::init_no_event_loop();
+        let html = r#"<table width="400" background="https://img.example.test/night.png"><tr><td style="font-size:20px;line-height:28px">Night sale</td></tr></table>"#;
+        // The reader copy: the sanitizer names the picture for the policy.
+        let blocks = layout(&crate::provider::mime::picture_html(html)).unwrap();
+        assert!(blocks.iter().any(|b| b.style.is_backdrop), "the picture behind the table is a leaf");
+        let ink = |row: &crate::BodyBlock| {
+            let run = texts(row).into_iter().find(|i| i.label == "Night sale").unwrap();
+            (run.light, run.dark)
+        };
+        // The picture is blocked: the text is on the pane, light or dark.
+        let (light, dark) = ink(&rows(blocks.clone())[0]);
+        assert!(tree::contrast(light.as_argb_encoded() & 0xffffff, tree::LIGHT_PAPER) >= 4.5, "{light:?}");
+        assert!(tree::contrast(dark.as_argb_encoded() & 0xffffff, tree::DARK_PAPER) >= 4.5, "{dark:?} on the dark pane");
+        // The picture is painted: the author's colour, which here is the default black.
+        let mut loaded = blocks;
+        for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
+            block.pixels = Some(png(400, 60));
+        }
+        let (light, dark) = ink(&rows(loaded)[0]);
+        assert_eq!((light.as_argb_encoded() & 0xffffff, dark.as_argb_encoded() & 0xffffff), (0, 0));
+    }
+
+    #[test]
+    fn seventh_05_a_footer_link_keeps_the_link_colour_unless_the_link_is_coloured() {
+        i_slint_backend_testing::init_no_event_loop();
+        let legal = std::fs::read_to_string("docs/design/rendering/corpus/seventh-10-legal.html").unwrap();
+        let row = &rows(layout(&legal).unwrap())[0];
+        let footer = texts(row).into_iter().find(|i| i.label.contains("Unsubscribe")).unwrap();
+        assert!(footer.kind == 2 && !footer.authored, "grey text around a link does not colour the link");
+        let own = legal.replace(r#"<a href"#, r##"<a style="color:#cc0000" href"##);
+        let row = &rows(layout(&own).unwrap())[0];
+        let footer = texts(row).into_iter().find(|i| i.label.contains("Unsubscribe")).unwrap();
+        assert!(footer.authored);
+        assert_eq!(footer.link_light.as_argb_encoded() & 0xffffff, 0xcc0000);
+        // On the dark pane the author's red is kept or lifted, never lost to grey.
+        assert_ne!(footer.link_dark, footer.dark);
+    }
+
+    #[test]
+    fn seventh_07_a_pane_being_resized_shapes_no_text_again() {
+        i_slint_backend_testing::init_no_event_loop();
+        let shapes = || SCREEN.with(|screen| screen.borrow().shaper.as_ref().map_or(0, |(_, shaper)| shaper.shapes));
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let body: String = (0..40).map(|n| format!("<p>Paragraph {n} with a few words that wrap when the pane is narrow enough.</p>")).collect();
+        let row = &rows(layout(&format!(r#"<div style="padding:8px">{body}</div>"#)).unwrap())[0];
+        let (first, tall) = (shapes(), row.page.height);
+        assert!(first >= 40, "{first}");
+        let mut last = tall;
+        for width in [600., 520.5, 440., 300.] {
+            SCREEN.with(|screen| screen.borrow_mut().width = width);
+            last = page(row.doc).height;
+        }
+        assert!(last > tall * 1.5, "the lines were broken again: {tall} then {last}");
+        assert_eq!(shapes(), first, "four widths, nothing shaped again");
+    }
+
+    #[test]
+    fn seventh_07_a_slow_layout_rests_between_widths_and_a_quick_one_does_not() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let quick = Pace { cost: Duration::from_millis(2), at: Some(now) };
+        assert_eq!(quick.rest(now), Duration::ZERO);
+        let slow = Pace { cost: Duration::from_millis(37), at: Some(now) };
+        assert_eq!(slow.rest(now), Duration::from_millis(111));
+        assert_eq!(slow.rest(now + Duration::from_millis(100)), Duration::from_millis(11));
+        assert_eq!(slow.rest(now + Duration::from_millis(200)), Duration::ZERO);
+        // However slow, the pane follows within an eighth of a second.
+        let slower = Pace { cost: Duration::from_millis(309), at: Some(now) };
+        assert_eq!(slower.rest(now), Duration::from_millis(120));
+        assert_eq!(Pace::default().rest(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn seventh_08_the_readers_place_is_found_again_when_a_picture_arrives_above_it() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let rest: String = (1..=30).map(|n| format!("<p>Paragraph number {n}</p>")).collect();
+        let html = format!(r#"<div style="font-size:16px;line-height:22px"><p>Studio news</p><img width="360" style="display:block" src="https://jump.example.test/hero.png">{rest}</div>"#);
+        let blocks = layout(&html).unwrap();
+        let before = crate::workspace::model(rows(blocks.clone()));
+        let mut loaded = blocks;
+        for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
+            block.pixels = Some(png(600, 300));
+        }
+        let after = rows(loaded);
+        // The top of the message is in view: nothing is above the reader.
+        SCREEN.with(|screen| screen.borrow_mut().offset = -40.);
+        assert_eq!(anchor(&before, &after), 0.);
+        // Scrolled past the picture's place: what is read moved by its height.
+        SCREEN.with(|screen| screen.borrow_mut().offset = 300.);
+        assert_eq!(anchor(&before, &after), 180.);
+        // The same page again moves nothing.
+        assert_eq!(anchor(&before, &before.iter().collect::<Vec<_>>()), 0.);
+        SCREEN.with(|screen| screen.borrow_mut().offset = 0.);
+    }
+
+    #[test]
+    fn seventh_09_a_long_address_breaks_where_the_layout_broke_it() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-06-url.html").unwrap();
+        let row = &rows(layout(&html).unwrap())[0];
+        let run = texts(row).into_iter().find(|i| i.label.starts_with("https://files.example.test/share/")).unwrap();
+        // One plain run that may break anywhere, and still a link.
+        assert!(run.kind == 1 && run.charwrap && !run.nowrap);
+        assert_eq!(run.link.as_str(), run.label.as_str());
+        assert!(!run.authored, "the reader's link colour");
+        assert_eq!(run.h, 66., "three lines of 22, as in the browser");
     }
 
     #[test]
