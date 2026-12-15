@@ -3,7 +3,7 @@ import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, I
 export { Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
-export struct MailHop { route: string, at: string, delay: string }
+export struct MailHop { origin: string, receiver: string, at: string, delay: string }
 export struct CategoryChip { name: string, swatch: color, has-color: bool }
 export struct CategoryOption { id: string, name: string, color-code: string, swatch: color, has-color: bool, checked: bool }
 export struct ColorPreset { code: string, label: string, swatch: color }
@@ -314,6 +314,9 @@ export component Desktop inherits Window {
     in property <[string]> step-ids;
     out property <[string]> menu-labels;
     property <length> menu-top: 80px;
+    // True only while the Categorize menu was opened from the Reader menu,
+    // the one case where it keeps the Reader position instead of 80px.
+    property <bool> cat-from-reader;
     out property <int> overflow-count: menu-name == "More" ? max(0, ribbon-commands.length - ribbon-count) : 0;
     callback menu-search(string, int, bool) -> int;
     callback menu-character(string) -> bool;
@@ -376,6 +379,15 @@ export component Desktop inherits Window {
     public pure function menu-start(x: length, button-width: length) -> length {
         return root.rtl ? x + button-width - menu-width : x;
     }
+    public pure function hop-route(origin: string, receiver: string) -> string {
+        if (origin == "") { return receiver; }
+        if (receiver == "") { return origin; }
+        return root.rtl ? receiver + " ← " + origin : origin + " → " + receiver;
+    }
+    // Isolates a signed delay so "-4" keeps its sign before the digits in RTL.
+    public pure function hop-delay(delay: string) -> string {
+        return root.rtl && delay != "" ? "\u{2066}" + delay + "\u{2069}" : delay;
+    }
     public function open-menu(name: string, pos: length) {
         if (name != "Compose" && tools.length == 0) { return; }
         if (menu-name != "Reader" || flyout.length == 0) { menu-top = 80px; }
@@ -395,7 +407,12 @@ export component Desktop inherits Window {
             || item == "Quick steps" || item == "Reply" || item == "Trash")) {
             root.open-menu(item, root.anchor);
         }
-        else { root.cmd(item); root.flyout = []; }
+        else {
+            root.cat-from-reader = item == "Categorize" && menu-name == "Reader" && !root.cat-menu-open;
+            root.cmd(item);
+            if (!root.cat-menu-open) { root.cat-from-reader = false; }
+            root.flyout = [];
+        }
     }
     public pure function menu-label(item: string, i: int) -> string {
         if (i < menu-labels.length) { return menu-labels[i]; }
@@ -677,7 +694,7 @@ export component Desktop inherits Window {
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
     changed mode => { flyout = []; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
     changed form => { flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
@@ -2059,7 +2076,7 @@ export component Desktop inherits Window {
     if root.cat-menu-open && root.form == "" && !root.cat-manage-open: cats := RibbonMenu {
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,true); }
-        top: root.mode == "Calendar" ? 80px : root.menu-top;
+        top: root.mode == "Calendar" || !root.cat-from-reader ? 80px : root.menu-top;
         menu-width: 264px; title: @tr("Categorize"); count: root.cat-options.length + 2;
         anchor: root.mode == "Calendar" ? (root.rtl ? 6px : parent.width - self.menu-width)
             : root.anchor + (root.rtl ? root.menu-width - self.menu-width : 0px);
@@ -2265,12 +2282,12 @@ export component Desktop inherits Window {
                         Label { height: 28px; font-weight: 600; text: @tr("Received hops"); horizontal-alignment: root.rtl ? right : left; }
                         if root.message-hops.length == 0: Label { text: @tr("No Received headers."); horizontal-alignment: root.rtl ? right : left; }
                         for hop in root.message-hops: VerticalLayout { spacing: 3px;
-                            if hop.route != "": Label {
-                                text: hop.route;
+                            if hop.origin != "" || hop.receiver != "": Label {
+                                text: root.hop-route(hop.origin, hop.receiver);
                                 horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
                             }
                             Label {
-                                text: hop.at + (hop.delay == "" ? "" : "  ·  " + @tr("{} s delay", hop.delay));
+                                text: hop.at + (hop.delay == "" ? "" : "  ·  " + @tr("{} s delay", root.hop-delay(hop.delay)));
                                 horizontal-alignment: root.rtl ? right : left; color: Colors.muted; font-size: 12px;
                             }
                         }

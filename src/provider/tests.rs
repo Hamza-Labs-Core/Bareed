@@ -142,6 +142,9 @@ fn inspection_literal_imap_host_cannot_authenticate() {
     let id = db.remote_id(&account, &remote).unwrap().unwrap();
     let details = crate::jobs::execute(&db, &account, json!({"op":"message-details","id":id})).unwrap();
     assert!(details["auth"]["dkim"].is_null() && details["auth"]["signedDomain"].is_null());
+    // Not the reconstruction fallback: the From field came off the wire.
+    assert_ne!(details["reconstructed"], true);
+    assert!(details["fields"][0].as_str().unwrap().contains("a@b.test"), "{details}");
 }
 
 fn inspection_imap_host(host: &str) -> Value {

@@ -8072,6 +8072,7 @@ mod view_tests {
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         let ui = &v.ui;
         ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 810));
         for categories in [false, true] {
             if categories {
                 ui.set_cat_options(model(vec![CategoryOption { name: "Trip".into(), ..Default::default() }]));
@@ -8143,6 +8144,29 @@ mod view_tests {
         button("Categorize").invoke_accessible_default_action();
         update_timers_and_animations();
         assert!((top() - 80.).abs() < 2.);
+        ui.set_cat_menu_open(false);
+        update_timers_and_animations();
+        // Opened by command (keyboard shortcut) after the Reader menu left its
+        // position behind: dismissed without a pick, and after a Reader pick.
+        for pick in [false, true] {
+            button("Message actions").invoke_accessible_default_action();
+            update_timers_and_animations();
+            if pick {
+                ui.invoke_activate_menu_item("Categorize".into());
+                update_timers_and_animations();
+                assert!((top() - expected).abs() < 2.);
+                ui.set_cat_menu_open(false);
+            } else {
+                ui.set_flyout(Default::default());
+            }
+            update_timers_and_animations();
+            assert_eq!(ui.get_flyout().row_count(), 0);
+            ui.invoke_cmd("Categorize".into());
+            update_timers_and_animations();
+            assert!((top() - 80.).abs() < 2., "pick={pick}");
+            ui.set_cat_menu_open(false);
+            update_timers_and_animations();
+        }
         ui.hide().unwrap();
     }
 
@@ -8243,19 +8267,23 @@ mod view_tests {
     #[test]
     fn details_partial_hops_and_negative_rtl_delays() {
         let v = View::new(false, &[]);
-        for rtl in [false, true] {
+        // Details are shown once in LTR; flipping the language afterwards
+        // must flip the arrow and the delay isolation without a re-render.
+        v.ui.set_rtl(false);
+        crate::message_view::show_details(&v.ui, &json!({"hops":[
+            {"from":"a.test"}, {"by":"b.test"}, {}, {"from":"a.test","by":"b.test","delay":-4}
+        ]}));
+        let hops = v.ui.get_message_hops();
+        let route = |hop: &crate::MailHop| crate::bidi::strip_bidi_controls(&v.ui.invoke_hop_route(hop.origin.clone(), hop.receiver.clone()));
+        for rtl in [false, true, false] {
             v.ui.set_rtl(rtl);
-            crate::message_view::show_details(&v.ui, &json!({"hops":[
-                {"from":"a.test"}, {"by":"b.test"}, {}, {"from":"a.test","by":"b.test","delay":-4}
-            ]}));
-            let hops = v.ui.get_message_hops();
             for (i, expected) in ["a.test", "b.test", ""].iter().enumerate() {
-                assert_eq!(crate::bidi::strip_bidi_controls(&hops.row_data(i).unwrap().route), *expected);
+                assert_eq!(route(&hops.row_data(i).unwrap()), *expected);
             }
             let full = hops.row_data(3).unwrap();
-            assert_eq!(crate::bidi::strip_bidi_controls(&full.route),
-                if rtl { "b.test ← a.test" } else { "a.test → b.test" });
-            assert_eq!(full.delay.as_str(), if rtl { "\u{2066}-4\u{2069}" } else { "-4" });
+            assert_eq!(route(&full), if rtl { "b.test ← a.test" } else { "a.test → b.test" });
+            assert_eq!(full.delay.as_str(), "-4");
+            assert_eq!(v.ui.invoke_hop_delay(full.delay.clone()).as_str(), if rtl { "\u{2066}-4\u{2069}" } else { "-4" });
         }
     }
 

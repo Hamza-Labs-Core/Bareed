@@ -248,19 +248,12 @@ pub fn show_details(ui: &Desktop, result: &Value) {
         .into_iter()
         .flatten()
         .map(|hop| {
+            // The arrow and the delay's isolation follow the UI direction in
+            // Slint (hop-route / hop-delay), so a language change applies live.
             let origin = crate::bidi::safe_address(&val(hop, "/from"));
             let receiver = crate::bidi::safe_address(&val(hop, "/by"));
-            let route = match (origin.is_empty(), receiver.is_empty()) {
-                (true, _) => receiver,
-                (_, true) => origin,
-                _ if ui.get_rtl() => format!("{receiver} ← {origin}"),
-                _ => format!("{origin} → {receiver}"),
-            };
-            let delay = hop["delay"].as_i64().map(|seconds| {
-                let value = seconds.to_string();
-                if ui.get_rtl() { crate::bidi::isolate_ltr(&value) } else { value }
-            }).unwrap_or_default();
-            crate::MailHop { route: route.into(), at: val(hop, "/at").into(), delay: delay.into() }
+            let delay = hop["delay"].as_i64().map(|seconds| seconds.to_string()).unwrap_or_default();
+            crate::MailHop { origin: origin.into(), receiver: receiver.into(), at: val(hop, "/at").into(), delay: delay.into() }
         })
         .collect();
     ui.set_message_hops(model(hops));
