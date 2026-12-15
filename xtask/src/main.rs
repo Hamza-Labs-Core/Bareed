@@ -429,7 +429,8 @@ fi
 #[cfg(unix)]
 fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
     let home = tempfile::tempdir()?;
-    let h = home.path();
+    let resolved = home.path().canonicalize()?;
+    let h = resolved.as_path();
     let data = h.join(".local/share");
     let mac = target == "macos-arm64";
     let base = if mac { h.join("Applications") } else { h.join(".local/opt/Bareed") };
@@ -447,30 +448,56 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
     if fs::read_to_string(&marker)?.trim() != "0.6.33" {
         return Err("Expected a 0.6.33 installation".into());
     }
+    let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
+    let original = sha256(&current.join(relative))?;
     let staged = h.join("BareedSetup");
     fs::copy(setup, &staged)?;
     let mut update = Command::new(&staged).arg("--update")
         .env("HOME", h).env("XDG_DATA_HOME", &data).spawn()?;
     fs::remove_file(staged)?;
     let start = Instant::now();
-    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
-    let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
     loop {
-        if start.elapsed() > Duration::from_secs(60) {
-            return Err("Legacy update did not relaunch a working desktop".into());
-        }
         if let Some(status) = update.try_wait()? {
             if !status.success() { return Err(format!("Legacy setup failed with {status}").into()); }
-            if fs::read_to_string(&marker)?.trim() != version || !base.join(".bareed-previous").is_dir() {
-                return Err("Legacy setup did not replace the installation".into());
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err("Legacy setup did not exit".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // The released and branch builds can share a version number. Verify both
+    // sides of the swap against their actual payloads.
+    let packaged = Path::new("dist").join(format!("Bareed-{version}-{target}"));
+    let payload = if mac { packaged.join("Bareed.app") } else { packaged };
+    if fs::read_to_string(&marker)?.trim() != version
+        || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
+        || sha256(&base.join(".bareed-previous").join(relative))? != original
+    {
+        return Err("Legacy setup did not replace the installation".into());
+    }
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
+    let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
+    // Probe the desktop directly. On macOS a throwaway HOME need not have
+    // a usable login keychain. Require the app to hold its install lock and
+    // respond to the normal quit request independently of mailbox creation.
+    let launched = Instant::now();
+    let mut held_since = None;
+    loop {
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => {
+                let held = held_since.get_or_insert_with(Instant::now);
+                if held.elapsed() >= Duration::from_secs(3) && (mac || database.is_file()) { break; }
             }
-            if database.is_file() {
-                match lock.try_lock() {
-                    Err(fs::TryLockError::WouldBlock) => break,
-                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-                    Ok(()) => lock.unlock()?,
-                }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Ok(()) => {
+                lock.unlock()?;
+                held_since = None;
             }
+        }
+        if launched.elapsed() > Duration::from_secs(60) {
+            return Err(format!("Legacy relaunch timed out (lock held={}, mailbox={})",
+                held_since.is_some(), database.is_file()).into());
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -487,7 +514,7 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
             Err(e) => return Err(e.into()),
         }
     }
-    println!("legacy 0.6.33 -> {version} opened the mailbox after setup was unlinked");
+    println!("legacy 0.6.33 -> {version} verified swap and responsive desktop after unlink (mailbox={})", database.is_file());
     Ok(())
 }
 
