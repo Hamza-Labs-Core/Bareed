@@ -207,6 +207,32 @@ pub fn insert(path: Option<std::path::PathBuf>) -> Result<Arc<crate::attachments
     ))
 }
 
+/// Full SSRF public-address check matching `PublicOnly`: rejects private,
+/// loopback, link-local, documentation, unspecified, multicast, CGNAT
+/// (`100.64.0.0/10`), benchmarking (`198.18.0.0/15`), IETF protocol assignments
+/// (`192.0.0.0/24`), non-global IPv6, 6to4 (`2002::/16`), Teredo (`2001:0::/32`),
+/// and IPv4-mapped IPv6 addresses resolving to any of the above.
+pub(crate) fn is_public_routable_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || ip.octets()[0] == 0
+                || ip.octets()[0] >= 224
+                || matches!(
+                    ip.octets(),
+                    [100, 64..=127, _, _] | [198, 18..=19, _, _] | [192, 0, 0, _]
+                ))
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.segments()[0] & 0xe000 == 0x2000
+                && !matches!(ip.segments(), [0x2002, ..] | [0x2001, 0, ..])
+        }
+    }
+}
+
 // Check the addresses actually passed to the connector, including after DNS
 // resolution. Don't follow redirects or send the mailbox's cookies/credentials.
 #[derive(Debug)]
@@ -219,24 +245,7 @@ impl Resolver for PublicOnly {
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
         let addresses = DefaultResolver::default().resolve(uri, config, timeout)?;
-        if addresses.iter().any(|a| match a.ip().to_canonical() {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_private()
-                    || ip.is_loopback()
-                    || ip.is_link_local()
-                    || ip.is_documentation()
-                    || ip.octets()[0] == 0
-                    || ip.octets()[0] >= 224
-                    || matches!(
-                        ip.octets(),
-                        [100, 64..=127, _, _] | [198, 18..=19, _, _] | [192, 0, 0, _]
-                    )
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.segments()[0] & 0xe000 != 0x2000
-                    || matches!(ip.segments(), [0x2002, ..] | [0x2001, 0, ..])
-            }
-        }) {
+        if addresses.iter().any(|a| !is_public_routable_ip(a.ip())) {
             return Err(ureq::Error::HostNotFound);
         }
         Ok(addresses)
@@ -1328,10 +1337,6 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
 /// Proton Mail's Swiss mail-in infrastructure). Used only when both `from` and
 /// `by` hostnames belong to `family`; an attacker spoofing a provider HELO from
 /// an arbitrary public IP will not match and is treated as an external boundary.
-pub(crate) fn is_public_ip_pub(ip: std::net::IpAddr) -> bool {
-    is_public_ip(ip)
-}
-
 fn is_provider_internal_ip(family: ReceivingProvider, ip: std::net::IpAddr) -> bool {
     match (family, ip) {
         (ReceivingProvider::Microsoft, std::net::IpAddr::V6(v6)) => {
@@ -1489,6 +1494,7 @@ pub fn apply_policy_headers<'a>(
     let mut exchange_scl: Option<i64> = None;
     let mut bimi_selector: Option<String> = None;
     let mut bimi_selector_dkim_domains: Vec<String> = Vec::new();
+    let mut bimi_selector_dkim_signatures: Vec<Value> = Vec::new();
     let mut seen_external_received = false;
     let mut trace_ended = false;
     for (name, raw_val) in headers {
@@ -1499,10 +1505,15 @@ pub fn apply_policy_headers<'a>(
         if bimi_selector.is_none() && name.eq_ignore_ascii_case("BIMI-Selector") {
             bimi_selector = Some(val.chars().take(256).collect());
         } else if name.eq_ignore_ascii_case("DKIM-Signature")
-            && bimi_selector_dkim_domains.len() < 8
+            && bimi_selector_dkim_signatures.len() < 8
         {
-            // Record signing `d=` domain only when this DKIM-Signature covers `bimi-selector` in `h=`.
+            // Record signing `d=`, `s=`, and `b=` prefix only when this DKIM-Signature
+            // covers `bimi-selector` in `h=`, so BIMI binds the signature to its own
+            // passing Authentication-Results entry (preventing a failing signature from
+            // piggybacking on another passing signature for the same `d=`).
             let mut d_dom: Option<String> = None;
+            let mut s_sel: Option<String> = None;
+            let mut b_prefix: Option<String> = None;
             let mut covers_bimi_selector = false;
             for tag in val.split(';') {
                 if let Some((k, v)) = tag.split_once('=') {
@@ -1517,6 +1528,24 @@ pub fn apply_policy_headers<'a>(
                             .to_ascii_lowercase();
                         if !clean.is_empty() && clean.len() <= 253 {
                             d_dom = Some(clean);
+                        }
+                    } else if key == "s" && s_sel.is_none() {
+                        let clean: String = vv
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        if !clean.is_empty() && clean.len() <= 63 {
+                            s_sel = Some(clean);
+                        }
+                    } else if key == "b" && b_prefix.is_none() {
+                        let clean: String = vv
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .take(16)
+                            .collect();
+                        if !clean.is_empty() {
+                            b_prefix = Some(clean);
                         }
                     } else if key == "h" {
                         if vv.split(':').any(|h| {
@@ -1533,8 +1562,13 @@ pub fn apply_policy_headers<'a>(
             if covers_bimi_selector {
                 if let Some(d) = d_dom {
                     if !bimi_selector_dkim_domains.contains(&d) {
-                        bimi_selector_dkim_domains.push(d);
+                        bimi_selector_dkim_domains.push(d.clone());
                     }
+                    bimi_selector_dkim_signatures.push(serde_json::json!({
+                        "d": d,
+                        "s": s_sel,
+                        "b": b_prefix,
+                    }));
                 }
             }
         }
@@ -1601,6 +1635,9 @@ pub fn apply_policy_headers<'a>(
                 .map(Value::String)
                 .collect(),
         );
+    }
+    if !bimi_selector_dkim_signatures.is_empty() {
+        target["bimiSelectorDkimSignatures"] = Value::Array(bimi_selector_dkim_signatures);
     }
     target["policyEvidenceVersion"] = serde_json::Value::from(POLICY_EVIDENCE_VERSION);
 }
@@ -2265,9 +2302,9 @@ pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> Aut
     evaluate_auth_with_host(headers, provider, None)
 }
 
-/// Returns the exact set of receiving-provider-trusted `Authentication-Results`
-/// headers evaluated by `evaluate_auth_with_host`, applying the same `aboveBoundary`
-/// and `authserv-id` rules so BIMI never trusts forged or lower-hop auth headers.
+/// Returns the set of receiving-provider-trusted `Authentication-Results`
+/// headers strictly above the first external `Received` boundary (`above_boundary == true`)
+/// so BIMI never trusts forged or lower-hop auth headers for any provider (including Gmail).
 pub(crate) fn trusted_auth_headers<'a>(
     headers: &'a [AuthHeader],
     provider: ReceivingProvider,
@@ -2275,39 +2312,24 @@ pub(crate) fn trusted_auth_headers<'a>(
 ) -> Vec<&'a AuthHeader> {
     let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
     let matches_provider = |h: &AuthHeader| -> bool {
+        if !h.above_boundary {
+            return false;
+        }
         match provider {
-            ReceivingProvider::Generic => {
-                h.above_boundary
-                    && trusted_host.is_some_and(|host| {
-                        parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
-                    })
-            }
-            ReceivingProvider::Microsoft => {
-                h.above_boundary
-                    && parse_authserv_id(h)
-                        .is_none_or(|id| ReceivingProvider::Microsoft.matches_authserv_id(&id))
-            }
-            ReceivingProvider::Proton => {
-                h.above_boundary
-                    && parse_authserv_id(h)
-                        .is_some_and(|id| ReceivingProvider::Proton.matches_authserv_id(&id))
-            }
+            ReceivingProvider::Generic => trusted_host.is_some_and(|host| {
+                parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
+            }),
+            ReceivingProvider::Microsoft => parse_authserv_id(h)
+                .is_none_or(|id| ReceivingProvider::Microsoft.matches_authserv_id(&id)),
+            ReceivingProvider::Proton => parse_authserv_id(h)
+                .is_some_and(|id| ReceivingProvider::Proton.matches_authserv_id(&id)),
             known => parse_authserv_id(h).is_some_and(|id| known.matches_authserv_id(&id)),
         }
     };
-    let trusted: Vec<&AuthHeader> = headers
+    headers
         .iter()
         .filter(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
-        .collect();
-    if trusted.is_empty() || provider == ReceivingProvider::Proton {
-        return trusted;
-    }
-    let above: Vec<&AuthHeader> = trusted.iter().copied().filter(|h| h.above_boundary).collect();
-    if !above.is_empty() {
-        above
-    } else {
-        vec![trusted[0]]
-    }
+        .collect()
 }
 
 pub(crate) fn strip_rfc822_comments_pub(input: &str) -> String {
@@ -3150,6 +3172,7 @@ fn spawn_policy_headers_fetch(
             "policyEvidenceVersion",
             "bimiSelector",
             "bimiSelectorDkimDomains",
+            "bimiSelectorDkimSignatures",
         ] {
             if let Some(v) = map.get(field) {
                 reconciled.insert(field.to_owned(), v.clone());

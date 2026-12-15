@@ -797,13 +797,23 @@ pub struct Store {
     show_sender_logos: std::sync::atomic::AtomicBool,
     /// Monotonic revision of UI-thread BIMI toggle publications.
     show_sender_logos_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/bimi-use-doh` (opt-in Cloudflare/Google DoH, default false).
+    bimi_use_doh: std::sync::atomic::AtomicBool,
+    /// Monotonic revision of UI-thread BIMI DoH toggle publications.
+    bimi_use_doh_rev: AtomicU64,
     /// Monotonic epoch bumped whenever sender picture permissions, blocked/safe
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
     picture_policy_epoch: AtomicU64,
-    /// Monotonic epoch bumped whenever BIMI-relevant message metadata (folder,
-    /// junk/spam flags, auth headers, blocked senders, privacy toggles) changes.
-    bimi_state_epoch: AtomicU64,
+    /// Monotonic epoch bumped ONLY for global BIMI policy changes (blocked senders
+    /// list or show-sender-logos toggle), never for unrelated message updates.
+    bimi_policy_epoch: AtomicU64,
+    /// Per-message BIMI metadata stamps bumped only for the specific `(account, id)`
+    /// whose BIMI-relevant fields changed, so updating one message never invalidates
+    /// another row's cached logo.
+    bimi_message_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
+    /// Monotonic sequence source for `bimi_message_stamps`.
+    bimi_stamp_seq: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
     /// Holds this store's share of the process-wide RocksDB open-file budget
@@ -1217,6 +1227,10 @@ impl Store {
             .get(key(&["settings", "show-sender-logos"]))?
             .as_deref()
             != Some(b"0");
+        let bimi_use_doh = db
+            .get(key(&["settings", "bimi-use-doh"]))?
+            .as_deref()
+            == Some(b"1");
         let mut store = Self {
             kept_at_startup: false,
             db,
@@ -1260,8 +1274,12 @@ impl Store {
             ask_before_pictures_rev: AtomicU64::new(0),
             show_sender_logos: std::sync::atomic::AtomicBool::new(show_logos),
             show_sender_logos_rev: AtomicU64::new(0),
+            bimi_use_doh: std::sync::atomic::AtomicBool::new(bimi_use_doh),
+            bimi_use_doh_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
-            bimi_state_epoch: AtomicU64::new(0),
+            bimi_policy_epoch: AtomicU64::new(0),
+            bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_stamp_seq: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
         };
@@ -1327,8 +1345,12 @@ impl Store {
                 ask_before_pictures_rev,
                 show_sender_logos,
                 show_sender_logos_rev,
+                bimi_use_doh,
+                bimi_use_doh_rev,
                 picture_policy_epoch,
-                bimi_state_epoch,
+                bimi_policy_epoch,
+                bimi_message_stamps,
+                bimi_stamp_seq,
                 contact_index_ready,
                 _fd_lease,
             } = store;
@@ -1385,8 +1407,12 @@ impl Store {
                 ask_before_pictures_rev,
                 show_sender_logos,
                 show_sender_logos_rev,
+                bimi_use_doh,
+                bimi_use_doh_rev,
                 picture_policy_epoch,
-                bimi_state_epoch,
+                bimi_policy_epoch,
+                bimi_message_stamps,
+                bimi_stamp_seq,
                 contact_index_ready,
                 _fd_lease,
             };
@@ -4896,15 +4922,18 @@ impl Store {
                 "authHeaders",
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
+                "bimiSelectorDkimSignatures",
                 "labels",
                 "gmailLabels",
                 "flags",
                 "from",
+                "html",
+                "pictureHtml",
             ]
             .iter()
             .any(|f| old.get(*f) != msg.get(*f))
             {
-                self.bump_bimi_state_epoch();
+                self.bump_bimi_message_stamp(account, id);
             }
             if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
@@ -5930,13 +5959,30 @@ impl Store {
     }
     pub(crate) fn bump_picture_policy_epoch(&self) {
         self.picture_policy_epoch.fetch_add(1, Ordering::AcqRel);
-        self.bump_bimi_state_epoch();
     }
-    pub(crate) fn bimi_state_epoch(&self) -> u64 {
-        self.bimi_state_epoch.load(Ordering::Acquire)
+    pub(crate) fn bimi_policy_epoch(&self) -> u64 {
+        self.bimi_policy_epoch.load(Ordering::Acquire)
     }
-    pub(crate) fn bump_bimi_state_epoch(&self) {
-        self.bimi_state_epoch.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn bump_bimi_policy_epoch(&self) {
+        self.bimi_policy_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn bimi_message_stamp(&self, account: &str, id: &str) -> u64 {
+        self.bimi_message_stamps
+            .read()
+            .ok()
+            .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
+            .unwrap_or(0)
+    }
+    pub(crate) fn bump_bimi_message_stamp(&self, account: &str, id: &str) {
+        let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut m) = self.bimi_message_stamps.write() {
+            let key = (account.to_owned(), id.to_owned());
+            if m.len() >= 16_384 && !m.contains_key(&key) {
+                m.clear();
+                self.bump_bimi_policy_epoch();
+            }
+            m.insert(key, next);
+        }
     }
     /// Publishes the Privacy toggle synchronously to shared state on the UI
     /// thread (no disk I/O) and returns the monotonic publication revision so
@@ -5971,7 +6017,7 @@ impl Store {
     /// Publishes the BIMI toggle synchronously on the UI thread (no disk I/O).
     pub fn publish_show_sender_logos(&self, show: bool) -> u64 {
         self.show_sender_logos.store(show, Ordering::Release);
-        self.bump_bimi_state_epoch();
+        self.bump_bimi_policy_epoch();
         self.show_sender_logos_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
     /// Persists a previously published BIMI toggle to disk, skipping superseded writes.
@@ -5989,6 +6035,32 @@ impl Store {
     pub fn set_show_sender_logos(&self, show: bool) -> Result<()> {
         let rev = self.publish_show_sender_logos(show);
         self.persist_show_sender_logos(show, rev)
+    }
+    /// Whether opt-in Cloudflare/Google DoH is enabled for BIMI DNS lookups
+    /// (default `false`: system DNS resolver is used by default).
+    pub fn bimi_use_doh(&self) -> Result<bool> {
+        Ok(self.bimi_use_doh.load(Ordering::Acquire))
+    }
+    /// Publishes the opt-in BIMI DoH toggle synchronously on the UI thread (no disk I/O).
+    pub fn publish_bimi_use_doh(&self, on: bool) -> u64 {
+        self.bimi_use_doh.store(on, Ordering::Release);
+        self.bimi_use_doh_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a previously published BIMI DoH toggle to disk, skipping superseded writes.
+    pub fn persist_bimi_use_doh(&self, on: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.bimi_use_doh_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(
+            key(&["settings", "bimi-use-doh"]),
+            if on { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_bimi_use_doh(&self, on: bool) -> Result<()> {
+        let rev = self.publish_bimi_use_doh(on);
+        self.persist_bimi_use_doh(on, rev)
     }
     /// Keyed HMAC digest for BIMI cache entries so sender domains, selectors,
     /// and CRL URLs never appear in plaintext in RocksDB keys.
@@ -6027,6 +6099,54 @@ impl Store {
         self.db
             .put(self.bimi_cache_key("crl", crl_url), self.pack(value))?;
         Ok(())
+    }
+    /// Atomically claims a daily per-organizational-domain subdomain lookup slot
+    /// (HMAC-keyed, encrypted at rest) to block per-recipient subdomain tracking beacons.
+    /// Returns `Ok(true)` if `from_domain` is already recorded or within `max_per_day`,
+    /// or `Ok(false)` once `max_per_day` distinct subdomains have been queried in the
+    /// current 24-hour window.
+    pub fn claim_bimi_subdomain_slot(
+        &self,
+        org_domain: &str,
+        from_domain: &str,
+        now_secs: i64,
+        max_per_day: usize,
+    ) -> Result<bool> {
+        let k = self.bimi_cache_key("subbudget", org_domain);
+        self.retrying(|| {
+            let tx = self.tx();
+            let mut window_start = now_secs;
+            let mut subdomains: Vec<String> = Vec::new();
+            if let Some(raw) = tx.get_for_update(&k, true)? {
+                if let Ok(v) = self.unpack(&raw) {
+                    let ws = v["window_start"].as_i64().unwrap_or(now_secs);
+                    if now_secs >= ws && now_secs.saturating_sub(ws) < 86_400 {
+                        window_start = ws;
+                        if let Some(arr) = v["subdomains"].as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    subdomains.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if subdomains.iter().any(|s| s == from_domain) {
+                return Ok(true);
+            }
+            if subdomains.len() >= max_per_day {
+                return Ok(false);
+            }
+            subdomains.push(from_domain.to_owned());
+            let payload = json!({
+                "window_start": window_start,
+                "subdomains": subdomains,
+            });
+            tx.put(&k, self.pack(&payload))?;
+            tx.commit()?;
+            Ok(true)
+        })
     }
     #[cfg(test)]
     pub fn debug_bimi_raw_keys(&self) -> Vec<Vec<u8>> {
@@ -6894,6 +7014,7 @@ impl Store {
             Ok(next)
         })?;
         self.bump_picture_policy_epoch();
+        self.bump_bimi_policy_epoch();
         Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
@@ -6927,6 +7048,7 @@ impl Store {
             if let Err(err) = change(&mut senders) {
                 if err == crate::junk::BLOCKED_FULL {
                     self.bump_picture_policy_epoch();
+                    self.bump_bimi_policy_epoch();
                 }
                 return Err(err.into());
             }
@@ -6946,6 +7068,7 @@ impl Store {
             Ok((senders, next))
         })?;
         self.bump_picture_policy_epoch();
+        self.bump_bimi_policy_epoch();
         Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
@@ -8255,6 +8378,7 @@ impl Store {
                 "policyEvidenceVersion",
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
+                "bimiSelectorDkimSignatures",
             ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
@@ -8294,6 +8418,7 @@ impl Store {
                 "policyEvidenceVersion",
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
+                "bimiSelectorDkimSignatures",
             ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();

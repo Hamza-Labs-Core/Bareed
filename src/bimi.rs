@@ -1,14 +1,15 @@
 //! BIMI (Brand Indicators for Message Identification) and VMC/CMC verification.
 //!
 //! Fetches and renders authenticated sender logos strictly per-domain over HTTPS
-//! (resolving hostnames via DoH with public-IP enforcement), verifies Mark
-//! Certificates (VMC / CMC) and CRL revocation in pure Rust against bundled MVA
-//! roots, and caches positive and negative results encrypted in `Store` under
+//! (resolving hostnames via the OS DNS resolver by default, or opt-in
+//! Cloudflare/Google DoH, with `PublicOnly` public-IP enforcement), verifies
+//! Mark Certificates (VMC / CMC) and CRL revocation in pure Rust against bundled
+//! MVA roots, and caches positive and negative results encrypted in `Store` under
 //! HMAC-keyed storage keys.
 
 use crate::pictures::{
     display_name_impersonates, evaluate_auth_with_host, is_hard_junk, is_junk_folder,
-    is_public_ip_pub, link_domain_mismatch, policy_input_from_map, split_clauses_raw_pub,
+    is_public_routable_ip, link_domain_mismatch, policy_input_from_map, split_clauses_raw_pub,
     strip_rfc822_comments_pub, trusted_auth_headers, AuthOutcome, PolicyInput, ReceivingProvider,
 };
 use crate::store::Store;
@@ -17,14 +18,15 @@ use flate2::read::GzDecoder;
 use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::unversioned::{
-    resolver::{ResolvedSocketAddrs, Resolver},
+    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     transport::{DefaultConnector, NextTimeout},
 };
 
@@ -46,6 +48,7 @@ pub const MAX_MESSAGE_CACHE: usize = 512;
 pub const MAX_DOMAIN_CACHE: usize = 256;
 pub const MAX_PENDING_QUEUE: usize = 128;
 pub const MAX_CUSTOM_SELECTORS_PER_DOMAIN: usize = 2;
+pub const MAX_SUBDOMAINS_PER_ORG_PER_DAY: usize = 3;
 
 /// OID 1.3.6.1.5.5.7.3.31 (id-kp-BrandIndicatorforMessageIdentification) value bytes.
 const BIMI_EKU_OID_BYTES: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x1f];
@@ -125,6 +128,7 @@ pub struct TxtRecord {
 pub enum DnsError {
     NxDomain,
     NoRecords,
+    Cancelled,
     Transient(String),
 }
 
@@ -132,29 +136,51 @@ pub enum DnsError {
 pub enum FetchError {
     /// Definitive failure (4xx, oversized, non-HTTPS, invalid URL).
     Permanent(String),
-    /// Transient failure (timeout, connection error, 5xx).
+    /// Transient failure (timeout, connection error, 5xx, cancelled).
     Transient(String),
 }
 
 pub trait DnsResolver: Send + Sync {
-    fn lookup_txt(&self, name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError>;
-    fn lookup_ips(&self, _name: &str) -> std::result::Result<Vec<IpAddr>, DnsError> {
+    fn lookup_txt(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError>;
+    fn lookup_ips(
+        &self,
+        _name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<IpAddr>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
         Err(DnsError::NoRecords)
     }
 }
 
 pub trait HttpFetcher: Send + Sync {
-    fn get_https(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, FetchError>;
+    fn get_https(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<u8>, FetchError>;
     /// Fetches a CRL distribution point (HTTP or HTTPS per RFC 5280, since MVA CRLs
     /// are cryptographically signed by the CA and commonly served over HTTP).
-    fn get_crl(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, FetchError> {
-        self.get_https(url, max_bytes)
+    fn get_crl(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<u8>, FetchError> {
+        self.get_https(url, max_bytes, cancelled)
     }
 }
 
 /// Resolves only the fixed DoH bootstrap endpoints to their canonical anycast IPs
-/// so DoH requests themselves never touch plain system DNS while still validating
-/// TLS certificates against the endpoint hostname.
+/// so opt-in DoH requests never touch plain system DNS while still validating
+/// TLS certificates against the endpoint hostname. Note: this direct anycast
+/// connection bypasses any configured system proxy (disclosed in Settings).
 #[derive(Debug)]
 struct StaticDohEndpointResolver;
 
@@ -182,49 +208,89 @@ impl Resolver for StaticDohEndpointResolver {
     }
 }
 
-/// Pure-Rust DNS-over-HTTPS (RFC 8484 wire format) resolver over `ureq` + `rustls`.
-/// Works identically on Windows, macOS and Linux with zero native DNS config quirks,
-/// zero async runtime overhead, encrypted queries, and exact authoritative TTLs.
-pub struct DohDnsResolver {
+/// Abstraction for sending RFC 8484 DNS-over-HTTPS wire queries so tests can
+/// deterministically verify cancellation inside fallback and A/AAAA loops.
+pub trait DohTransport: Send + Sync {
+    fn post_dns(&self, endpoint: &str, wire_query: &[u8]) -> std::result::Result<Vec<u8>, String>;
+}
+
+struct UreqDohTransport {
     agent: ureq::Agent,
 }
 
-impl DohDnsResolver {
-    pub fn new() -> Self {
+impl UreqDohTransport {
+    fn new() -> Self {
         let cfg = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(5)))
             .build();
-        let agent = ureq::Agent::with_parts(cfg, DefaultConnector::default(), StaticDohEndpointResolver);
+        let agent =
+            ureq::Agent::with_parts(cfg, DefaultConnector::default(), StaticDohEndpointResolver);
         Self { agent }
     }
+}
 
-    fn query_wire(&self, name: &str, qtype: u16) -> std::result::Result<Vec<u8>, DnsError> {
+impl DohTransport for UreqDohTransport {
+    fn post_dns(&self, endpoint: &str, wire_query: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        match self
+            .agent
+            .post(endpoint)
+            .header("Content-Type", "application/dns-message")
+            .header("Accept", "application/dns-message")
+            .send(wire_query)
+        {
+            Ok(mut resp) if resp.status().is_success() => resp
+                .body_mut()
+                .with_config()
+                .limit(65_536)
+                .read_to_vec()
+                .map_err(|e| e.to_string()),
+            Ok(resp) => Err(format!("DoH HTTP {}", resp.status().as_u16())),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Opt-in pure-Rust DNS-over-HTTPS (RFC 8484 wire format) resolver querying
+/// Cloudflare (`1.1.1.1`) and Google (`8.8.8.8`) directly over `ureq` + `rustls`.
+/// Off by default; enabled only via the Settings toggle.
+pub struct DohDnsResolver {
+    transport: Arc<dyn DohTransport>,
+}
+
+impl DohDnsResolver {
+    pub fn new() -> Self {
+        Self {
+            transport: Arc::new(UreqDohTransport::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_transport(transport: Arc<dyn DohTransport>) -> Self {
+        Self { transport }
+    }
+
+    fn query_wire(
+        &self,
+        name: &str,
+        qtype: u16,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<u8>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
         let query = encode_dns_query(name, qtype)
             .map_err(|e| DnsError::Transient(format!("invalid dns name: {e}")))?;
         let mut last_err = String::new();
         for endpoint in DOH_ENDPOINTS {
-            match self
-                .agent
-                .post(*endpoint)
-                .header("Content-Type", "application/dns-message")
-                .header("Accept", "application/dns-message")
-                .send(query.as_slice())
-            {
-                Ok(mut resp) if resp.status().is_success() => {
-                    return resp
-                        .body_mut()
-                        .with_config()
-                        .limit(65_536)
-                        .read_to_vec()
-                        .map_err(|e| DnsError::Transient(e.to_string()));
-                }
-                Ok(resp) => {
-                    last_err = format!("DoH HTTP {}", resp.status().as_u16());
-                }
+            if cancelled() {
+                return Err(DnsError::Cancelled);
+            }
+            match self.transport.post_dns(endpoint, query.as_slice()) {
+                Ok(bytes) => return Ok(bytes),
                 Err(e) => {
-                    last_err = e.to_string();
+                    last_err = e;
                 }
             }
         }
@@ -233,17 +299,35 @@ impl DohDnsResolver {
 }
 
 impl DnsResolver for DohDnsResolver {
-    fn lookup_txt(&self, name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
-        let bytes = self.query_wire(name, 16)?;
+    fn lookup_txt(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        let bytes = self.query_wire(name, 16, cancelled)?;
         decode_dns_txt_response(&bytes)
     }
 
-    fn lookup_ips(&self, name: &str) -> std::result::Result<Vec<IpAddr>, DnsError> {
+    fn lookup_ips(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<IpAddr>, DnsError> {
         let mut ips = Vec::new();
         let mut saw_error: Option<DnsError> = None;
         for qtype in [1u16, 28u16] {
-            match self.query_wire(name, qtype).and_then(|b| decode_dns_ip_response(&b)) {
-                Ok(found) => ips.extend(found),
+            if cancelled() {
+                return Err(DnsError::Cancelled);
+            }
+            match self.query_wire(name, qtype, cancelled) {
+                Ok(bytes) => match decode_dns_ip_response(&bytes) {
+                    Ok(found) => ips.extend(found),
+                    Err(e) => saw_error = Some(e),
+                },
+                Err(DnsError::Cancelled) => return Err(DnsError::Cancelled),
                 Err(e) => saw_error = Some(e),
             }
         }
@@ -251,6 +335,309 @@ impl DnsResolver for DohDnsResolver {
             Ok(ips)
         } else {
             Err(saw_error.unwrap_or(DnsError::NoRecords))
+        }
+    }
+}
+
+/// Default OS DNS resolver: performs DMARC/BIMI TXT lookups through the OS
+/// resolver (`DnsQuery_W` on Windows, inheriting Windows encrypted DNS/DoH;
+/// `libresolv` on macOS/Linux) and A/AAAA lookups through `ToSocketAddrs`
+/// (`getaddrinfo`). Never silently falls back to DoH.
+pub struct SystemDnsResolver;
+
+impl SystemDnsResolver {
+    fn validate_dns_name(name: &str) -> std::result::Result<String, DnsError> {
+        let trimmed = name.trim().trim_end_matches('.');
+        if trimmed.is_empty()
+            || trimmed.len() > 253
+            || !trimmed.is_ascii()
+            || trimmed.contains('\0')
+            || !trimmed
+                .split('.')
+                .all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            return Err(DnsError::Transient("invalid DNS name".into()));
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    #[cfg(windows)]
+    fn os_lookup_txt(name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        const DNS_TYPE_TEXT: u16 = 16;
+        const DNS_QUERY_STANDARD: u32 = 0;
+        const DNS_FREE_RECORD_LIST: i32 = 1;
+        const DNSREC_SECTION_MASK: u32 = 0x3;
+        const DNSREC_ANSWER: u32 = 1;
+        const ERROR_SUCCESS: u32 = 0;
+        const DNS_ERROR_RCODE_NAME_ERROR: u32 = 9003;
+        const DNS_INFO_NO_RECORDS: u32 = 9501;
+
+        #[repr(C)]
+        struct DnsTxtDataW {
+            string_count: u32,
+            string_array: [*mut u16; 1],
+        }
+        #[repr(C)]
+        struct DnsRecordW {
+            next: *mut DnsRecordW,
+            name: *mut u16,
+            record_type: u16,
+            data_length: u16,
+            flags: u32,
+            ttl: u32,
+            reserved: u32,
+            data: DnsTxtDataW,
+        }
+        #[link(name = "dnsapi")]
+        extern "system" {
+            fn DnsQuery_W(
+                pszname: *const u16,
+                wtype: u16,
+                options: u32,
+                pextra: *mut std::ffi::c_void,
+                ppqueryresults: *mut *mut DnsRecordW,
+                preserved: *mut *mut std::ffi::c_void,
+            ) -> u32;
+            fn DnsFree(pdata: *const std::ffi::c_void, freetype: i32);
+        }
+        struct RecordGuard(*mut DnsRecordW);
+        impl Drop for RecordGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DnsFree(self.0.cast(), DNS_FREE_RECORD_LIST) };
+                }
+            }
+        }
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut head: *mut DnsRecordW = std::ptr::null_mut();
+        let status = unsafe {
+            DnsQuery_W(
+                wide.as_ptr(),
+                DNS_TYPE_TEXT,
+                DNS_QUERY_STANDARD,
+                std::ptr::null_mut(),
+                &mut head,
+                std::ptr::null_mut(),
+            )
+        };
+        let _guard = RecordGuard(head);
+        match status {
+            ERROR_SUCCESS => {}
+            DNS_ERROR_RCODE_NAME_ERROR => return Err(DnsError::NxDomain),
+            DNS_INFO_NO_RECORDS => return Err(DnsError::NoRecords),
+            other => return Err(DnsError::Transient(format!("DnsQuery_W error {other}"))),
+        }
+
+        let mut records = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let rec = unsafe { &*cur };
+            let section = rec.flags & DNSREC_SECTION_MASK;
+            if rec.record_type == DNS_TYPE_TEXT && (section == DNSREC_ANSWER || section == 0) {
+                let count = (rec.data.string_count as usize).min(256);
+                let arr_ptr = std::ptr::addr_of!(rec.data.string_array) as *const *mut u16;
+                let mut joined = String::new();
+                for i in 0..count {
+                    let s_ptr = unsafe { *arr_ptr.add(i) };
+                    if s_ptr.is_null() {
+                        continue;
+                    }
+                    let mut len = 0usize;
+                    unsafe {
+                        while *s_ptr.add(len) != 0 && len < 8192 {
+                            len += 1;
+                        }
+                        let slice = std::slice::from_raw_parts(s_ptr, len);
+                        joined.push_str(&String::from_utf16_lossy(slice));
+                    }
+                }
+                records.push(TxtRecord {
+                    value: joined,
+                    ttl: rec.ttl,
+                });
+            }
+            cur = rec.next;
+        }
+        if records.is_empty() {
+            Err(DnsError::NoRecords)
+        } else {
+            Ok(records)
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn os_lookup_txt(name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+
+        #[cfg(target_os = "macos")]
+        #[link(name = "resolv")]
+        extern "C" {
+            #[link_name = "res_9_query"]
+            fn os_res_query(
+                dname: *const c_char,
+                class: c_int,
+                rtype: c_int,
+                answer: *mut u8,
+                anslen: c_int,
+            ) -> c_int;
+        }
+        #[cfg(target_os = "linux")]
+        #[link(name = "resolv")]
+        extern "C" {
+            #[link_name = "res_query"]
+            fn os_res_query(
+                dname: *const c_char,
+                class: c_int,
+                rtype: c_int,
+                answer: *mut u8,
+                anslen: c_int,
+            ) -> c_int;
+        }
+        #[cfg(target_os = "macos")]
+        extern "C" {
+            fn __h_errno() -> *const c_int;
+        }
+        #[cfg(target_os = "linux")]
+        extern "C" {
+            fn __h_errno_location() -> *const c_int;
+        }
+
+        static RES_LOCK: Mutex<()> = Mutex::new(());
+        let c_name =
+            CString::new(name).map_err(|_| DnsError::Transient("invalid DNS name".into()))?;
+        let mut buf = vec![0u8; 4096];
+        let _guard = RES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = unsafe { os_res_query(c_name.as_ptr(), 1 /* IN */, 16 /* TXT */, buf.as_mut_ptr(), buf.len() as c_int) };
+        if n < 0 {
+            let herr = unsafe {
+                #[cfg(target_os = "macos")]
+                {
+                    let p = __h_errno();
+                    if p.is_null() { 0 } else { *p }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let p = __h_errno_location();
+                    if p.is_null() { 0 } else { *p }
+                }
+            };
+            // HOST_NOT_FOUND = 1, TRY_AGAIN = 2, NO_RECOVERY = 3, NO_DATA = 4
+            return match herr {
+                1 => Err(DnsError::NxDomain),
+                4 => Err(DnsError::NoRecords),
+                _ => Err(DnsError::Transient(format!("res_query h_errno={herr}"))),
+            };
+        }
+        let len = (n as usize).min(buf.len());
+        decode_dns_txt_response(&buf[..len])
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    fn os_lookup_txt(_name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        Err(DnsError::Transient(
+            "system TXT DNS lookup is not supported on this OS".into(),
+        ))
+    }
+}
+
+impl DnsResolver for SystemDnsResolver {
+    fn lookup_txt(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        let clean = Self::validate_dns_name(name)?;
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        Self::os_lookup_txt(&clean)
+    }
+
+    fn lookup_ips(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<IpAddr>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        let clean = Self::validate_dns_name(name)?;
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        let addrs = (clean.as_str(), 0u16)
+            .to_socket_addrs()
+            .map_err(|e| DnsError::Transient(format!("system DNS lookup failed: {e}")))?;
+        let mut ips = Vec::new();
+        for addr in addrs {
+            if !ips.contains(&addr.ip()) {
+                ips.push(addr.ip());
+            }
+        }
+        if ips.is_empty() {
+            Err(DnsError::NoRecords)
+        } else {
+            Ok(ips)
+        }
+    }
+}
+
+/// Live-configured resolver: uses `SystemDnsResolver` by default and switches to
+/// `DohDnsResolver` (Cloudflare/Google) ONLY when the opt-in `bimi_use_doh`
+/// setting is enabled.
+pub struct ConfiguredDnsResolver {
+    store: Arc<Store>,
+    system: SystemDnsResolver,
+    doh: OnceLock<DohDnsResolver>,
+}
+
+impl ConfiguredDnsResolver {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            system: SystemDnsResolver,
+            doh: OnceLock::new(),
+        }
+    }
+}
+
+impl DnsResolver for ConfiguredDnsResolver {
+    fn lookup_txt(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        if self.store.bimi_use_doh().unwrap_or(false) {
+            self.doh
+                .get_or_init(DohDnsResolver::new)
+                .lookup_txt(name, cancelled)
+        } else {
+            self.system.lookup_txt(name, cancelled)
+        }
+    }
+
+    fn lookup_ips(
+        &self,
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<IpAddr>, DnsError> {
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        if self.store.bimi_use_doh().unwrap_or(false) {
+            self.doh
+                .get_or_init(DohDnsResolver::new)
+                .lookup_ips(name, cancelled)
+        } else {
+            self.system.lookup_ips(name, cancelled)
         }
     }
 }
@@ -428,15 +815,44 @@ pub fn decode_dns_ip_response(pkt: &[u8]) -> std::result::Result<Vec<IpAddr>, Dn
     }
 }
 
-/// Resolves logo, certificate, and CRL hostnames strictly through DoH (never
-/// plain system DNS) and enforces that EVERY returned IP is globally routable.
-struct DohPublicResolver {
+// Thread-local cancellation hook so synchronous `ureq::Resolver::resolve`
+// callbacks immediately honour in-flight cancellation (e.g. when Ask turns ON).
+thread_local! {
+    static ACTIVE_CANCEL_FN: Cell<Option<*const dyn Fn() -> bool>> = const { Cell::new(None) };
+}
+
+fn current_cancelled() -> bool {
+    ACTIVE_CANCEL_FN.with(|slot| match slot.get() {
+        Some(ptr) => unsafe { (&*ptr)() },
+        None => false,
+    })
+}
+
+fn with_cancel_scope<R>(cancelled: &dyn Fn() -> bool, work: impl FnOnce() -> R) -> R {
+    struct Reset(Option<*const dyn Fn() -> bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_CANCEL_FN.with(|slot| slot.set(self.0));
+        }
+    }
+    // Erase lifetime strictly within this stack frame; `Reset` restores prior state on exit/unwind.
+    let raw: *const dyn Fn() -> bool = unsafe { std::mem::transmute(cancelled) };
+    let prev = ACTIVE_CANCEL_FN.with(|slot| slot.replace(Some(raw)));
+    let _reset = Reset(prev);
+    work()
+}
+
+/// Resolves logo, certificate, and CRL hostnames via the active `DnsResolver`
+/// (system DNS by default, or opt-in DoH) and enforces the full `PublicOnly`
+/// public-address filter on every resolved address of target hosts while
+/// allowing a configured OS/user proxy host to resolve through the OS resolver.
+struct PublicDnsResolver {
     dns: Arc<dyn DnsResolver>,
 }
 
-impl std::fmt::Debug for DohPublicResolver {
+impl std::fmt::Debug for PublicDnsResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DohPublicResolver")
+        f.write_str("PublicDnsResolver")
     }
 }
 
@@ -444,21 +860,28 @@ fn filter_public_ips(ips: &[IpAddr]) -> std::result::Result<Vec<IpAddr>, &'stati
     if ips.is_empty() {
         return Err("no addresses resolved");
     }
-    // Reject the entire host if ANY resolved address is private/loopback/non-public
-    // (same conservative SSRF defense as `pictures::PublicOnly`).
-    if ips.iter().any(|ip| !is_public_ip_pub(*ip)) {
+    // Reject the entire host if ANY resolved address is non-public (full `pictures::PublicOnly` rules).
+    if ips.iter().any(|ip| !is_public_routable_ip(*ip)) {
         return Err("host resolved to non-public address");
     }
     Ok(ips.to_vec())
 }
 
-impl Resolver for DohPublicResolver {
+impl Resolver for PublicDnsResolver {
     fn resolve(
         &self,
         uri: &ureq::http::Uri,
-        _config: &ureq::config::Config,
-        _timeout: NextTimeout,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        if current_cancelled() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        // When connecting to the user/OS-configured HTTP(S) proxy itself, resolve
+        // via the OS resolver so local or LAN corporate proxies remain reachable.
+        if config.proxy().is_some_and(|p| p.uri() == uri) {
+            return DefaultResolver::default().resolve(uri, config, timeout);
+        }
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let default_port = if uri.scheme_str() == Some("http") { 80 } else { 443 };
         let port = uri.port_u16().unwrap_or(default_port);
@@ -466,7 +889,7 @@ impl Resolver for DohPublicResolver {
             vec![ip]
         } else {
             self.dns
-                .lookup_ips(host)
+                .lookup_ips(host, &current_cancelled)
                 .map_err(|_| ureq::Error::HostNotFound)?
         };
         let public_ips = filter_public_ips(&ips).map_err(|_| ureq::Error::HostNotFound)?;
@@ -484,7 +907,127 @@ impl Resolver for DohPublicResolver {
     }
 }
 
-/// DoH-resolved, SSRF-safe, cookie-free, identifying-header-free fetcher.
+/// Parses Windows `ProxyServer` registry value (`host:port` or
+/// `http=host:port;https=host:port;...`) into a proxy URI suitable for `ureq::Proxy`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chosen = if trimmed.contains('=') {
+        let mut https_val = None;
+        let mut http_val = None;
+        for part in trimmed.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if key == "https" && https_val.is_none() {
+                    https_val = Some(val);
+                } else if key == "http" && http_val.is_none() {
+                    http_val = Some(val);
+                }
+            }
+        }
+        https_val.or(http_val)?
+    } else {
+        trimmed
+    };
+    if chosen.contains("://") {
+        Some(chosen.to_owned())
+    } else {
+        Some(format!("http://{chosen}"))
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy() -> Option<ureq::Proxy> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_DWORD, REG_SZ,
+    };
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 || hkey.is_null() {
+        return None;
+    }
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let enable_name: Vec<u16> = "ProxyEnable".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val_type: u32 = 0;
+    let mut enabled: u32 = 0;
+    let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            enable_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            (&mut enabled as *mut u32).cast::<u8>(),
+            &mut data_len,
+        )
+    };
+    if rc != 0 || val_type != REG_DWORD || enabled == 0 {
+        return None;
+    }
+
+    let server_name: Vec<u16> = "ProxyServer".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 512];
+    let mut byte_len: u32 = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            server_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut byte_len,
+        )
+    };
+    if rc != 0 || val_type != REG_SZ || byte_len < 2 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let raw = String::from_utf16_lossy(&buf[..end]);
+    let uri = parse_windows_proxy_server(&raw)?;
+    ureq::Proxy::new(&uri).ok()
+}
+
+/// Resolves user/OS proxy configuration (environment variables on all platforms,
+/// plus Windows Internet Settings registry when no env proxy is set).
+fn resolve_system_proxy() -> Option<ureq::Proxy> {
+    if let Some(proxy) = ureq::Proxy::try_from_env() {
+        return Some(proxy);
+    }
+    #[cfg(windows)]
+    {
+        read_windows_system_proxy()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// SSRF-safe, cookie-free, identifying-header-free fetcher that honours OS/user
+/// proxy configuration and enforces `PublicOnly` public-address filtering.
 pub struct PublicHttpFetcher {
     agent: ureq::Agent,
 }
@@ -492,14 +1035,14 @@ pub struct PublicHttpFetcher {
 impl PublicHttpFetcher {
     pub fn new(dns: Arc<dyn DnsResolver>) -> Self {
         let config = ureq::Agent::config_builder()
-            .proxy(None)
+            .proxy(resolve_system_proxy())
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(6)))
             .build();
         let agent = ureq::Agent::with_parts(
             config,
             DefaultConnector::default(),
-            DohPublicResolver { dns },
+            PublicDnsResolver { dns },
         );
         Self { agent }
     }
@@ -509,7 +1052,11 @@ impl PublicHttpFetcher {
         url: &str,
         max_bytes: usize,
         allow_http: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<u8>, FetchError> {
+        if cancelled() {
+            return Err(FetchError::Transient("cancelled".into()));
+        }
         let parsed =
             url::Url::parse(url).map_err(|e| FetchError::Permanent(format!("invalid url: {e}")))?;
         let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
@@ -522,7 +1069,27 @@ impl PublicHttpFetcher {
                 "disallowed URL scheme, port, or credentials".into(),
             ));
         }
-        let mut resp = match self.agent.get(parsed.as_str()).call() {
+        // Reject private/non-public IP literals and local hostnames upfront so even
+        // a proxied request cannot be abused to reach loopback or internal addresses.
+        let Some(host) = parsed.host_str() else {
+            return Err(FetchError::Permanent("missing host".into()));
+        };
+        let host_clean = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(ip) = host_clean.parse::<IpAddr>() {
+            if !is_public_routable_ip(ip) {
+                return Err(FetchError::Permanent("disallowed non-public IP host".into()));
+            }
+        } else if host_clean == "localhost"
+            || host_clean.ends_with(".localhost")
+            || host_clean.ends_with(".local")
+            || host_clean.ends_with(".internal")
+        {
+            return Err(FetchError::Permanent("disallowed local host".into()));
+        }
+        if cancelled() {
+            return Err(FetchError::Transient("cancelled".into()));
+        }
+        let mut resp = match with_cancel_scope(cancelled, || self.agent.get(parsed.as_str()).call()) {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(code)) if (400..500).contains(&code) && code != 429 => {
                 return Err(FetchError::Permanent(format!("HTTP {code}")));
@@ -552,12 +1119,22 @@ impl PublicHttpFetcher {
 }
 
 impl HttpFetcher for PublicHttpFetcher {
-    fn get_https(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, FetchError> {
-        self.fetch_inner(url, max_bytes, false)
+    fn get_https(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<u8>, FetchError> {
+        self.fetch_inner(url, max_bytes, false, cancelled)
     }
 
-    fn get_crl(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, FetchError> {
-        self.fetch_inner(url, max_bytes, true)
+    fn get_crl(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<u8>, FetchError> {
+        self.fetch_inner(url, max_bytes, true, cancelled)
     }
 }
 
@@ -587,11 +1164,20 @@ pub struct VerifiedMark {
     pub crl_urls: Vec<String>,
 }
 
+/// Metadata from a `DKIM-Signature` header whose `h=` list covers `bimi-selector`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DkimSignatureCoverage {
+    pub domain: String,
+    pub selector: Option<String>,
+    pub b_prefix: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct EligibilityInput<'a> {
     pub policy: &'a PolicyInput,
     pub bimi_selector: Option<&'a str>,
     pub bimi_selector_dkim_domains: &'a [String],
+    pub bimi_selector_dkim_signatures: &'a [DkimSignatureCoverage],
     pub show_sender_logos: bool,
 }
 
@@ -817,31 +1403,130 @@ fn extract_sender_domain(address: &str) -> Option<String> {
     normalize_domain(domain)
 }
 
-struct TrustedAuthEvidence {
-    dmarc_header_from: String,
-    dkim_pass_domains: Vec<String>,
+#[derive(Clone, Debug)]
+struct DkimAuthResult {
+    passed: bool,
+    domain: Option<String>,
+    selector: Option<String>,
+    b_prefix: Option<String>,
 }
 
-/// Extracts exact, unambiguous DMARC `header.from` and passing DKIM `header.d`
-/// domains from the receiving provider's trusted `Authentication-Results` headers.
+struct TrustedAuthEvidence {
+    dmarc_header_from: String,
+    dkim_results: Vec<DkimAuthResult>,
+}
+
+/// Checks whether a DKIM signing domain `d=` is relaxed-aligned with the
+/// message's `From` domain (exact match or shared organizational domain).
+pub fn is_domain_aligned(candidate: &str, from_domain: &str, org_domain: &str) -> bool {
+    let Some(norm) = normalize_domain(candidate) else {
+        return false;
+    };
+    norm == from_domain || organizational_domain(&norm).as_deref() == Some(org_domain)
+}
+
+/// Returns `true` iff at least one trusted `dkim=pass` result has a signing
+/// domain (`header.d=` or `header.i=@domain`) aligned with `(from_domain, org_domain)`.
+/// Required for every BIMI logo: SPF/DMARC/ARC alone prove transport path, not authorship.
+pub fn has_aligned_dkim_pass(
+    from_domain: &str,
+    org_domain: &str,
+    dkim_pass_domains: &[String],
+) -> bool {
+    dkim_pass_domains
+        .iter()
+        .any(|d| is_domain_aligned(d, from_domain, org_domain))
+}
+
+fn b_prefix_matches(sig_b: &str, auth_b: &str) -> bool {
+    let a: String = sig_b.chars().filter(|c| !c.is_whitespace()).collect();
+    let b: String = auth_b
+        .trim_matches('"')
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let min_len = a.len().min(b.len());
+    min_len >= 6 && a.as_bytes()[..min_len] == b.as_bytes()[..min_len]
+}
+
+fn dkim_signature_passed(
+    sig_domain: &str,
+    sig_selector: Option<&str>,
+    sig_b_prefix: Option<&str>,
+    results: &[DkimAuthResult],
+) -> bool {
+    let matching_domain: Vec<&DkimAuthResult> = results
+        .iter()
+        .filter(|r| r.domain.as_deref() == Some(sig_domain))
+        .collect();
+    if matching_domain.is_empty() {
+        return false;
+    }
+    // Preferred binding: when both the DKIM-Signature `b=` prefix and at least one
+    // `Authentication-Results` `header.b=` for this `d=` are present, bind directly
+    // via `header.b` (and `header.s` if present) so a failing signature can never
+    // piggyback on another passing signature for the same `d=`.
+    if let Some(sb) = sig_b_prefix.filter(|s| s.len() >= 6) {
+        let has_auth_b = matching_domain.iter().any(|r| {
+            r.b_prefix
+                .as_deref()
+                .is_some_and(|ab| ab.trim_matches('"').len() >= 6)
+        });
+        if has_auth_b {
+            let mut matched_pass = false;
+            let mut matched_fail = false;
+            for r in &matching_domain {
+                let Some(ab) = r.b_prefix.as_deref() else {
+                    continue;
+                };
+                if !b_prefix_matches(sb, ab) {
+                    continue;
+                }
+                if let (Some(ss), Some(rs)) = (sig_selector, r.selector.as_deref()) {
+                    if !ss.eq_ignore_ascii_case(rs) {
+                        continue;
+                    }
+                }
+                if r.passed {
+                    matched_pass = true;
+                } else {
+                    matched_fail = true;
+                }
+            }
+            return matched_pass && !matched_fail;
+        }
+    }
+    // Fallback when `header.b=` is absent: require that at least one signature for
+    // `d=` passed AND every DKIM result for `d=` (and any domainless DKIM failure)
+    // passed, so a failing signature for `d=` can never authorize a custom selector.
+    let any_pass = matching_domain.iter().any(|r| r.passed);
+    let any_fail_for_domain = matching_domain.iter().any(|r| !r.passed);
+    let any_domainless_fail = results.iter().any(|r| !r.passed && r.domain.is_none());
+    any_pass && !any_fail_for_domain && !any_domainless_fail
+}
+
+/// Extracts exact, unambiguous DMARC `header.from` and all DKIM results from
+/// the receiving provider's trusted, strictly above-boundary `Authentication-Results`
+/// headers.
 ///
 /// Rejects:
+/// - missing above-boundary trusted `Authentication-Results` headers (including Gmail)
 /// - any non-pass DMARC result (`fail`, `none`, `bestguesspass`, `temperror`, `permerror`)
 /// - missing, duplicate, or conflicting `header.from=` values
 fn extract_trusted_auth_evidence(policy: &PolicyInput) -> Option<TrustedAuthEvidence> {
     let trusted_host =
         (!policy.trusted_auth_host.is_empty()).then_some(policy.trusted_auth_host.as_str());
+    let trusted = trusted_auth_headers(&policy.auth_headers, policy.provider, trusted_host);
+    if trusted.is_empty() {
+        return None;
+    }
     if evaluate_auth_with_host(&policy.auth_headers, policy.provider, trusted_host)
         != AuthOutcome::Pass
     {
         return None;
     }
-    let trusted = trusted_auth_headers(&policy.auth_headers, policy.provider, trusted_host);
-    if trusted.is_empty() {
-        return None;
-    }
     let mut dmarc_domain: Option<String> = None;
-    let mut dkim_pass_domains: Vec<String> = Vec::new();
+    let mut dkim_results: Vec<DkimAuthResult> = Vec::new();
     for header in trusted {
         for raw_clause in split_clauses_raw_pub(&header.value) {
             let Some((raw_lhs, raw_rhs)) = raw_clause.split_once('=') else {
@@ -891,18 +1576,44 @@ fn extract_trusted_auth_evidence(policy: &PolicyInput) -> Option<TrustedAuthEvid
                         dmarc_domain = Some(dom);
                     }
                 }
-                "dkim" if result == "pass" => {
+                "dkim" => {
+                    let mut header_d: Option<String> = None;
+                    let mut header_i_dom: Option<String> = None;
+                    let mut header_s: Option<String> = None;
+                    let mut header_b: Option<String> = None;
                     for tok in tokens {
                         if let Some((pk, pv)) = tok.split_once('=') {
-                            if pk.trim().eq_ignore_ascii_case("header.d") {
-                                if let Some(dom) = normalize_domain(pv) {
-                                    if !dkim_pass_domains.contains(&dom) {
-                                        dkim_pass_domains.push(dom);
-                                    }
+                            let pk_low = pk.trim().to_ascii_lowercase();
+                            let pv_clean = pv.trim().trim_matches('"');
+                            if pk_low == "header.d" && header_d.is_none() {
+                                header_d = normalize_domain(pv_clean);
+                            } else if pk_low == "header.i" && header_i_dom.is_none() {
+                                if let Some((_, dom_part)) = pv_clean.rsplit_once('@') {
+                                    header_i_dom = normalize_domain(dom_part);
+                                }
+                            } else if pk_low == "header.s" && header_s.is_none() {
+                                let clean = pv_clean.to_ascii_lowercase();
+                                if !clean.is_empty() && clean.len() <= 63 {
+                                    header_s = Some(clean);
+                                }
+                            } else if pk_low == "header.b" && header_b.is_none() {
+                                let clean: String = pv_clean
+                                    .chars()
+                                    .filter(|c| !c.is_whitespace())
+                                    .take(16)
+                                    .collect();
+                                if !clean.is_empty() {
+                                    header_b = Some(clean);
                                 }
                             }
                         }
                     }
+                    dkim_results.push(DkimAuthResult {
+                        passed: result == "pass",
+                        domain: header_d.or(header_i_dom),
+                        selector: header_s,
+                        b_prefix: header_b,
+                    });
                 }
                 _ => {}
             }
@@ -910,7 +1621,7 @@ fn extract_trusted_auth_evidence(policy: &PolicyInput) -> Option<TrustedAuthEvid
     }
     Some(TrustedAuthEvidence {
         dmarc_header_from: dmarc_domain?,
-        dkim_pass_domains,
+        dkim_results,
     })
 }
 
@@ -919,10 +1630,10 @@ fn extract_trusted_auth_evidence(policy: &PolicyInput) -> Option<TrustedAuthEvid
 /// - setting ON
 /// - not junk, not blocked sender
 /// - not suspicious (display-name impersonation, link domain mismatch)
-/// - trusted `dmarc=pass` with exact, unambiguous `header.from == from_domain`
+/// - strictly above-boundary trusted `dmarc=pass` with exact `header.from == from_domain`
+/// - aligned `dkim=pass` (`d=` aligned to `from_domain`); SPF-only auth gets no logo
 /// - `BIMI-Selector` ignored (falls back to `"default"`) unless covered by a
-///   passing, aligned DKIM signature (`bimi_selector_dkim_domains` intersects
-///   trusted `dkim=pass header.d=` aligned with `org_domain`)
+///   DKIM signature that itself passed and is aligned with `from_domain`
 /// - exact `from_domain|selector` cache key
 pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarget> {
     if !input.show_sender_logos {
@@ -966,19 +1677,48 @@ pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarg
         );
         return None;
     }
-    // Always use "default" unless a custom BIMI-Selector is covered by a passing,
-    // aligned DKIM signature (prevents unsigned per-recipient tracking beacons).
+    // Require an aligned DKIM pass (`dkim=pass` with `d=` aligned to From):
+    // SPF/DMARC/ARC alone prove transport path, not authorship.
+    let dkim_pass_domains: Vec<String> = evidence
+        .dkim_results
+        .iter()
+        .filter(|r| r.passed)
+        .filter_map(|r| r.domain.clone())
+        .collect();
+    if !has_aligned_dkim_pass(&from_domain, &org_domain, &dkim_pass_domains) {
+        trace_log(
+            "eligibility",
+            &format!("reject: missing aligned dkim=pass for from={from_domain}"),
+        );
+        return None;
+    }
+    // Always use "default" unless a custom BIMI-Selector is covered by a DKIM
+    // signature that itself passed and is aligned with `from_domain`.
     let selector = match input.bimi_selector.and_then(parse_bimi_selector) {
         Some(sel) if sel != "default" => {
-            let dkim_covered_and_aligned = input.bimi_selector_dkim_domains.iter().any(|d| {
-                let Some(norm_d) = normalize_domain(d) else {
-                    return false;
-                };
-                let aligned = norm_d == from_domain
-                    || organizational_domain(&norm_d).as_deref() == Some(org_domain.as_str());
-                aligned && evidence.dkim_pass_domains.contains(&norm_d)
-            });
-            if dkim_covered_and_aligned {
+            let dkim_covered_and_passed = if !input.bimi_selector_dkim_signatures.is_empty() {
+                input.bimi_selector_dkim_signatures.iter().any(|sig| {
+                    let Some(norm_d) = normalize_domain(&sig.domain) else {
+                        return false;
+                    };
+                    is_domain_aligned(&norm_d, &from_domain, &org_domain)
+                        && dkim_signature_passed(
+                            &norm_d,
+                            sig.selector.as_deref(),
+                            sig.b_prefix.as_deref(),
+                            &evidence.dkim_results,
+                        )
+                })
+            } else {
+                input.bimi_selector_dkim_domains.iter().any(|d| {
+                    let Some(norm_d) = normalize_domain(d) else {
+                        return false;
+                    };
+                    is_domain_aligned(&norm_d, &from_domain, &org_domain)
+                        && dkim_signature_passed(&norm_d, None, None, &evidence.dkim_results)
+                })
+            };
+            if dkim_covered_and_passed {
                 sel
             } else {
                 "default".to_owned()
@@ -1623,7 +2363,10 @@ fn check_leaf_crl_revocation(
         }
         let fetched_fresh = crl_der_opt.is_none();
         if crl_der_opt.is_none() {
-            let Ok(raw) = http.get_crl(crl_url, MAX_CRL_BYTES) else {
+            if cancelled() {
+                return CrlCheckOutcome::Unknown;
+            }
+            let Ok(raw) = http.get_crl(crl_url, MAX_CRL_BYTES, cancelled) else {
                 continue;
             };
             crl_der_opt = decode_crl_der(&raw);
@@ -1905,6 +2648,7 @@ fn save_cached(store: &Store, cache_key: &str, entry: &ResolvedBimi) {
 }
 
 /// Convenience wrapper for tests without custom cancellation/network gate.
+/// Still respects live `store.ask_before_pictures()` changes mid-lookup.
 #[cfg(test)]
 pub fn resolve_domain_with(
     store: &Store,
@@ -1923,22 +2667,30 @@ pub fn resolve_domain_with(
         trust_anchors,
         now_secs,
         allow_network,
-        &|| false,
+        &|| store.ask_before_pictures().unwrap_or(false),
     )
 }
 
 /// Full controlled domain BIMI resolution:
 /// 1. Checks encrypted HMAC-keyed RocksDB cache keyed by exact `from_domain|selector`.
-/// 2. If `!allow_network` (e.g. "Ask before downloading pictures" is ON), returns
-///    `Transient` (no DNS lookup, no HTTPS fetch, no negative cache poisoning).
-/// 3. Checks `cancelled()` before EVERY network operation (DMARC DNS, BIMI DNS,
-///    SVG fetch, cert fetch, CRL fetch).
-/// 4. Verifies exact `from_domain`'s DMARC enforcement (`p=quarantine`/`p=reject`, `pct=100`).
-/// 5. Queries BIMI TXT (`<selector>._bimi.<from_domain>`, fallback `default._bimi.<org_domain>`).
-/// 6. Fetches SVG (<= 32 KB), sanitizes SVG Tiny PS.
-/// 7. If `a=` Mark Certificate URL present, fetches (<= 32 KB), verifies chain/EKU/SAN/
-///    markType/logotype, AND verifies CRL revocation (if CRL revoked or undetermined,
-///    shows logo without checkmark).
+/// 2. If `!allow_network` (e.g. "Ask before downloading pictures" is ON) or `cancelled()`,
+///    returns `Transient` (no DNS lookup, no HTTPS fetch, no negative cache poisoning).
+/// 3. Caps distinct subdomain lookups per organizational domain (`MAX_SUBDOMAINS_PER_ORG_PER_DAY`
+///    per 24h) to block per-recipient subdomain tracking beacons; capped subdomains return
+///    initials (`BimiStatus::None`) with zero DNS or HTTPS traffic (avoiding both beacons and
+///    subdomain DMARC-override bypasses).
+/// 4. Checks `cancelled()` immediately before EVERY individual DNS or HTTPS request and
+///    propagates `cancelled` into the resolver and HTTP fetcher.
+/// 5. Verifies exact `from_domain`'s DMARC enforcement (`p=quarantine`/`p=reject`, `pct=100`).
+/// 6. Queries BIMI TXT (`<selector>._bimi.<from_domain>`, fallback `default._bimi.<org_domain>`).
+/// 7. Requires BOTH `l=` SVG URL and `a=` Mark Certificate URL. Missing, invalid, expired,
+///    or revoked certificates ALWAYS return initials (`BimiStatus::None`), never a logo.
+///    - Verified VMC + CRL NotRevoked + matching logo -> logo + checkmark (`verified = true`).
+///    - Verified CMC + CRL NotRevoked -> logo, no checkmark (`verified = false`).
+///    - Unknown CRL status (unreachable/missing DP): documented policy — because the MVA
+///      certificate chain, validity dates, SAN, EKU, markType, and embedded SVG SHA-256 all
+///      verified cryptographically, shows the logo WITHOUT a checkmark (`verified = false`)
+///      and caps cache expiry at `MIN_CRL_TTL_SECS` (1 hour) so revocation is re-checked soon.
 /// 8. Caps `expires_at` at `min(dmarc_ttl_exp, bimi_ttl_exp, cert_not_after, crl_next_update)`.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_domain_controlled(
@@ -1959,10 +2711,37 @@ pub fn resolve_domain_controlled(
         return transient_result(now_secs);
     }
 
+    // 0. Per-recipient subdomain beacon protection: cap distinct subdomain lookups
+    //    per organizational domain per day. After the cap, return initials with zero
+    //    DNS/HTTPS queries (also preventing a capped subdomain from skipping its own
+    //    `_dmarc.<subdomain>` override).
+    if target.from_domain != target.org_domain {
+        match store.claim_bimi_subdomain_slot(
+            &target.org_domain,
+            &target.from_domain,
+            now_secs,
+            MAX_SUBDOMAINS_PER_ORG_PER_DAY,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                trace_log("subdomain-beacon-capped", &target.cache_key);
+                return negative_result(now_secs, None);
+            }
+            Err(e) => {
+                trace_log("subdomain-budget-err", &format!("{}: {e}", target.cache_key));
+                return transient_result(now_secs);
+            }
+        }
+    }
+
+    if cancelled() {
+        return transient_result(now_secs);
+    }
+
     // 1. Check DMARC enforcement for the EXACT `from_domain` first, falling back to
     //    `org_domain` ONLY when `_dmarc.<from_domain>` has no DMARC record.
     let dmarc_exact_name = format!("_dmarc.{}", target.from_domain);
-    let (dmarc_ok, dmarc_ttl) = match dns.lookup_txt(&dmarc_exact_name) {
+    let (dmarc_ok, dmarc_ttl) = match dns.lookup_txt(&dmarc_exact_name, cancelled) {
         Ok(recs) => {
             let has_dmarc = recs.iter().any(|r| {
                 r.value
@@ -1982,18 +2761,21 @@ pub fn resolve_domain_controlled(
                     return transient_result(now_secs);
                 }
                 let dmarc_org_name = format!("_dmarc.{}", target.org_domain);
-                match dns.lookup_txt(&dmarc_org_name) {
+                match dns.lookup_txt(&dmarc_org_name, cancelled) {
                     Ok(org_recs) => (
                         dmarc_enforcing(&org_recs, true),
                         org_recs.iter().map(|r| r.ttl).min(),
                     ),
-                    Err(DnsError::Transient(_)) => return transient_result(now_secs),
+                    Err(DnsError::Cancelled | DnsError::Transient(_)) => {
+                        return transient_result(now_secs);
+                    }
                     Err(_) => (false, None),
                 }
             } else {
                 (false, None)
             }
         }
+        Err(DnsError::Cancelled) => return transient_result(now_secs),
         Err(DnsError::Transient(_)) => {
             trace_log("dns-transient", &dmarc_exact_name);
             return transient_result(now_secs);
@@ -2003,14 +2785,19 @@ pub fn resolve_domain_controlled(
                 return transient_result(now_secs);
             }
             let dmarc_org_name = format!("_dmarc.{}", target.org_domain);
-            match dns.lookup_txt(&dmarc_org_name) {
+            match dns.lookup_txt(&dmarc_org_name, cancelled) {
                 Ok(recs) => (dmarc_enforcing(&recs, true), recs.iter().map(|r| r.ttl).min()),
-                Err(DnsError::Transient(_)) => return transient_result(now_secs),
+                Err(DnsError::Cancelled | DnsError::Transient(_)) => {
+                    return transient_result(now_secs);
+                }
                 Err(_) => (false, None),
             }
         }
         Err(_) => (false, None),
     };
+    if cancelled() {
+        return transient_result(now_secs);
+    }
     if !dmarc_ok {
         trace_log("dmarc-not-enforcing", &target.cache_key);
         let neg = negative_result(now_secs, dmarc_ttl);
@@ -2020,15 +2807,12 @@ pub fn resolve_domain_controlled(
         return neg;
     }
 
-    if cancelled() {
-        return transient_result(now_secs);
-    }
-
     // 2. Query BIMI TXT record: `<selector>._bimi.<from_domain>`, fallback `default._bimi.<org_domain>`.
     let mut bimi_lookup_domain = target.from_domain.clone();
     let primary_bimi = format!("{}._bimi.{}", target.selector, target.from_domain);
-    let bimi_txt = match dns.lookup_txt(&primary_bimi) {
+    let bimi_txt = match dns.lookup_txt(&primary_bimi, cancelled) {
         Ok(recs) => Ok(recs),
+        Err(DnsError::Cancelled) => return transient_result(now_secs),
         Err(DnsError::Transient(e)) => {
             trace_log("bimi-dns-transient", &format!("{primary_bimi}: {e}"));
             return transient_result(now_secs);
@@ -2039,14 +2823,19 @@ pub fn resolve_domain_controlled(
             }
             bimi_lookup_domain = target.org_domain.clone();
             let fallback_bimi = format!("default._bimi.{}", target.org_domain);
-            match dns.lookup_txt(&fallback_bimi) {
+            match dns.lookup_txt(&fallback_bimi, cancelled) {
                 Ok(recs) => Ok(recs),
-                Err(DnsError::Transient(_)) => return transient_result(now_secs),
+                Err(DnsError::Cancelled | DnsError::Transient(_)) => {
+                    return transient_result(now_secs);
+                }
                 Err(e) => Err(e),
             }
         }
         Err(e) => Err(e),
     };
+    if cancelled() {
+        return transient_result(now_secs);
+    }
 
     let Ok(bimi_recs) = bimi_txt else {
         trace_log("bimi-dns-none", &target.cache_key);
@@ -2078,13 +2867,23 @@ pub fn resolve_domain_controlled(
         }
         return neg;
     };
+    // Require a Mark Certificate (`a=`) before fetching or displaying any logo:
+    // domains without a valid VMC/CMC show initials instead.
+    let Some(cert_url) = bimi_rec.authority.as_deref() else {
+        trace_log("bimi-no-cert", &target.cache_key);
+        let neg = negative_result(now_secs, Some(bimi_ttl));
+        if !cancelled() {
+            save_cached(store, &target.cache_key, &neg);
+        }
+        return neg;
+    };
 
     if cancelled() {
         return transient_result(now_secs);
     }
 
     // 3. Fetch SVG logo over HTTPS (<= 32 KB) and validate Tiny PS.
-    let url_svg = match http.get_https(&logo_url, MAX_SVG_BYTES) {
+    let url_svg = match http.get_https(&logo_url, MAX_SVG_BYTES, cancelled) {
         Ok(bytes) => bytes,
         Err(FetchError::Transient(e)) => {
             trace_log("svg-fetch-transient", &format!("{}: {e}", target.cache_key));
@@ -2101,121 +2900,131 @@ pub fn resolve_domain_controlled(
     };
     let url_svg_valid = sanitize_svg_tiny_ps(&url_svg).is_ok();
 
-    // 4. Optional VMC / CMC verification (`a=` tag) + CRL revocation check.
-    let mut final_svg: Option<Vec<u8>> = if url_svg_valid {
-        Some(url_svg.clone())
-    } else {
-        None
-    };
-    let mut verified = false;
-    let mut mark_kind = MarkKind::None;
-    let mut verified_org = String::new();
-    let mut expiry_cap: i64 = now_secs + clamp_ttl_secs(bimi_ttl);
-    if let Some(dt) = dmarc_ttl {
-        expiry_cap = expiry_cap.min(now_secs + clamp_ttl_secs(dt));
-    }
-
-    if let Some(cert_url) = bimi_rec.authority.as_deref() {
-        if cancelled() {
-            return transient_result(now_secs);
-        }
-        match http.get_https(cert_url, MAX_CERT_BYTES) {
-            Ok(pem_bytes) => {
-                let vmc_res = verify_mark_certificate(
-                    &pem_bytes,
-                    &bimi_lookup_domain,
-                    &url_svg,
-                    now_secs.max(0) as u64,
-                    trust_anchors,
-                )
-                .or_else(|e| {
-                    if bimi_lookup_domain != target.org_domain {
-                        verify_mark_certificate(
-                            &pem_bytes,
-                            &target.org_domain,
-                            &url_svg,
-                            now_secs.max(0) as u64,
-                            trust_anchors,
-                        )
-                    } else {
-                        Err(e)
-                    }
-                });
-                match vmc_res {
-                    Ok(mark) => {
-                        mark_kind = mark.kind;
-                        expiry_cap = expiry_cap.min(mark.not_after);
-                        if !mark.logo_matches {
-                            if let Some(cert_svg) = mark.embedded_svg {
-                                final_svg = Some(cert_svg);
-                            }
-                        }
-                        if mark.show_checkmark {
-                            // Verify CRL revocation status before awarding checkmark.
-                            let chain = decode_pem_certs(&pem_bytes);
-                            let crl_outcome = if let Some((leaf, inters)) = chain.split_first() {
-                                check_leaf_crl_revocation(
-                                    store,
-                                    leaf,
-                                    inters,
-                                    trust_anchors,
-                                    &mark.crl_urls,
-                                    http,
-                                    now_secs,
-                                    cancelled,
-                                )
-                            } else {
-                                CrlCheckOutcome::Unknown
-                            };
-                            match crl_outcome {
-                                CrlCheckOutcome::NotRevoked { next_update } => {
-                                    verified = true;
-                                    verified_org = mark.organization;
-                                    expiry_cap = expiry_cap.min(next_update);
-                                }
-                                CrlCheckOutcome::Revoked => {
-                                    verified = false;
-                                    trace_log("vmc-revoked", &target.cache_key);
-                                }
-                                CrlCheckOutcome::Unknown => {
-                                    // Revocation status cannot be determined: show logo
-                                    // without checkmark and use a short cache TTL so we re-check.
-                                    verified = false;
-                                    expiry_cap = expiry_cap.min(now_secs + MIN_CRL_TTL_SECS);
-                                    trace_log("vmc-crl-unknown", &target.cache_key);
-                                }
-                            }
-                        }
-                        trace_log(
-                            "vmc-result",
-                            &format!(
-                                "{} kind={:?} match={} checkmark={}",
-                                target.cache_key, mark_kind, mark.logo_matches, verified
-                            ),
-                        );
-                    }
-                    Err(e) => {
-                        trace_log("vmc-invalid", &format!("{}: {e}", target.cache_key));
-                    }
-                }
-            }
-            Err(FetchError::Transient(e)) => {
-                // Transient cert fetch failure: still show sanitized URL logo without
-                // checkmark, but cap cache TTL to short backoff so cert is retried.
-                expiry_cap = expiry_cap.min(now_secs + TRANSIENT_BACKOFF_SECS);
-                trace_log("vmc-fetch-transient", &format!("{}: {e}", target.cache_key));
-            }
-            Err(FetchError::Permanent(e)) => {
-                trace_log("vmc-fetch-perm", &format!("{}: {e}", target.cache_key));
-            }
-        }
-    }
-
     if cancelled() {
         return transient_result(now_secs);
     }
 
-    let Some(svg_to_render) = final_svg else {
+    // 4. Required Mark Certificate (VMC / CMC) fetch, cryptographic verification, and CRL check.
+    let pem_bytes = match http.get_https(cert_url, MAX_CERT_BYTES, cancelled) {
+        Ok(bytes) => bytes,
+        Err(FetchError::Transient(e)) => {
+            trace_log("vmc-fetch-transient", &format!("{}: {e}", target.cache_key));
+            return transient_result(now_secs);
+        }
+        Err(FetchError::Permanent(e)) => {
+            trace_log("vmc-fetch-perm", &format!("{}: {e}", target.cache_key));
+            let neg = negative_result(now_secs, Some(bimi_ttl));
+            if !cancelled() {
+                save_cached(store, &target.cache_key, &neg);
+            }
+            return neg;
+        }
+    };
+    if cancelled() {
+        return transient_result(now_secs);
+    }
+
+    let vmc_res = verify_mark_certificate(
+        &pem_bytes,
+        &bimi_lookup_domain,
+        &url_svg,
+        now_secs.max(0) as u64,
+        trust_anchors,
+    )
+    .or_else(|e| {
+        if bimi_lookup_domain != target.org_domain {
+            verify_mark_certificate(
+                &pem_bytes,
+                &target.org_domain,
+                &url_svg,
+                now_secs.max(0) as u64,
+                trust_anchors,
+            )
+        } else {
+            Err(e)
+        }
+    });
+
+    let mark = match vmc_res {
+        Ok(mark) => mark,
+        Err(e) => {
+            trace_log("vmc-invalid", &format!("{}: {e}", target.cache_key));
+            let neg = negative_result(now_secs, Some(bimi_ttl));
+            if !cancelled() {
+                save_cached(store, &target.cache_key, &neg);
+            }
+            return neg;
+        }
+    };
+
+    let mut expiry_cap: i64 = (now_secs + clamp_ttl_secs(bimi_ttl)).min(mark.not_after);
+    if let Some(dt) = dmarc_ttl {
+        expiry_cap = expiry_cap.min(now_secs + clamp_ttl_secs(dt));
+    }
+
+    // Check CRL revocation for ALL verified Mark Certificates (both VMC and CMC).
+    let chain = decode_pem_certs(&pem_bytes);
+    let crl_outcome = if let Some((leaf, inters)) = chain.split_first() {
+        check_leaf_crl_revocation(
+            store,
+            leaf,
+            inters,
+            trust_anchors,
+            &mark.crl_urls,
+            http,
+            now_secs,
+            cancelled,
+        )
+    } else {
+        CrlCheckOutcome::Unknown
+    };
+    if cancelled() {
+        return transient_result(now_secs);
+    }
+
+    let (verified, verified_org) = match crl_outcome {
+        CrlCheckOutcome::Revoked => {
+            // Revoked certificate: show initials instead of any logo.
+            trace_log("vmc-revoked", &target.cache_key);
+            let neg = negative_result(now_secs, Some(bimi_ttl));
+            if !cancelled() {
+                save_cached(store, &target.cache_key, &neg);
+            }
+            return neg;
+        }
+        CrlCheckOutcome::NotRevoked { next_update } => {
+            expiry_cap = expiry_cap.min(next_update);
+            if mark.show_checkmark {
+                (true, mark.organization)
+            } else {
+                (false, String::new())
+            }
+        }
+        CrlCheckOutcome::Unknown => {
+            // Documented policy for Unknown CRL status: the MVA certificate chain,
+            // validity dates, SAN, EKU, markType, and embedded SVG SHA-256 all
+            // verified cryptographically, so show the certified logo WITHOUT a
+            // checkmark and cap cache TTL at MIN_CRL_TTL_SECS (1 hour) for re-check.
+            expiry_cap = expiry_cap.min(now_secs + MIN_CRL_TTL_SECS);
+            trace_log("vmc-crl-unknown", &target.cache_key);
+            (false, String::new())
+        }
+    };
+    trace_log(
+        "vmc-result",
+        &format!(
+            "{} kind={:?} match={} checkmark={}",
+            target.cache_key, mark.kind, mark.logo_matches, verified
+        ),
+    );
+
+    // Prefer the authoritative certificate-embedded SVG whenever the URL SVG
+    // disagrees or fails Tiny PS validation.
+    let svg_to_render = if mark.logo_matches && url_svg_valid {
+        url_svg
+    } else if let Some(cert_svg) = mark.embedded_svg {
+        cert_svg
+    } else {
         let neg = negative_result(now_secs, Some(bimi_ttl));
         save_cached(store, &target.cache_key, &neg);
         return neg;
@@ -2244,7 +3053,7 @@ pub fn resolve_domain_controlled(
         status: BimiStatus::Ok,
         rgba_png: Some(png),
         verified,
-        mark_kind,
+        mark_kind: mark.kind,
         verified_org,
         expires_at: expiry_cap.max(now_secs + 1),
     };
@@ -2294,7 +3103,7 @@ pub fn avatar_hue(key: &str) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded in-memory LRU cache helper (R4)
+// Bounded in-memory LRU cache helper (R4 / R2-7)
 // ---------------------------------------------------------------------------
 
 struct BoundedMap<K, V> {
@@ -2312,13 +3121,26 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedMap<K, V> {
         }
     }
 
-    fn get(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
+    fn touch(&mut self, key: &K) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.map.contains_key(key) {
+            self.touch(key);
+            self.map.get(key)
+        } else {
+            None
+        }
     }
 
     fn insert(&mut self, key: K, val: V) {
         if self.map.contains_key(&key) {
-            self.map.insert(key, val);
+            self.map.insert(key.clone(), val);
+            self.touch(&key);
             return;
         }
         while self.map.len() >= self.cap {
@@ -2374,14 +3196,15 @@ pub struct CachedUiLogo {
     pub verified_org: String,
     pub expires_at: i64,
     pub invalidation_gen: u64,
-    pub store_epoch: u64,
+    pub policy_epoch: u64,
+    pub message_stamp: u64,
 }
 
 struct QueueState {
     pending: VecDeque<RowProbe>,
     queued_messages: HashSet<(String, String)>,
     in_flight_domains: HashSet<String>,
-    waiting_for_domain: HashMap<String, Vec<RowProbe>>,
+    waiting_for_domain: HashMap<String, Vec<(RowProbe, u64)>>,
     /// Bounds distinct custom DKIM-signed selectors accepted per `from_domain`.
     custom_selectors: HashMap<String, Vec<String>>,
     shutdown: bool,
@@ -2390,14 +3213,16 @@ struct QueueState {
 pub struct Worker {
     store: Arc<Store>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
-    message_cache: Arc<RwLock<BoundedMap<(String, String), CachedUiLogo>>>,
+    message_cache: Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
     #[cfg_attr(not(test), allow(dead_code))]
-    domain_cache: Arc<RwLock<BoundedMap<String, ResolvedBimi>>>,
+    domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
     /// Monotonic generation bumped ONLY on invalidation / toggle / cancellation
     /// (not per delivery), so out-of-order batches within the same generation
     /// are all applied while stale post-invalidation batches are dropped.
     invalidation_gen: Arc<AtomicU64>,
     enabled: Arc<AtomicBool>,
+    /// Lock-free shutdown flag so cancellation checks NEVER acquire `queue` mutex.
+    shutdown: Arc<AtomicBool>,
     #[cfg_attr(not(test), allow(dead_code))]
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -2407,7 +3232,7 @@ impl Worker {
         store: Arc<Store>,
         on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
     ) -> Self {
-        let dns: Arc<dyn DnsResolver> = Arc::new(DohDnsResolver::new());
+        let dns: Arc<dyn DnsResolver> = Arc::new(ConfiguredDnsResolver::new(store.clone()));
         let http: Arc<dyn HttpFetcher> = Arc::new(PublicHttpFetcher::new(dns.clone()));
         Self::with_backends(store, dns, http, on_ready)
     }
@@ -2416,6 +3241,17 @@ impl Worker {
         store: Arc<Store>,
         dns: Arc<dyn DnsResolver>,
         http: Arc<dyn HttpFetcher>,
+        on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
+    ) -> Self {
+        let anchors = Arc::new(bundled_mva_trust_anchors().to_vec());
+        Self::with_backends_and_anchors(store, dns, http, anchors, on_ready)
+    }
+
+    pub fn with_backends_and_anchors(
+        store: Arc<Store>,
+        dns: Arc<dyn DnsResolver>,
+        http: Arc<dyn HttpFetcher>,
+        trust_anchors: Arc<Vec<TrustAnchor<'static>>>,
         on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
     ) -> Self {
         let initial_enabled = store.show_sender_logos().unwrap_or(true);
@@ -2430,32 +3266,37 @@ impl Worker {
             }),
             Condvar::new(),
         ));
-        let message_cache = Arc::new(RwLock::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
-        let domain_cache = Arc::new(RwLock::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
+        let message_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
+        let domain_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let invalidation_gen = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         let mut threads = Vec::with_capacity(MAX_CONCURRENT_LOOKUPS);
         for _ in 0..MAX_CONCURRENT_LOOKUPS {
             let store = store.clone();
             let dns = dns.clone();
             let http = http.clone();
+            let trust_anchors = trust_anchors.clone();
             let queue = queue.clone();
             let message_cache = message_cache.clone();
             let domain_cache = domain_cache.clone();
             let invalidation_gen = invalidation_gen.clone();
             let enabled = enabled.clone();
+            let shutdown = shutdown.clone();
             let on_ready = on_ready.clone();
             threads.push(std::thread::spawn(move || {
                 Self::worker_loop(
                     store,
                     dns,
                     http,
+                    trust_anchors,
                     queue,
                     message_cache,
                     domain_cache,
                     invalidation_gen,
                     enabled,
+                    shutdown,
                     on_ready,
                 );
             }));
@@ -2468,6 +3309,7 @@ impl Worker {
             domain_cache,
             invalidation_gen,
             enabled,
+            shutdown,
             threads,
         }
     }
@@ -2477,23 +3319,25 @@ impl Worker {
     }
 
     /// Synchronous, lock-light lookup for the UI thread (zero disk I/O).
-    /// Rejects entries that have expired or whose `store_epoch` / `invalidation_gen`
-    /// changed (e.g. message became spam/junk, sender was blocked, or setting toggled).
+    /// Rejects entries that have expired or whose per-message stamp, global
+    /// policy epoch (blocked senders/setting toggle), or `invalidation_gen` changed.
     pub fn cached_for_message(&self, account: &str, message_id: &str) -> Option<CachedUiLogo> {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
         let gen = self.invalidation_gen.load(Ordering::Acquire);
-        let store_epoch = self.store.bimi_state_epoch();
+        let policy_epoch = self.store.bimi_policy_epoch();
+        let msg_stamp = self.store.bimi_message_stamp(account, message_id);
         let now = now_unix_secs();
         let entry = self
             .message_cache
-            .read()
+            .lock()
             .ok()?
             .get(&(account.to_owned(), message_id.to_owned()))
             .cloned()?;
         if entry.invalidation_gen == gen
-            && entry.store_epoch == store_epoch
+            && entry.policy_epoch == policy_epoch
+            && entry.message_stamp == msg_stamp
             && entry.expires_at > now
         {
             Some(entry)
@@ -2506,13 +3350,15 @@ impl Worker {
         self.enabled.store(on, Ordering::Release);
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         if !on {
-            let (lock, _) = &*self.queue;
-            if let Ok(mut q) = lock.lock() {
-                q.pending.clear();
-                q.queued_messages.clear();
-                q.waiting_for_domain.clear();
+            {
+                let (lock, _) = &*self.queue;
+                if let Ok(mut q) = lock.lock() {
+                    q.pending.clear();
+                    q.queued_messages.clear();
+                    q.waiting_for_domain.clear();
+                }
             }
-            if let Ok(mut mc) = self.message_cache.write() {
+            if let Ok(mut mc) = self.message_cache.lock() {
                 mc.clear();
             }
         }
@@ -2534,7 +3380,7 @@ impl Worker {
     /// results from before the change cannot refill the cache or UI.
     pub fn invalidate_messages(&self) {
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut mc) = self.message_cache.write() {
+        if let Ok(mut mc) = self.message_cache.lock() {
             mc.clear();
         }
         let (lock, _) = &*self.queue;
@@ -2546,41 +3392,65 @@ impl Worker {
     }
 
     /// Queues visible rows for background BIMI resolution, deduplicating by message
-    /// and bounding queue length (`MAX_PENDING_QUEUE`). Never blocks the UI thread.
+    /// and bounding queue length (`MAX_PENDING_QUEUE`). Never nests `message_cache`
+    /// and `queue` locks, preventing AB-BA deadlocks with worker delivery.
     pub fn enqueue(&self, probes: Vec<RowProbe>) {
-        if !self.enabled.load(Ordering::Acquire) || probes.is_empty() {
+        if !self.enabled.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+            || probes.is_empty()
+        {
             return;
         }
         let gen = self.invalidation_gen.load(Ordering::Acquire);
-        let store_epoch = self.store.bimi_state_epoch();
+        let policy_epoch = self.store.bimi_policy_epoch();
         let now = now_unix_secs();
+
+        // Phase 1: Filter out messages that already have a fresh, valid cached logo
+        // under `message_cache` ONLY, then release `message_cache` before touching `queue`.
+        let mut to_queue = Vec::with_capacity(probes.len());
+        {
+            let mut mc = self.message_cache.lock().ok();
+            for probe in probes {
+                if probe.account.is_empty() || probe.message_id.is_empty() {
+                    continue;
+                }
+                let msg_stamp = self
+                    .store
+                    .bimi_message_stamp(&probe.account, &probe.message_id);
+                let key = (probe.account.clone(), probe.message_id.clone());
+                let cached_fresh = mc.as_mut().is_some_and(|m| {
+                    m.get(&key).is_some_and(|c| {
+                        c.invalidation_gen == gen
+                            && c.policy_epoch == policy_epoch
+                            && c.message_stamp == msg_stamp
+                            && c.expires_at > now
+                    })
+                });
+                if !cached_fresh {
+                    to_queue.push((key, probe));
+                }
+            }
+        }
+        if to_queue.is_empty() {
+            return;
+        }
+
+        // Phase 2: Acquire `queue` ONLY (never holding `message_cache`) and enqueue.
         let (lock, cv) = &*self.queue;
         let Ok(mut q) = lock.lock() else { return };
         if q.shutdown {
             return;
         }
         let mut added = false;
-        let mc = self.message_cache.read().ok();
-        for probe in probes {
-            if probe.account.is_empty() || probe.message_id.is_empty() {
-                continue;
-            }
-            let key = (probe.account.clone(), probe.message_id.clone());
-            // Skip only if a fresh, valid positive cache entry already exists for this message.
-            if mc.as_ref().is_some_and(|m| {
-                m.get(&key).is_some_and(|c| {
-                    c.invalidation_gen == gen && c.store_epoch == store_epoch && c.expires_at > now
-                })
-            }) {
-                continue;
-            }
+        for (key, probe) in to_queue {
             if q.queued_messages.contains(&key) {
                 continue;
             }
             // Bound pending queue size by dropping oldest pending probe if saturated.
             while q.pending.len() >= MAX_PENDING_QUEUE {
                 if let Some(evicted) = q.pending.pop_front() {
-                    q.queued_messages.remove(&(evicted.account, evicted.message_id));
+                    q.queued_messages
+                        .remove(&(evicted.account, evicted.message_id));
                 } else {
                     break;
                 }
@@ -2589,7 +3459,6 @@ impl Worker {
             q.pending.push_back(probe);
             added = true;
         }
-        drop(mc);
         if added {
             cv.notify_all();
         }
@@ -2600,11 +3469,13 @@ impl Worker {
         store: Arc<Store>,
         dns: Arc<dyn DnsResolver>,
         http: Arc<dyn HttpFetcher>,
+        trust_anchors: Arc<Vec<TrustAnchor<'static>>>,
         queue: Arc<(Mutex<QueueState>, Condvar)>,
-        message_cache: Arc<RwLock<BoundedMap<(String, String), CachedUiLogo>>>,
-        domain_cache: Arc<RwLock<BoundedMap<String, ResolvedBimi>>>,
+        message_cache: Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
+        domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
         invalidation_gen: Arc<AtomicU64>,
         enabled: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
         on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
     ) {
         loop {
@@ -2637,15 +3508,22 @@ impl Worker {
             }
 
             let start_gen = invalidation_gen.load(Ordering::Acquire);
-            let start_store_epoch = store.bimi_state_epoch();
+            let start_policy_epoch = store.bimi_policy_epoch();
+            let start_msg_stamp = store.bimi_message_stamp(&probe.account, &probe.message_id);
+            // Lock-free global cancellation check (never touches `queue` mutex!).
             let is_cancelled = || {
-                !enabled.load(Ordering::Acquire)
+                shutdown.load(Ordering::Acquire)
+                    || !enabled.load(Ordering::Acquire)
                     || !store.show_sender_logos().unwrap_or(false)
                     || invalidation_gen.load(Ordering::Acquire) != start_gen
-                    || store.bimi_state_epoch() != start_store_epoch
-                    || queue.0.lock().map(|q| q.shutdown).unwrap_or(true)
+                    || store.bimi_policy_epoch() != start_policy_epoch
             };
-            if is_cancelled() {
+            let is_probe_cancelled = || {
+                is_cancelled()
+                    || store.bimi_message_stamp(&probe.account, &probe.message_id)
+                        != start_msg_stamp
+            };
+            if is_probe_cancelled() {
                 continue;
             }
 
@@ -2683,19 +3561,20 @@ impl Worker {
             let now = now_unix_secs();
             // Fast path: in-memory domain cache hit!
             let mem_hit = domain_cache
-                .read()
+                .lock()
                 .ok()
-                .and_then(|dc| dc.get(&target.cache_key).cloned())
+                .and_then(|mut dc| dc.get(&target.cache_key).cloned())
                 .filter(|r| r.expires_at > now);
             if let Some(resolved) = mem_hit {
-                if !is_cancelled() && resolved.status == BimiStatus::Ok {
+                if !is_probe_cancelled() && resolved.status == BimiStatus::Ok {
                     Self::deliver_batch(
+                        &store,
                         &message_cache,
                         start_gen,
-                        start_store_epoch,
+                        start_policy_epoch,
                         &is_cancelled,
                         &on_ready,
-                        vec![probe],
+                        vec![(probe, start_msg_stamp)],
                         &resolved,
                     );
                 }
@@ -2707,9 +3586,12 @@ impl Worker {
                 let (lock, _) = &*queue;
                 let Ok(mut q) = lock.lock() else { continue };
                 if q.in_flight_domains.contains(&target.cache_key) {
-                    let waiters = q.waiting_for_domain.entry(target.cache_key.clone()).or_default();
+                    let waiters = q
+                        .waiting_for_domain
+                        .entry(target.cache_key.clone())
+                        .or_default();
                     if waiters.len() < MAX_PENDING_QUEUE {
-                        waiters.push(probe.clone());
+                        waiters.push((probe.clone(), start_msg_stamp));
                     }
                     false
                 } else {
@@ -2722,25 +3604,27 @@ impl Worker {
             }
 
             let allow_network = !store.ask_before_pictures().unwrap_or(false);
-            let anchors = bundled_mva_trust_anchors();
+            let is_network_cancelled = || {
+                is_probe_cancelled() || store.ask_before_pictures().unwrap_or(false)
+            };
             let resolved = resolve_domain_controlled(
                 &store,
                 &target,
                 dns.as_ref(),
                 http.as_ref(),
-                anchors,
+                trust_anchors.as_slice(),
                 now,
                 allow_network,
-                &is_cancelled,
+                &is_network_cancelled,
             );
             // Store non-cancelled results (including short-backoff Transient) in bounded domain_cache.
-            if !is_cancelled() && (resolved.status != BimiStatus::Transient || allow_network) {
-                if let Ok(mut dc) = domain_cache.write() {
+            if !is_network_cancelled() && (resolved.status != BimiStatus::Transient || allow_network) {
+                if let Ok(mut dc) = domain_cache.lock() {
                     dc.insert(target.cache_key.clone(), resolved.clone());
                 }
             }
 
-            let mut waiters = vec![probe];
+            let mut waiters = vec![(probe, start_msg_stamp)];
             {
                 let (lock, _) = &*queue;
                 if let Ok(mut q) = lock.lock() {
@@ -2752,9 +3636,10 @@ impl Worker {
             }
             if resolved.status == BimiStatus::Ok {
                 Self::deliver_batch(
+                    &store,
                     &message_cache,
                     start_gen,
-                    start_store_epoch,
+                    start_policy_epoch,
                     &is_cancelled,
                     &on_ready,
                     waiters,
@@ -2803,21 +3688,43 @@ impl Worker {
                     .collect()
             })
             .unwrap_or_default();
+        let dkim_signatures: Vec<DkimSignatureCoverage> = map
+            .get("bimiSelectorDkimSignatures")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        let domain = obj.get("d")?.as_str()?.to_owned();
+                        let selector = obj.get("s").and_then(|v| v.as_str()).map(str::to_owned);
+                        let b_prefix = obj.get("b").and_then(|v| v.as_str()).map(str::to_owned);
+                        Some(DkimSignatureCoverage {
+                            domain,
+                            selector,
+                            b_prefix,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         evaluate_eligibility(&EligibilityInput {
             policy: &policy,
             bimi_selector,
             bimi_selector_dkim_domains: &dkim_domains,
+            bimi_selector_dkim_signatures: &dkim_signatures,
             show_sender_logos: store.show_sender_logos().unwrap_or(false),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn deliver_batch(
-        message_cache: &Arc<RwLock<BoundedMap<(String, String), CachedUiLogo>>>,
+        store: &Store,
+        message_cache: &Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
         start_gen: u64,
-        start_store_epoch: u64,
+        start_policy_epoch: u64,
         is_cancelled: &dyn Fn() -> bool,
         on_ready: &Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
-        probes: Vec<RowProbe>,
+        probes: Vec<(RowProbe, u64)>,
         resolved: &ResolvedBimi,
     ) {
         if is_cancelled() {
@@ -2827,11 +3734,15 @@ impl Worker {
             return;
         };
         let mut updates = Vec::new();
-        if let Ok(mut mc) = message_cache.write() {
+        if let Ok(mut mc) = message_cache.lock() {
             if is_cancelled() {
                 return;
             }
-            for p in probes {
+            for (p, msg_stamp) in probes {
+                // Skip only messages whose own per-message BIMI stamp changed.
+                if store.bimi_message_stamp(&p.account, &p.message_id) != msg_stamp {
+                    continue;
+                }
                 mc.insert(
                     (p.account.clone(), p.message_id.clone()),
                     CachedUiLogo {
@@ -2840,7 +3751,8 @@ impl Worker {
                         verified_org: resolved.verified_org.clone(),
                         expires_at: resolved.expires_at,
                         invalidation_gen: start_gen,
-                        store_epoch: start_store_epoch,
+                        policy_epoch: start_policy_epoch,
+                        message_stamp: msg_stamp,
                     },
                 );
                 updates.push(UiLogoUpdate {
@@ -2860,6 +3772,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         let (lock, cv) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
             q.shutdown = true;
@@ -2921,7 +3834,14 @@ mod tests {
         }
     }
     impl DnsResolver for MockDns {
-        fn lookup_txt(&self, name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        fn lookup_txt(
+            &self,
+            name: &str,
+            cancelled: &dyn Fn() -> bool,
+        ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+            if cancelled() {
+                return Err(DnsError::Cancelled);
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.records.get(&name.to_ascii_lowercase()) {
                 Some(res) => res.clone(),
@@ -3042,7 +3962,15 @@ mod tests {
         }
     }
     impl HttpFetcher for MockHttpsServer {
-        fn get_https(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, FetchError> {
+        fn get_https(
+            &self,
+            url: &str,
+            max_bytes: usize,
+            cancelled: &dyn Fn() -> bool,
+        ) -> std::result::Result<Vec<u8>, FetchError> {
+            if cancelled() {
+                return Err(FetchError::Transient("cancelled".into()));
+            }
             let parsed = url::Url::parse(url).map_err(|e| FetchError::Permanent(e.to_string()))?;
             if parsed.scheme() != "https" {
                 return Err(FetchError::Permanent("HTTPS required".into()));
@@ -3284,36 +4212,135 @@ mod tests {
     fn tdd_dmarc_pass_with_enforcement_shows_logo() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("DmarcPassMVA");
+        let anchors = vec![ca.anchor()];
+        let now: i64 = 1_765_000_000;
+
+        let clean_crl = ca.sign_crl(&[999], (2025, 12, 1), (2025, 12, 20));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = MockHttpsServer::start(crl_routes);
+
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+            101,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let cmc_pem = ca.issue_leaf_with_crl(
+            "cmc.example",
+            "CMC Brand LLC",
+            "Prior Use Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+            102,
+            Some(&crl_server.url("/clean.crl")),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
+        routes.insert("/cmc.pem".into(), cmc_pem.into_bytes());
         let server = MockHttpsServer::start(routes);
+
+        struct Combined<'a>(&'a MockHttpsServer, &'a MockHttpsServer);
+        impl HttpFetcher for Combined<'_> {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let fetcher = Combined(&crl_server, &server);
 
         let mut dns = MockDns::new();
         dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
         dns.insert(
             "default._bimi.acme.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
+            86400,
+        );
+        dns.insert("_dmarc.cmc.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.cmc.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/cmc.pem")),
+            86400,
+        );
+        dns.insert("_dmarc.nocert.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.nocert.example",
             &format!("v=BIMI1; l={}", server.url("/logo.svg")),
             86400,
         );
 
+        // 1. Valid VMC + aligned DKIM pass + enforcing DMARC -> logo AND checkmark.
         let policy = base_policy(
             "billing@acme.example",
-            Some("mx.google.com; spf=pass; dkim=pass; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=acme.example"),
+            Some("mx.google.com; spf=pass; dkim=pass header.d=acme.example; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=acme.example"),
         );
         let target = evaluate_eligibility(&EligibilityInput {
             policy: &policy,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
-        .expect("authenticated DMARC pass must be eligible");
-
-        let now = 1_765_000_000;
-        let res = resolve_domain_with(&store, &target, &dns, &server, &[], now);
+        .expect("authenticated aligned DKIM + DMARC pass must be eligible");
+        let res = resolve_domain_with(&store, &target, &dns, &fetcher, &anchors, now);
         assert_eq!(res.status, BimiStatus::Ok);
         assert!(res.rgba_png.as_ref().is_some_and(|b| !b.is_empty()));
-        assert!(!res.verified, "no VMC means logo shown without checkmark");
-        assert_eq!(server.fetch_count(), 1);
+        assert!(res.verified, "valid VMC must show logo and checkmark");
+        assert_eq!(res.mark_kind, MarkKind::Vmc);
+
+        // 2. Valid CMC + aligned DKIM pass -> logo WITHOUT checkmark.
+        let cmc_policy = base_policy(
+            "billing@cmc.example",
+            Some("mx.google.com; spf=pass; dkim=pass header.d=cmc.example; dmarc=pass header.from=cmc.example"),
+        );
+        let cmc_target = evaluate_eligibility(&EligibilityInput {
+            policy: &cmc_policy,
+            bimi_selector: None,
+            bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
+            show_sender_logos: true,
+        })
+        .unwrap();
+        let res_cmc = resolve_domain_with(&store, &cmc_target, &dns, &fetcher, &anchors, now);
+        assert_eq!(res_cmc.status, BimiStatus::Ok);
+        assert!(res_cmc.rgba_png.as_ref().is_some_and(|b| !b.is_empty()));
+        assert!(!res_cmc.verified, "valid CMC must show logo without checkmark");
+        assert_eq!(res_cmc.mark_kind, MarkKind::Cmc);
+
+        // 3. Domain with no a= certificate -> initials (BimiStatus::None), zero logo fetch.
+        let fetches_before = server.fetch_count();
+        let nocert_policy = base_policy(
+            "billing@nocert.example",
+            Some("mx.google.com; spf=pass; dkim=pass header.d=nocert.example; dmarc=pass header.from=nocert.example"),
+        );
+        let nocert_target = evaluate_eligibility(&EligibilityInput {
+            policy: &nocert_policy,
+            bimi_selector: None,
+            bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
+            show_sender_logos: true,
+        })
+        .unwrap();
+        let res_nocert = resolve_domain_with(&store, &nocert_target, &dns, &fetcher, &anchors, now);
+        assert_eq!(res_nocert.status, BimiStatus::None, "no a= cert must show initials");
+        assert!(res_nocert.rgba_png.is_none());
+        assert!(!res_nocert.verified);
+        assert_eq!(server.fetch_count(), fetches_before, "missing a= cert must not fetch SVG");
     }
 
     #[test]
@@ -3333,12 +4360,13 @@ mod tests {
         );
         let p_none = base_policy(
             "hi@none.example",
-            Some("mx.google.com; dmarc=pass header.from=none.example"),
+            Some("mx.google.com; dkim=pass header.d=none.example; dmarc=pass header.from=none.example"),
         );
         let target_none = evaluate_eligibility(&EligibilityInput {
             policy: &p_none,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .expect("auth passed; DNS enforces p=none check");
@@ -3358,12 +4386,13 @@ mod tests {
 
         let p_fail = base_policy(
             "hi@acme.example",
-            Some("mx.google.com; dmarc=fail (p=REJECT dis=REJECT) header.from=acme.example"),
+            Some("mx.google.com; dkim=pass header.d=acme.example; dmarc=fail (p=REJECT dis=REJECT) header.from=acme.example"),
         );
         assert!(evaluate_eligibility(&EligibilityInput {
             policy: &p_fail,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .is_none());
@@ -3373,56 +4402,61 @@ mod tests {
             policy: &p_missing,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .is_none());
 
         let p_unaligned = base_policy(
             "spoof@bank.example",
-            Some("mx.google.com; dmarc=pass header.from=attacker.example"),
+            Some("mx.google.com; dkim=pass header.d=attacker.example; dmarc=pass header.from=attacker.example"),
         );
         assert!(evaluate_eligibility(&EligibilityInput {
             policy: &p_unaligned,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .is_none());
 
         let mut p_junk = base_policy(
             "hi@acme.example",
-            Some("mx.google.com; dmarc=pass header.from=acme.example"),
+            Some("mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example"),
         );
         p_junk.is_junk = true;
         assert!(evaluate_eligibility(&EligibilityInput {
             policy: &p_junk,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .is_none());
 
         let mut p_blocked = base_policy(
             "hi@acme.example",
-            Some("mx.google.com; dmarc=pass header.from=acme.example"),
+            Some("mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example"),
         );
         p_blocked.sender_blocked = true;
         assert!(evaluate_eligibility(&EligibilityInput {
             policy: &p_blocked,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .is_none());
 
         let p_forged = base_policy(
             "hi@acme.example",
-            Some("forged.attacker.test; dmarc=pass header.from=acme.example"),
+            Some("forged.attacker.test; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example"),
         );
         assert!(evaluate_eligibility(&EligibilityInput {
             policy: &p_forged,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .is_none());
@@ -3454,15 +4488,26 @@ mod tests {
     fn tdd_cache_hit_and_negative_cache() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("CacheMVA");
+        let anchors = vec![ca.anchor()];
+        let vmc_pem = ca.issue_leaf(
+            "cached.example",
+            "Cached Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = MockHttpsServer::start(routes);
 
         let mut dns = MockDns::new();
         dns.insert("_dmarc.cached.example", "v=DMARC1; p=quarantine; pct=100", 86400);
         dns.insert(
             "default._bimi.cached.example",
-            &format!("v=BIMI1; l={}", server.url("/logo.svg")),
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
             86400,
         );
         let target = EligibleTarget {
@@ -3472,15 +4517,16 @@ mod tests {
             cache_key: "cached.example|default".into(),
         };
         let now = 1_765_000_000;
-        let r1 = resolve_domain_with(&store, &target, &dns, &server, &[], now);
+        let r1 = resolve_domain_with(&store, &target, &dns, &server, &anchors, now);
         assert_eq!(r1.status, BimiStatus::Ok);
-        assert_eq!(server.fetch_count(), 1);
+        let fetches_after_first = server.fetch_count();
+        assert_eq!(fetches_after_first, 2, "must fetch SVG and VMC once");
         let dns_after_first = dns.count();
         assert!(dns_after_first >= 2);
 
-        let r2 = resolve_domain_with(&store, &target, &dns, &server, &[], now + 60);
+        let r2 = resolve_domain_with(&store, &target, &dns, &server, &anchors, now + 60);
         assert_eq!(r2.status, BimiStatus::Ok);
-        assert_eq!(server.fetch_count(), 1);
+        assert_eq!(server.fetch_count(), fetches_after_first);
         assert_eq!(dns.count(), dns_after_first);
 
         let neg_target = EligibleTarget {
@@ -3491,11 +4537,11 @@ mod tests {
         };
         let mut dns_neg = MockDns::new();
         dns_neg.insert("_dmarc.nobimi.example", "v=DMARC1; p=reject; pct=100", 86400);
-        let n1 = resolve_domain_with(&store, &neg_target, &dns_neg, &server, &[], now);
+        let n1 = resolve_domain_with(&store, &neg_target, &dns_neg, &server, &anchors, now);
         assert_eq!(n1.status, BimiStatus::None);
         let neg_dns_calls = dns_neg.count();
         assert!(neg_dns_calls >= 2);
-        let n2 = resolve_domain_with(&store, &neg_target, &dns_neg, &server, &[], now + 60);
+        let n2 = resolve_domain_with(&store, &neg_target, &dns_neg, &server, &anchors, now + 60);
         assert_eq!(n2.status, BimiStatus::None);
         assert_eq!(dns_neg.count(), neg_dns_calls, "negative result must be cached");
     }
@@ -3504,6 +4550,8 @@ mod tests {
     fn tdd_setting_off_performs_zero_lookups() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("SettingOffMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
         let acct = "acct-setting";
         store
             .save_config(
@@ -3527,7 +4575,7 @@ mod tests {
                     "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
                     "authHeaders": [{
                         "kind": "auth",
-                        "value": "mx.google.com; spf=pass; dkim=pass; dmarc=pass header.from=acme.example",
+                        "value": "mx.google.com; spf=pass; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
                         "aboveBoundary": true
                     }]
                 }),
@@ -3535,14 +4583,23 @@ mod tests {
             )
             .unwrap();
 
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = Arc::new(MockHttpsServer::start(routes));
         let mut dns_inner = MockDns::new();
         dns_inner.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
         dns_inner.insert(
             "default._bimi.acme.example",
-            &format!("v=BIMI1; l={}", server.url("/logo.svg")),
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
             86400,
         );
         let dns = Arc::new(dns_inner);
@@ -3553,10 +4610,11 @@ mod tests {
 
         let delivered = Arc::new(AtomicUsize::new(0));
         let delivered_bg = delivered.clone();
-        let worker = Worker::with_backends(
+        let worker = Worker::with_backends_and_anchors(
             store.clone(),
             dns.clone(),
             server.clone(),
+            anchors,
             Arc::new(move |u, _| {
                 delivered_bg.fetch_add(u.len(), Ordering::SeqCst);
             }),
@@ -3587,7 +4645,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(dns.count() >= 2, "setting ON must perform DNS lookups for stored message");
-        assert_eq!(server.fetch_count(), 1, "setting ON must fetch logo");
+        assert_eq!(server.fetch_count(), 2, "setting ON must fetch SVG and VMC");
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
     }
 
@@ -3876,6 +4934,8 @@ mod tests {
     fn bimi_worker_deduplicates_per_domain_and_isolates_spoofed_messages() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("DedupMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
         let acct = "acct-bimi";
         store
             .save_config(
@@ -3904,7 +4964,7 @@ mod tests {
                         "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
                         "authHeaders": [{
                             "kind": "auth",
-                            "value": "mx.google.com; spf=pass; dkim=pass; dmarc=pass (p=REJECT) header.from=acme.example",
+                            "value": "mx.google.com; spf=pass; dkim=pass header.d=acme.example; dmarc=pass (p=REJECT) header.from=acme.example",
                             "aboveBoundary": true
                         }]
                     }),
@@ -3933,24 +4993,34 @@ mod tests {
             )
             .unwrap();
 
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = Arc::new(MockHttpsServer::start(routes));
         let mut dns = MockDns::new();
         dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
         dns.insert(
             "default._bimi.acme.example",
-            &format!("v=BIMI1; l={}", server.url("/logo.svg")),
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
             86400,
         );
         let dns = Arc::new(dns);
 
         let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let delivered_bg = delivered.clone();
-        let worker = Worker::with_backends(
+        let worker = Worker::with_backends_and_anchors(
             store,
             dns.clone(),
             server.clone(),
+            anchors,
             Arc::new(move |updates, _| {
                 let mut g = delivered_bg.lock().unwrap();
                 for u in updates {
@@ -3998,8 +5068,8 @@ mod tests {
         );
         assert_eq!(
             server.fetch_count(),
-            1,
-            "10 messages + scroll re-enqueue from same domain must fetch logo exactly ONCE"
+            2,
+            "10 messages + scroll re-enqueue from same domain must fetch SVG+VMC exactly ONCE"
         );
     }
 
@@ -4222,12 +5292,13 @@ mod tests {
 
         let p_secure = base_policy(
             "alerts@secure.acme.example",
-            Some("mx.google.com; dmarc=pass header.from=secure.acme.example"),
+            Some("mx.google.com; dkim=pass header.d=secure.acme.example; dmarc=pass header.from=secure.acme.example"),
         );
         let t_secure = evaluate_eligibility(&EligibilityInput {
             policy: &p_secure,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .unwrap();
@@ -4236,12 +5307,13 @@ mod tests {
 
         let p_lax = base_policy(
             "promo@lax.acme.example",
-            Some("mx.google.com; dmarc=pass header.from=lax.acme.example"),
+            Some("mx.google.com; dkim=pass header.d=lax.acme.example; dmarc=pass header.from=lax.acme.example"),
         );
         let t_lax = evaluate_eligibility(&EligibilityInput {
             policy: &p_lax,
             bimi_selector: None,
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .unwrap();
@@ -4254,13 +5326,14 @@ mod tests {
     fn review_s2_dmarc_pass_for_different_from_domain_is_rejected() {
         let p_mismatch = base_policy(
             "billing@example.com",
-            Some("mx.google.com; dmarc=pass header.from=other.example.com"),
+            Some("mx.google.com; dkim=pass header.d=example.com; dmarc=pass header.from=other.example.com"),
         );
         assert!(
             evaluate_eligibility(&EligibilityInput {
                 policy: &p_mismatch,
                 bimi_selector: None,
                 bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
                 show_sender_logos: true,
             })
             .is_none(),
@@ -4269,13 +5342,14 @@ mod tests {
 
         let p_dup = base_policy(
             "billing@example.com",
-            Some("mx.google.com; dmarc=pass header.from=other.example.com header.from=example.com"),
+            Some("mx.google.com; dkim=pass header.d=example.com; dmarc=pass header.from=other.example.com header.from=example.com"),
         );
         assert!(
             evaluate_eligibility(&EligibilityInput {
                 policy: &p_dup,
                 bimi_selector: None,
                 bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
                 show_sender_logos: true,
             })
             .is_none(),
@@ -4287,7 +5361,7 @@ mod tests {
     fn review_s3_suspicious_and_late_junk_invalidate_logo() {
         let mut p_imp = base_policy(
             "billing@acme.example",
-            Some("mx.google.com; dmarc=pass header.from=acme.example"),
+            Some("mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example"),
         );
         p_imp.from_name = "PayPal Support <security@paypal.com>".into();
         assert!(
@@ -4295,6 +5369,7 @@ mod tests {
                 policy: &p_imp,
                 bimi_selector: None,
                 bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
                 show_sender_logos: true,
             })
             .is_none(),
@@ -4303,7 +5378,7 @@ mod tests {
 
         let mut p_link = base_policy(
             "billing@acme.example",
-            Some("mx.google.com; dmarc=pass header.from=acme.example"),
+            Some("mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example"),
         );
         p_link.html = r#"<a href="https://evil.example/steal">https://acme.example/login</a>"#.into();
         assert!(
@@ -4311,6 +5386,7 @@ mod tests {
                 policy: &p_link,
                 bimi_selector: None,
                 bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
                 show_sender_logos: true,
             })
             .is_none(),
@@ -4319,6 +5395,8 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("S3MVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
         let acct = "acct-s3";
         store
             .save_config(
@@ -4341,20 +5419,39 @@ mod tests {
                     "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
                     "authHeaders": [{
                         "kind": "auth",
-                        "value": "mx.google.com; dmarc=pass header.from=acme.example",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
                         "aboveBoundary": true
                     }]
                 }),
                 &[],
             )
             .unwrap();
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = Arc::new(MockHttpsServer::start(routes));
         let mut dns = MockDns::new();
         dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
-        dns.insert("default._bimi.acme.example", &format!("v=BIMI1; l={}", server.url("/logo.svg")), 86400);
-        let worker = Worker::with_backends(store.clone(), Arc::new(dns), server, Arc::new(|_, _| {}));
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
+            86400,
+        );
+        let worker = Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            server,
+            anchors,
+            Arc::new(|_, _| {}),
+        );
         worker.enqueue(vec![RowProbe {
             account: acct.into(),
             message_id: "m-junk-later".into(),
@@ -4583,11 +5680,16 @@ mod tests {
 
         struct DualFetcher<'a>(&'a MockHttpsServer, &'a MockHttpsServer);
         impl HttpFetcher for DualFetcher<'_> {
-            fn get_https(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, FetchError> {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
                 if url.contains(&format!(":{}", self.0.port)) {
-                    self.0.get_https(url, max_bytes)
+                    self.0.get_https(url, max_bytes, cancelled)
                 } else {
-                    self.1.get_https(url, max_bytes)
+                    self.1.get_https(url, max_bytes, cancelled)
                 }
             }
         }
@@ -4639,7 +5741,8 @@ mod tests {
             &anchors,
             now,
         );
-        assert_eq!(r_rev.status, BimiStatus::Ok, "revoked cert still shows logo");
+        assert_eq!(r_rev.status, BimiStatus::None, "revoked cert must show initials (no logo)");
+        assert!(r_rev.rgba_png.is_none(), "revoked cert must not return logo PNG");
         assert!(!r_rev.verified, "revoked certificate must NOT show checkmark");
 
         let r_dead = resolve_domain_with(
@@ -4655,7 +5758,7 @@ mod tests {
             &anchors,
             now,
         );
-        assert_eq!(r_dead.status, BimiStatus::Ok, "unreachable CRL still shows logo");
+        assert_eq!(r_dead.status, BimiStatus::Ok, "unreachable/unknown CRL shows certified logo without checkmark");
         assert!(!r_dead.verified, "undetermined revocation status must NOT show checkmark");
     }
 
@@ -4684,17 +5787,40 @@ mod tests {
     fn review_p1_unsigned_bimi_selector_cannot_track_per_recipient() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("P1MVA");
+        let anchors = vec![ca.anchor()];
+        let vmc_pem = ca.issue_leaf(
+            "track.example",
+            "Track Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/default.svg".into(), VALID_SVG.to_vec());
         routes.insert("/r1.svg".into(), VALID_SVG.to_vec());
         routes.insert("/r2.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = MockHttpsServer::start(routes);
 
         let mut dns = MockDns::new();
         dns.insert("_dmarc.track.example", "v=DMARC1; p=reject; pct=100", 86400);
-        dns.insert("default._bimi.track.example", &format!("v=BIMI1; l={}", server.url("/default.svg")), 86400);
-        dns.insert("recipient1._bimi.track.example", &format!("v=BIMI1; l={}", server.url("/r1.svg")), 86400);
-        dns.insert("recipient2._bimi.track.example", &format!("v=BIMI1; l={}", server.url("/r2.svg")), 86400);
+        dns.insert(
+            "default._bimi.track.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/default.svg"), server.url("/vmc.pem")),
+            86400,
+        );
+        dns.insert(
+            "recipient1._bimi.track.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/r1.svg"), server.url("/vmc.pem")),
+            86400,
+        );
+        dns.insert(
+            "recipient2._bimi.track.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/r2.svg"), server.url("/vmc.pem")),
+            86400,
+        );
 
         let p = base_policy(
             "news@track.example",
@@ -4704,6 +5830,7 @@ mod tests {
             policy: &p,
             bimi_selector: Some("v=BIMI1; s=recipient1;"),
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .unwrap();
@@ -4711,15 +5838,16 @@ mod tests {
             policy: &p,
             bimi_selector: Some("v=BIMI1; s=recipient2;"),
             bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .unwrap();
         assert_eq!(t1.selector, "default", "unsigned BIMI-Selector must fall back to default");
         assert_eq!(t2.selector, "default", "unsigned BIMI-Selector must fall back to default");
         let now = 1_765_000_000;
-        let _ = resolve_domain_with(&store, &t1, &dns, &server, &[], now);
-        let _ = resolve_domain_with(&store, &t2, &dns, &server, &[], now + 10);
-        assert_eq!(server.fetch_count(), 1, "unsigned per-recipient selectors must not cause 2 fetches");
+        let _ = resolve_domain_with(&store, &t1, &dns, &server, &anchors, now);
+        let _ = resolve_domain_with(&store, &t2, &dns, &server, &anchors, now + 10);
+        assert_eq!(server.fetch_count(), 2, "unsigned per-recipient selectors must reuse cached default (1 SVG + 1 VMC)");
 
         // When DKIM-Signature covers bimi-selector with matching passing aligned d=, custom selector IS honored!
         let dkim_doms = vec!["track.example".to_owned()];
@@ -4727,6 +5855,7 @@ mod tests {
             policy: &p,
             bimi_selector: Some("v=BIMI1; s=recipient1;"),
             bimi_selector_dkim_domains: &dkim_doms,
+            bimi_selector_dkim_signatures: &[],
             show_sender_logos: true,
         })
         .unwrap();
@@ -4737,13 +5866,28 @@ mod tests {
     fn review_p2_ask_before_pictures_gates_new_fetches_and_doh_filters_private_ips() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("P2MVA");
+        let anchors = vec![ca.anchor()];
+        let vmc_pem = ca.issue_leaf(
+            "priv.example",
+            "Priv Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = MockHttpsServer::start(routes);
 
         let mut dns = MockDns::new();
         dns.insert("_dmarc.priv.example", "v=DMARC1; p=reject; pct=100", 86400);
-        dns.insert("default._bimi.priv.example", &format!("v=BIMI1; l={}", server.url("/logo.svg")), 86400);
+        dns.insert(
+            "default._bimi.priv.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
+            86400,
+        );
         let target = EligibleTarget {
             from_domain: "priv.example".into(),
             org_domain: "priv.example".into(),
@@ -4754,22 +5898,22 @@ mod tests {
 
         // With Ask before downloading pictures ON: uncached domain performs 0 DNS and 0 HTTPS fetches
         store.set_ask_before_pictures(true).unwrap();
-        let blocked = resolve_domain_with(&store, &target, &dns, &server, &[], now);
+        let blocked = resolve_domain_with(&store, &target, &dns, &server, &anchors, now);
         assert_eq!(blocked.status, BimiStatus::Transient);
         assert_eq!(dns.count(), 0);
         assert_eq!(server.fetch_count(), 0);
 
         // Turn OFF to populate cache, then turn back ON -> cached logo IS still served with 0 fetches!
         store.set_ask_before_pictures(false).unwrap();
-        let fetched = resolve_domain_with(&store, &target, &dns, &server, &[], now);
+        let fetched = resolve_domain_with(&store, &target, &dns, &server, &anchors, now);
         assert_eq!(fetched.status, BimiStatus::Ok);
-        assert_eq!(server.fetch_count(), 1);
+        assert_eq!(server.fetch_count(), 2);
         let dns_before = dns.count();
 
         store.set_ask_before_pictures(true).unwrap();
-        let cached = resolve_domain_with(&store, &target, &dns, &server, &[], now + 30);
+        let cached = resolve_domain_with(&store, &target, &dns, &server, &anchors, now + 30);
         assert_eq!(cached.status, BimiStatus::Ok);
-        assert_eq!(server.fetch_count(), 1, "cached logo must not refetch");
+        assert_eq!(server.fetch_count(), 2, "cached logo must not refetch");
         assert_eq!(dns.count(), dns_before, "cached logo must not re-query DNS");
 
         // DoH A/AAAA decoder + public IP filter
@@ -4818,7 +5962,14 @@ mod tests {
             logo_url: String,
         }
         impl DnsResolver for CancellingDns {
-            fn lookup_txt(&self, name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+            fn lookup_txt(
+                &self,
+                name: &str,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+                if cancelled() {
+                    return Err(DnsError::Cancelled);
+                }
                 if name == "_dmarc.cancel.example" {
                     // Simulate user turning setting OFF right after DMARC lookup finishes!
                     self.cancel_flag.store(true, Ordering::SeqCst);
@@ -4867,6 +6018,8 @@ mod tests {
     fn review_r1_auth_headers_arriving_later_show_logo() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R1MVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
         let acct = "acct-outlook";
         store
             .save_config(
@@ -4890,18 +6043,32 @@ mod tests {
             )
             .unwrap();
 
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = Arc::new(MockHttpsServer::start(routes));
         let mut dns = MockDns::new();
         dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
-        dns.insert("default._bimi.acme.example", &format!("v=BIMI1; l={}", server.url("/logo.svg")), 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url("/vmc.pem")),
+            86400,
+        );
         let delivered = Arc::new(AtomicUsize::new(0));
         let del_bg = delivered.clone();
-        let worker = Worker::with_backends(
+        let worker = Worker::with_backends_and_anchors(
             store.clone(),
             Arc::new(dns),
             server,
+            anchors,
             Arc::new(move |u, _| {
                 del_bg.fetch_add(u.len(), Ordering::SeqCst);
             }),
@@ -4926,7 +6093,7 @@ mod tests {
                 &serde_json::json!({
                     "authHeaders": [{
                         "kind": "auth",
-                        "value": "spf=pass; dkim=pass; dmarc=pass action=none header.from=acme.example; compauth=pass reason=100",
+                        "value": "spf=pass; dkim=pass header.d=acme.example; dmarc=pass action=none header.from=acme.example; compauth=pass reason=100",
                         "aboveBoundary": true
                     }],
                     "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
@@ -4954,9 +6121,17 @@ mod tests {
         struct FlakyDns {
             calls: AtomicUsize,
             logo_url: String,
+            cert_url: String,
         }
         impl DnsResolver for FlakyDns {
-            fn lookup_txt(&self, name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+            fn lookup_txt(
+                &self,
+                name: &str,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+                if cancelled() {
+                    return Err(DnsError::Cancelled);
+                }
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     return Err(DnsError::Transient("timeout".into()));
@@ -4968,7 +6143,7 @@ mod tests {
                     }])
                 } else if name == "default._bimi.flaky.example" {
                     Ok(vec![TxtRecord {
-                        value: format!("v=BIMI1; l={}", self.logo_url),
+                        value: format!("v=BIMI1; l={}; a={}", self.logo_url, self.cert_url),
                         ttl: 86400,
                     }])
                 } else {
@@ -4978,12 +6153,24 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("R2FlakyMVA");
+        let anchors = vec![ca.anchor()];
+        let vmc_pem = ca.issue_leaf(
+            "flaky.example",
+            "Flaky Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
         let mut routes = HashMap::new();
         routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
         let server = MockHttpsServer::start(routes);
         let dns = FlakyDns {
             calls: AtomicUsize::new(0),
             logo_url: server.url("/logo.svg"),
+            cert_url: server.url("/vmc.pem"),
         };
         let target = EligibleTarget {
             from_domain: "flaky.example".into(),
@@ -4992,14 +6179,14 @@ mod tests {
             cache_key: "flaky.example|default".into(),
         };
         let now = 1_765_000_000;
-        let r1 = resolve_domain_with(&store, &target, &dns, &server, &[], now);
+        let r1 = resolve_domain_with(&store, &target, &dns, &server, &anchors, now);
         assert_eq!(r1.status, BimiStatus::Transient);
         assert!(
             r1.expires_at - now <= 120,
             "transient DNS failure must not have 1-day sticky expiry (got {}s)",
             r1.expires_at - now
         );
-        let r2 = resolve_domain_with(&store, &target, &dns, &server, &[], now + 121);
+        let r2 = resolve_domain_with(&store, &target, &dns, &server, &anchors, now + 121);
         assert_eq!(r2.status, BimiStatus::Ok);
     }
 
@@ -5130,7 +6317,1005 @@ mod tests {
         worker.enqueue(huge_burst);
         let q_len = worker.queue.0.lock().unwrap().pending.len();
         assert!(q_len <= MAX_PENDING_QUEUE, "pending queue must stay <= {MAX_PENDING_QUEUE}, got {q_len}");
-        assert!(worker.message_cache.read().unwrap().len() <= MAX_MESSAGE_CACHE);
-        assert!(worker.domain_cache.read().unwrap().len() <= MAX_DOMAIN_CACHE);
+        assert!(worker.message_cache.lock().unwrap().len() <= MAX_MESSAGE_CACHE);
+        assert!(worker.domain_cache.lock().unwrap().len() <= MAX_DOMAIN_CACHE);
+    }
+
+    // -----------------------------------------------------------------------
+    // Round-2 Review Fixes (Items 1-9) — TDD Regression Suite
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r2_1_no_deadlock_between_enqueue_and_deliver_batch() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path()).unwrap());
+            let acct = "acct-dl";
+            store
+                .save_config(
+                    acct,
+                    &serde_json::json!({
+                        "id": acct, "email": "u@gmail.com", "provider": "imap",
+                        "imap": { "host": "imap.gmail.com" },
+                        "folders": [["INBOX", "Inbox", "inbox", false]]
+                    }),
+                )
+                .unwrap();
+            for i in 0..8 {
+                store
+                    .ingest(
+                        acct,
+                        &format!("dl-{i}"),
+                        serde_json::json!({
+                            "id": format!("dl-{i}"), "folder": "INBOX", "subject": "Hi",
+                            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                            "receivedDateTime": "2026-12-10T10:00:00Z",
+                            "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                            "authHeaders": [{
+                                "kind": "auth",
+                                "value": "mx.google.com; spf=pass; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                                "aboveBoundary": true
+                            }]
+                        }),
+                        &[],
+                    )
+                    .unwrap();
+            }
+            let worker = Arc::new(Worker::with_backends(
+                store.clone(),
+                Arc::new(MockDns::new()),
+                Arc::new(MockHttpsServer::start(HashMap::new())),
+                Arc::new(|_, _| {}),
+            ));
+            let stop = Arc::new(AtomicBool::new(false));
+            let w_enq = worker.clone();
+            let stop_enq = stop.clone();
+            let h_enq = std::thread::spawn(move || {
+                let probes: Vec<RowProbe> = (0..8)
+                    .map(|i| RowProbe {
+                        account: acct.into(),
+                        message_id: format!("dl-{i}"),
+                        folder: "INBOX".into(),
+                        folder_role: "inbox".into(),
+                        provider: ReceivingProvider::Gmail,
+                        sender_address: "a@acme.example".into(),
+                    })
+                    .collect();
+                for _ in 0..1500 {
+                    if stop_enq.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    w_enq.enqueue(probes.clone());
+                    let _ = w_enq.cached_for_message(acct, "dl-0");
+                }
+            });
+            let w_del = worker.clone();
+            let store_del = store.clone();
+            let stop_del = stop.clone();
+            let h_del = std::thread::spawn(move || {
+                let resolved = ResolvedBimi {
+                    status: BimiStatus::Ok,
+                    rgba_png: Some(vec![1, 2, 3, 4]),
+                    verified: true,
+                    mark_kind: MarkKind::Vmc,
+                    verified_org: "Acme".into(),
+                    expires_at: now_unix_secs() + 3600,
+                };
+                let on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync> = Arc::new(|_, _| {});
+                let probes = vec![(
+                    RowProbe {
+                        account: acct.into(),
+                        message_id: "dl-0".into(),
+                        folder: "INBOX".into(),
+                        folder_role: "inbox".into(),
+                        provider: ReceivingProvider::Gmail,
+                        sender_address: "a@acme.example".into(),
+                    },
+                    0u64,
+                )];
+                // Even if an is_cancelled callback ever took queue.0.lock(), enqueue()
+                // must never hold queue while acquiring message_cache.
+                let is_cancelled = || w_del.shutdown.load(Ordering::Acquire);
+                for _ in 0..1500 {
+                    if stop_del.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    Worker::deliver_batch(
+                        &store_del,
+                        &w_del.message_cache,
+                        0,
+                        0,
+                        &is_cancelled,
+                        &on_ready,
+                        probes.clone(),
+                        &resolved,
+                    );
+                }
+            });
+            let _ = h_enq.join();
+            let _ = h_del.join();
+            stop.store(true, Ordering::Relaxed);
+            drop(worker);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(6))
+            .expect("DEADLOCK detected between enqueue() and deliver_batch()");
+    }
+
+    #[test]
+    fn tdd_r2_2_requires_valid_mark_cert_and_aligned_dkim_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("R2CertMVA");
+        let rogue_ca = TestCaFixture::new("R2Rogue");
+        let anchors = vec![ca.anchor()];
+        let now: i64 = 1_765_000_000;
+
+        // 1. SPF-only DMARC pass (no aligned DKIM pass) must NOT be eligible for any logo.
+        let p_spf_only = base_policy(
+            "billing@acme.example",
+            Some("mx.google.com; spf=pass smtp.mailfrom=acme.example; dmarc=pass header.from=acme.example"),
+        );
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_spf_only,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "SPF-only DMARC pass without aligned DKIM pass must not show logo"
+        );
+
+        // Unaligned DKIM pass + SPF DMARC pass must also be rejected.
+        let p_unaligned_dkim = base_policy(
+            "billing@acme.example",
+            Some("mx.google.com; spf=pass; dkim=pass header.d=unrelated.example; dmarc=pass header.from=acme.example"),
+        );
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_unaligned_dkim,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "unaligned dkim=pass must not authorize logo"
+        );
+
+        // Aligned DKIM pass via Gmail's header.i=@orgdomain is accepted.
+        let p_gmail_i = base_policy(
+            "alerts@mail.acme.example",
+            Some("mx.google.com; dkim=pass header.i=@acme.example header.s=s1; dmarc=pass header.from=mail.acme.example"),
+        );
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_gmail_i,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_some(),
+            "aligned dkim=pass via header.i=@acme.example must be eligible"
+        );
+
+        // 2. No a= cert, expired cert, untrusted cert, and revoked CMC must all show initials.
+        let revoked_crl = ca.sign_crl(&[555], (2025, 12, 1), (2025, 12, 20));
+        let clean_crl = ca.sign_crl(&[999], (2025, 12, 1), (2025, 12, 20));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/revoked.crl".into(), revoked_crl);
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = MockHttpsServer::start(crl_routes);
+
+        let mut routes = HashMap::new();
+        routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        let expired_pem = ca.issue_leaf(
+            "expired.example",
+            "Expired Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2020, 1, 1),
+            (2022, 1, 1),
+        );
+        let untrusted_pem = rogue_ca.issue_leaf(
+            "untrusted.example",
+            "Rogue Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
+        let revoked_cmc_pem = ca.issue_leaf_with_crl(
+            "revcmc.example",
+            "Revoked CMC LLC",
+            "Prior Use Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+            555,
+            Some(&crl_server.url("/revoked.crl")),
+        );
+        let valid_vmc_pem = ca.issue_leaf_with_crl(
+            "validvmc.example",
+            "Valid VMC Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+            556,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let valid_cmc_pem = ca.issue_leaf_with_crl(
+            "validcmc.example",
+            "Valid CMC LLC",
+            "Prior Use Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+            557,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let unknown_crl_vmc_pem = ca.issue_leaf_with_crl(
+            "unkcrl.example",
+            "Unknown CRL Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+            558,
+            Some(&crl_server.url("/missing-404.crl")),
+        );
+        routes.insert("/expired.pem".into(), expired_pem.into_bytes());
+        routes.insert("/untrusted.pem".into(), untrusted_pem.into_bytes());
+        routes.insert("/revcmc.pem".into(), revoked_cmc_pem.into_bytes());
+        routes.insert("/validvmc.pem".into(), valid_vmc_pem.into_bytes());
+        routes.insert("/validcmc.pem".into(), valid_cmc_pem.into_bytes());
+        routes.insert("/unkcrl.pem".into(), unknown_crl_vmc_pem.into_bytes());
+        let server = MockHttpsServer::start(routes);
+
+        struct Dual<'a>(&'a MockHttpsServer, &'a MockHttpsServer);
+        impl HttpFetcher for Dual<'_> {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let fetcher = Dual(&crl_server, &server);
+
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.nocert.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert("default._bimi.nocert.example", &format!("v=BIMI1; l={}", server.url("/logo.svg")), 86400);
+        for (dom, pem) in [
+            ("expired.example", "/expired.pem"),
+            ("untrusted.example", "/untrusted.pem"),
+            ("revcmc.example", "/revcmc.pem"),
+            ("validvmc.example", "/validvmc.pem"),
+            ("validcmc.example", "/validcmc.pem"),
+            ("unkcrl.example", "/unkcrl.pem"),
+        ] {
+            dns.insert(&format!("_dmarc.{dom}"), "v=DMARC1; p=reject; pct=100", 86400);
+            dns.insert(
+                &format!("default._bimi.{dom}"),
+                &format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url(pem)),
+                86400,
+            );
+        }
+
+        for dom in ["nocert.example", "expired.example", "untrusted.example", "revcmc.example"] {
+            let target = EligibleTarget {
+                from_domain: dom.into(),
+                org_domain: dom.into(),
+                selector: "default".into(),
+                cache_key: format!("{dom}|default"),
+            };
+            let res = resolve_domain_with(&store, &target, &dns, &fetcher, &anchors, now);
+            assert_eq!(
+                res.status,
+                BimiStatus::None,
+                "{dom}: must show initials (BimiStatus::None) when cert is missing/expired/invalid/revoked"
+            );
+            assert!(res.rgba_png.is_none());
+            assert!(!res.verified);
+        }
+
+        // Valid VMC -> logo + checkmark.
+        let r_vmc = resolve_domain_with(
+            &store,
+            &EligibleTarget {
+                from_domain: "validvmc.example".into(),
+                org_domain: "validvmc.example".into(),
+                selector: "default".into(),
+                cache_key: "validvmc.example|default".into(),
+            },
+            &dns,
+            &fetcher,
+            &anchors,
+            now,
+        );
+        assert_eq!(r_vmc.status, BimiStatus::Ok);
+        assert!(r_vmc.rgba_png.is_some());
+        assert!(r_vmc.verified);
+
+        // Valid CMC -> logo, NO checkmark.
+        let r_cmc = resolve_domain_with(
+            &store,
+            &EligibleTarget {
+                from_domain: "validcmc.example".into(),
+                org_domain: "validcmc.example".into(),
+                selector: "default".into(),
+                cache_key: "validcmc.example|default".into(),
+            },
+            &dns,
+            &fetcher,
+            &anchors,
+            now,
+        );
+        assert_eq!(r_cmc.status, BimiStatus::Ok);
+        assert!(r_cmc.rgba_png.is_some());
+        assert!(!r_cmc.verified);
+        assert_eq!(r_cmc.mark_kind, MarkKind::Cmc);
+
+        // Unknown CRL -> documented policy: logo WITHOUT checkmark, short cache TTL.
+        let r_unk = resolve_domain_with(
+            &store,
+            &EligibleTarget {
+                from_domain: "unkcrl.example".into(),
+                org_domain: "unkcrl.example".into(),
+                selector: "default".into(),
+                cache_key: "unkcrl.example|default".into(),
+            },
+            &dns,
+            &fetcher,
+            &anchors,
+            now,
+        );
+        assert_eq!(r_unk.status, BimiStatus::Ok);
+        assert!(r_unk.rgba_png.is_some());
+        assert!(!r_unk.verified, "unknown CRL status must not award checkmark");
+        assert!(
+            r_unk.expires_at <= now + MIN_CRL_TTL_SECS,
+            "unknown CRL status must use short re-check TTL"
+        );
+    }
+
+    #[test]
+    fn tdd_r2_3_ask_setting_cancels_inflight_lookup_before_next_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R2AskMVA");
+        let anchors = vec![ca.anchor()];
+        let vmc = ca.issue_leaf(
+            "askcancel.example",
+            "Ask Cancel Inc",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        routes.insert("/vmc.pem".into(), vmc.into_bytes());
+        let server = MockHttpsServer::start(routes);
+
+        struct AskFlippingDns {
+            store: Arc<Store>,
+            calls: AtomicUsize,
+            logo_url: String,
+            cert_url: String,
+        }
+        impl DnsResolver for AskFlippingDns {
+            fn lookup_txt(
+                &self,
+                name: &str,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+                if cancelled() {
+                    return Err(DnsError::Cancelled);
+                }
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Turn ON "Ask before downloading pictures" immediately after the first DNS query!
+                    self.store.set_ask_before_pictures(true).unwrap();
+                    Ok(vec![TxtRecord {
+                        value: "v=DMARC1; p=reject; pct=100".into(),
+                        ttl: 86400,
+                    }])
+                } else if name.contains("_bimi.") {
+                    Ok(vec![TxtRecord {
+                        value: format!("v=BIMI1; l={}; a={}", self.logo_url, self.cert_url),
+                        ttl: 86400,
+                    }])
+                } else {
+                    Err(DnsError::NxDomain)
+                }
+            }
+        }
+        let dns = AskFlippingDns {
+            store: store.clone(),
+            calls: AtomicUsize::new(0),
+            logo_url: server.url("/logo.svg"),
+            cert_url: server.url("/vmc.pem"),
+        };
+        let target = EligibleTarget {
+            from_domain: "askcancel.example".into(),
+            org_domain: "askcancel.example".into(),
+            selector: "default".into(),
+            cache_key: "askcancel.example|default".into(),
+        };
+        let res = resolve_domain_with(&store, &target, &dns, &server, &anchors, 1_765_000_000);
+        assert_eq!(res.status, BimiStatus::Transient);
+        assert_eq!(
+            dns.calls.load(Ordering::SeqCst),
+            1,
+            "turning Ask ON after first DNS query must stop before second DNS query"
+        );
+        assert_eq!(server.fetch_count(), 0, "no HTTPS fetch may occur after Ask turns ON");
+
+        // Now test mock DohTransport directly:
+        // (a) Ask turns ON during first DoH endpoint failure -> fallback endpoint MUST NOT be queried.
+        store.set_ask_before_pictures(false).unwrap();
+        struct FallbackCancellingTransport {
+            store: Arc<Store>,
+            requests: AtomicUsize,
+        }
+        impl DohTransport for FallbackCancellingTransport {
+            fn post_dns(
+                &self,
+                _endpoint: &str,
+                _wire_query: &[u8],
+            ) -> std::result::Result<Vec<u8>, String> {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                self.store.set_ask_before_pictures(true).unwrap();
+                Err("primary timeout".into())
+            }
+        }
+        let fb_transport = Arc::new(FallbackCancellingTransport {
+            store: store.clone(),
+            requests: AtomicUsize::new(0),
+        });
+        let doh_fb = DohDnsResolver::with_transport(fb_transport.clone());
+        let fb_res = doh_fb.lookup_txt("_dmarc.cancel.example", &|| {
+            store.ask_before_pictures().unwrap_or(false)
+        });
+        assert_eq!(fb_res, Err(DnsError::Cancelled));
+        assert_eq!(
+            fb_transport.requests.load(Ordering::SeqCst),
+            1,
+            "DoH fallback endpoint must NOT be contacted after Ask turns ON"
+        );
+
+        // (b) Ask turns ON after A query in lookup_ips -> AAAA query MUST NOT be sent.
+        store.set_ask_before_pictures(false).unwrap();
+        struct AToAaaaCancellingTransport {
+            store: Arc<Store>,
+            requests: AtomicUsize,
+        }
+        impl DohTransport for AToAaaaCancellingTransport {
+            fn post_dns(
+                &self,
+                _endpoint: &str,
+                wire_query: &[u8],
+            ) -> std::result::Result<Vec<u8>, String> {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                self.store.set_ask_before_pictures(true).unwrap();
+                // Return valid A record response (93.184.216.34)
+                let mut resp = wire_query.to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0x00;
+                resp[7] = 0x01;
+                resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+                Ok(resp)
+            }
+        }
+        let ip_transport = Arc::new(AToAaaaCancellingTransport {
+            store: store.clone(),
+            requests: AtomicUsize::new(0),
+        });
+        let doh_ip = DohDnsResolver::with_transport(ip_transport.clone());
+        let ip_res = doh_ip.lookup_ips("cdn.cancel.example", &|| {
+            store.ask_before_pictures().unwrap_or(false)
+        });
+        assert_eq!(ip_res, Err(DnsError::Cancelled));
+        assert_eq!(
+            ip_transport.requests.load(Ordering::SeqCst),
+            1,
+            "AAAA query must NOT be sent after Ask turns ON during A query"
+        );
+    }
+
+    #[test]
+    fn tdd_r2_4_subdomain_beacon_capped_per_org_domain_per_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ca = TestCaFixture::new("R2SubMVA");
+        let anchors = vec![ca.anchor()];
+        let now: i64 = 1_765_000_000;
+
+        let mut routes = HashMap::new();
+        routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
+        for sub in ["u1", "u2", "u3", "u4"] {
+            let dom = format!("{sub}.example.test");
+            let vmc = ca.issue_leaf(
+                &dom,
+                "Beacon Corp",
+                "Registered Mark",
+                VALID_SVG,
+                (2024, 1, 1),
+                (2028, 1, 1),
+            );
+            routes.insert(format!("/{sub}.pem"), vmc.into_bytes());
+        }
+        let server = MockHttpsServer::start(routes);
+
+        struct RecordingDns {
+            records: HashMap<String, Vec<TxtRecord>>,
+            queries: Mutex<Vec<String>>,
+        }
+        impl DnsResolver for RecordingDns {
+            fn lookup_txt(
+                &self,
+                name: &str,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+                if cancelled() {
+                    return Err(DnsError::Cancelled);
+                }
+                self.queries.lock().unwrap().push(name.to_ascii_lowercase());
+                self.records
+                    .get(&name.to_ascii_lowercase())
+                    .cloned()
+                    .ok_or(DnsError::NxDomain)
+            }
+        }
+        let mut records = HashMap::new();
+        for sub in ["u1", "u2", "u3", "u4"] {
+            let dom = format!("{sub}.example.test");
+            records.insert(
+                format!("_dmarc.{dom}"),
+                vec![TxtRecord {
+                    value: "v=DMARC1; p=reject; pct=100".into(),
+                    ttl: 86400,
+                }],
+            );
+            records.insert(
+                format!("default._bimi.{dom}"),
+                vec![TxtRecord {
+                    value: format!("v=BIMI1; l={}; a={}", server.url("/logo.svg"), server.url(&format!("/{sub}.pem"))),
+                    ttl: 86400,
+                }],
+            );
+        }
+        let dns = RecordingDns {
+            records,
+            queries: Mutex::new(Vec::new()),
+        };
+
+        for sub in ["u1", "u2", "u3"] {
+            let dom = format!("{sub}.example.test");
+            let target = EligibleTarget {
+                from_domain: dom.clone(),
+                org_domain: "example.test".into(),
+                selector: "default".into(),
+                cache_key: format!("{dom}|default"),
+            };
+            let res = resolve_domain_with(&store, &target, &dns, &server, &anchors, now);
+            assert_eq!(res.status, BimiStatus::Ok, "{dom} within daily cap must resolve");
+        }
+        let queries_before_u4 = dns.queries.lock().unwrap().len();
+        let target_u4 = EligibleTarget {
+            from_domain: "u4.example.test".into(),
+            org_domain: "example.test".into(),
+            selector: "default".into(),
+            cache_key: "u4.example.test|default".into(),
+        };
+        let r4 = resolve_domain_with(&store, &target_u4, &dns, &server, &anchors, now + 10);
+        let queries_after_u4 = dns.queries.lock().unwrap().clone();
+        assert!(
+            !queries_after_u4[queries_before_u4..]
+                .iter()
+                .any(|q| q.contains("u4.example.test")),
+            "4th subdomain u4.example.test must NOT trigger per-subdomain DNS beacon queries: {:?}",
+            &queries_after_u4[queries_before_u4..]
+        );
+        assert_eq!(r4.status, BimiStatus::None, "capped 4th subdomain must show initials");
+
+        // After 24h window rolls over, u4.example.test is allowed in the next day's budget.
+        let r4_next_day = resolve_domain_with(&store, &target_u4, &dns, &server, &anchors, now + 86_401);
+        assert_eq!(r4_next_day.status, BimiStatus::Ok, "daily subdomain budget must reset after 24h");
+    }
+
+    #[test]
+    fn tdd_r2_5_public_only_filter_and_settings_disclosure() {
+        // 1. Full PublicOnly IP filtering: CGNAT, IPv4-mapped IPv6 loopback, multicast, doc, 6to4, Teredo.
+        assert!(
+            filter_public_ips(&[IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))]).is_err(),
+            "CGNAT 100.64.0.1 must be rejected by PublicOnly filter"
+        );
+        assert!(
+            filter_public_ips(&["::ffff:127.0.0.1".parse::<IpAddr>().unwrap()]).is_err(),
+            "IPv4-mapped IPv6 loopback must be rejected by PublicOnly filter"
+        );
+        assert!(
+            filter_public_ips(&[IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))]).is_err(),
+            "multicast must be rejected"
+        );
+        assert!(
+            filter_public_ips(&[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]).is_err(),
+            "TEST-NET-1 documentation IP must be rejected"
+        );
+        assert!(
+            filter_public_ips(&["2002:0a00:0001::1".parse::<IpAddr>().unwrap()]).is_err(),
+            "6to4 IPv6 must be rejected"
+        );
+        assert!(
+            filter_public_ips(&["2001:0::1".parse::<IpAddr>().unwrap()]).is_err(),
+            "Teredo IPv6 must be rejected"
+        );
+
+        // 2. Opt-in DoH setting defaults to OFF (system DNS resolver is default), and persists ON/OFF.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        assert!(!store.bimi_use_doh().unwrap(), "Cloudflare/Google DoH must be OFF by default");
+        store.set_bimi_use_doh(true).unwrap();
+        assert!(store.bimi_use_doh().unwrap());
+        drop(store);
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert!(reopened.bimi_use_doh().unwrap(), "bimi_use_doh must persist across reopen");
+
+        // 3. SystemDnsResolver honours cancellation immediately before OS calls.
+        let sys = SystemDnsResolver;
+        assert_eq!(sys.lookup_txt("_dmarc.example.com", &|| true), Err(DnsError::Cancelled));
+        assert_eq!(sys.lookup_ips("example.com", &|| true), Err(DnsError::Cancelled));
+
+        // 4. Windows proxy parser handles both flat and per-scheme formats.
+        assert_eq!(
+            parse_windows_proxy_server("proxy.corp:8080"),
+            Some("http://proxy.corp:8080".into())
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=10.0.0.1:8080;https=10.0.0.1:8443"),
+            Some("http://10.0.0.1:8443".into())
+        );
+
+        // 5. Settings disclosure text (EN + AR) removes inaccurate "once per domain",
+        //    names system resolver, and documents Cloudflare/Google opt-in + proxy bypass.
+        let slint = std::fs::read_to_string("src/ui/desktop.slint").unwrap();
+        assert!(
+            !slint.contains("once per domain"),
+            "desktop.slint must not contain inaccurate 'once per domain' wording"
+        );
+        assert!(
+            slint.contains("system DNS resolver"),
+            "desktop.slint must disclose that the system DNS resolver is used by default"
+        );
+        assert!(
+            slint.contains("Cloudflare") && slint.contains("Google") && slint.contains("ignore your system proxy"),
+            "desktop.slint must have opt-in DoH toggle naming Cloudflare and Google and noting proxy bypass"
+        );
+        let ar_po = std::fs::read_to_string("assets/translations/ar/LC_MESSAGES/bareed-desktop.po").unwrap();
+        assert!(
+            !ar_po.contains("مرة واحدة لكل نطاق"),
+            "bareed-desktop.po must remove inaccurate Arabic 'once per domain' wording"
+        );
+        assert!(
+            ar_po.contains("محلِّل DNS في النظام")
+                && ar_po.contains("Cloudflare")
+                && ar_po.contains("Google"),
+            "bareed-desktop.po must include Arabic system-resolver and Cloudflare/Google DoH translations"
+        );
+    }
+
+    #[test]
+    fn tdd_r2_6_unrelated_header_fetch_does_not_invalidate_other_row_logo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-stamp";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "u@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        for (id, rem) in [("msg-a", "rem-a"), ("msg-b", "rem-b")] {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id, "remote": rem, "folder": "INBOX", "subject": "Hello",
+                        "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                        "authHeaders": [{
+                            "kind": "auth",
+                            "value": "mx.google.com; spf=pass; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                            "aboveBoundary": true
+                        }]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        }
+        let worker = Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        );
+        // Seed msg-a in worker.message_cache as if it was just resolved.
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "msg-a".into()),
+                CachedUiLogo {
+                    rgba_png: Some(vec![1, 2, 3]),
+                    verified: true,
+                    verified_org: "Acme".into(),
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_message_stamp(acct, "msg-a"),
+                },
+            );
+        }
+        assert!(worker.cached_for_message(acct, "msg-a").is_some());
+
+        // Fetch headers for UNRELATED msg-b!
+        store
+            .cache_policy_headers(
+                acct,
+                "msg-b",
+                "rem-b",
+                &serde_json::json!({
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; spf=pass; dkim=pass header.d=other.example; dmarc=pass header.from=other.example",
+                        "aboveBoundary": true
+                    }],
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                }),
+            )
+            .unwrap();
+
+        assert!(
+            worker.cached_for_message(acct, "msg-a").is_some(),
+            "header fetch for unrelated msg-b must NOT invalidate msg-a's cached logo"
+        );
+
+        // Updating msg-a itself (e.g. spamFlag=YES) MUST invalidate msg-a's cached logo.
+        store
+            .cache_policy_headers(
+                acct,
+                "msg-a",
+                "rem-a",
+                &serde_json::json!({
+                    "spamFlag": "YES",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                }),
+            )
+            .unwrap();
+        assert!(
+            worker.cached_for_message(acct, "msg-a").is_none(),
+            "updating msg-a itself must invalidate msg-a's cached logo"
+        );
+    }
+
+    #[test]
+    fn tdd_r2_7_bounded_map_is_real_lru_on_get_and_replace() {
+        // 1. Read refreshes recency: insert A, insert B, read A, insert C -> A survives, B evicted.
+        let mut bm: BoundedMap<&str, usize> = BoundedMap::new(2);
+        bm.insert("A", 1);
+        bm.insert("B", 2);
+        assert_eq!(bm.get(&"A"), Some(&1));
+        bm.insert("C", 3);
+        assert_eq!(bm.get(&"A"), Some(&1), "A was read recently and must survive eviction");
+        assert_eq!(bm.get(&"B"), None, "B was least recently used and must be evicted");
+        assert_eq!(bm.get(&"C"), Some(&3));
+
+        // 2. Replace refreshes recency: insert A(1), insert B(2), replace A(10), insert C(3) -> A survives, B evicted.
+        let mut bm2: BoundedMap<&str, usize> = BoundedMap::new(2);
+        bm2.insert("A", 1);
+        bm2.insert("B", 2);
+        bm2.insert("A", 10);
+        bm2.insert("C", 3);
+        assert_eq!(bm2.get(&"A"), Some(&10), "replaced A must survive eviction");
+        assert_eq!(bm2.get(&"B"), None, "B must be evicted after A was replaced");
+        assert_eq!(bm2.get(&"C"), Some(&3));
+    }
+
+    #[test]
+    fn tdd_r2_8_failing_dkim_signature_cannot_authorize_custom_bimi_selector() {
+        let parse_sigs = |map: &serde_json::Map<String, serde_json::Value>| -> Vec<DkimSignatureCoverage> {
+            map.get("bimiSelectorDkimSignatures")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let obj = item.as_object()?;
+                            Some(DkimSignatureCoverage {
+                                domain: obj.get("d")?.as_str()?.to_owned(),
+                                selector: obj.get("s").and_then(|v| v.as_str()).map(str::to_owned),
+                                b_prefix: obj.get("b").and_then(|v| v.as_str()).map(str::to_owned),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Case 1: With header.b binding — passing sig does NOT cover selector, failing sig DOES.
+        let mut target = serde_json::json!({
+            "folder": "INBOX",
+            "from": { "emailAddress": { "name": "Acme", "address": "news@acme.example" } }
+        });
+        crate::pictures::apply_policy_headers(
+            &mut target,
+            [
+                (
+                    "Authentication-Results",
+                    "mx.google.com; dkim=pass header.d=acme.example header.s=s1 header.b=PASSING1; dkim=fail header.d=acme.example header.s=s2 header.b=FAILING2; dmarc=pass header.from=acme.example",
+                ),
+                (
+                    "DKIM-Signature",
+                    "v=1; a=rsa-sha256; d=acme.example; s=s1; h=from:subject; b=PASSING1111111111",
+                ),
+                (
+                    "DKIM-Signature",
+                    "v=1; a=rsa-sha256; d=acme.example; s=s2; h=from:bimi-selector; b=FAILING2222222222",
+                ),
+                ("BIMI-Selector", "v=BIMI1; s=tracker;"),
+            ],
+        );
+        let map = target.as_object().unwrap();
+        let policy = policy_input_from_map("acct", map, Some("inbox"), ReceivingProvider::Gmail, "");
+        let bimi_selector = map.get("bimiSelector").and_then(|v| v.as_str());
+        let dkim_domains: Vec<String> = map
+            .get("bimiSelectorDkimDomains")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let dkim_sigs = parse_sigs(map);
+        let elig = evaluate_eligibility(&EligibilityInput {
+            policy: &policy,
+            bimi_selector,
+            bimi_selector_dkim_domains: &dkim_domains,
+            bimi_selector_dkim_signatures: &dkim_sigs,
+            show_sender_logos: true,
+        })
+        .expect("passing aligned DKIM + DMARC still eligible for default selector");
+        assert_eq!(
+            elig.selector, "default",
+            "failing DKIM signature covering BIMI-Selector must NOT authorize custom selector"
+        );
+
+        // Case 2: Without header.b — any failing DKIM for that d= rejects the custom selector.
+        let mut target_no_b = serde_json::json!({
+            "folder": "INBOX",
+            "from": { "emailAddress": { "name": "Acme", "address": "news@acme.example" } }
+        });
+        crate::pictures::apply_policy_headers(
+            &mut target_no_b,
+            [
+                (
+                    "Authentication-Results",
+                    "mx.google.com; dkim=pass header.d=acme.example; dkim=fail header.d=acme.example; dmarc=pass header.from=acme.example",
+                ),
+                (
+                    "DKIM-Signature",
+                    "v=1; a=rsa-sha256; d=acme.example; s=s1; h=from:subject; b=PASSING1111111111",
+                ),
+                (
+                    "DKIM-Signature",
+                    "v=1; a=rsa-sha256; d=acme.example; s=s2; h=from:bimi-selector; b=FAILING2222222222",
+                ),
+                ("BIMI-Selector", "v=BIMI1; s=tracker;"),
+            ],
+        );
+        let map2 = target_no_b.as_object().unwrap();
+        let policy2 = policy_input_from_map("acct", map2, Some("inbox"), ReceivingProvider::Gmail, "");
+        let dkim_sigs2 = parse_sigs(map2);
+        let elig2 = evaluate_eligibility(&EligibilityInput {
+            policy: &policy2,
+            bimi_selector: map2.get("bimiSelector").and_then(|v| v.as_str()),
+            bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &dkim_sigs2,
+            show_sender_logos: true,
+        })
+        .unwrap();
+        assert_eq!(
+            elig2.selector, "default",
+            "without header.b, a failing DKIM for the same d= must reject custom selector"
+        );
+
+        // Case 3: Positive — when the passing signature ITSELF covers bimi-selector (bound via header.b), selector IS honored.
+        let mut target_ok = serde_json::json!({
+            "folder": "INBOX",
+            "from": { "emailAddress": { "name": "Acme", "address": "news@acme.example" } }
+        });
+        crate::pictures::apply_policy_headers(
+            &mut target_ok,
+            [
+                (
+                    "Authentication-Results",
+                    "mx.google.com; dkim=pass header.d=acme.example header.s=s1 header.b=PASSING1; dkim=fail header.d=acme.example header.s=s2 header.b=FAILING2; dmarc=pass header.from=acme.example",
+                ),
+                (
+                    "DKIM-Signature",
+                    "v=1; a=rsa-sha256; d=acme.example; s=s1; h=from:bimi-selector; b=PASSING1111111111",
+                ),
+                (
+                    "DKIM-Signature",
+                    "v=1; a=rsa-sha256; d=acme.example; s=s2; h=from:subject; b=FAILING2222222222",
+                ),
+                ("BIMI-Selector", "v=BIMI1; s=brand2026;"),
+            ],
+        );
+        let map3 = target_ok.as_object().unwrap();
+        let policy3 = policy_input_from_map("acct", map3, Some("inbox"), ReceivingProvider::Gmail, "");
+        let dkim_sigs3 = parse_sigs(map3);
+        let elig3 = evaluate_eligibility(&EligibilityInput {
+            policy: &policy3,
+            bimi_selector: map3.get("bimiSelector").and_then(|v| v.as_str()),
+            bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &dkim_sigs3,
+            show_sender_logos: true,
+        })
+        .unwrap();
+        assert_eq!(
+            elig3.selector, "brand2026",
+            "custom selector covered by a passing signature bound via header.b must be honored"
+        );
+    }
+
+    #[test]
+    fn tdd_r2_9_gmail_forged_auth_header_below_boundary_gives_none() {
+        let mut p = PolicyInput {
+            account: "acct1".into(),
+            sender: "billing@acme.example".into(),
+            from_name: "Acme Corp".into(),
+            folder: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            has_policy_evidence: true,
+            ..Default::default()
+        };
+        p.auth_headers.push(AuthHeader {
+            kind: AuthHeaderKind::Auth,
+            value: "mx.google.com; spf=pass; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example".into(),
+            above_boundary: false,
+        });
+        assert!(
+            trusted_auth_headers(&p.auth_headers, ReceivingProvider::Gmail, None).is_empty(),
+            "Gmail trusted_auth_headers must reject headers below external Received boundary"
+        );
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "Gmail with only a forged Authentication-Results below boundary must give None"
+        );
     }
 }

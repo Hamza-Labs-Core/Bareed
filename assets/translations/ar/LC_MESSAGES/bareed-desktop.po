@@ -3416,5 +3416,11 @@ msgstr "مرسِل موثّق"
 msgid "Show sender logos (BIMI)"
 msgstr "إظهار شعارات المرسِلين (BIMI)"
 
-msgid "Looks up authenticated sender domains over encrypted DNS and downloads the brand's logo once per domain. When \"Ask before downloading pictures\" is on, only already-cached logos are shown."
-msgstr "يبحث عن نطاقات المرسِلين الموثَّقين عبر DNS مشفَّر وينزّل شعار العلامة التجارية مرة واحدة لكل نطاق. عند تفعيل «السؤال قبل تنزيل الصور»، تُعرض الشعارات المخزّنة مسبقًا فقط."
+msgid "Verifies authenticated sender domains using your system DNS resolver and fetches certified brand logos, caching results locally. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown."
+msgstr "يتحقق من نطاقات المرسِلين الموثَّقين باستخدام محلِّل DNS في النظام ويجلب شعارات العلامات التجارية الموثَّقة، مع تخزين النتائج محليًا. عند تفعيل «السؤال قبل تنزيل الصور»، لا تُجرى أي عمليات بحث جديدة وتُعرض الشعارات المخزّنة مسبقًا فقط."
+
+msgid "Use Cloudflare and Google encrypted DNS for sender logos"
+msgstr "استخدام DNS المشفَّر من Cloudflare وGoogle لشعارات المرسِلين"
+
+msgid "Sends sender-logo DNS lookups directly to Cloudflare (1.1.1.1) and Google (8.8.8.8) over DNS-over-HTTPS instead of your system resolver. These DNS lookups ignore your system proxy."
+msgstr "يرسل استعلامات DNS لشعارات المرسِلين مباشرة إلى Cloudflare (1.1.1.1) وGoogle (8.8.8.8) عبر DNS-over-HTTPS بدلًا من محلِّل النظام. تتجاهل هذه الاستعلامات إعدادات الوكيل في النظام."

@@ -1135,6 +1135,7 @@ fn start() -> Result<()> {
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             let show_logos = store.show_sender_logos()?;
+            let bimi_use_doh = store.bimi_use_doh()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
@@ -1146,7 +1147,7 @@ fn start() -> Result<()> {
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, language, hijri, ask_pictures, show_logos),
+                (sync, conversations, focused, cal_view, language, hijri, ask_pictures, show_logos, bimi_use_doh),
             ))
         })()
         .map_err(|e| startup_message(e.as_ref()));
@@ -1159,7 +1160,7 @@ fn start() -> Result<()> {
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, language, hijri, ask_pictures, show_logos),
+                (sync, conversations, focused, cal_view, language, hijri, ask_pictures, show_logos, bimi_use_doh),
             )) => {
                 *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 update::bind(&ui, installed, resolved_root);
@@ -1172,6 +1173,7 @@ fn start() -> Result<()> {
                 ui.set_hijri_dates(hijri);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_show_sender_logos(show_logos);
+                ui.set_bimi_use_doh(bimi_use_doh);
                 ui.set_search_indexing(!store.search_v2_ready());
                 let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
                 if resolved_lang != i18n::current_lang() {
@@ -1308,6 +1310,11 @@ fn start() -> Result<()> {
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_show_sender_logos(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("bimi-doh:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_bimi_use_doh(on, rev)
                                 } else {
                                     settings_store.set_theme(&mode)
                                 };
@@ -1466,6 +1473,24 @@ fn start() -> Result<()> {
                     .unwrap_or(0);
                 with_state(|w| w.set_show_sender_logos(on, &ui));
                 let _ = theme_tx.send(format!("sender-logos:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_bimi_doh({
+        let theme_tx = theme_tx.clone();
+        let live_store = live_store.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_bimi_use_doh(on);
+                let rev = live_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|store| store.publish_bimi_use_doh(on))
+                    .unwrap_or(0);
+                let _ = theme_tx.send(format!("bimi-doh:{}:{rev}", u8::from(on)));
             }
         }
     });

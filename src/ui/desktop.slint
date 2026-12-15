@@ -624,6 +624,8 @@ export component Desktop inherits Window {
     callback toggle-ask-pictures(bool);
     in property <bool> show-sender-logos: true;
     callback toggle-sender-logos(bool);
+    in property <bool> bimi-use-doh: false;
+    callback toggle-bimi-doh(bool);
     in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
     in property <bool> text-next; in property <bool> text-previous;
     in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
@@ -2298,7 +2300,66 @@ export component Desktop inherits Window {
                                 }
                             }
                             Text {
-                                text: @tr("Looks up authenticated sender domains over encrypted DNS and downloads the brand's logo once per domain. When \"Ask before downloading pictures\" is on, only already-cached logos are shown.");
+                                text: @tr("Verifies authenticated sender domains using your system DNS resolver and fetches certified brand logos, caching results locally. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown.");
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 6px;
+                                border-width: bimi-doh-keys.has-focus ? 2px : 0px;
+                                border-color: Colors.accent;
+                                background: bimi-doh-hit.has-hover ? Colors.hover : transparent;
+                                accessible-role: checkbox;
+                                accessible-checkable: true;
+                                accessible-checked: root.bimi-use-doh;
+                                accessible-label: @tr("Use Cloudflare and Google encrypted DNS for sender logos");
+                                accessible-action-default => { root.toggle-bimi-doh(!root.bimi-use-doh); }
+                                forward-focus: bimi-doh-keys;
+                                bimi-doh-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Return || e.text == " ") {
+                                            root.toggle-bimi-doh(!root.bimi-use-doh);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                Rectangle {
+                                    x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                    y: 8px;
+                                    width: 16px;
+                                    height: 16px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: root.bimi-use-doh ? Colors.accent : Colors.muted;
+                                    background: root.bimi-use-doh ? Colors.accent : transparent;
+                                    if root.bimi-use-doh: Text {
+                                        text: "✓";
+                                        color: Colors.dark ? #1d1633 : white;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Label {
+                                    x: root.rtl ? 10px : 30px;
+                                    width: max(0px, parent.width - 40px);
+                                    height: parent.height;
+                                    text: @tr("Use Cloudflare and Google encrypted DNS for sender logos");
+                                    font-weight: 500;
+                                    horizontal-alignment: root.rtl ? right : left;
+                                }
+                                bimi-doh-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { bimi-doh-keys.focus(); root.toggle-bimi-doh(!root.bimi-use-doh); }
+                                }
+                            }
+                            Text {
+                                text: @tr("Sends sender-logo DNS lookups directly to Cloudflare (1.1.1.1) and Google (8.8.8.8) over DNS-over-HTTPS instead of your system resolver. These DNS lookups ignore your system proxy.");
                                 color: Colors.muted;
                                 font-size: 11.5px;
                                 wrap: word-wrap;
