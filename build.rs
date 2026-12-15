@@ -13,6 +13,7 @@ fn main() {
     let translations_dir = manifest_dir.join("assets/translations");
     let ar_po = translations_dir.join("ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=src/ui/desktop.slint");
+    println!("cargo:rerun-if-changed=src/ui/widgets.slint");
     println!("cargo:rerun-if-changed=assets/translations/ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=assets/fonts/NotoSansArabic-Variable.ttf");
 

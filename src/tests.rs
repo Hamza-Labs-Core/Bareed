@@ -15099,7 +15099,7 @@ mod toolbar {
     use std::time::Duration;
     slint::slint! {
         #[edition = "1.19"]
-        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/desktop.slint";
+        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/widgets.slint";
         export component Probe inherits Window {
             in property <bool> active;
             in property <string> action;
@@ -15116,9 +15116,11 @@ mod toolbar {
         }
         export component InfoBarProbe inherits Window {
             in property <bool> rtl;
+            in property <string> warning: @tr("Pictures were blocked to protect your privacy");
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
+            in property <bool> wrap;
             out property <length> bar-h: bar.bar-height;
             out property <length> icon-x: bar.icon-x;
             out property <length> icon-w: bar.icon-width;
@@ -15137,7 +15139,8 @@ mod toolbar {
                 y: 0px;
                 width: root.bar-w;
                 rtl: root.rtl;
-                message: @tr("Pictures were blocked to protect your privacy");
+                wrap: root.wrap;
+                message: root.warning;
                 action1-text: @tr("Download pictures");
                 action1-hint: @tr("Download pictures for this message");
                 action2-text: root.a2-text;
@@ -15227,6 +15230,201 @@ mod toolbar {
         assert_eq!(ui.get_tip(), "Focused");
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
         assert_eq!(ui.get_tip(), "");
+    }
+
+    fn link_warning() -> InfoBarProbe {
+        use crate::pictures::{self, BlockReason, Decision, PolicyInput};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = InfoBarProbe::new().unwrap();
+        let desktop = crate::Desktop::new().unwrap();
+        let policy = PolicyInput {
+            sender: "x@airline-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![pictures::AuthHeader {
+                kind: pictures::AuthHeaderKind::Auth,
+                value: "mx.test; dkim=pass header.d=airline-example.test".into(),
+                above_boundary: true,
+            }],
+            html: r#"<a href="https://click.tracker-example.test/abc">airline-example.test</a>
+                <a href="https://click.tracker-example.test/def">payments-example.test</a>"#.into(),
+            ..Default::default()
+        };
+        let (decision, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
+        let Decision::Block(reason) = decision else { panic!("expected link warning") };
+        assert_eq!(reason, BlockReason::LinkDomainMismatch);
+        pictures::set_picture_reason(&desktop, Some(reason), link);
+        assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+        ui.set_warning(desktop.get_suspicious_picture_message());
+        ui.set_wrap(true);
+        ui.set_a2_text("".into());
+        ui
+    }
+
+    #[test]
+    fn suspicious_reasons_wrap() {
+        let ui = link_warning();
+        ui.set_bar_w(260.);
+        for rtl in [false, true] {
+            ui.set_rtl(rtl);
+            let h = ui.get_bar_h();
+            assert!(h > 30., "expected wrapped warning, got {h}px");
+            if rtl {
+                assert!(ui.get_a1_x() + ui.get_a1_w() <= ui.get_msg_x());
+            } else {
+                assert!(ui.get_msg_x() + ui.get_msg_w() <= ui.get_a1_x());
+            }
+        }
+    }
+
+    #[test]
+    fn suspicious_reasons_hosts() {
+        let ui = link_warning();
+        let label = ui.get_bar_label();
+        assert!(label.contains("payments-example.test") && label.contains("click.tracker-example.test"), "{label}");
+        assert!(label.contains(&crate::bidi::safe_address("payments-example.test")));
+        assert!(label.contains(&crate::bidi::safe_address("click.tracker-example.test")));
+        assert!(!label.contains('…') && !label.contains("..."));
+    }
+
+    #[test]
+    fn suspicious_reasons_clear_previous_hosts() {
+        use crate::pictures::{self, BlockReason, PolicyInput};
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        let policy = PolicyInput {
+            html: r#"<a href="https://evil.test">bank-example.test</a>"#.into(),
+            ..Default::default()
+        };
+        let (_, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
+        pictures::set_picture_reason(&desktop, Some(BlockReason::LinkDomainMismatch), link);
+        assert!(desktop.get_suspicious_picture_message().contains("bank-example.test"));
+        for (reason, text) in [
+            (BlockReason::AuthFailure, "failed authentication"),
+            (BlockReason::DisplayNameImpersonation, "different email address"),
+            (BlockReason::ProviderSpamFlag, "marked this message as spam"),
+        ] {
+            pictures::set_picture_reason(&desktop, Some(reason), None);
+            assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+            assert!(desktop.get_suspicious_picture_message().contains(text));
+            assert!(desktop.get_picture_warning().shown.is_empty());
+            assert!(desktop.get_picture_warning().target.is_empty());
+        }
+    }
+
+    #[test]
+    fn suspicious_reasons_name_the_unrelated_organization() {
+        use crate::pictures::{self, AuthHeader, AuthHeaderKind, BlockReason, Decision, PathHints, PolicyInput};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&desktop);
+        // Named by its own stamp, or shown only by stamps too many to keep.
+        for (orgs, more_orgs, text) in [
+            (vec!["relay-example.onmicrosoft.com".to_owned()], false, "relayed this message as if it came from"),
+            (vec![], true, "relayed this message through Microsoft 365"),
+        ] {
+            let named = !orgs.is_empty();
+            let policy = PolicyInput {
+                sender: "noreply@harbor-example.test".into(),
+                trusted_auth_host: "mx.test".into(),
+                auth_headers: vec![AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test".into(),
+                    above_boundary: true,
+                }],
+                path_hints: PathHints {
+                    orgs,
+                    more_orgs,
+                    hybrid: true,
+                    sfp_1501: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let verdict = pictures::judge_pictures(&policy, |_, _| false);
+            let Decision::Block(reason) = verdict.decision else { panic!("expected a warning") };
+            assert_eq!(reason, BlockReason::ForeignTenant);
+            pictures::set_picture_reason(&desktop, Some(reason), verdict.detail);
+            assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+            let message = desktop.get_suspicious_picture_message();
+            assert!(message.contains(text), "{message}");
+            assert_eq!(
+                message.contains(&crate::bidi::safe_address("relay-example.onmicrosoft.com")),
+                named,
+                "{message}"
+            );
+            assert!(message.contains(&crate::bidi::safe_address("harbor-example.test")), "{message}");
+        }
+        // Without a relay marker the same finding is a note, not a warning.
+        let policy = PolicyInput {
+            sender: "noreply@harbor-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test".into(),
+                above_boundary: true,
+            }],
+            path_hints: PathHints {
+                orgs: vec!["parent-example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let verdict = pictures::judge_pictures(&policy, |_, _| false);
+        assert_eq!(verdict.decision, Decision::Allow);
+        assert!(verdict.detail.is_none());
+        pictures::set_picture_reason(&desktop, None, verdict.detail);
+        pictures::set_authorship_note(&desktop, &verdict.authorship, &policy.sender);
+        assert_eq!(desktop.get_picture_block_reason(), "");
+        let note = desktop.get_authorship_message();
+        assert!(
+            note.starts_with("We checked how this message arrived, but couldn't confirm it came from ")
+                && note.contains("It arrived through the Microsoft 365 organization"),
+            "{note}"
+        );
+        assert!(note.contains(&crate::bidi::safe_address("parent-example.test")), "{note}");
+        assert!(note.contains(&crate::bidi::safe_address("harbor-example.test")), "{note}");
+    }
+
+    #[test]
+    fn path_only_mail_shows_a_neutral_note_and_never_a_verified_one() {
+        use crate::pictures::{self, Authorship};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&desktop);
+        let sender = "noreply@harbor-example.test";
+        let domain = crate::bidi::safe_address("harbor-example.test");
+        pictures::set_authorship_note(&desktop, &Authorship::PathOnly { relay: "outlook.com".into() }, sender);
+        let note = desktop.get_authorship_message();
+        assert_eq!(
+            note,
+            format!(
+                "This message came through {}'s mail servers, but we couldn't confirm {domain} sent it.",
+                crate::bidi::safe_address("outlook.com")
+            )
+        );
+        for unnamed in [
+            Authorship::PathOnly { relay: String::new() },
+            Authorship::ForeignTenant { org: String::new(), relayed: false },
+        ] {
+            pictures::set_authorship_note(&desktop, &unnamed, sender);
+            let note = desktop.get_authorship_message();
+            assert_eq!(
+                note,
+                format!("We checked how this message arrived, but couldn't confirm it came from {domain}."),
+                "{unnamed:?}"
+            );
+        }
+        for quiet in [
+            Authorship::Signed("harbor-example.test".into()),
+            Authorship::ForeignTenant { org: "relay-example.onmicrosoft.com".into(), relayed: true },
+            Authorship::Failed,
+            Authorship::Unknown,
+        ] {
+            pictures::set_authorship_note(&desktop, &quiet, sender);
+            assert_eq!(desktop.get_authorship_message(), "", "{quiet:?}");
+        }
     }
 
     #[test]
