@@ -936,7 +936,7 @@ fn reader_waits_for_lifecycle_and_cancels_before_io() {
 fn inspection_proton_details_no_files_or_unlock() {
     let (base, log) = fixtures::http(|r| {
         let mut reply = match r.path.as_str() {
-            "/mail/v4/messages/m" => json!({"Message":{"Header":"From: real@proton.test\r\nMessage-ID: <real@test>",
+            "/mail/v4/messages/m" => json!({"Message":{"Header":"From: sender@example.test\r\nMessage-ID: <outer@example.test>",
                 "Attachments":[{"ID":"must-not-download"}]}}),
             _ => return (404, "{}".into()),
         };
@@ -1022,7 +1022,7 @@ fn fetch_encrypted_attachments_and_signed_mime() {
     let valid = body(&mime);
     let invalid = body(&mime.replace("verified text", "changed text"));
     let unsigned = body("<b>hello</b>");
-    let forged = body(&format!("From: ceo@bank.test\r\nDate: Wed, 9 Dec 2026 13:00:00 +0000\r\nMessage-ID: <fake@test>\r\nReceived: from evil.test by fake.test; Wed, 9 Dec 2026 13:00:00 +0000\r\n{mime}"));
+    let inner = body(&format!("From: other@example.test\r\nDate: Wed, 9 Dec 2026 13:00:00 +0000\r\nMessage-ID: <inner@example.test>\r\nReceived: from inner.example.test by relay.example.test; Wed, 9 Dec 2026 13:00:00 +0000\r\n{mime}"));
     let user_response = users.clone();
     let (base, _) = fixtures::http_bytes(move |r| {
         let mut result = match r.path.as_str() {
@@ -1031,13 +1031,15 @@ fn fetch_encrypted_attachments_and_signed_mime() {
                 json!({"Addresses":[{"ID":"a","Email":"test@example.test","Status":1,"Send":1,"Keys":[private]}]})
             }
             "/mail/v4/attachments/file" => return (200, vec![], data.clone()),
-            "/mail/v4/messages/latin" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Header":"From: real@proton.test"}}),
-            "/mail/v4/messages/nested" => json!({"Message":{"MIMEType":"message/rfc822","Body":forged,
-                "Header":"Authentication-Results: mail.proton.me; dkim=pass\r\nReceived: from outer.test by mail.proton.me; Wed, 9 Dec 2026 09:00:00 +0000\r\nFrom: real@proton.test"}}),
-            "/mail/v4/messages/forged" => json!({"Message":{"MIMEType":"multipart/signed","Body":forged,
-                "Header":"From: real@proton.test\r\nDate: Wed, 9 Dec 2026 09:00:00 +0000\r\nMessage-ID: <real@test>"}}),
+            "/mail/v4/messages/cp" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Header":"From: sender@example.test\r\nContent-Type : text/plain; charset=windows-1256\r\nContent-Transfer-Encoding : base64"}}),
+            "/mail/v4/messages/huge" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Attachments":[{"ID":"huge","Size":34000000}]}}),
+            "/mail/v4/messages/latin" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Header":"From: sender@example.test"}}),
+            "/mail/v4/messages/nested" => json!({"Message":{"MIMEType":"message/rfc822","Body":inner,
+                "Header":"Authentication-Results: mail.proton.me; dkim=none; dkim=pass; compauth=fail\r\nReceived: from outer.example.test by mail.proton.me; Wed, 9 Dec 2026 09:00:00 +0000\r\nFrom: sender@example.test"}}),
+            "/mail/v4/messages/inner" => json!({"Message":{"MIMEType":"multipart/signed","Body":inner,
+                "Header":"From: sender@example.test\r\nDate: Wed, 9 Dec 2026 09:00:00 +0000\r\nMessage-ID: <outer@example.test>"}}),
             "/mail/v4/messages/auth" => json!({"Message":{"MIMEType":"text/html","Body":unsigned,
-                "Header":"Authentication-Results: mail.proton.me; dkim=pass\r\nFrom: real@proton.test"}}),
+                "Header":"Authentication-Results: mail.proton.me; dkim=pass\r\nFrom: sender@example.test"}}),
             "/mail/v4/messages/files" => {
                 json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file],
                     "Body":unsigned,"MIMEType":"text/html","Header":"From: test@example.test\r\nSubject: Test\r\nContent-Type: application/pgp-encrypted"}})
@@ -1069,26 +1071,30 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         let id = store.remote_id("a", remote).unwrap().unwrap();
         jobs::execute(&store, "a", json!({"op":"message-details","id":id})).unwrap()
     };
+    let cp = client.source(&users,"cp",false).unwrap().unwrap();
+    let hdr = String::from_utf8_lossy(&cp);
+    let huge = client.source(&users,"huge",false);
+    assert!(hdr.contains("windows-1256") && !hdr.contains("Encoding :") && matches!(huge,Ok(None)),"{hdr} {huge:?}");
     let latin = client.source(&users, "latin", true);
     store.merge_remote("a","nested",&json!({"folder":"0","policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION}), &[]).unwrap();
     let nested = jobs::execute(&store, "a",json!({"op":"message-details","id":store.remote_id("a","nested").unwrap().unwrap()})).unwrap();
-    assert!(latin.is_ok() && nested["hops"].to_string().contains("outer.test") && nested["auth"]["dkim"] == "pass",
+    assert!(latin.is_ok() && nested["hops"].to_string().contains("outer.example.test") && nested["auth"]["dkim"] == "pass" && nested["auth"]["compauth"].is_null(),
         "Latin-1 error={:?}, nested={nested}",latin.as_ref().err());
     let attached = client.source(&users, "nested", true).unwrap().unwrap();
     let outer = mail_parser::MessageParser::default().parse(&attached).unwrap();
     assert_eq!(outer.received_all().count(),1);
-    assert_eq!(outer.from().unwrap().first().unwrap().address(),Some("real@proton.test"));
+    assert_eq!(outer.from().unwrap().first().unwrap().address(),Some("sender@example.test"));
     let latin = latin.unwrap().unwrap();
     let decoded = mail_parser::MessageParser::default().parse(&latin).unwrap();
     assert!(decoded.body_text(0).unwrap().contains("café"));
-    let identity = inspect("forged");
+    let identity = inspect("inner");
     let auth = inspect("auth");
-    let exported = client.source(&users, "forged", true).unwrap().unwrap();
+    let exported = client.source(&users, "inner", true).unwrap().unwrap();
     let parsed = mail_parser::MessageParser::default().parse(&exported).unwrap();
     let from_count = parsed.headers_raw().filter(|(name, _)| name.eq_ignore_ascii_case("From")).count();
-    assert!(identity["fields"][0] == "real@proton.test" && identity["fields"][7] == "<real@test>"
+    assert!(identity["fields"][0] == "sender@example.test" && identity["fields"][7] == "<outer@example.test>"
         && identity["fields"][5].as_str().unwrap().contains("09:00")
-        && !identity["hops"].to_string().contains("evil") && from_count == 1 && auth["auth"]["dkim"] == "pass",
+        && !identity["hops"].to_string().contains("inner.example.test") && from_count == 1 && auth["auth"]["dkim"] == "pass",
         "identity={identity}, top-level From count={from_count}, stale evidence chips={}", auth["auth"]);
     let cached = store.remote_id("a","auth").unwrap().unwrap();
     assert_eq!(store.record("a","Mail",&cached).unwrap()["policyEvidenceVersion"], crate::pictures::POLICY_EVIDENCE_VERSION);

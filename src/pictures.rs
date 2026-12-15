@@ -2183,7 +2183,8 @@ pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> Aut
 
 pub(crate) fn normalized_auth_host(host: &str) -> Option<String> {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+    let literal = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&host);
+    if host.is_empty() || host == "localhost" || literal.parse::<std::net::IpAddr>().is_ok() {
         None
     } else {
         Some(host)
@@ -2237,8 +2238,14 @@ pub(crate) fn authentication_results(headers: &[AuthHeader], provider: Receiving
     for header in trusted {
         for clause in split_clauses_raw(&header.value) {
             let Some((method, result, _)) = auth_clause(clause) else { continue };
+            if method == "compauth" && provider != ReceivingProvider::Microsoft { continue; }
+            // Multiple signatures can yield different results. Keep a successful
+            // verification regardless of clause order, then prefer explicit failures.
+            let rank = |s: &str| match s {
+                "pass" => 5, "fail" => 4, "none" => 1, "" => 0, _ => 2,
+            };
             if matches!(method.as_str(), "spf" | "dkim" | "dmarc" | "compauth")
-                && !result.is_empty() && (results[&method].is_null() || result == "fail") {
+                && rank(&result) > rank(results[&method].as_str().unwrap_or("")) {
                 results[method] = Value::String(result);
             }
         }

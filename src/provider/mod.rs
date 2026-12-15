@@ -678,7 +678,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
-                "message-headers" => io.emit(&json!({"headers":g.message_headers(&val(&data, "/remote"))?})),
+                "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
@@ -819,7 +819,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "message-headers" => {
                     let uid = imap::select_source(&mut c, &val(&data, "/remote"))?;
                     let headers = c.fetch(&[uid], "(UID BODY.PEEK[HEADER])")?.remove(&uid)
-                        .and_then(|f| f.body).ok_or("Missing IMAP message headers.")?;
+                        .and_then(|f| f.body).ok_or(crate::i18n::tr("Missing IMAP message headers."))?;
                     io.emit(&json!({"headers":String::from_utf8_lossy(&headers)}))
                 }
                 "message-source" => imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true),

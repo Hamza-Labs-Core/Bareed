@@ -12,6 +12,7 @@ fn main() {
     // 1. Compile Slint UI with bundled gettext (.po) translations.
     let translations_dir = manifest_dir.join("assets/translations");
     let ar_po = translations_dir.join("ar/LC_MESSAGES/bareed-desktop.po");
+    println!("cargo:rerun-if-changed=src/ui/app.slint");
     println!("cargo:rerun-if-changed=src/ui/desktop.slint");
     println!("cargo:rerun-if-changed=assets/translations/ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=assets/fonts/NotoSansArabic-Variable.ttf");
@@ -21,8 +22,8 @@ fn main() {
         .with_bundled_translations(&translations_dir)
         .with_default_translation_context(slint_build::DefaultTranslationContext::None)
         .with_debug_info(true);
-    slint_build::compile_with_config("src/ui/desktop.slint", config)
-        .expect("Unable to compile src/ui/desktop.slint");
+    slint_build::compile_with_config("src/ui/app.slint", config)
+        .expect("Unable to compile src/ui/app.slint");
 
     // 2. Generate Rust-side translation catalog from the exact same .po file.
     generate_rust_catalog(&ar_po, &out_dir.join("i18n_catalog.rs"));

@@ -105,19 +105,117 @@ fn inspection_imap_streamed_export_preserves_octets() {
     let id = db.remote_id(&account, &remote).unwrap().unwrap();
     let path = dir.path().join("saved.eml");
     std::fs::write(&path, b"previous").unwrap();
-    assert!(crate::jobs::save_message_source(&db,&account,&id,"other",&path).is_err());
+    assert!(crate::jobs::save_message_source(&db,&account,&id,"other",&path,&Default::default()).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
-    crate::jobs::save_message_source(&db,&account,&id,&remote,&path).unwrap();
+    crate::jobs::save_message_source(&db,&account,&id,&remote,&path,&Default::default()).unwrap();
     assert!(std::fs::read(path).unwrap() == raw);
     assert_eq!(state.lock().unwrap().commands.iter().filter(|s|s.contains("BODY.PEEK[]<")).count(),2);
+    let token = crate::message_view::Cancellation::default();
+    let hook = token.clone();
+    state.lock().unwrap().on_body_fetch = Some(Box::new(move || hook.cancel()));
+    let path = dir.path().join("cancel.eml");
+    std::fs::write(&path,b"unchanged").unwrap();
+    assert!(crate::jobs::save_message_source(&db,&account,&id,&remote,&path,&token).is_err());
+    assert_eq!(std::fs::read(path).unwrap(),b"unchanged");
 }
 
 #[test]
 fn inspection_literal_imap_host_cannot_authenticate() {
-    let raw = b"Authentication-Results: 127.0.0.1; dkim=pass\r\nFrom: a@b.test\r\n\r\n";
-    let config = json!({"provider":"imap","imapHost":"127.0.0.1"});
-    let details = crate::message_view::details(raw, &json!({}), &config).unwrap();
-    assert!(details["auth"]["dkim"].is_null(), "loopback received a pass chip: {}", details["auth"]);
+    for host in ["127.0.0.1","[::1]","[2001:db8::1234]"] {
+        let cert = cert();
+        let raw = format!("Authentication-Results: {host}; dkim=pass\r\nFrom: a@b.test\r\n\r\n");
+        let state = Arc::new(Mutex::new(ImapState { extra:vec![("INBOX".into(),8,raw.into_bytes(),INVOICE_DATE.into())], ..Default::default() }));
+        let cfg = proton(&cert, imap(cert.server.clone(),state),1);
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let account = db.connect_account(cfg).unwrap();
+        let remote = imap::remote_key("INBOX",42,8);
+        db.merge_remote(&account,&remote,&json!({"folder":"INBOX"}),&[]).unwrap();
+        let id = db.remote_id(&account,&remote).unwrap().unwrap();
+        let details = crate::jobs::execute(&db,&account,json!({"op":"message-details","id":id})).unwrap();
+        assert!(details["auth"]["dkim"].is_null(),"{host} got a pass");
+        let mut cfg = db.config(&account).unwrap();
+        cfg["imapHost"] = json!(host);
+        db.save_config(&account,&cfg).unwrap();
+        assert_eq!(db.trusted_auth_host(&account).unwrap(),None);
+    }
+}
+
+#[test]
+fn inspection_size_estimates() {
+    let cert = cert();
+    let mut errors = vec![];
+    for (actual,estimate) in [(45,100),(100,45),((1<<20)+32,(1<<20)+1),(1<<20,1<<20)] {
+        let raw = vec![b'x';actual];
+        let state = Arc::new(Mutex::new(ImapState {body_size:Some(estimate),
+            extra:vec![("INBOX".into(),8,raw.clone(),INVOICE_DATE.into())],..Default::default()}));
+        let config = proton(&cert,imap(cert.server.clone(),state),1);
+        let (events,result) = run_with(json!({"op":"message-source","export":true,"remote":imap::remote_key("INBOX",42,8),"config":config}), &[]);
+        let bytes:Vec<_> = events.iter().filter_map(|e|e["source"].as_str())
+            .flat_map(|v|base64::engine::general_purpose::STANDARD.decode(v).unwrap()).collect();
+        if result.is_err() || bytes != raw || events.last().unwrap()["done"] != actual {
+            errors.push(format!("{actual}/{estimate}: returned {} {result:?}",bytes.len()));
+        }
+    }
+    assert!(errors.is_empty(),"{errors:?}");
+}
+
+fn inspection_graph(response: Value) -> crate::Result<Value> {
+    let (base,_) = http(move |_| (200,response.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path())?;
+    let mut config = outlook(&base, &base);
+    config["homeId"] = json!("fixture");
+    let account = db.connect_account(config)?;
+    db.merge_remote(&account,"m",&json!({"folder":"Inbox","subject":"hello"}),&[])?;
+    let id = db.remote_id(&account,"m")?.unwrap();
+    crate::jobs::execute(&db,&account,json!({"op":"message-details","id":id}))
+}
+
+#[test]
+fn inspection_graph_order_size() {
+    let d = inspection_graph(json!({"internetMessageHeaders":[{"name":"From","value":"x@y.test"}],
+        "singleValueExtendedProperties":[{"id":"String 0x007D","value":"Authentication-Results: dkim=pass\r\nFrom: real@y.test\r\n"},
+        {"id":"Integer 0x0E08","value":"12345"}]})).unwrap();
+    assert!(d["size"]==12345 && d["auth"]["dkim"]=="pass","{d}");
+}
+
+#[test]
+fn inspection_graph_400_fallback() {
+    let (base,log) = http(|req| {
+        if req.path.contains("expand") { return (400,"{}".into()); }
+        (200,json!({"internetMessageHeaders":[{"name":"From","value":"sender@example.test"}]}).to_string())
+    });
+    let (events,result) = run_with(json!({"op":"message-headers","remote":"m","config":outlook(&base,&base)}),&[]);
+    result.unwrap();
+    assert_eq!(log.lock().unwrap().len(),2);
+    assert!(events[0]["headers"].as_str().unwrap().contains("sender@example.test"));
+}
+
+#[test]
+fn inspection_graph_missing() {
+    assert_eq!(inspection_graph(json!({"id":"m"})).unwrap()["reconstructed"],true);
+}
+
+#[test]
+fn inspection_duplicates() {
+    let mut fields = vec![];
+    for (i,addr) in ["sender@example.test","other@example.test"].iter().enumerate() {
+        for name in ["From","Sender","Reply-To","To","Cc"] { fields.push(json!({"name":name,"value":addr})); }
+        fields.push(json!({"name":"Message-ID","value":format!("<{addr}>")}));
+        fields.push(json!({"name":"Date","value":format!("Wed, 9 Dec 2026 0{i}:00:00 +0000")}));
+    }
+    let d = inspection_graph(json!({"internetMessageHeaders":fields})).unwrap();
+    assert!(d["multipleFrom"]==true && [0,1,2,3,4,7].iter().all(|&i: &usize| {
+        let s = d["fields"][i].as_str().unwrap();
+        s.contains("sender@") && s.contains("other@")
+    }) && d["fields"][5].as_str().unwrap().contains("T00:") && d["fields"][5].as_str().unwrap().contains("T01:"),"{d}");
+}
+
+#[test]
+fn inspection_multiple_verdicts() {
+    let d = inspection_graph(json!({"internetMessageHeaders":[{"name":"Authentication-Results","value":"dkim=pass; dkim=fail; spf=none; spf=pass; compauth=pass"}]})).unwrap();
+    assert_eq!(d["auth"],json!({"dkim":"pass","spf":"pass","compauth":"pass"}));
 }
 
 #[test]

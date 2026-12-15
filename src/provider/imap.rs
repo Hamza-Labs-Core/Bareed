@@ -1040,7 +1040,7 @@ pub fn open(config: &Value) -> Result<Imap> {
 pub(super) fn select_source(c: &mut Imap, remote: &str) -> Result<u32> {
     let (folder, validity, uid): (String, u64, u32) = serde_json::from_str(remote)?;
     if uid == 0 || c.select(&folder, true)?.validity != validity {
-        return Err("The message has moved. Sync and open it again.".into());
+        return Err(crate::i18n::tr("The message has moved. Sync and open it again.").into());
     }
     Ok(uid)
 }
@@ -1051,25 +1051,31 @@ pub(super) fn source(c: &mut Imap, io: &mut super::Io, remote: &str, export: boo
     // if a server ignores partial fetches or reports an incorrect size.
     c.response_limit = (1 << 20) + 8192;
     let size = c.fetch(&[uid], "(UID RFC822.SIZE)")?.get(&uid)
-        .and_then(|f| f.size).ok_or("Message size is unavailable.")?;
+        .and_then(|f| f.size).ok_or(crate::i18n::tr("Message size is unavailable."))?;
     if !export && size > super::SOURCE_LIMIT as u64 {
         return io.emit(&json!({"tooLarge":true}));
     }
     const PART: u64 = 1024 * 1024;
-    let mut offset = 0;
-    while offset < size {
-        let n = (size - offset).min(PART);
-        let query = if size <= PART { "(UID BODY.PEEK[])".into() }
-            else { format!("(UID BODY.PEEK[]<{offset}.{n}>)") };
-        let part = c.fetch(&[uid], &query)?.remove(&uid).ok_or("Message source is unavailable.")?;
-        let bytes = part.body.ok_or("Missing source data.")?;
-        if bytes.len() as u64 != n || part.body_offset != (size > PART).then_some(offset) {
-            return Err("Incomplete message source.".into());
+    // RFC822.SIZE is only an estimate on some servers. A short literal,
+    // including a zero-length one at an exact part boundary, establishes EOF.
+    let mut offset = 0u64;
+    loop {
+        let query = format!("(UID BODY.PEEK[]<{offset}.{PART}>)");
+        let part = c.fetch(&[uid], &query)?.remove(&uid)
+            .ok_or(crate::i18n::tr("Message source is unavailable."))?;
+        let bytes = part.body.ok_or(crate::i18n::tr("Missing source data."))?;
+        let n = bytes.len() as u64;
+        if n > PART || part.body_offset != Some(offset) {
+            return Err(crate::i18n::tr("Incomplete message source.").into());
+        }
+        offset += n;
+        if !export && offset > super::SOURCE_LIMIT as u64 {
+            return io.emit(&json!({"tooLarge":true}));
         }
         super::source_chunk(io, &bytes)?;
-        offset += n;
+        if n < PART { break; }
     }
-    io.emit(&json!({"done":size}))
+    io.emit(&json!({"done":offset}))
 }
 
 /// The remote identity of an IMAP message: [folder, UIDVALIDITY, UID] as

@@ -608,6 +608,7 @@ name = "bareed-desktop"
 version = "0.6.30"
 dependencies = [
  "ammonia",
+ "arboard",
  "base64 0.22.1",
  "bcrypt",
  "chrono",
@@ -622,7 +623,6 @@ dependencies = [
  "hmac 0.12.1",
  "html5ever",
  "i-slint-backend-testing",
- "i-slint-core",
  "iana-time-zone",
  "image",
  "jiff",

@@ -240,21 +240,29 @@ impl Client {
         }
         Ok((kind, keys))
     }
-    fn file_bytes(&self, file: &Value, keys: &Keys, total: &mut usize) -> Result<Zeroizing<Vec<u8>>> {
+    fn file_bytes(&self, file: &Value, keys: &Keys, total: &mut usize, preview_budget: Option<usize>) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let path = format!("/mail/v4/attachments/{}", quote(&required(file, "/ID")?));
         let (status, data) = self.raw("GET", &path, "application/octet-stream", &[])?;
         if status != 200 {
-            return Err("Could not download Proton attachment.".into());
+            return Err(crate::i18n::tr("Could not download Proton attachment.").into());
         }
+        if preview_budget.is_some_and(|budget| data.len() > budget) { return Ok(None); }
         let mut packet = B64.decode(required(file, "/KeyPackets")?)?;
         packet.extend(data);
         let mut msg = decrypt(Message::from_bytes(&packet[..])?, &keys.addresses)?;
-        let bytes = read(&mut msg)?;
+        let bytes = if let Some(limit) = preview_budget {
+            let mut bytes = Zeroizing::new(Vec::new());
+            msg.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > limit { return Ok(None); }
+            bytes
+        } else {
+            read(&mut msg)?
+        };
         *total += bytes.len();
         if *total > 64 * 1024 * 1024 {
-            return Err("Attachments too large.".into());
+            return Err(crate::i18n::tr("Attachments too large.").into());
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     fn files(&self, m: &Value, keys: &Keys) -> Result<Value> {
@@ -263,7 +271,7 @@ impl Client {
         let mut verification = vec![];
         let mut sender_keys = None;
         for file in list(m, "Attachments")? {
-            let bytes = self.file_bytes(file, keys, &mut total)?;
+            let bytes = self.file_bytes(file, keys, &mut total, None)?.ok_or(crate::i18n::tr("Attachments too large."))?;
             let mut status = "Unsigned";
             if ["EncSignature", "Signature"]
                 .iter()
@@ -283,8 +291,9 @@ impl Client {
                     "Invalid signature"
                 };
                 verification.push(format!(
-                    "{} — {status}.",
-                    crate::attachments::safe_name(&val(file, "/Name"))
+                    "{} — {}.",
+                    crate::attachments::safe_name(&val(file, "/Name")),
+                    crate::i18n::tr_str(status)
                 ));
             }
             let cid = file["Headers"].as_object().and_then(|h| {
@@ -307,7 +316,7 @@ impl Client {
             return Ok(None);
         }
         let keys = self.unlock(users)?;
-        let armored = m["Body"].as_str().ok_or("Missing encrypted body.")?;
+        let armored = m["Body"].as_str().ok_or(crate::i18n::tr("Missing encrypted body."))?;
         let mut msg = decrypt(Message::from_string(armored)?.0, &keys.addresses)?;
         let bytes = read(&mut msg)?;
         if !export && bytes.len() > super::super::SOURCE_LIMIT { return Ok(None); }
@@ -315,12 +324,19 @@ impl Client {
         let mut out = Vec::new();
         // Keep trace, identity and authentication headers, excluding the
         // encrypted envelope's MIME framing (including continuation lines).
+        let mut content_type = String::new();
+        let mut reading_type = false;
         let mut skip = false;
         for line in m["Header"].as_str().unwrap_or_default().lines() {
             if line.is_empty() { break; }
             if !line.starts_with([' ', '\t']) {
-                skip = line.split_once(':').is_some_and(|(name, _)| matches!(
-                    name.to_ascii_lowercase().as_str(), "content-type" | "content-transfer-encoding" | "content-length"));
+                let (name, value) = line.split_once(':').unwrap_or_default();
+                let name = name.trim().to_ascii_lowercase();
+                reading_type = name == "content-type";
+                if reading_type { content_type = value.to_owned(); }
+                skip = matches!(name.as_str(), "content-type" | "content-transfer-encoding" | "content-length");
+            } else if reading_type {
+                content_type.push_str(line);
             }
             if !skip {
                 out.extend_from_slice(line.as_bytes());
@@ -340,10 +356,16 @@ impl Client {
             return Ok(Some(out));
         }
         let kind = if kind == "text/html" { "text/html" } else { "text/plain" };
-        let mut body = match std::str::from_utf8(&bytes) {
-            Ok(text) => MimePart::new(kind, text),
-            Err(_) => MimePart::new(mail_builder::headers::content_type::ContentType::new(kind)
-                .attribute("charset","iso-8859-1"), bytes.as_slice()),
+        let charset = content_type.split(';').skip(1).find_map(|param| {
+            let (key, value) = param.split_once('=')?;
+            let value = value.trim().trim_matches('"');
+            (key.trim().eq_ignore_ascii_case("charset") && !value.is_empty() && value.len() <= 64
+                && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))).then_some(value)
+        });
+        let mut body = match (charset, std::str::from_utf8(&bytes)) {
+            (None, Ok(text)) => MimePart::new(kind, text),
+            _ => MimePart::new(mail_builder::headers::content_type::ContentType::new(kind)
+                .attribute("charset",charset.unwrap_or("iso-8859-1")), bytes.as_slice()),
         };
         if m["Attachments"].as_array().is_some_and(|files| !files.is_empty()) {
             let mut parts = vec![body];
@@ -353,8 +375,11 @@ impl Client {
             for file in list(m, "Attachments")? {
                 let name = crate::attachments::safe_name(&val(file, "/Name"));
                 let kind = crate::attachments::content_type_or(file["MIMEType"].as_str().unwrap_or(""), &name);
-                let mut data = self.file_bytes(file, &keys, &mut total)?;
-                if !export && total + bytes.len() > super::super::SOURCE_LIMIT { return Ok(None); }
+                let remaining = super::super::SOURCE_LIMIT.saturating_sub(total + bytes.len());
+                if !export && file["Size"].as_u64().is_some_and(|n| n > remaining as u64) {
+                    return Ok(None);
+                }
+                let Some(mut data) = self.file_bytes(file, &keys, &mut total, (!export).then_some(remaining))? else { return Ok(None); };
                 let mut part = MimePart::new(kind.to_owned(), std::mem::take(&mut *data)).attachment(name);
                 let cid = file["Headers"].as_object().and_then(|h| h.iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-id")).map(|(_, v)| v));

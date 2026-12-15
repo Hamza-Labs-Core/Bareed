@@ -3163,7 +3163,7 @@ impl Workspace {
                 }
             }
             "Message details" | "View message source" => {
-                if self.section != "Mail" || id.is_empty() { return Err("Select a message first.".into()); }
+                if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                 let op = if action == "Message details" { "message-details" } else { "message-source" };
                 self.dialog(ui, action, vec![], None, &["Cancel"]);
                 return Ok(Some(json!({"op":op, "id":id})));
@@ -5246,6 +5246,35 @@ pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String
 pub fn install_ribbon_menus(ui: &Desktop) {
     use slint::ComponentHandle;
     let weak = ui.as_weak();
+    let search_ui = ui.as_weak();
+    let mut_search = std::cell::RefCell::new((String::new(), String::new(), std::time::Instant::now()));
+    ui.on_menu_search(move |typed, current, categories| {
+        let Some(ui) = search_ui.upgrade() else { return current };
+        let name = if categories { "Categorize".to_owned() } else { ui.get_menu_name().to_string() };
+        let labels: Vec<SharedString> = if categories {
+            ui.get_cat_options().iter().map(|o|o.name).chain([
+                crate::i18n::tr("New category…").into(), crate::i18n::tr("Manage categories…").into()
+            ]).collect()
+        } else {
+            ui.get_flyout().iter().enumerate().map(|(i,s)|ui.invoke_menu_label(s,i as i32)).collect()
+        };
+        let mut state = mut_search.borrow_mut();
+        let (menu, prefix, last) = &mut *state;
+        if *menu != name || current < 0 || last.elapsed() > std::time::Duration::from_millis(900) {
+            prefix.clear();
+        }
+        *menu = name;
+        *last = std::time::Instant::now();
+        let typed = typed.to_lowercase();
+        let find = |query: &str, start: i32| (0..labels.len()).map(|i|(i + start.max(0) as usize) % labels.len())
+            .find(|&i|crate::bidi::strip_bidi_controls(&labels[i]).to_lowercase().starts_with(query));
+        if !prefix.is_empty() {
+            prefix.push_str(&typed);
+            if let Some(i) = find(prefix, current) { return i as i32; }
+        }
+        *prefix = typed;
+        find(prefix, current + 1).map_or(current, |i|i as i32)
+    });
     ui.on_menu_items(move |name| {
         let Some(ui) = weak.upgrade() else { return ModelRc::default() };
         match name.as_str() {
@@ -6947,6 +6976,7 @@ mod view_tests {
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
             install_ribbon_menus(&ui);
+            ui.on_write_clipboard(|text| TEST_CLIPBOARD.with(|s| *s.borrow_mut() = text.to_string()));
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
             w.conversations = conversations;
             w.refresh(&ui).unwrap();
@@ -7736,6 +7766,7 @@ mod view_tests {
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         let info = crate::jobs::execute(&v.store,"a",json!({"op":"message-details","id":"a"})).unwrap();
         assert_eq!(info["fields"][0], "Ann <ann@x.test>");
+        assert_eq!(info["reconstructed"],true);
         let store = std::sync::Arc::new(v.store);
         crate::jobs::message_source(&store,"a","a").unwrap().show(&v.ui);
         let page = v.ui.invoke_source_page(0);
@@ -7744,7 +7775,69 @@ mod view_tests {
 
     #[test]
     fn inspection_paged_only() {
-        assert!(!include_str!("ui/desktop.slint").contains("root.source-text"), "full source bound to widget");
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let raw = "あ".repeat(65536);
+        crate::message_view::Source::new(raw.as_bytes().to_vec()).show(&v.ui);
+        assert!(v.ui.get_source_pages() > 4);
+        for i in 0..v.ui.get_source_pages() { assert!(v.ui.invoke_source_page(i).len() <= 32768); }
+        v.ui.invoke_copy_source();
+        TEST_CLIPBOARD.with(|v|assert_eq!(v.take(),raw));
+        crate::message_view::Source::new(vec![]).show(&v.ui);
+        assert!(!v.ui.get_source_too_large(),"empty source reported too large");
+    }
+
+    #[test]
+    fn inspection_local_html() {
+        let mut msg = message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "");
+        msg["body"] = json!({"contentType":"HTML","content":"<b>Trip</b>"});
+        let v = View::new(false,&[("a",msg)]);
+        let db = std::sync::Arc::new(v.store);
+        crate::jobs::message_source(&db,"a","a").unwrap().show(&v.ui);
+        let page=v.ui.invoke_source_page(0);
+        assert!(v.ui.get_reconstructed());
+        assert!(page.contains("text/html"),"{page}");
+    }
+
+    #[test]
+    fn inspection_close_status() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        for cmd in ["Message details","View message source"] {
+            v.command(cmd).unwrap();
+            v.ui.set_status("Working...".into());
+            if cmd == "View message source" {
+                assert!(crate::message_view::begin_save(&v.ui));
+                assert!(!crate::message_view::begin_save(&v.ui));
+                assert!(v.ui.get_source_saving());
+            }
+            v.w.close_form(&v.ui);
+            assert!(!v.ui.get_source_saving());
+            assert!(v.ui.get_status().is_empty(),"{}",v.ui.get_status());
+        }
+    }
+
+    #[test]
+    fn inspection_navigation() {
+        use slint::{ComponentHandle,platform::{Key,WindowEvent,update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1500,900));
+        update_timers_and_animations();
+        ui.invoke_open_menu("More".into(),100.);
+        update_timers_and_animations();
+        let key = |text| ui.window().dispatch_event(WindowEvent::KeyPressed{text});
+        key(Key::End.into());
+        let end = ui.get_menu_index();
+        key(Key::Home.into());
+        let home = ui.get_menu_index();
+        key("s".into()); key("n".into());
+        assert_eq!((end,home,ui.get_menu_index()),(ui.get_flyout().row_count() as i32-1,0,ui.get_flyout().iter().position(|v|v=="Snooze").unwrap() as i32));
+        ui.window().set_size(slint::PhysicalSize::new(520,900));
+        update_timers_and_animations();
+        refresh_more(ui);
+        assert!(ui.get_overflow_count() > 0);
+        assert_eq!(ui.get_overflow_count(),ui.get_ribbon_commands().row_count() as i32-ui.get_ribbon_count());
+        ui.hide().unwrap();
     }
 
     #[test]
@@ -7759,7 +7852,10 @@ mod view_tests {
             let job = v.command("View message source").unwrap().unwrap();
             assert_eq!(job, json!({"op":"message-source","id":"a"}));
             v.ui.set_status("Working...".into());
-            crate::message_view::Source::new(raw.as_bytes().to_vec()).show(&v.ui);
+            let (view,form)=(v.w.view_version,v.w.form_version);
+            v.ui.set_busy(true);
+            crate::finish_inspection(&v.w,&v.ui,"a",view,form,Ok(Value::Null),Some(crate::message_view::Source::new(raw.as_bytes().to_vec())));
+            assert!(!v.ui.get_busy());
             assert_eq!(v.ui.get_status().as_str(), "");
             update_timers_and_animations();
             assert_eq!(v.ui.get_source_pages(), 2);
@@ -7776,10 +7872,12 @@ mod view_tests {
             assert_eq!(job, json!({"op":"message-details","id":"a"}));
             let info = crate::message_view::details(raw.as_bytes(), &v.w.selected, &json!({})).unwrap();
             v.ui.set_status("Working...".into());
-            crate::message_view::show_details(&v.ui, &info);
+            crate::finish_inspection(&v.w,&v.ui,"a",view,form,Err("stale".into()),None);
+            assert_eq!(v.ui.get_status().as_str(),"Working...");
+            crate::finish_inspection(&v.w,&v.ui,"a",v.w.view_version,v.w.form_version,Ok(info),None);
             assert_eq!(v.ui.get_status().as_str(), "");
             update_timers_and_animations();
-            assert_eq!(v.ui.get_message_fields().row_data(0).unwrap(), "Ann <ann@example.test>");
+            assert_eq!(crate::bidi::strip_bidi_controls(&v.ui.get_message_fields().row_data(0).unwrap()), "Ann <ann@example.test>");
             v.ui.window().take_snapshot().unwrap();
             v.w.close_form(&v.ui);
             update_timers_and_animations();
@@ -8893,7 +8991,7 @@ mod view_tests {
         use std::{net::TcpStream, time::Duration};
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (busy, _other) = std::sync::mpsc::sync_channel(0);
-        let queues = crate::WorkQueues { sign_in: tx, local: busy.clone(), provider: busy.clone(), toggles: busy };
+        let queues = crate::WorkQueues { inspect: tx.clone(), sign_in: tx, local: busy.clone(), provider: busy.clone(), toggles: busy };
         let start = |v: &mut View| {
             let job = v.w.submit("Sign in with Google", &v.ui);
             crate::dispatch(&queues, &mut v.w, &v.ui, job);

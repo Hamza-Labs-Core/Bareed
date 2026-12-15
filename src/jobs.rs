@@ -292,6 +292,9 @@ impl<'a> Transport<'a> {
         Ok(())
     }
     fn read(&mut self) -> Result<Value> {
+        self.read_cancelable(None)
+    }
+    fn read_cancelable(&mut self, cancel: Option<&crate::message_view::Cancellation>) -> Result<Value> {
         let deadline = Instant::now() + self.read_timeout;
         // Separate from the lifecycle lock: only the token exchange and its
         // commit are exclusive. Mail I/O can continue on other workers.
@@ -302,7 +305,12 @@ impl<'a> Transport<'a> {
             if remaining.is_zero() {
                 return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
             }
-            let buf = match self.lines.recv_timeout(remaining) {
+            // Dropping Transport kills the child even when blocked on network I/O.
+            let wait = if let Some(token) = cancel {
+                token.check()?;
+                remaining.min(Duration::from_millis(100))
+            } else { remaining };
+            let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(crate::i18n::tr("The mail provider process ended before confirming the operation.").into());
@@ -311,6 +319,7 @@ impl<'a> Transport<'a> {
                     return Err(crate::i18n::tr("The mail provider sent an oversized IPC response.").into());
                 }
                 Ok(IpcLine::Err(e)) => return Err(e.into()),
+                Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_some() => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
                 }
@@ -662,18 +671,26 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
     );
 }
 
-fn read_source(s: &Store, config: &Value, remote: &str, export: bool, out: &mut impl Write) -> Result<bool> {
+fn reconstructed_details(message: &Value, config: &Value) -> Result<Value> {
+    let headers = crate::message_view::local(message, false)?;
+    let mut details = crate::message_view::details_with_host(&headers, message, config, None)?;
+    details["reconstructed"] = json!(true);
+    Ok(details)
+}
+
+fn read_source(s: &Store, config: &Value, remote: &str, cancel: Option<&crate::message_view::Cancellation>, out: &mut impl Write) -> Result<bool> {
+    let export = cancel.is_some();
     use base64::Engine;
     let mut transport = Transport::open(s, config, json!({"op":"message-source","remote":remote,"export":export}))?;
     let mut count = 0u64;
     loop {
-        let event = checked(transport.read()?)?;
+        let event = checked(transport.read_cancelable(cancel)?)?;
         if event["tooLarge"] == true && !export { return Ok(false); }
         if let Some(done) = event["done"].as_u64() {
-            if count == 0 || count != done { return Err("Incomplete message source.".into()); }
+            if count != done { return Err(crate::i18n::tr("Incomplete message source.").into()); }
             return Ok(true);
         }
-        let data = event["source"].as_str().ok_or("Missing message source.")?;
+        let data = event["source"].as_str().ok_or(crate::i18n::tr("Missing message source."))?;
         let chunk = base64::engine::general_purpose::STANDARD.decode(data)?;
         count += chunk.len() as u64;
         if !export && count > crate::provider::SOURCE_LIMIT as u64 { return Ok(false); }
@@ -689,28 +706,27 @@ pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Res
     let config = s.config(account)?;
     let remote = val(&message, "/remote");
     if remote.trim().is_empty() || config["provider"] == "sample" {
-        return Ok(Source::new(crate::message_view::local(&message, true)?));
+        return Source::reconstructed(&message);
     }
     let mut bytes = Vec::new();
     if message["size"].as_u64().is_some_and(|n| n > crate::provider::SOURCE_LIMIT as u64)
-        || !read_source(s, &config, &remote, false, &mut bytes)? {
+        || !read_source(s, &config, &remote, None, &mut bytes)? {
         return Ok(Source::remote(s.clone(), account, id, remote));
     }
     Ok(Source::new(bytes))
 }
 
-pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, path: &std::path::Path) -> Result<()> {
+pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, path: &std::path::Path,
+    cancel: &crate::message_view::Cancellation) -> Result<()> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     if s.record(account, "Mail", id)?["remote"] != remote {
-        return Err("The message has moved. Sync and open it again.".into());
+        return Err(crate::i18n::tr("The message has moved. Sync and open it again.").into());
     }
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing destination folder.")?)?;
-    read_source(s, &s.config(account)?, remote, true, &mut file)?;
-    file.flush()?;
-    let _ = crate::attachments::mark_downloaded(file.path());
-    file.persist(path)?;
-    Ok(())
+    crate::message_view::atomic_save(path, cancel, |file| {
+        read_source(s, &s.config(account)?, remote, Some(cancel), file)?;
+        Ok(())
+    })
 }
 
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
@@ -2825,7 +2841,7 @@ fn policy_headers_locked(
     // Details already fetched the outer Header. Cache the same evidence without
     // retrieving the encrypted body a second time, or unlocking any keys.
     if let Some((expected, raw)) = fetched_headers {
-        if expected != remote { return Err("The message moved while reading headers.".into()); }
+        if expected != remote { return Err(crate::i18n::tr("The message moved while reading headers.").into()); }
         let mut patch = json!({});
         let parsed = mail_parser::MessageParser::default().parse_headers(raw.as_bytes());
         crate::pictures::apply_policy_headers(&mut patch, parsed.iter().flat_map(|m| m.headers_raw()));
@@ -3359,11 +3375,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut message = s.record(account, "Mail", &id)?;
             let config = s.config(account)?;
             if val(&message, "/remote").trim().is_empty() || config["provider"] == "sample" {
-                return crate::message_view::details_with_host(&crate::message_view::local(&message, false)?, &message, &config, None);
+                return reconstructed_details(&message, &config);
             }
             let remote = required(&message, "/remote")?;
             let response = call(s, &config, json!({"op":"message-headers", "remote":remote}))?;
-            let headers = response["headers"].as_str().ok_or("Missing message headers.")?;
+            let headers = response["headers"].as_str().ok_or(crate::i18n::tr("Missing message headers."))?;
+            if response["size"].is_u64() { message["size"] = response["size"].clone(); }
+            if headers.trim().is_empty() { return reconstructed_details(&message, &config); }
             if config["provider"] == "proton-native" && message["policyEvidenceVersion"].as_u64()
                 != Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
                 message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)))?;

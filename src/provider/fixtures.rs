@@ -621,11 +621,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
                         let n = i + 1;
                         if upper.ends_with("(UID RFC822.SIZE)") {
-                            c.say(&format!("* {n} FETCH (UID {uid} RFC822.SIZE {})",raw.len()));
+                            c.say(&format!("* {n} FETCH (UID {uid} RFC822.SIZE {})",s.body_size.unwrap_or(raw.len() as u64)));
                         } else if let Some(range) = upper.split("BODY.PEEK[]<").nth(1) {
                             let (offset,len) = range.split('>').next().unwrap().split_once('.').unwrap();
                             let start = offset.parse::<usize>().unwrap();
-                            let data = &raw[start..start + len.parse::<usize>().unwrap()];
+                            let data = &raw[start.min(raw.len())..(start + len.parse::<usize>().unwrap()).min(raw.len())];
                             c.say(&format!("* {n} FETCH (UID {uid} BODY[]<{start}> {{{}}}",data.len()));
                             c.send(data);
                             c.say(")");

@@ -56,7 +56,14 @@ pub fn local(record: &Value, with_body: bool) -> Result<Vec<u8>> {
     headers.push_str("MIME-Version: 1.0\r\n");
     let mut out = headers.into_bytes();
     let mut parts = vec![MimePart::new(
-        "text/plain",
+        if record["body"]["contentType"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("html"))
+        {
+            "text/html"
+        } else {
+            "text/plain"
+        },
         record["body"]["content"].as_str().unwrap_or(""),
     )];
     for file in record["attachments"].as_array().into_iter().flatten() {
@@ -111,14 +118,16 @@ pub fn details_with_host(
 ) -> Result<Value> {
     let m = mail_parser::MessageParser::default()
         .parse_headers(raw)
-        .ok_or("Missing message headers.")?;
+        .ok_or(crate::i18n::tr("Missing message headers."))?;
     let mut evidence = json!({});
     pictures::apply_policy_headers(&mut evidence, m.headers_raw());
     // The provider supplies only the outer delivery headers, even for
     // message/rfc822. A previously cached verdict may no longer be current.
     let policy = pictures::policy_input_from_map(
         "",
-        evidence.as_object().ok_or("Invalid message record.")?,
+        evidence
+            .as_object()
+            .ok_or(crate::i18n::tr("Invalid message record."))?,
         None,
         pictures::ReceivingProvider::from_account_config(config),
         "",
@@ -150,21 +159,47 @@ pub fn details_with_host(
         .as_str()
         .or_else(|| hops.last().and_then(|h| h["at"].as_str()))
         .unwrap_or_default();
+    use mail_parser::HeaderName;
+    let field = |name| {
+        m.header_values(name)
+            .map(|v| {
+                if let Some(date) = v.as_datetime() {
+                    return date.to_rfc3339();
+                }
+                if let Some(id) = v.as_text() {
+                    return format!("<{id}>");
+                }
+                addresses(v.as_address())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     Ok(json!({
-        "fields":[addresses(m.from()), addresses(m.sender()), addresses(m.reply_to()),
-            addresses(m.to()), addresses(m.cc()), m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
-            received, m.message_id().map(|id| format!("<{id}>")).unwrap_or_default()],
+        "microsoft":pictures::ReceivingProvider::from_account_config(config) == pictures::ReceivingProvider::Microsoft,
+        "multipleFrom":m.header_values(HeaderName::From).count() > 1,
+        "fields":[field(HeaderName::From), field(HeaderName::Sender), field(HeaderName::ReplyTo),
+            field(HeaderName::To), field(HeaderName::Cc), field(HeaderName::Date),
+            received, field(HeaderName::MessageId)],
         "size":record["size"], "auth":auth, "hops":hops
     }))
 }
 
 pub fn show_details(ui: &Desktop, result: &Value) {
     ui.set_status(Default::default());
+    ui.set_multiple_from(result["multipleFrom"] == true);
+    ui.set_reconstructed(result["reconstructed"] == true);
     let fields = result["fields"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|v| SharedString::from(v.as_str().unwrap_or_default()))
+        .map(|v| {
+            let clean = crate::bidi::strip_bidi_controls(v.as_str().unwrap_or_default());
+            if ui.get_rtl() && !clean.is_empty() {
+                crate::bidi::isolate_auto(&clean).into()
+            } else {
+                clean.into()
+            }
+        })
         .collect();
     ui.set_message_fields(model(fields));
     ui.set_message_bytes(
@@ -177,6 +212,7 @@ pub fn show_details(ui: &Desktop, result: &Value) {
     ui.set_message_auth(model(
         ["spf", "dkim", "dmarc", "compauth"]
             .iter()
+            .take(if result["microsoft"] == true { 4 } else { 3 })
             .map(|&key| SharedString::from(result["auth"][key].as_str().unwrap_or_default()))
             .collect(),
     ));
@@ -185,8 +221,8 @@ pub fn show_details(ui: &Desktop, result: &Value) {
         .into_iter()
         .flatten()
         .map(|hop| crate::MailHop {
-            origin: val(hop, "/from").into(),
-            receiver: val(hop, "/by").into(),
+            origin: crate::bidi::safe_address(&val(hop, "/from")).into(),
+            receiver: crate::bidi::safe_address(&val(hop, "/by")).into(),
             at: val(hop, "/at").into(),
             delay: hop["delay"]
                 .as_i64()
@@ -205,19 +241,65 @@ enum Export {
     Remote(Arc<crate::store::Store>, String, String, String),
 }
 
+#[derive(Default, Clone)]
+pub struct Cancellation(Arc<std::sync::atomic::AtomicBool>);
+
+impl Cancellation {
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn check(&self) -> Result<()> {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(crate::i18n::tr("Save canceled.").into());
+        }
+        Ok(())
+    }
+}
+
+// Keep incomplete bytes in a sibling temporary file. Drop removes it on any
+// error, including cancellation and a failed rename.
+pub fn atomic_save(
+    path: &std::path::Path,
+    cancel: &Cancellation,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    cancel.check()?;
+    let mut temp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .ok_or(crate::i18n::tr("Missing destination folder."))?,
+    )?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    let _ = attachments::mark_downloaded(temp.path());
+    cancel.check()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
 impl Export {
-    fn save(&self, path: &std::path::Path) -> Result<()> {
+    fn save(&self, path: &std::path::Path, cancel: &Cancellation) -> Result<()> {
+        use std::io::Write;
+        let save = |bytes: &[u8]| {
+            atomic_save(path, cancel, |file| {
+                for chunk in bytes.chunks(256 * 1024) {
+                    cancel.check()?;
+                    file.write_all(chunk)?;
+                }
+                Ok(())
+            })
+        };
         match self {
-            Self::Text(text) => attachments::write(path, text.as_bytes()),
-            Self::Bytes(bytes) => attachments::write(path, bytes),
+            Self::Text(text) => save(text.as_bytes()),
+            Self::Bytes(bytes) => save(bytes),
             Self::Remote(store, account, id, remote) => {
-                crate::jobs::save_message_source(store, account, id, remote, path)
+                crate::jobs::save_message_source(store, account, id, remote, path, cancel)
             }
         }
     }
 }
 
 pub struct Source {
+    reconstructed: bool,
     export: Export,
     text: SharedString,
     offsets: Vec<usize>,
@@ -226,6 +308,7 @@ pub struct Source {
 impl Source {
     fn large(export: Export) -> Self {
         Self {
+            reconstructed: false,
             export,
             text: Default::default(),
             offsets: vec![0],
@@ -239,6 +322,12 @@ impl Source {
         remote: String,
     ) -> Self {
         Self::large(Export::Remote(store, account.into(), id.into(), remote))
+    }
+
+    pub fn reconstructed(record: &Value) -> Result<Self> {
+        let mut source = Self::new(local(record, true)?);
+        source.reconstructed = true;
+        Ok(source)
     }
 
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -266,7 +355,7 @@ impl Source {
             (text, Export::Bytes(Arc::new(bytes)))
         };
         // Avoid laying out a multi-megabyte base64 attachment in one TextEdit.
-        let mut offsets = vec![0];
+        let mut offsets = if text.is_empty() { vec![0, 0] } else { vec![0] };
         let mut start = 0;
         while start < text.len() {
             let mut end = (start + 32768).min(text.len());
@@ -282,6 +371,7 @@ impl Source {
             start = end;
         }
         Self {
+            reconstructed: false,
             export,
             text,
             offsets,
@@ -289,7 +379,9 @@ impl Source {
     }
 
     pub fn show(self, ui: &Desktop) {
+        ui.set_reconstructed(self.reconstructed);
         let Self {
+            reconstructed: _,
             export,
             text,
             offsets,
@@ -308,14 +400,10 @@ impl Source {
         ui.set_status(Default::default());
         ui.set_source_too_large(pages == 0);
         let copy = text.clone();
+        let weak = ui.as_weak();
         ui.on_copy_source(move || {
-            if !copy.is_empty() {
-                if let Some(context) = i_slint_core::SlintContext::current() {
-                    context.platform().set_clipboard_text(
-                        copy.as_str(),
-                        slint::platform::Clipboard::DefaultClipboard,
-                    );
-                }
+            if let Some(ui) = weak.upgrade().filter(|_| !copy.is_empty()) {
+                ui.invoke_write_clipboard(copy.clone());
             }
         });
         ui.on_source_page(move |page| {
@@ -327,39 +415,79 @@ impl Source {
         });
         ui.set_source_pages(pages as i32);
         let weak = ui.as_weak();
+        let cancel = Cancellation::default();
+        let token = cancel.clone();
+        ui.on_cancel_export(move || token.cancel());
         ui.on_save_source(move |title| {
             let Some(ui) = weak.upgrade() else { return };
+            if !begin_save(&ui) {
+                return;
+            }
             let dialog = rfd::AsyncFileDialog::new()
                 .set_parent(&ui.window().window_handle())
                 .set_title(title.as_str())
                 .set_file_name("message.eml")
                 .add_filter("EML", &["eml"])
                 .save_file();
-            let mut generation = 0;
-            crate::with_state(|w| generation = w.form_version);
             let export = export.clone();
+            let cancel = cancel.clone();
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let Some(file) = attachments::block_on(dialog) else {
-                    return;
-                };
-                let result = export.save(file.path()).map_err(|e| e.to_string());
+                let result = attachments::block_on(dialog)
+                    .map(|file| export.save(file.path(), &cancel).map_err(|e| e.to_string()));
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    crate::with_state(|w| {
-                        if generation == w.form_version && ui.get_form() == "View message source" {
-                            match result {
-                                Ok(()) => ui.set_status(ui.invoke_saved_label()),
-                                Err(e) => ui.set_status(e.into()),
-                            }
-                        }
-                    })
+                    if cancel.check().is_err() {
+                        return;
+                    }
+                    ui.set_source_saving(false);
+                    ui.set_status(match result {
+                        None => Default::default(),
+                        Some(Ok(())) => ui.invoke_saved_label(),
+                        Some(Err(e)) => e.into(),
+                    });
                 });
             });
         });
     }
 }
 
+pub fn begin_save(ui: &Desktop) -> bool {
+    if ui.get_source_saving() {
+        return false;
+    }
+    ui.set_source_saving(true);
+    ui.set_status(ui.invoke_saving_label());
+    true
+}
+
+pub fn install_clipboard(ui: &Desktop) {
+    // Slint 1.19 exposes the platform trait but no public accessor for the
+    // active platform. Keep the arboard owner alive for X11 selections.
+    let clipboard = std::cell::RefCell::new(None);
+    let weak = ui.as_weak();
+    ui.on_write_clipboard(move |text| {
+        let mut slot = clipboard.borrow_mut();
+        let result = (|| -> std::result::Result<(), arboard::Error> {
+            if slot.is_none() {
+                *slot = Some(arboard::Clipboard::new()?);
+            }
+            slot.as_mut().unwrap().set_text(text.as_str())
+        })();
+        if result.is_err() {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_status(crate::i18n::tr("Could not copy the message source.").into());
+            }
+        }
+    });
+}
+
 pub fn clear(ui: &Desktop) {
+    ui.invoke_cancel_export();
+    ui.on_cancel_export(|| {});
+    ui.set_source_saving(false);
+    ui.set_status(Default::default());
+    ui.set_multiple_from(false);
+    ui.set_reconstructed(false);
     ui.set_source_pages(0);
     ui.set_source_too_large(false);
     ui.on_copy_source(|| {});
@@ -397,6 +525,44 @@ fn source_export_keeps_original_octets() {
     let file = dir.path().join("mail.eml");
     let bytes = b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9";
     let source = Source::new(bytes.to_vec());
-    source.export.save(&file).unwrap();
+    source.export.save(&file, &Cancellation::default()).unwrap();
     assert_eq!(std::fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn inspection_atomic_save() {
+    let dir = tempfile::tempdir().unwrap();
+    for bytes in [b"new".to_vec(), vec![0xff]] {
+        let file = dir.path().join("message.eml");
+        std::fs::write(&file, b"previous").unwrap();
+        let alias = dir.path().join("other.eml");
+        std::fs::hard_link(&file, &alias).unwrap();
+        Source::new(bytes)
+            .export
+            .save(&file, &Cancellation::default())
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&alias).unwrap(),
+            b"previous",
+            "save overwrote the original in place"
+        );
+        std::fs::remove_file(alias).unwrap();
+    }
+}
+
+#[test]
+fn inspection_cancel_before_commit_cleans_up() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.eml");
+    std::fs::write(&path, b"unchanged").unwrap();
+    let token = Cancellation::default();
+    assert!(atomic_save(&path, &token, |file| {
+        file.write_all(b"incomplete")?;
+        token.cancel();
+        Ok(())
+    })
+    .is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"unchanged");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

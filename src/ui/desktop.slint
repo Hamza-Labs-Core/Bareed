@@ -215,6 +215,7 @@ component RibbonMenu inherits FocusScope {
     in property <length> top: 80px;
     in-out property <int> current: -1;
     callback activate(int);
+    callback search(string, int) -> int;
     callback close();
     init => { self.focus(); }
     changed menu-id => { current = -1; scroll.content-y = 0px; self.focus(); }
@@ -235,6 +236,10 @@ component RibbonMenu inherits FocusScope {
             else { current += 1; }
             return accept;
         }
+        if (e.text == Key.Home || e.text == Key.End) {
+            current = e.text == Key.Home ? 0 : count - 1;
+            return accept;
+        }
         if (e.text == Key.DownArrow || e.text == Key.UpArrow) {
             if (e.text == Key.DownArrow) { current = current + 1 >= count ? 0 : current + 1; }
             else { current = current <= 0 ? count - 1 : current - 1; }
@@ -242,6 +247,10 @@ component RibbonMenu inherits FocusScope {
         }
         if (e.text == Key.Return || e.text == " ") {
             if (current >= 0 && current < count) { root.activate(current); }
+            return accept;
+        }
+        if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta && e.text != "") {
+            current = root.search(e.text, current);
             return accept;
         }
         return reject;
@@ -644,7 +653,8 @@ export component Desktop inherits Window {
     in property <[string]> step-ids;
     out property <[string]> menu-labels;
     property <length> menu-top: 80px;
-    property <int> overflow-count;
+    out property <int> overflow-count: menu-name == "More" ? max(0, ribbon-commands.length - ribbon-count) : 0;
+    callback menu-search(string, int, bool) -> int;
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
@@ -712,7 +722,6 @@ export component Desktop inherits Window {
         Tips.dismiss();
         anchor = pos;
         menu-name = name;
-        overflow-count = name == "More" ? ribbon-commands.length - ribbon-count : 0;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
@@ -726,7 +735,7 @@ export component Desktop inherits Window {
         }
         else { root.cmd(item); root.flyout = []; }
     }
-    pure function menu-label(item: string, i: int) -> string {
+    public pure function menu-label(item: string, i: int) -> string {
         if (i < menu-labels.length) { return menu-labels[i]; }
         if (menu-name == "Move" && item == "Move") { return @tr("Other folder..."); }
         if (menu-name == "Snooze" && item == "Snooze") { return @tr("Custom..."); }
@@ -852,6 +861,23 @@ export component Desktop inherits Window {
     in property <string> message-bytes;
     in property <[string]> message-auth;
     in property <[MailHop]> message-hops;
+    in property <bool> multiple-from;
+    in property <bool> reconstructed;
+    in property <bool> source-saving;
+    callback cancel-export();
+    callback write-clipboard(string);
+    public pure function saving-label() -> string { return @tr("Saving…"); }
+    public pure function auth-label(outcome: string) -> string {
+        if (outcome == "pass") { return @tr("Pass"); }
+        if (outcome == "fail") { return @tr("Fail"); }
+        if (outcome == "softfail") { return @tr("Soft fail"); }
+        if (outcome == "softpass") { return @tr("Soft pass"); }
+        if (outcome == "permerror") { return @tr("Permanent error"); }
+        if (outcome == "temperror") { return @tr("Temporary error"); }
+        if (outcome == "neutral") { return @tr("Neutral"); }
+        if (outcome == "none") { return @tr("None"); }
+        return "—";
+    }
     in property <bool> source-too-large;
     in property <string> source-font;
     callback copy-source();
@@ -2325,6 +2351,7 @@ export component Desktop inherits Window {
     if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name); count: root.flyout.length;
+        search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
         close => { root.flyout = []; shortcuts.focus(); }
         activate(i) => { root.activate-menu-item(root.flyout[i]); }
@@ -2336,6 +2363,7 @@ export component Desktop inherits Window {
         }
     }
     if root.cat-menu-open && root.form == "" && !root.cat-manage-open: cats := RibbonMenu {
+        search(text,index) => { return root.menu-search(text,index,true); }
         menu-width: 264px; title: @tr("Categorize"); count: root.cat-options.length + 2;
         anchor: root.mode == "Calendar" ? (root.rtl ? 6px : parent.width - self.menu-width)
             : root.anchor + (root.rtl ? root.menu-width - self.menu-width : 0px);
@@ -2466,8 +2494,12 @@ export component Desktop inherits Window {
                 }
                 if inspect.source && (root.source-pages > 0 || root.source-too-large): VerticalLayout {
                     vertical-stretch: 1; spacing: 8px;
+                    if root.reconstructed: Label {
+                        text: @tr("Reconstructed from the local copy"); horizontal-alignment: Dir.start;
+                        wrap: word-wrap; color: Colors.muted;
+                    }
                     if root.source-too-large: Label {
-                        vertical-stretch: 1; wrap: word-wrap;
+                        horizontal-alignment: Dir.start; vertical-stretch: 1; wrap: word-wrap;
                         text: @tr("This message is too large to display. Save it as an .eml file to view the full source.");
                     }
                     if !root.source-too-large: TextEdit {
@@ -2476,7 +2508,7 @@ export component Desktop inherits Window {
                         text: root.source-page(inspect.page);
                         changed text => { self.content-y = 0px; self.content-x = 0px; }
                     }
-                    HorizontalLayout { spacing: 8px; alignment: root.rtl ? end : start;
+                    FlexboxLayout { spacing: 8px; flex-direction: Dir.row; flex-wrap: wrap;
                         if root.source-pages > 1: Action {
                             text: @tr("Previous"); enabled: inspect.page > 0;
                             trigger => { inspect.page -= 1; }
@@ -2487,12 +2519,22 @@ export component Desktop inherits Window {
                             trigger => { inspect.page += 1; }
                         }
                         if !root.source-too-large: Action { text: @tr("Copy"); trigger => { root.copy-source(); } }
-                        Action { text: @tr("Save as .eml"); trigger => { root.save-source(@tr("Save as .eml")); } }
+                        Action { text: @tr("Save as .eml"); enabled: !root.source-saving; trigger => { root.save-source(@tr("Save as .eml")); } }
                     }
                 }
                 if !inspect.source && root.message-fields.length > 0: ScrollView {
                     content-width: self.visible-width; vertical-stretch: 1;
                     VerticalLayout { spacing: 6px; alignment: start;
+                        if root.reconstructed: Label {
+                            text: @tr("Reconstructed from the local copy"); horizontal-alignment: Dir.start;
+                            wrap: word-wrap; color: Colors.muted;
+                        }
+                        if root.multiple-from: Rectangle {
+                            background: Colors.dark ? #644509 : #fff1cc;
+                            height: 30px; border-radius: 8px;
+                            Label { x: 8px; width: parent.width - 16px; horizontal-alignment: Dir.start;
+                                text: @tr("Multiple From headers"); font-weight: 600; }
+                        }
                         for name[i] in inspect.names: Rectangle {
                             height: max(20px, value.preferred-height);
                             Label {
@@ -2508,15 +2550,14 @@ export component Desktop inherits Window {
                         Label { height: 28px; font-weight: 600; text: @tr("Authentication"); horizontal-alignment: root.rtl ? right : left; }
                         HorizontalLayout { height: 26px; spacing: 6px;
                             for item[i] in root.message-auth: Rectangle {
-                                property <int> index: root.rtl ? 3 - i : i;
+                                property <int> index: root.rtl ? root.message-auth.length - 1 - i : i;
                                 property <string> outcome: root.message-auth[self.index];
                                 border-radius: 12px;
                                 background: self.outcome == "pass" ? (Colors.dark ? #16442e : #d6f4df)
                                     : self.outcome == "fail" ? (Colors.dark ? #702326 : #ffe0e1) : Colors.toolbar;
                                 Label {
                                     horizontal-alignment: center; font-size: 12px;
-                                    text: inspect.methods[parent.index] + " · " + (parent.outcome == "pass" ? @tr("Pass")
-                                        : parent.outcome == "fail" ? @tr("Fail") : parent.outcome == "" ? "—" : parent.outcome);
+                                    text: inspect.methods[parent.index] + " · " + root.auth-label(parent.outcome);
                                 }
                             }
                         }
