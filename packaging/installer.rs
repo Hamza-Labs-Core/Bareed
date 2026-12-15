@@ -21,13 +21,14 @@ const PAYLOAD: &[u8] = include_bytes!(env!("BAREED_PAYLOAD"));
 slint::slint! { #[edition = "1.19"] export {Setup} from "packaging/setup.slint"; }
 
 fn accepts_failure_flag(version: &semver::Version) -> bool {
-    version >= &semver::Version::new(0, 6, 34)
+    version >= &semver::Version::new(0, 6, 35)
 }
 
 #[test]
 fn legacy_desktop_relaunch_uses_no_unknown_flags() {
     assert!(!accepts_failure_flag(&semver::Version::new(0, 6, 33)));
-    assert!(accepts_failure_flag(&semver::Version::new(0, 6, 34)));
+    assert!(!accepts_failure_flag(&semver::Version::new(0, 6, 34)));
+    assert!(accepts_failure_flag(&semver::Version::new(0, 6, 35)));
 }
 
 struct Relaunch {

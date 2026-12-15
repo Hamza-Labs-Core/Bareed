@@ -43,9 +43,9 @@ fn settle(
     let mut tries = 0;
     loop {
         match step() {
-            Err(e) if tries < 120 && busy(&e) => {
+            Err(e) if tries < SETTLE_RETRIES && busy(&e) => {
                 tries += 1;
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(SETTLE_DELAY);
                 // Asked right before the next try, so a Cancel during the
                 // pause is never followed by a rename that goes ahead.
                 if hold(path, stoppable, tries) {

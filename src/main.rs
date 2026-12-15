@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod attachments;
+mod message_view;
 mod autoreply;
 mod bidi;
 mod calendar;
@@ -252,6 +253,7 @@ fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
 fn mutates(op:&str) -> bool {
     !matches!(op, "sync" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
+        | "message-source" | "message-details"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check")
 }
 
@@ -296,6 +298,7 @@ struct WorkQueues {
     sign_in: mpsc::SyncSender<Work>,
     local: mpsc::SyncSender<Work>,
     provider: mpsc::SyncSender<Work>,
+    inspect: mpsc::SyncSender<Work>,
     toggles: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
@@ -312,6 +315,9 @@ impl WorkQueues {
         // Preserve click order even when provider workers finish out of order.
         if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "ignore-conversation" | "run-step")) {
             return self.toggles.try_send(work).is_ok();
+        }
+        if matches!(work.request["op"].as_str(), Some("message-source" | "message-details")) {
+            return self.inspect.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
             Some(
@@ -602,6 +608,17 @@ fn category_dialog_ready(ui: &Desktop) -> bool {
     ui.get_cat_manage_open() && !ui.get_busy()
 }
 
+fn finish_inspection(w: &Workspace, ui: &Desktop, account: &str, view: u64, form: u64,
+    result: std::result::Result<Value, String>, source: Option<message_view::Source>) {
+    if w.current().id != account || w.view_version != view || w.form_version != form { return; }
+    ui.set_busy(false);
+    match (result,source) {
+        (Err(e), _) => ui.set_status(e.into()),
+        (Ok(_), Some(source)) => source.show(ui),
+        (Ok(details), None) => message_view::show_details(ui, &details),
+    }
+}
+
 fn workers(
     renames: mpsc::Sender<String>,
     store: Arc<store::Store>,
@@ -626,7 +643,12 @@ fn workers(
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
+            let mut source = None;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if op == "message-source" {
+                    source = Some(jobs::message_source(&store, &work.account, &store::val(&work.request, "/id"))?);
+                    return Ok(Value::Null);
+                }
                 if let Some(attempt) = &work.sign_in {
                     let form = work.form;
                     return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
@@ -759,6 +781,10 @@ fn workers(
                     }
                     // Settle modal ownership before discarding stale view/form results.
                     if !finish_category_op(w, &ui, &account, &op, result.is_err()) {
+                        return;
+                    }
+                    if matches!(op.as_str(), "message-source" | "message-details") {
+                        finish_inspection(w, &ui, &account, view, form, result, source);
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
@@ -1312,6 +1338,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     apply_theme(&ui, initial);
+    workspace::install_ribbon_menus(&ui);
+    message_view::install_clipboard(&ui);
     i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());
@@ -1337,7 +1365,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let (toggles, toggle_rx) = mpsc::sync_channel::<Work>(16);
     // Browser waits never occupy mail workers or queue behind a long sync.
     let (sign_in, sign_in_rx) = mpsc::sync_channel::<Work>(16);
-    let send = WorkQueues { local, provider, toggles, sign_in };
+    let (inspect, inspect_rx) = mpsc::sync_channel::<Work>(2);
+    let send = WorkQueues { local, provider, toggles, sign_in, inspect };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel();
     let theme_tx = SettingsSender(theme_tx);
@@ -1627,6 +1656,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 workers(renames.clone(), store.clone(), sign_in_rx, ui.as_weak(), 1);
                 workers(renames.clone(), store.clone(), provider_rx, ui.as_weak(), 2);
                 workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
+                workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 1);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 match Workspace::new(reader, accounts) {

@@ -165,8 +165,13 @@ pub fn launch_managed(dir: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+pub const SETTLE_RETRIES: u32 = 120;
+pub const SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+// Budget for recovery, backup removal, both swap moves and both rollback
+// moves, plus time for extraction, registration and lock handoff.
 #[allow(dead_code)]
-pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(90)
+    .saturating_add(SETTLE_DELAY.saturating_mul(SETTLE_RETRIES * 6));
 
 /// The returned shared lock must outlive validation and process creation.
 /// Never restore a backup while another installer owns the swap.
@@ -225,7 +230,8 @@ pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
 #[test]
 fn launch_deadline_covers_setup_and_recovery_contention() {
     let temp = tempfile::tempdir().unwrap();
-    assert!(LAUNCH_WAIT >= std::time::Duration::from_secs(90));
+    assert!(LAUNCH_WAIT >= std::time::Duration::from_secs(90)
+        + SETTLE_DELAY * SETTLE_RETRIES * 6);
     let current = temp.path().join("current");
     let holder = lock(&current).unwrap();
     for exclusive in [true, false] {

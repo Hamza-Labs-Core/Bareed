@@ -418,17 +418,23 @@ fi
                 return Err("Automatic setup did not reach the version check".into());
             }
         }
-        legacy_upgrade(&setup, target, &version)?;
+        legacy_upgrade(&setup, target, &version, "0.6.33", "BAREED_LEGACY_SETUP")?;
+        if env::var_os("BAREED_LEGACY_SETUP_34").is_some() {
+            legacy_upgrade(&setup, target, &version, "0.6.34", "BAREED_LEGACY_SETUP_34")?;
+        }
     }
     println!("setup installed {version} twice");
     Ok(())
 }
 
-/// Reproduce the 0.6.33 client dropping its staged setup immediately after
+/// origin/main (c2f6a2a) src/update.rs:184 drops the staged setup immediately after
 /// spawn. CI supplies the official release installer for the initial install.
 #[cfg(unix)]
-fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
-    let home = tempfile::tempdir()?;
+fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture: &str) -> Result {
+    let home = match env::var_os("BAREED_TEST_MAC_HOME") {
+        Some(parent) => tempfile::tempdir_in(parent)?,
+        None => tempfile::tempdir()?,
+    };
     let resolved = home.path().canonicalize()?;
     let h = resolved.as_path();
     let data = h.join(".local/share");
@@ -438,15 +444,15 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
     let marker = current.join(if mac { "Contents/Resources/.bareed-version" } else { ".bareed-version" });
     let profile = if mac { h.join("Library/Application Support") } else { data.clone() };
     fs::create_dir_all(&profile)?;
-    let legacy = env::var_os("BAREED_LEGACY_SETUP");
+    let legacy = env::var_os(fixture);
     let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
     install.arg("--quiet").env("HOME", h).env("XDG_DATA_HOME", &data);
     status(install)?;
     if legacy.is_none() {
-        fs::write(&marker, "0.6.33")?;
+        fs::write(&marker, old)?;
     }
-    if fs::read_to_string(&marker)?.trim() != "0.6.33" {
-        return Err("Expected a 0.6.33 installation".into());
+    if fs::read_to_string(&marker)?.trim() != old {
+        return Err(format!("Expected a {old} installation").into());
     }
     let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
     let original = sha256(&current.join(relative))?;
@@ -478,26 +484,27 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
     }
     let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
     let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
-    // Probe the desktop directly. On macOS a throwaway HOME need not have
-    // a usable login keychain. Require the app to hold its install lock and
-    // respond to the normal quit request independently of mailbox creation.
+    // A fresh profile cannot contain CURRENT until the relaunched desktop
+    // has acquired its shared install lock. An earlier exclusive probe could
+    // win the race and make installed_lock() fail during startup.
     let launched = Instant::now();
-    let mut held_since = None;
+    while !database.is_file() {
+        if launched.elapsed() > Duration::from_secs(60) {
+            let root = profile.join("Bareed/Desktop");
+            return Err(format!("No mailbox after {old} upgrade (profile={}, vault lock={}, vault={}, database={})",
+                root.is_dir(), root.join("vault.lock").exists(), root.join("vault").exists(),
+                root.join("mail.rocks").is_dir()).into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let held_since = Instant::now();
     loop {
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => {
-                let held = held_since.get_or_insert_with(Instant::now);
-                if held.elapsed() >= Duration::from_secs(3) && (mac || database.is_file()) { break; }
+                if held_since.elapsed() >= Duration::from_secs(3) { break; }
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-            Ok(()) => {
-                lock.unlock()?;
-                held_since = None;
-            }
-        }
-        if launched.elapsed() > Duration::from_secs(60) {
-            return Err(format!("Legacy relaunch timed out (lock held={}, mailbox={})",
-                held_since.is_some(), database.is_file()).into());
+            Ok(()) => return Err("Relaunched desktop released its install lock".into()),
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -514,7 +521,7 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
             Err(e) => return Err(e.into()),
         }
     }
-    println!("legacy 0.6.33 -> {version} verified swap and responsive desktop after unlink (mailbox={})", database.is_file());
+    println!("legacy {old} -> {version} verified swap and responsive desktop after unlink (mailbox={})", database.is_file());
     Ok(())
 }
 

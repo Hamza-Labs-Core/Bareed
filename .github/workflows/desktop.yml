@@ -86,7 +86,7 @@ jobs:
           cargo xtask smoke
       - run: cargo xtask package ${{ matrix.platform }}
       - run: cargo xtask setup ${{ matrix.platform }} --test
-      - name: Fetch pinned Bareed 0.6.33 installer
+      - name: Fetch pinned Bareed 0.6.33 and 0.6.34 installers
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -97,22 +97,49 @@ jobs:
             'macos-arm64' = '8e5d50c3d6d7ee24a43bb339fbf4ab419f17a369969ee3f6eb474622c0ce279a'
             'linux-x64' = '99a0b7e96cad0d7dadc3da021549b09819c31d650319cbbbd40908e92a49a458'
           }
-          $asset = "BareedSetup-0.6.33-$env:PLATFORM"
-          if ($IsWindows) { $asset += '.exe' }
-          $legacy = Join-Path $env:RUNNER_TEMP $asset
-          gh release download v0.6.33 --repo Hamza-Labs-Core/Bareed --pattern $asset --dir $env:RUNNER_TEMP --clobber
-          if ($LASTEXITCODE -or (Get-FileHash $legacy).Hash -ne $digests[$env:PLATFORM]) {
-            throw 'Could not verify the released 0.6.33 installer'
+          $nextDigests = @{
+            'windows-x64' = 'd99fdc8617bc7ca9b9e04a9a26aba86fc5ecb2f5596db472c5767a63d3065352'
+            'macos-arm64' = '662c903e0c959f042e3eac31aaa6129daa5408e92d4059fecf1c76aa0ded6375'
+            'linux-x64' = 'd43a911bd060c9e4b832ab7ef726c77b42f514ea3fb4119b9331c15ee182eae0'
           }
-          if (!$IsWindows) { chmod 700 $legacy }
-          "BAREED_LEGACY_SETUP=$legacy" >> $env:GITHUB_ENV
+          foreach ($version in '0.6.33','0.6.34') {
+            $asset = "BareedSetup-$version-$env:PLATFORM"
+            if ($IsWindows) { $asset += '.exe' }
+            $legacy = Join-Path $env:RUNNER_TEMP $asset
+            $hash = if ($version -eq '0.6.33') { $digests[$env:PLATFORM] } else { $nextDigests[$env:PLATFORM] }
+            gh release download "v$version" --repo Hamza-Labs-Core/Bareed --pattern $asset --dir $env:RUNNER_TEMP --clobber
+            if ($LASTEXITCODE -or (Get-FileHash $legacy).Hash -ne $hash) {
+              throw "Could not verify the released $version installer"
+            }
+            if (!$IsWindows) { chmod 700 $legacy }
+            $var = if ($version -eq '0.6.33') { 'BAREED_LEGACY_SETUP' } else { 'BAREED_LEGACY_SETUP_34' }
+            "$var=$legacy" >> $env:GITHUB_ENV
+          }
       - if: runner.os == 'Linux'
         run: |
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
             xvfb-run -a cargo xtask test-setup ${{ matrix.platform }}
           '
-      - if: runner.os != 'Linux'
+      - name: Test setup with a temporary login keychain
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          original=$(security default-keychain -d user | sed 's/^ *"//;s/"$//')
+          export BAREED_TEST_MAC_HOME=$(mktemp -d "$RUNNER_TEMP/bareed-home.XXXXXX")
+          mkdir -p "$BAREED_TEST_MAC_HOME/Library/Keychains"
+          keychain="$BAREED_TEST_MAC_HOME/Library/Keychains/login.keychain-db"
+          password=$(openssl rand -hex 24)
+          cleanup() {
+            security default-keychain -d user -s "$original"
+            security delete-keychain "$keychain"
+          }
+          security create-keychain -p "$password" "$keychain"
+          trap cleanup EXIT
+          security default-keychain -d user -s "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          cargo xtask test-setup macos-arm64
+      - if: runner.os == 'Windows'
         run: cargo xtask test-setup ${{ matrix.platform }}
       - name: Windows one-click updates and recovery
         if: runner.os == 'Windows'
@@ -125,7 +152,7 @@ jobs:
           $env:BAREED_TEST_SETUP = $setup[0].FullName
           $env:BAREED_TEST_DESKTOP = (Resolve-Path target/release/bareed-desktop.exe).Path
           $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
-          foreach ($case in 'legacy-0.6.33','legacy-failure','upgrade','downgrade','fast','locked') {
+          foreach ($case in 'legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-failure','upgrade','downgrade','fast','locked') {
             & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
           }
           $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"

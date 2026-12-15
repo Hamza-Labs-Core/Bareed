@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.33","legacy-failure")][string]$Case,
+  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-failure")][string]$Case,
   [Parameter(Mandatory)][string]$Setup
 )
 $ErrorActionPreference = "Stop"
@@ -31,28 +31,28 @@ function Close-Fixture { Get-Bareed | ForEach-Object { $owned = Get-Process -Id 
 $initial = $Setup
 if ($Case -eq "legacy-0.6.33") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP).Path
+} elseif ($Case -in "legacy-0.6.34","rollback-0.6.34") {
+  $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_34).Path
 }
 $p = Start-Iso $initial "--quiet"
 if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0) {throw "fixture installation failed"}
 $version = (Get-Content "$App\.bareed-version").Trim()
 "install --quiet exit=$($p.ExitCode) marker=$((Get-Content "$App\.bareed-version").Trim())"
 
-# This branch may still carry the 0.6.33 package version. The failure
-# fixtures exercise a desktop that understands the new argument.
-if ($Case -in "fast","locked" -and [version]$version -lt [version]"0.6.34") {
-  [IO.File]::WriteAllText("$App\.bareed-version", "0.6.34")
-}
 try {
 switch ($Case) {
-  { $_ -in "legacy-0.6.33","legacy-failure" } {
-    $failure = $Case -eq "legacy-failure"
-    $installed = if ($failure) { "999.0.0" } else { "0.6.33" }
-    if ($failure) {
+  { $_ -in "legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-failure" } {
+    $modern = $Case -eq "legacy-failure"
+    $rollback = $Case -eq "rollback-0.6.34"
+    $failure = $modern -or $rollback -or $Case -eq "legacy-0.6.34"
+    $installed = if ($modern) { "999.0.0" } elseif ($failure) { "0.6.34" } else { "0.6.33" }
+    if ($modern) {
       [IO.File]::WriteAllText("$App\.bareed-version", $installed)
-    } elseif ($version -ne "0.6.33") {
-      throw "Expected the released 0.6.33 client"
+    } elseif ($version -ne $installed) {
+      throw "Expected the released $installed client"
     }
     [IO.File]::WriteAllText("$App\old-install", "legacy")
+    $original = (Get-FileHash "$App\Bareed.exe").Hash
     $old = Start-Iso "$App\Bareed.exe" ""
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path "$H\Local\Bareed\Desktop\mail.rocks\CURRENT")) {
@@ -65,16 +65,34 @@ switch ($Case) {
     $watch = [IO.FileSystemWatcher]::new($reasonDir, $reason)
     $eventId = "consumed-$([guid]::NewGuid())"
     Register-ObjectEvent -InputObject $watch -EventName Deleted -SourceIdentifier $eventId | Out-Null
+    $createdId = "created-$([guid]::NewGuid())"
+    Register-ObjectEvent -InputObject $watch -EventName Created -SourceIdentifier $createdId | Out-Null
     $watch.EnableRaisingEvents = $true
-    $p = Start-Iso $Setup "--update"
+    # origin/main (c2f6a2a) src/update.rs:184 passes only --update.
+    $arguments = "--update"
+    $previous = Join-Path $reasonDir ".bareed-previous"
+    if ($rollback) {
+      # Reproduce an interrupted swap, then fail before the worker starts.
+      do {
+        Start-Sleep -Milliseconds 100
+        $old.Refresh()
+      } while (!$old.HasExited -and $old.MainWindowHandle -eq [IntPtr]::Zero -and $timer.Elapsed.TotalSeconds -lt 25)
+      if (!$old.CloseMainWindow() -or !$old.WaitForExit(10000)) { throw "could not close fixture" }
+      [IO.Directory]::Move($App, $previous)
+      $arguments = "--update en Dark invalid"
+    } elseif ($failure -and !$modern) {
+      # An unmanaged backup makes the real bare update fail after closing Bareed.
+      New-Item -ItemType Directory -Path $previous | Out-Null
+    }
+    $p = Start-Iso $Setup $arguments
     if (!$old.WaitForExit(15000)) {throw "original client did not close"}
     if (!$p.WaitForExit(30000) -or $p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result"}
     $b = Wait-Bareed 10000
-    if (!$b -or $b.ProcessId -eq $old.Id -or (($b.CommandLine -match "--update-failed") -ne $failure)) {
+    if (!$b -or $b.ProcessId -eq $old.Id -or (($b.CommandLine -match "--update-failed") -ne $modern)) {
       throw "legacy client was not relaunched with compatible arguments"
     }
     $wanted = if ($failure) { $installed } else { $env:BAREED_TEST_VERSION }
-    if ($failure -and !(Wait-Event -SourceIdentifier $eventId -Timeout 10)) {
+    if ($modern -and !(Wait-Event -SourceIdentifier $eventId -Timeout 10)) {
       throw "relaunched desktop did not consume the failure reason"
     }
     if ((Test-Path "$App\old-install") -ne $failure -or
@@ -82,10 +100,15 @@ switch ($Case) {
     Start-Sleep 3
     if (!(Get-Bareed | Where-Object ProcessId -eq $b.ProcessId)) { throw "relaunched client exited" }
     if ((Test-Path (Join-Path $reasonDir $reason)) -or
-        (!$failure -and (Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue))) {
+        (!$modern -and (Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue))) {
       throw "failure reason file disagrees with the legacy update outcome"
     }
-    "legacy --update exit=$($p.ExitCode) closed $($old.Id) and relaunched $($b.ProcessId)"
+    if (!$modern -and (Get-Event -SourceIdentifier $createdId -ErrorAction SilentlyContinue)) {
+      throw "legacy client was given a failure file"
+    }
+    if ($failure -and (Get-FileHash "$App\Bareed.exe").Hash -ne $original) { throw "legacy binary changed" }
+    if ($rollback -and (Test-Path $previous)) { throw "backup was not restored" }
+    "$Case --update exit=$($p.ExitCode) closed $($old.Id) and relaunched $($b.ProcessId)"
   }
   "upgrade" {
     [IO.File]::WriteAllText("$App\.bareed-version", "0.1.0`n")
@@ -177,6 +200,7 @@ public class RequestGate {
 } finally {
   if ($watch) {
     Unregister-Event -SourceIdentifier $eventId
+    Unregister-Event -SourceIdentifier $createdId
     $watch.Dispose()
   }
   Close-Fixture

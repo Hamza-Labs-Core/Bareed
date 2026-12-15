@@ -635,7 +635,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     w.start_edit_category("old", &ui);
     w.start_delete_category("old", &ui);
     let (tx, rx) = mpsc::sync_channel(1);
-    let queues = crate::WorkQueues { sign_in: tx.clone(), local: tx.clone(), provider: tx.clone(), toggles: tx };
+    let queues = crate::WorkQueues { inspect: tx.clone(), sign_in: tx.clone(), local: tx.clone(), provider: tx.clone(), toggles: tx };
     let request = w.save_category(&ui);
     crate::dispatch(&queues, &mut w, &ui, request);
     let work = rx.try_recv().unwrap();

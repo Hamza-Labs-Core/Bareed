@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.33"
+version = "0.6.35"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -19,6 +19,7 @@ path = "packaging/installer.rs"
 required-features = ["installer"]
 
 [dependencies]
+arboard = { version = "3.7", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 url = "2.5"
 psl = "2"
