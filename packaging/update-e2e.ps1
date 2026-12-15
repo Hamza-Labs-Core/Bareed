@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked")][string]$Case,
+  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.33")][string]$Case,
   [Parameter(Mandatory)][string]$Setup
 )
 $ErrorActionPreference = "Stop"
@@ -33,8 +33,24 @@ if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0) {throw "fixture installation f
 $version = (Get-Content "$App\.bareed-version").Trim()
 "install --quiet exit=$($p.ExitCode) marker=$((Get-Content "$App\.bareed-version").Trim())"
 
+# This branch may still carry the 0.6.33 package version. The failure
+# fixtures exercise a desktop that understands the new argument.
+if ($Case -in "fast","locked" -and [version]$version -lt [version]"0.6.34") {
+  [IO.File]::WriteAllText("$App\.bareed-version", "0.6.34")
+}
 try {
 switch ($Case) {
+  "legacy-0.6.33" {
+    [IO.File]::WriteAllText("$App\.bareed-version", "0.6.33")
+    [IO.File]::WriteAllText("$App\old-install", "legacy")
+    $p = Start-Iso $Setup "--update"
+    if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0) {throw "legacy one-click update failed"}
+    $b = Wait-Bareed 10000
+    if (!$b -or $b.CommandLine -match "update-failed" -or (Test-Path "$App\old-install") -or
+        (Get-Content "$App\.bareed-version").Trim() -ne $version) {throw "legacy setup did not replace and launch"}
+    "legacy --update installed $version and launched $($b.CommandLine)"
+    Start-Sleep 3
+  }
   "upgrade" {
     [IO.File]::WriteAllText("$App\.bareed-version", "0.1.0`n")
     $sw = [Diagnostics.Stopwatch]::StartNew()

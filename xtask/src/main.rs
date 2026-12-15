@@ -336,9 +336,30 @@ fn test_setup(target: &str) -> Result {
         // Exercise supervisor and worker without opening a real mailbox.
         use std::os::unix::fs::PermissionsExt;
         fs::remove_file(&app)?;
-        fs::write(&app, b"#!/bin/sh\nprintf '%s' \"$1\" > \"$HOME/relaunched\"\n")?;
+        fs::write(&app, b"#!/bin/sh\nif [ $# = 0 ]; then echo launched >> \"$HOME/recoveries\"; exit 0; fi\nprintf '%s' \"$1\" > \"$HOME/relaunched\"\n")?;
         fs::set_permissions(&app, fs::Permissions::from_mode(0o700))?;
         fs::write(assets.join(".bareed-version"), "999.0.0")?;
+        #[cfg(target_os = "linux")]
+        {
+            let base = h.join(".local/opt/Bareed");
+            fs::rename(base.join("current"), base.join(".bareed-previous"))?;
+            let launcher = base.join(".bareed-recover");
+            let launch = || Command::new(&launcher).arg("--launch")
+                .env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share")).spawn();
+            let mut first = launch()?;
+            let mut second = launch()?;
+            if !first.wait()?.success() || !second.wait()?.success() || !app.is_file()
+                || base.join(".bareed-previous").exists() {
+                return Err("Concurrent Linux launch failed to restore current".into());
+            }
+            let start = Instant::now();
+            while fs::read_to_string(h.join("recoveries")).unwrap_or_default().lines().count() < 2 {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err("Recovered app did not receive both launch requests".into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
         let expected = format!("{}:{}", sha256(&setup)?, fs::metadata(&setup)?.len());
         let mut child = Command::new(&setup)
             .args(["--update", "ar", "Dark", &expected])

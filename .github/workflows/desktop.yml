@@ -90,6 +90,39 @@ jobs:
         run: xvfb-run -a cargo xtask test-setup ${{ matrix.platform }}
       - if: runner.os != 'Linux'
         run: cargo xtask test-setup ${{ matrix.platform }}
+      - name: Windows one-click updates and recovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem dist -Filter 'BareedSetup-*-windows-x64.exe')
+          if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
+          $env:BAREED_TEST_SETUP = $setup[0].FullName
+          $env:BAREED_TEST_DESKTOP = (Resolve-Path target/release/bareed-desktop.exe).Path
+          $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
+          foreach ($case in 'legacy-0.6.33','upgrade','downgrade','fast','locked') {
+            & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
+          }
+          $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"
+          $env:LOCALAPPDATA = Join-Path $homeDir 'Local'
+          $env:APPDATA = Join-Path $homeDir 'Roaming'
+          $env:BAREED_TEST_ROOT = $homeDir
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA,$env:APPDATA | Out-Null
+          try {
+            cargo test --release --locked -j 2 --bin bareed-desktop -- update::tests::local_signed_release_uses_one_manifest --exact --nocapture
+            if ($LASTEXITCODE) { throw 'Signed setup integration failed' }
+            $install = Start-Process $env:BAREED_TEST_SETUP -ArgumentList '--quiet' -WindowStyle Hidden -PassThru -Wait
+            if ($install.ExitCode -ne 0) { throw 'Recovery fixture installation failed' }
+            $env:BAREED_PAYLOAD = (Resolve-Path dist/windows-x64.tgz).Path
+            $env:BAREED_TEST_INTERRUPTED_UPDATE = '1'
+            cargo test --release --locked -j 2 --features installer --bin bareed-setup -- interrupted_update_relaunches_managed_desktop --exact --nocapture
+            if ($LASTEXITCODE) { throw 'Interrupted setup integration failed' }
+          } finally {
+            Get-Process -Name Bareed -ErrorAction SilentlyContinue | Where-Object {
+              $_.Path -and $_.Path.StartsWith("$homeDir\", [StringComparison]::OrdinalIgnoreCase)
+            } | ForEach-Object { [void]$_.CloseMainWindow() }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}

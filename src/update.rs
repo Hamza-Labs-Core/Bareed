@@ -114,9 +114,14 @@ fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     }
     Ok(out)
 }
-// The cache is per profile. Serialize comparison and atomic publication even
-// when two checks overlap across process boundaries.
+fn publication_floor() -> u64 {
+    env!("BAREED_RELEASE_FLOOR").parse().expect("build timestamp")
+}
+
 fn remember_release(cache: &std::path::Path, version: &Version, published: u64) -> Result<()> {
+    if published < publication_floor() {
+        return Err(crate::i18n::tr("Outdated release information").into());
+    }
     crate::security::directory(cache)?;
     let path = cache.join("release-watermark");
     let lock = cache.join("release.lock");
@@ -127,19 +132,17 @@ fn remember_release(cache: &std::path::Path, version: &Version, published: u64) 
     crate::security::nofollow(&mut options, &lock)?;
     let lock = options.open(lock)?;
     crate::security::private_file(&lock)?;
-    lock.try_lock()?;
+    lock.lock()?;
     if crate::security::plain(&path, false)? {
         let mut options = fs::File::options();
         options.read(true);
         crate::security::nofollow(&mut options, &path)?;
         let file = options.open(&path)?;
         crate::security::private_file(&file)?;
-        let (last, time): (String, u64) = serde_json::from_reader(file.take(512))?;
-        let last = Version::parse(&last)?;
-        if version < &last || published < time {
+        let (_, time): (String, u64) = serde_json::from_reader(file.take(512))?;
+        if published <= time {
             return Err(crate::i18n::tr("Outdated release information").into());
         }
-        if version == &last && published == time { return Ok(()); }
     }
     let mut out = tempfile::NamedTempFile::new_in(cache)?;
     serde_json::to_writer(&mut out, &(version.to_string(), published))?;
@@ -169,13 +172,8 @@ fn verify(data: &[u8], key: &VerifyingKey, current: &str, cache: &std::path::Pat
         return Err(crate::i18n::tr("Invalid installer size").into());
     }
     let current = Version::parse(current)?;
-    // The last pre-timestamp feed may only confirm the already installed
-    // release. Once a dated feed has been seen it can never supersede it.
-    let published = match manifest.published {
-        Some(t) if t > 0 => t,
-        None if version == current && version == Version::new(0, 6, 33) => 0,
-        _ => return Err(crate::i18n::tr("Missing release publication time").into()),
-    };
+    let published = manifest.published.filter(|t| *t > 0)
+        .ok_or(crate::i18n::tr("Missing release publication time"))?;
     remember_release(cache, &version, published)?;
     Ok((version > current).then_some(Update { version, asset }))
 }
@@ -674,18 +672,41 @@ mod tests {
     fn signed_release_watermark_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let remember = |v, t| remember_release(dir.path(), &Version::parse(v).unwrap(), t);
-        remember("1.2.0", 123).unwrap();
-        remember("1.2.0", 123).unwrap();
-        assert!(remember("1.1.9", 124).is_err());
-        assert!(remember("1.3.0", 122).is_err());
-        remember("1.3.0", 125).unwrap();
-        assert!(remember("1.2.0", 123).is_err());
+        let now = publication_floor();
+        assert!(now > 0);
+        assert!(remember("9.0.0", now - 1).is_err());
+        remember("1.2.0", now).unwrap();
+        assert!(remember("1.2.0", now).is_err());
+        assert!(remember("1.3.0", now).is_err());
+        remember("1.1.9", now + 2).unwrap();
+        assert!(remember("1.4.0", now + 1).is_err());
+        remember("1.3.0", now + 3).unwrap();
+    }
+
+    #[test]
+    fn concurrent_watermark_writer_waits_for_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("updates");
+        remember_release(&cache, &Version::new(1, 0, 0), publication_floor()).unwrap();
+        let lock = fs::File::options().read(true).write(true).open(cache.join("release.lock")).unwrap();
+        lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            remember_release(&cache, &Version::new(1, 0, 1), publication_floor() + 1).unwrap();
+        });
+        rx.recv().unwrap();
+        drop(lock);
+        writer.join().unwrap();
     }
 
     #[test]
     fn local_signed_release_uses_one_manifest() {
         use std::net::TcpListener;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = match std::env::var_os("BAREED_TEST_ROOT") {
+            Some(root) => tempfile::tempdir_in(root).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
         let setup = std::env::var_os("BAREED_TEST_SETUP");
         let payload = setup
             .as_ref()
@@ -694,7 +715,8 @@ mod tests {
             .unwrap()
             .unwrap_or_else(|| b"test".to_vec());
         let key = SigningKey::from_bytes(&[24; 32]);
-        let body = json!({"published":123,"version":"0.6.31","assets":{(TARGET):{"size":payload.len(),"sha256":format!("{:x}",Sha256::digest(&payload))}}}).to_string();
+        let target_version = std::env::var("BAREED_TEST_VERSION").unwrap_or_else(|_| "0.6.31".into());
+        let body = json!({"published":publication_floor(),"version":target_version,"assets":{(TARGET):{"size":payload.len(),"sha256":format!("{:x}",Sha256::digest(&payload))}}}).to_string();
         let signature: String = key
             .sign(body.as_bytes())
             .to_bytes()
@@ -726,7 +748,7 @@ mod tests {
         let ready = download(check_from("0.6.30", &temp.path().join("updates")).unwrap().unwrap(), temp.path().join("updates")).unwrap();
         TEST_SOURCE.with(|v| *v.borrow_mut() = None);
         server.join().unwrap();
-        assert_eq!(ready.version, "0.6.31");
+        assert_eq!(ready.version, target_version);
         if setup.is_some() {
             let root = temp.path().join("isolated");
             let installed = root.join("Local/Programs/Bareed/current");
@@ -745,7 +767,7 @@ mod tests {
                 fs::read_to_string(installed.join(".bareed-version"))
                     .unwrap()
                     .trim(),
-                "0.6.31"
+                target_version
             );
             eprintln!("Isolated install retained at {}", temp.keep().display());
         }
@@ -863,7 +885,7 @@ mod tests {
     fn verifies_signature_version_target_and_installer() {
         let key = SigningKey::from_bytes(&[42; 32]);
         let sign = |target: &str| {
-            let body=json!({"published":123,"version":"0.4.0","assets":{(target):{"size":4,"sha256":format!("{:x}",Sha256::digest(b"test"))}}}).to_string();
+            let body=json!({"published":publication_floor(),"version":"0.4.0","assets":{(target):{"size":4,"sha256":format!("{:x}",Sha256::digest(b"test"))}}}).to_string();
             let signature: String = key
                 .sign(body.as_bytes())
                 .to_bytes()
@@ -873,8 +895,10 @@ mod tests {
             serde_json::to_vec(&json!({"body":body,"signature":signature})).unwrap()
         };
         let data = sign(TARGET);
-        let cache = tempfile::tempdir().unwrap();
-        let verify_at = |d: &[u8], v: &str| verify(d, &key.verifying_key(), v, cache.path());
+        let verify_at = |d: &[u8], v: &str| {
+            let cache = tempfile::tempdir().unwrap();
+            verify(d, &key.verifying_key(), v, cache.path())
+        };
         assert!(verify_at(&data, "0.4.0").unwrap().is_none());
         assert!(verify_at(&data, "1.0.0").unwrap().is_none());
         assert!(verify_at(&sign("other"), "0.3.0").is_err());

@@ -1,13 +1,16 @@
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 use crate::{paths::*, Result, VERSION};
 use flate2::read::GzDecoder;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
 
+#[cfg(any(windows, test))]
 pub fn marker(dir: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     return dir.join("Contents/Resources/.bareed-version");
@@ -24,6 +27,10 @@ pub fn recover(dir:&Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub use crate::paths::managed_version as version;
+
+#[cfg(windows)]
 pub fn version(dir: &Path) -> Result<semver::Version> {
     if !plain(dir,true) || !plain(&executable(dir),false) || !plain(&marker(dir),false) {
         return Err("Unexpected installation directory".into());
@@ -362,13 +369,15 @@ fn register(dir: &Path) -> Result<()> {
     if path.contains(['\n', '\r', '"', '\x60', '$', '\\', '%']) {
         return Err("Unsupported desktop entry path".into());
     }
-    // Keep the recovery launcher outside current, including for memfd installs.
-    use std::os::unix::fs::PermissionsExt;
+    // The desktop also handles --launch. A stable hard link survives both
+    // renames without retaining a second copy of the whole installer.
     let base = dir.parent().unwrap();
-    let mut launcher = tempfile::NamedTempFile::new_in(base)?;
-    std::io::copy(&mut fs::File::open("/proc/self/exe")?, &mut launcher)?;
-    launcher.as_file().set_permissions(fs::Permissions::from_mode(0o700))?;
-    launcher.persist(base.join(".bareed-recover"))?;
+    let scratch = tempfile::tempdir_in(base)?;
+    let launcher = scratch.path().join("launcher");
+    if fs::hard_link(executable(dir), &launcher).is_err() {
+        fs::copy(executable(dir), &launcher)?;
+    }
+    fs::rename(launcher, base.join(".bareed-recover"))?;
     let command = base.to_str().ok_or("Invalid installation path")?;
     let file = tempfile::NamedTempFile::new_in(&folder)?;
     fs::write(file.path(),format!("[Desktop Entry]\nName=Bareed\nType=Application\nExec=\"{command}/.bareed-recover\" --launch\nIcon={path}/logo.png\nCategories=Network;Email;\nTerminal=false\n"))?;

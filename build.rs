@@ -6,6 +6,15 @@ use std::{
 };
 
 fn main() {
+    // Release manifests are signed after packaging. An older publication
+    // cannot describe an update to this build, even on a fresh profile.
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let floor = env::var("SOURCE_DATE_EPOCH").map_or_else(
+        |_| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        |value| value.parse::<u64>().expect("invalid SOURCE_DATE_EPOCH"),
+    );
+    println!("cargo:rustc-env=BAREED_RELEASE_FLOOR={floor}");
+
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 

@@ -29,22 +29,53 @@ pub fn system_dark() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn probe(program: &str, args: &[&str]) -> Option<String> {
+    if !std::path::Path::new(program).is_absolute() { return None; }
+    let out = std::process::Command::new("/usr/bin/timeout")
+        .args(["0.5s", program]).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn theme_probe_rejects_path_lookup_and_bounds_wait() {
+    assert!(probe("gsettings", &[]).is_none());
+    assert!(probe("/usr/bin/true", &[]).is_some());
+    let start = std::time::Instant::now();
+    assert!(probe("/usr/bin/sleep", &["10"]).is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[cfg(target_os = "linux")]
 pub fn system_dark() -> bool {
-    if let Ok(out) = std::process::Command::new("gdbus").args([
+    if let Some(reply) = probe("/usr/bin/gdbus", &[
         "call", "--session", "--timeout", "1", "--dest", "org.freedesktop.portal.Desktop",
         "--object-path", "/org/freedesktop/portal/desktop", "--method",
         "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"
-    ]).output() {
-        let reply = String::from_utf8_lossy(&out.stdout);
-        if out.status.success() {
-            if reply.contains("uint32 1>") { return true; }
-            if reply.contains("uint32 2>") { return false; }
-        }
+    ]) {
+        if reply.contains("uint32 1>") { return true; }
+        if reply.contains("uint32 2>") { return false; }
     }
     std::env::var("GTK_THEME").is_ok_and(|s| s.to_ascii_lowercase().contains("dark"))
-        || std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"]).output()
-            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("prefer-dark"))
+        || probe("/usr/bin/gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"])
+            .is_some_and(|s| s.contains("prefer-dark"))
+}
+
+#[cfg(windows)]
+static CREATION_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn creation_theme() -> slint::winit_030::winit::window::Theme {
+    theme(CREATION_DARK.load(std::sync::atomic::Ordering::Acquire))
+}
+
+#[cfg(windows)]
+#[test]
+fn deferred_window_uses_resolved_theme() {
+    CREATION_DARK.store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(creation_theme(), theme(false));
+    CREATION_DARK.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(creation_theme(), theme(true));
 }
 
 fn theme(dark: bool) -> slint::winit_030::winit::window::Theme {
@@ -62,8 +93,14 @@ pub fn select(dark: bool) -> Result<(), slint::PlatformError> {
         .renderer_name("software".into());
     // winit applies DWMWA_USE_IMMERSIVE_DARK_MODE at creation. Slint
     // pre-renders the opaque Window background before mapping the HWND.
+    #[cfg(windows)]
+    CREATION_DARK.store(dark, std::sync::atomic::Ordering::Release);
     let selector = selector.with_winit_window_attributes_hook(move |attrs| {
-        attrs.with_visible(false).with_theme(Some(theme(dark)))
+        #[cfg(windows)]
+        let desired = creation_theme();
+        #[cfg(unix)]
+        let desired = theme(dark);
+        attrs.with_visible(false).with_theme(Some(desired))
     });
     #[cfg(all(test, windows))]
     let selector = {
@@ -77,6 +114,7 @@ pub fn select(dark: bool) -> Result<(), slint::PlatformError> {
 
 #[cfg(windows)]
 pub fn apply(window: &slint::Window, dark: bool) {
+    CREATION_DARK.store(dark, std::sync::atomic::Ordering::Release);
     use slint::winit_030::WinitWindowAccessor;
     window.with_winit_window(|w| w.set_theme(Some(theme(dark))));
 }

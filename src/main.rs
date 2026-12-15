@@ -142,6 +142,8 @@ fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_dark(is_dark(mode));
     #[cfg(windows)]
     window_theme::apply(ui.window(), ui.get_dark());
+    #[cfg(unix)]
+    unix::sync_theme(ui);
 }
 fn set_shortcut_help(ui: &Desktop) {
     ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
@@ -2721,6 +2723,16 @@ fn main() {
             libc::umask(0o077);
         }
         let _ = unix::raise_nofile_limit();
+    }
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|mode| mode == "--launch") {
+        let result = install_paths::destination().map_err(Into::into)
+            .and_then(|dir| install_paths::launch_managed(&dir));
+        if let Err(error) = result {
+            fatal(error.as_ref());
+            std::process::exit(1);
+        }
+        return;
     }
     if env::args().nth(1).as_deref() == Some("--proton-prompt") {
         if proton_prompt::run().is_err() {

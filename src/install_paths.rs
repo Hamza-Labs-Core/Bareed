@@ -155,3 +155,45 @@ pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
     }
     Ok((dir, file, exe))
 }
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn launch_managed(dir: &Path) -> crate::Result<()> {
+    // Normal launches coexist with an open mailbox. Only the rename needs
+    // exclusive access. Recheck after changing lock mode in case setup won.
+    let guard = lock(dir)?;
+    loop {
+        guard.lock_shared()?;
+        if dir.try_exists()? { break; }
+        guard.unlock()?;
+        match guard.try_lock() {
+            Ok(()) => {
+                if !dir.try_exists()? {
+                    let previous = dir.parent().unwrap().join(".bareed-previous");
+                    managed_version(&previous)?;
+                    fs::rename(previous, dir)?;
+                }
+                guard.unlock()?;
+            }
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    managed_version(dir)?;
+    std::process::Command::new(executable(dir)).spawn()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
+    #[cfg(target_os = "macos")]
+    let marker = dir.join("Contents/Resources/.bareed-version");
+    #[cfg(target_os = "linux")]
+    let marker = dir.join(".bareed-version");
+    if !plain(dir, true) || !plain(&executable(dir), false) || !plain(&marker, false) {
+        return Err("Unexpected installation directory".into());
+    }
+    let value = fs::read_to_string(marker)
+        .map_err(|_| "Existing folder is not managed by Bareed Setup")?;
+    Ok(value.trim().parse()?)
+}

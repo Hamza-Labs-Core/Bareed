@@ -1,4 +1,4 @@
-use crate::{apply_theme, Desktop, Result, SYSTEM_DARK};
+use crate::{Desktop, Result, SYSTEM_DARK};
 use slint::{
     winit_030::{
         winit::window::{ResizeDirection, Theme},
@@ -115,17 +115,33 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayHandles> {
 #[cfg(target_os = "linux")]
 pub static GTK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn native_theme(mode: &str) -> Option<Theme> {
+    match mode {
+        "Dark" => Some(Theme::Dark),
+        "Light" => Some(Theme::Light),
+        _ => None,
+    }
+}
+
+#[test]
+fn explicit_theme_survives_native_sync() {
+    assert_eq!(native_theme("Dark"), Some(Theme::Dark));
+    assert_eq!(native_theme("Light"), Some(Theme::Light));
+    assert_eq!(native_theme("System"), None);
+}
+
 pub fn sync_theme(ui: &Desktop) {
-    if let Some(Some(theme)) = ui.window().with_winit_window(|w| {
-        // Release the startup hint so native appearance changes are observed.
-        w.set_theme(None);
-        w.theme()
-    }) {
+    let preferred = native_theme(&ui.get_theme_mode());
+    ui.window().with_winit_window(|w| w.set_theme(preferred));
+    if preferred.is_none() { poll_theme(ui); }
+}
+
+fn poll_theme(ui: &Desktop) {
+    if ui.get_theme_mode() != "System" { return; }
+    if let Some(Some(theme)) = ui.window().with_winit_window(|w| w.theme()) {
         let dark = theme == Theme::Dark;
         SYSTEM_DARK.with(|c| c.set(dark));
-        if ui.get_theme_mode() == "System" && ui.get_dark() != dark {
-            apply_theme(ui, "System");
-        }
+        if ui.get_dark() != dark { ui.set_dark(dark); }
     }
 }
 
@@ -163,7 +179,7 @@ pub fn install(ui: &Desktop) -> Timer {
                 t.sync_lang();
             }
         }
-        if ui.get_theme_mode() == "System" { sync_theme(&ui); }
+        poll_theme(&ui);
     });
     timer
 }

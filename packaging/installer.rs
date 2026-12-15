@@ -20,6 +20,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAYLOAD: &[u8] = include_bytes!(env!("BAREED_PAYLOAD"));
 slint::slint! { #[edition = "1.19"] export {Setup} from "packaging/setup.slint"; }
 
+fn accepts_failure_flag(version: &semver::Version) -> bool {
+    version >= &semver::Version::new(0, 6, 34)
+}
+
+#[test]
+fn legacy_desktop_relaunch_uses_no_unknown_flags() {
+    assert!(!accepts_failure_flag(&semver::Version::new(0, 6, 33)));
+    assert!(accepts_failure_flag(&semver::Version::new(0, 6, 34)));
+}
+
 struct Relaunch {
     dir: std::path::PathBuf,
     armed: bool,
@@ -29,8 +39,10 @@ impl Relaunch {
         install::recover(&self.dir)?;
         let mut command = Command::new(paths::executable(&self.dir));
         if let Some(reason) = failure {
-            let _ = paths::write_failure(&self.dir, reason);
-            command.arg(paths::UPDATE_FAILED);
+            if accepts_failure_flag(&install::version(&self.dir)?) {
+                let _ = paths::write_failure(&self.dir, reason);
+                command.arg(paths::UPDATE_FAILED);
+            }
         }
         command.spawn()?;
         self.armed = false;
@@ -84,15 +96,17 @@ fn image_digest(file: &mut std::fs::File) -> Result<String> {
 
 fn with_worker_image<T>(
     exe: &std::path::Path,
-    expected: &str,
+    expected: Option<&str>,
     spawn: impl FnOnce(&std::path::Path) -> Result<T>,
 ) -> Result<T> {
     #[cfg(windows)]
     let (_directory, mut file, exe) = paths::open_image(exe)?;
     #[cfg(unix)]
     let mut file = std::fs::File::open(exe)?;
-    if image_digest(&mut file)? != expected {
-        return Err("Installer verification failed".into());
+    if let Some(expected) = expected {
+        if image_digest(&mut file)? != expected {
+            return Err("Installer verification failed".into());
+        }
     }
     spawn(exe.as_ref())
 }
@@ -103,23 +117,69 @@ fn supervise() -> Result<()> {
     let exe = std::path::PathBuf::from("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let exe = env::current_exe()?;
-    let expected = env::args().nth(4).ok_or("Installer verification failed")?;
-    let child = with_worker_image(&exe, &expected, |image| {
-        Ok(Command::new(image).arg("--apply-update")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped()).spawn()?)
+    let args: Vec<_> = env::args_os().skip(2).collect();
+    let child = update_digest(&args).and_then(|expected| {
+        with_worker_image(&exe, expected, |image| {
+            Ok(Command::new(image).arg("--apply-update")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()).spawn()?)
+        })
     });
     #[cfg(target_os = "macos")]
-    if let Some(dir) = exe.parent().filter(|p| {
-        child.is_ok()
-            && exe.file_name().is_some_and(|n| n == "BareedSetup")
-            && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"BareedSetup-"))
-            && p.parent().is_some_and(|parent| env::temp_dir().canonicalize().is_ok_and(|tmp| parent == tmp))
-    }) {
-        let _ = std::fs::remove_file(&exe);
-        let _ = std::fs::remove_dir(dir);
-    }
+    remove_private_image(&exe, &env::temp_dir());
     worker_result(child?)
+}
+
+// 0.6.33 verified the download and passed only --update. Still pin its
+// image, but never treat an incomplete modern invocation as legacy.
+fn update_digest(args: &[std::ffi::OsString]) -> Result<Option<&str>> {
+    match args {
+        [] => Ok(None),
+        [_, _, digest] if !digest.is_empty() => digest.to_str().map(Some)
+            .ok_or_else(|| "Installer verification failed".into()),
+        _ => Err("Installer verification failed".into()),
+    }
+}
+
+#[test]
+fn bare_update_is_the_only_legacy_invocation() {
+    assert_eq!(update_digest(&[]).unwrap(), None);
+    assert!(update_digest(&["en".into(), "Dark".into()]).is_err());
+    assert!(update_digest(&["en".into(), "Dark".into(), "".into()]).is_err());
+    let exe = env::current_exe().unwrap();
+    with_worker_image(&exe, update_digest(&[]).unwrap(), |path| {
+        assert_eq!(path.canonicalize()?, exe.canonicalize()?);
+        Ok(())
+    }).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn remove_private_image(exe: &std::path::Path, temp: &std::path::Path) {
+    let Some(dir) = exe.parent() else { return };
+    if !exe.file_name().is_some_and(|n| n == "BareedSetup")
+        || !dir.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"BareedSetup-"))
+        || !paths::plain(dir, true) { return; }
+    let Some(parent) = dir.parent() else { return };
+    if let (Ok(parent), Ok(temp)) = (parent.canonicalize(), temp.canonicalize()) {
+        if parent == temp {
+            let _ = std::fs::remove_file(exe);
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_worker_cleans_private_image_through_temp_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+    let dir = alias.join("BareedSetup-aBc123");
+    std::fs::create_dir(&dir).unwrap();
+    let image = dir.join("BareedSetup");
+    std::fs::write(&image, b"not executable").unwrap();
+    remove_private_image(&image, temp.path());
+    assert!(!dir.exists());
 }
 
 fn worker_result(child: std::process::Child) -> Result<()> {
@@ -155,10 +215,7 @@ fn start() -> Result<()> {
     }
     #[cfg(unix)]
     if mode == "--launch" {
-        let lock = paths::lock(&dir)?;
-        lock.try_lock_shared()?;
-        install::recover(&dir)?;
-        Command::new(paths::executable(&dir)).spawn()?;
+        paths::launch_managed(&dir)?;
         return Ok(());
     }
     if mode == "--apply-update" {
@@ -422,7 +479,7 @@ fn worker_rejects_replaced_setup_before_spawn() {
     let marker = temp.path().join("started");
     std::fs::rename(&exe, temp.path().join("original")).unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-    let result = with_worker_image(&exe, &expected, |image| {
+    let result = with_worker_image(&exe, Some(&expected), |image| {
         Ok(Command::new(image)
             .args(["--exact", "worker_rejects_replaced_setup_before_spawn"])
             .env("BAREED_STUB_MARKER", &marker).status()?)
