@@ -9,7 +9,7 @@ on:
         required: false
   pull_request:
   push:
-    paths: ['src/**', 'Cargo.*', 'build.rs', 'packaging/**', 'assets/**', 'xtask/**', '.cargo/**', 'website/logo*', 'website/bareed.ico', '.github/workflows/desktop.yml']
+    paths: ['src/**', 'Cargo.*', 'build.rs', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'packaging/**', 'assets/**', 'xtask/**', '.cargo/**', 'website/logo*', 'website/bareed.ico', '.github/workflows/desktop.yml']
     branches: [main]
 permissions:
   contents: read
@@ -40,18 +40,29 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 gnome-keyring xvfb
       - if: runner.os == 'Windows'
         run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - run: cargo test --locked -p xtask
+      # The pinned NuGet package `notices` checks against, so --check does not
+      # download it from nuget.org on every run. A stale or altered file is
+      # harmless: xtask checks its SHA-512 and fetches it again.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/notices-cache
+          key: notices-cache-${{ hashFiles('xtask/src/nuget.rs') }}
+          restore-keys: notices-cache-
+      # THIRD-PARTY-NOTICES.txt must match Cargo.lock, and every shipped
+      # dependency's licence must be on the MPL-compatible allowlist.
+      - run: cargo xtask notices --check
       - run: cargo build --release --locked
       - if: runner.os == 'Linux'
         run: |
@@ -76,7 +87,7 @@ jobs:
       - run: cargo xtask package ${{ matrix.platform }}
       - run: cargo xtask setup ${{ matrix.platform }} --test
       - run: cargo xtask test-setup ${{ matrix.platform }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}
           path: dist/BareedSetup-*
