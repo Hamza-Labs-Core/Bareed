@@ -890,3 +890,11 @@
 @media(max-width:680px){
 [dir=rtl] .download-row td,[dir=rtl] .download-table th{padding-left:8px}
 }
+
+/* Footer on narrow screens: the groups wrap instead of squeezing their text */
+.footer-left,.footer-right{flex-wrap:wrap;min-width:0}
+.btn-github{white-space:nowrap}
+@media(max-width:680px){
+.footer-left{gap:8px 16px}
+.footer-left>span{flex-basis:100%}
+}

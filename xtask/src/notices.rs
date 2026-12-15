@@ -50,8 +50,31 @@ pub struct Package {
     pub license_file: Option<PathBuf>,
 }
 
+/// Slint's own crates, from github.com/slint-ui/slint: only these may use
+/// Slint's royalty-free licence. A Slint upgrade that adds a crate fails the
+/// licence check until it is added here.
+pub const SLINT_CRATES: &[&str] = &[
+    "slint",
+    "slint-build",
+    "slint-interpreter",
+    "slint-macros",
+    "i-slint-backend-android-activity",
+    "i-slint-backend-linuxkms",
+    "i-slint-backend-qt",
+    "i-slint-backend-selector",
+    "i-slint-backend-testing",
+    "i-slint-backend-winit",
+    "i-slint-common",
+    "i-slint-compiler",
+    "i-slint-core",
+    "i-slint-core-macros",
+    "i-slint-renderer-femtovg",
+    "i-slint-renderer-skia",
+    "i-slint-renderer-software",
+];
+
 pub fn is_slint(name: &str) -> bool {
-    name == "slint" || name.starts_with("slint-") || name.starts_with("i-slint-")
+    SLINT_CRATES.contains(&name)
 }
 
 /// Whether an SPDX expression leaves Bareed a licence it may use.
@@ -200,13 +223,61 @@ pub const BUNDLED: &[(&str, &[&str])] = &[
     ("aws-lc-sys", &["aws-lc/LICENSE"]),
 ];
 
-/// Bundled licence files a crate is listed with that are missing from it.
+/// Notices that bundled C and C++ code carries only in a source file's header
+/// comment, not in a licence file: (crate, file, first line, last line). The
+/// lines between the two markers, inclusive, are copied with the comment
+/// markers taken off. Found by searching librocksdb-sys's compiled sources
+/// for copyright lines other than Facebook's, Meta's, Google's and LevelDB's
+/// (all covered by the licence files above); code it does not compile for
+/// Bareed's platforms (PowerPC CRC, the Java bindings, the PerconaFT lock
+/// tree) is left out.
+pub const EXCERPTS: &[(&str, &str, &str, &str)] = &[
+    ("librocksdb-sys", "rocksdb/util/xxhash.h", "Copyright (C) 2012-2021 Yann Collet", "xxHash source repository"),
+    ("librocksdb-sys", "rocksdb/util/xxhash.cc", "Copyright (C) 2012-2020 Yann Collet", "POSSIBILITY OF SUCH DAMAGE"),
+    ("librocksdb-sys", "rocksdb/util/xxph3.h", "Copyright (C) 2012-2016, Yann Collet.", "POSSIBILITY OF SUCH DAMAGE"),
+    ("librocksdb-sys", "rocksdb/util/xxph3.h", "Copyright (C) 2019-present, Yann Collet.", "POSSIBILITY OF SUCH DAMAGE"),
+    ("librocksdb-sys", "rocksdb/util/crc32c.cc", "Copyright 2016 Ferry Toth", "<davejwatson@fb.com>"),
+    ("librocksdb-sys", "snappy/snappy-c.cc", "Copyright 2011 Martin Gieseking", "POSSIBILITY OF SUCH DAMAGE"),
+];
+
+/// The notice between `first` and `last` in a source file, without comment markers.
+pub fn excerpt(text: &str, first: &str, last: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| l.contains(first))?;
+    let end = start + lines[start..].iter().position(|l| l.contains(last))?;
+    let strip = |l: &str| {
+        let l = l.trim();
+        let l = l.strip_prefix("//").or_else(|| l.strip_prefix("/*")).or_else(|| l.strip_prefix('*')).unwrap_or(l);
+        l.strip_suffix("*/").unwrap_or(l).trim().to_owned()
+    };
+    Some(lines[start..=end].iter().copied().map(strip).collect::<Vec<_>>().join("\n"))
+}
+
+fn excerpts(p: &Package) -> Vec<(String, std::result::Result<String, String>)> {
+    EXCERPTS
+        .iter()
+        .filter(|(name, ..)| *name == p.name)
+        .map(|(_, file, first, last)| {
+            let text = fs::read(p.dir.join(file))
+                .map_err(|e| e.to_string())
+                .and_then(|raw| excerpt(&String::from_utf8_lossy(&raw), first, last).ok_or_else(|| format!("no notice from {first:?} to {last:?}")));
+            (format!("{file} (notice in the source)"), text)
+        })
+        .collect()
+}
+
+/// Bundled licence files and source notices a crate is listed with that are missing from it.
 pub fn missing_bundled(packages: &[Package]) -> Vec<String> {
     let mut out = Vec::new();
     for p in packages {
         for (_, files) in BUNDLED.iter().filter(|(name, _)| *name == p.name) {
             for f in files.iter().filter(|f| !p.dir.join(f).is_file()) {
                 out.push(format!("{} {} no longer has {f}: update BUNDLED in xtask/src/notices.rs", p.name, p.version));
+            }
+        }
+        for (name, text) in excerpts(p) {
+            if let Err(e) = text {
+                out.push(format!("{} {} {name}: {e}: update EXCERPTS in xtask/src/notices.rs", p.name, p.version));
             }
         }
     }
@@ -305,7 +376,8 @@ pub fn render(packages: &[Package], extra: &[(String, String, String)]) -> Resul
         }
         out.push_str("================================================================\n");
         let files = licence_files(p);
-        if files.is_empty() {
+        let notes = excerpts(p);
+        if files.is_empty() && notes.is_empty() {
             // The crate's package carries no licence file: its Cargo.toml licence
             // applies, and the standard texts appear with other packages here.
             out.push_str(&format!(
@@ -328,6 +400,9 @@ pub fn render(packages: &[Package], extra: &[(String, String, String)]) -> Resul
                     printed.insert(text, label.clone());
                 }
             }
+        }
+        for (name, text) in notes {
+            out.push_str(&format!("\n--- {name} ---\n\n{}\n", clean(&text?)));
         }
     }
     Ok(out)
@@ -389,6 +464,9 @@ mod tests {
         let slint = "GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0";
         assert!(allowed("slint", slint) && allowed("i-slint-core", slint) && allowed("slint-macros", slint));
         assert!(!allowed("not-slint", slint), "another crate cannot borrow Slint's licence");
+        for lookalike in ["slint-evil", "i-slint-anything", "slint_macros", "Slint"] {
+            assert!(!allowed(lookalike, slint), "{lookalike} is not one of Slint's crates");
+        }
         assert!(!allowed("slint", "GPL-3.0-only OR LicenseRef-Slint-Software-3.0"));
     }
 
@@ -407,6 +485,26 @@ mod tests {
         assert_eq!(bad.len(), 2, "{bad:?}");
         assert!(bad[0].contains("readline-clone") && bad[0].contains("GPL-3.0-or-later"));
         assert!(bad[1].contains("no-licence"));
+    }
+
+    #[test]
+    fn source_notices_are_copied_without_comment_markers() {
+        let source = "// Copyright (c) Facebook\n/*\n * xxHash\n * Copyright (C) 2012-2021 Yann Collet\n *\n * BSD 2-Clause License\n *    * Redistributions ...\n *   - xxHash source repository: https://github.com/Cyan4973/xxHash\n */\nint x;\n";
+        let got = excerpt(source, "Copyright (C) 2012-2021 Yann Collet", "xxHash source repository").unwrap();
+        assert_eq!(
+            got,
+            "Copyright (C) 2012-2021 Yann Collet\n\nBSD 2-Clause License\n* Redistributions ...\n- xxHash source repository: https://github.com/Cyan4973/xxHash"
+        );
+        assert_eq!(excerpt(source, "Nobody", "xxHash"), None);
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("rocksdb/util")).unwrap();
+        fs::write(root.path().join("rocksdb/util/xxhash.h"), source).unwrap();
+        let p = package(root.path(), "librocksdb-sys", "Apache-2.0");
+        let missing = missing_bundled(&[p]);
+        // The other listed files and the other notices are missing; the xxHash header's is found.
+        assert!(missing.iter().any(|m| m.contains("rocksdb/LICENSE.Apache")), "{missing:?}");
+        assert!(missing.iter().any(|m| m.contains("snappy/snappy-c.cc")), "{missing:?}");
+        assert!(!missing.iter().any(|m| m.contains("xxhash.h")), "{missing:?}");
     }
 
     #[test]

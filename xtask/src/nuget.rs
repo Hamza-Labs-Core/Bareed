@@ -92,11 +92,16 @@ pub fn extras(packages: &[Package], cache: &Path) -> Result<Vec<(String, String,
     Ok(out)
 }
 
+/// The largest .nupkg accepted, downloaded or cached (the pinned one is about 15 MiB).
+pub const MAX_PACKAGE: u64 = 64 * 1024 * 1024;
+/// The largest file accepted out of a package, after decompression.
+pub const MAX_ENTRY: u64 = 64 * 1024 * 1024;
+
 /// The package from the cache, else from nuget.org; either way it must match the pinned hash.
 fn fetch(pin: &Pin, cache: &Path) -> Result<Vec<u8>> {
     let name = format!("{}.{}.nupkg", pin.package.to_ascii_lowercase(), pin.version);
     let path: PathBuf = cache.join(&name);
-    if let Ok(bytes) = fs::read(&path) {
+    if let Ok(bytes) = read_capped(&path, MAX_PACKAGE) {
         if sha512(&bytes) == pin.sha512 {
             return Ok(bytes);
         }
@@ -107,28 +112,49 @@ fn fetch(pin: &Pin, cache: &Path) -> Result<Vec<u8>> {
         pin.package.to_ascii_lowercase(),
         pin.version
     );
-    // curl ships with Windows 10+, macOS and the Linux runners. The pinned
-    // hash, not the transport, is what makes the download trustworthy.
-    let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--retry", "3", "--retry-all-errors"]);
-    if cfg!(windows) {
-        // Windows' TLS stack fails closed when it cannot reach a revocation server.
-        curl.arg("--ssl-no-revoke");
-    }
-    let status = curl
-        .arg("-o")
-        .arg(&path)
-        .arg(&url)
-        .status()
-        .map_err(|e| format!("curl {url}: {e}"))?;
+    let status = curl(&url, &path).status().map_err(|e| format!("curl {url}: {e}"))?;
     if !status.success() {
-        return Err(format!("Could not download {url}"));
+        let _ = fs::remove_file(&path);
+        return Err(format!("Could not download {url} (at most {MAX_PACKAGE} bytes, within the time limits)"));
     }
-    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = read_capped(&path, MAX_PACKAGE)?;
     let got = sha512(&bytes);
     if got != pin.sha512 {
         let _ = fs::remove_file(&path);
         return Err(format!("{url} has SHA-512 {got}, not the pinned {}", pin.sha512));
+    }
+    Ok(bytes)
+}
+
+/// curl ships with Windows 10+, macOS and the Linux runners. The pinned hash,
+/// not the transport, is what makes the download trustworthy; the limits keep
+/// a slow or oversized response from hanging or filling the build.
+fn curl(url: &str, to: &Path) -> Command {
+    let mut curl = Command::new("curl");
+    curl.args(["-fsSL", "--retry", "3", "--retry-all-errors"]);
+    curl.args(["--max-filesize", &MAX_PACKAGE.to_string(), "--connect-timeout", "30", "--max-time", "300"]);
+    // Abort a transfer that stalls below 1 KiB/s for a minute.
+    curl.args(["--speed-limit", "1024", "--speed-time", "60"]);
+    if cfg!(windows) {
+        // Windows' TLS stack fails closed when it cannot reach a revocation server.
+        curl.arg("--ssl-no-revoke");
+    }
+    curl.arg("-o").arg(to).arg(url);
+    curl
+}
+
+/// A file's bytes, refused unread when it is larger than `cap`.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let len = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if len > cap {
+        return Err(format!("{} is {len} bytes, more than the {cap} allowed", path.display()));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    fs::File::open(path)
+        .and_then(|f| f.take(cap + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{} grew past the {cap} bytes allowed", path.display()));
     }
     Ok(bytes)
 }
@@ -147,8 +173,12 @@ fn u32_at(b: &[u8], at: usize) -> Result<usize> {
         .ok_or_else(|| "Truncated zip".to_owned())
 }
 
-/// One file out of a zip (a .nupkg), stored or deflated.
+/// One file out of a zip (a .nupkg), stored or deflated, at most MAX_ENTRY bytes.
 pub fn unzip(zip: &[u8], name: &str) -> Result<Vec<u8>> {
+    unzip_capped(zip, name, MAX_ENTRY)
+}
+
+fn unzip_capped(zip: &[u8], name: &str, cap: u64) -> Result<Vec<u8>> {
     let end = (0..zip.len().saturating_sub(21))
         .rev()
         .find(|&i| zip[i..].starts_with(&[0x50, 0x4b, 0x05, 0x06]))
@@ -162,6 +192,7 @@ pub fn unzip(zip: &[u8], name: &str) -> Result<Vec<u8>> {
         let (name_len, extra_len, comment_len) = (u16_at(zip, at + 28)?, u16_at(zip, at + 30)?, u16_at(zip, at + 32)?);
         let local = u32_at(zip, at + 42)?;
         let entry = zip.get(at + 46..at + 46 + name_len).ok_or("Truncated zip")?;
+        let at_entry = at;
         at += 46 + name_len + extra_len + comment_len;
         if entry != name.as_bytes() {
             continue;
@@ -171,11 +202,21 @@ pub fn unzip(zip: &[u8], name: &str) -> Result<Vec<u8>> {
         }
         let start = local + 30 + u16_at(zip, local + 26)? + u16_at(zip, local + 28)?;
         let data = zip.get(start..start + size).ok_or("Truncated zip")?;
+        let too_big = || format!("{name} is larger than the {cap} bytes allowed");
+        // The size the directory declares is checked first; the decompressed
+        // bytes are counted too, since a zip can understate it.
+        if u32_at(zip, at_entry + 24)? as u64 > cap {
+            return Err(too_big());
+        }
         return match method {
+            0 if data.len() as u64 > cap => Err(too_big()),
             0 => Ok(data.to_vec()),
             8 => {
                 let mut out = Vec::new();
-                DeflateDecoder::new(data).read_to_end(&mut out).map_err(|e| format!("{name}: {e}"))?;
+                DeflateDecoder::new(data).take(cap + 1).read_to_end(&mut out).map_err(|e| format!("{name}: {e}"))?;
+                if out.len() as u64 > cap {
+                    return Err(too_big());
+                }
                 Ok(out)
             }
             m => Err(format!("{name}: zip method {m} is not supported")),
@@ -241,6 +282,41 @@ mod tests {
         assert_eq!(unzip(&z, "NOTICE.txt").unwrap(), vec![b'n'; 4000]);
         assert!(unzip(&z, "missing.txt").unwrap_err().contains("missing.txt"));
         assert!(unzip(b"not a zip at all, just some text", "x").is_err());
+    }
+
+    #[test]
+    fn unzip_refuses_entries_larger_than_the_cap() {
+        let big = vec![b'z'; 10_000];
+        let z = zip(&[("stored.bin", &big, false), ("deflated.bin", &big, true)]);
+        for name in ["stored.bin", "deflated.bin"] {
+            assert_eq!(unzip_capped(&z, name, 10_000).unwrap(), big);
+            let err = unzip_capped(&z, name, 9_999).unwrap_err();
+            assert!(err.contains("larger than the 9999 bytes allowed"), "{err}");
+        }
+        // A directory that understates the size does not get past the count of
+        // decompressed bytes: a 10 000-byte bomb claiming to be 10 bytes.
+        let mut lying = zip(&[("bomb.bin", &big, true)]);
+        let dir = lying.windows(4).rposition(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        lying[dir + 24..dir + 28].copy_from_slice(&10u32.to_le_bytes());
+        let err = unzip_capped(&lying, "bomb.bin", 100).unwrap_err();
+        assert!(err.contains("larger than the 100 bytes allowed"), "{err}");
+    }
+
+    #[test]
+    fn oversized_files_are_not_read_and_downloads_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("pkg.nupkg");
+        fs::write(&f, vec![0u8; 2048]).unwrap();
+        assert_eq!(read_capped(&f, 2048).unwrap().len(), 2048);
+        let err = read_capped(&f, 2047).unwrap_err();
+        assert!(err.contains("2048 bytes, more than the 2047 allowed"), "{err}");
+        let args: Vec<String> =
+            curl("https://example.test/p", &f).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(after("--max-filesize"), Some(MAX_PACKAGE.to_string()));
+        assert_eq!(after("--connect-timeout"), Some("30".into()));
+        assert_eq!(after("--max-time"), Some("300".into()));
+        assert!(MAX_PACKAGE <= 64 * 1024 * 1024 && MAX_ENTRY <= 64 * 1024 * 1024);
     }
 
     #[test]
