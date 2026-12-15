@@ -1,0 +1,292 @@
+{
+ "width": 680,
+ "height": 398,
+ "images": [
+  {
+   "x": 98.66,
+   "y": 124,
+   "w": 96,
+   "h": 96
+  },
+  {
+   "x": 291.98,
+   "y": 124,
+   "w": 96,
+   "h": 96
+  },
+  {
+   "x": 485.31,
+   "y": 124,
+   "w": 96,
+   "h": 96
+  }
+ ],
+ "texts": [
+  {
+   "text": "Three things this week",
+   "tag": "div",
+   "x": 209.92,
+   "y": 32,
+   "w": 260.14,
+   "h": 30,
+   "box": {
+    "x": 89,
+    "y": 34,
+    "w": 502,
+    "h": 26
+   },
+   "size": 26,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Plan",
+   "tag": "div",
+   "x": 129.77,
+   "y": 239,
+   "w": 33.8,
+   "h": 17,
+   "box": {
+    "x": 75,
+    "y": 240,
+    "w": 143.33,
+    "h": 16
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Sketch the route before the light goes.",
+   "tag": "div",
+   "x": 79.08,
+   "y": 275,
+   "w": 135.16,
+   "h": 28,
+   "box": {
+    "x": 75,
+    "y": 276,
+    "w": 143.33,
+    "h": 26
+   },
+   "size": 13,
+   "color": "#555555"
+  },
+  {
+   "text": "Pack",
+   "tag": "div",
+   "x": 321.3,
+   "y": 239,
+   "w": 37.38,
+   "h": 17,
+   "box": {
+    "x": 268.33,
+    "y": 240,
+    "w": 143.33,
+    "h": 16
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Two litres of water and a spare layer.",
+   "tag": "div",
+   "x": 269.53,
+   "y": 275,
+   "w": 140.91,
+   "h": 28,
+   "box": {
+    "x": 268.33,
+    "y": 276,
+    "w": 143.33,
+    "h": 26
+   },
+   "size": 13,
+   "color": "#555555"
+  },
+  {
+   "text": "Go",
+   "tag": "div",
+   "x": 522.2,
+   "y": 239,
+   "w": 22.22,
+   "h": 17,
+   "box": {
+    "x": 461.66,
+    "y": 240,
+    "w": 143.33,
+    "h": 16
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Leave the car park by seven.",
+   "tag": "div",
+   "x": 470.8,
+   "y": 275,
+   "w": 125.03,
+   "h": 28,
+   "box": {
+    "x": 461.66,
+    "y": 276,
+    "w": 143.33,
+    "h": 26
+   },
+   "size": 13,
+   "color": "#555555"
+  },
+  {
+   "text": "Narrow column",
+   "tag": "div",
+   "x": 75,
+   "y": 341,
+   "w": 87.42,
+   "h": 15,
+   "box": {
+    "x": 75,
+    "y": 342,
+    "w": 141.39,
+    "h": 13
+   },
+   "size": 13,
+   "color": "#283044"
+  },
+  {
+   "text": "A wider column holds the longer description and wraps across the remaining two thirds.",
+   "tag": "div",
+   "x": 266.39,
+   "y": 341,
+   "w": 314.34,
+   "h": 28,
+   "box": {
+    "x": 266.39,
+    "y": 342,
+    "w": 338.59,
+    "h": 26
+   },
+   "size": 13,
+   "color": "#283044"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 398,
+   "tag": "div",
+   "bg": "#eeeeee",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 94,
+   "tag": "div",
+   "bg": "#283044",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 94,
+   "tag": "table",
+   "bg": "#283044",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 94,
+   "w": 600,
+   "h": 238,
+   "tag": "div",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 94,
+   "w": 600,
+   "h": 238,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 332,
+   "w": 600,
+   "h": 66,
+   "tag": "div",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 332,
+   "w": 600,
+   "h": 66,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#eeeeee"
+}

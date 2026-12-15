@@ -1,0 +1,485 @@
+{
+ "width": 680,
+ "height": 807,
+ "images": [
+  {
+   "x": 66,
+   "y": 717.75,
+   "w": 146.44,
+   "h": 25.84
+  }
+ ],
+ "texts": [
+  {
+   "text": "Thanks for your order.",
+   "tag": "h1",
+   "x": 66,
+   "y": 35,
+   "w": 332.61,
+   "h": 38,
+   "box": {
+    "x": 66,
+    "y": 32,
+    "w": 548,
+    "h": 44.2
+   },
+   "size": 34,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Thanks for shopping with us! Lorem ipsum dolor sit amet, consectetur adipisicing elit. Ad earum ducimus, non, eveniet neque dolores voluptas architecto sed, voluptatibus aut dolorem odio. Cupiditate a recusandae, illum cum voluptatum modi nostrum.",
+   "tag": "p",
+   "x": 66,
+   "y": 87.2,
+   "w": 541.66,
+   "h": 79.39,
+   "box": {
+    "x": 66,
+    "y": 86.2,
+    "w": 548,
+    "h": 83.19
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Payment Method Dubloons",
+   "tag": "p",
+   "x": 77,
+   "y": 207.39,
+   "w": 128.02,
+   "h": 37.8,
+   "box": {
+    "x": 77,
+    "y": 206.39,
+    "w": 263,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Email Address thecapn@pirates.org",
+   "tag": "p",
+   "x": 77,
+   "y": 258.98,
+   "w": 148.78,
+   "h": 37.8,
+   "box": {
+    "x": 77,
+    "y": 257.98,
+    "w": 263,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Order ID 239235983749636",
+   "tag": "p",
+   "x": 77,
+   "y": 310.58,
+   "w": 133.48,
+   "h": 37.8,
+   "box": {
+    "x": 77,
+    "y": 309.58,
+    "w": 263,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Shipping Method Boat (1–2 weeks)Shipping Address Captain Price 123 Maple Rd Campbell, CA 95112",
+   "tag": "p",
+   "x": 340,
+   "y": 207.39,
+   "w": 145.58,
+   "h": 120.98,
+   "box": {
+    "x": 340,
+    "y": 206.39,
+    "w": 263,
+    "h": 124.78
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Order Details",
+   "tag": "h4",
+   "x": 66,
+   "y": 406.17,
+   "w": 141.38,
+   "h": 27,
+   "box": {
+    "x": 66,
+    "y": 404.17,
+    "w": 548,
+    "h": 31.2
+   },
+   "size": 24,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Item",
+   "tag": "th",
+   "x": 66,
+   "y": 446.38,
+   "w": 31.13,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 445.38,
+    "w": 381.09,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "#",
+   "tag": "th",
+   "x": 447.09,
+   "y": 446.38,
+   "w": 8.91,
+   "h": 17,
+   "box": {
+    "x": 447.09,
+    "y": 445.38,
+    "w": 32.77,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Price",
+   "tag": "th",
+   "x": 479.86,
+   "y": 446.38,
+   "w": 36.45,
+   "h": 17,
+   "box": {
+    "x": 479.86,
+    "y": 445.38,
+    "w": 134.14,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Ship's Cannon",
+   "tag": "td",
+   "x": 66,
+   "y": 467.17,
+   "w": 103.58,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 466.17,
+    "w": 381.09,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "2",
+   "tag": "td",
+   "x": 447.09,
+   "y": 467.17,
+   "w": 8.91,
+   "h": 17,
+   "box": {
+    "x": 447.09,
+    "y": 466.17,
+    "w": 32.77,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "$100",
+   "tag": "td",
+   "x": 479.86,
+   "y": 467.17,
+   "w": 35.59,
+   "h": 17,
+   "box": {
+    "x": 479.86,
+    "y": 466.17,
+    "w": 134.14,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Ship's Cannon",
+   "tag": "td",
+   "x": 66,
+   "y": 487.97,
+   "w": 103.58,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 486.97,
+    "w": 381.09,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "2",
+   "tag": "td",
+   "x": 447.09,
+   "y": 487.97,
+   "w": 8.91,
+   "h": 17,
+   "box": {
+    "x": 447.09,
+    "y": 486.97,
+    "w": 32.77,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "$100",
+   "tag": "td",
+   "x": 479.86,
+   "y": 487.97,
+   "w": 35.59,
+   "h": 17,
+   "box": {
+    "x": 479.86,
+    "y": 486.97,
+    "w": 134.14,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Ship's Cannon",
+   "tag": "td",
+   "x": 66,
+   "y": 508.77,
+   "w": 103.58,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 507.77,
+    "w": 381.09,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "2",
+   "tag": "td",
+   "x": 447.09,
+   "y": 508.77,
+   "w": 8.91,
+   "h": 17,
+   "box": {
+    "x": 447.09,
+    "y": 507.77,
+    "w": 32.77,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "$100",
+   "tag": "td",
+   "x": 479.86,
+   "y": 508.77,
+   "w": 35.59,
+   "h": 17,
+   "box": {
+    "x": 479.86,
+    "y": 507.77,
+    "w": 134.14,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Subtotal:",
+   "tag": "td",
+   "x": 66,
+   "y": 529.56,
+   "w": 69.33,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 528.56,
+    "w": 413.86,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "$600",
+   "tag": "td",
+   "x": 479.86,
+   "y": 529.56,
+   "w": 35.59,
+   "h": 17,
+   "box": {
+    "x": 479.86,
+    "y": 528.56,
+    "w": 134.14,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "What's Next?",
+   "tag": "h4",
+   "x": 66,
+   "y": 569.36,
+   "w": 141.97,
+   "h": 27,
+   "box": {
+    "x": 66,
+    "y": 567.36,
+    "w": 548,
+    "h": 31.2
+   },
+   "size": 24,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Our carrier raven will prepare your order for delivery. Lorem ipsum dolor sit amet, consectetur adipisicing elit. Modi necessitatibus itaque debitis laudantium doloribus quasi nostrum distinctio suscipit, magni soluta eius animi voluptatem qui velit eligendi quam praesentium provident culpa?",
+   "tag": "p",
+   "x": 66,
+   "y": 609.56,
+   "w": 527.89,
+   "h": 79.39,
+   "box": {
+    "x": 66,
+    "y": 608.56,
+    "w": 548,
+    "h": 83.19
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Call us at 800.555.1923 Email us at support@discount.boat",
+   "tag": "p",
+   "x": 228.52,
+   "y": 718.75,
+   "w": 169.02,
+   "h": 58.59,
+   "box": {
+    "x": 228.52,
+    "y": 717.75,
+    "w": 222.95,
+    "h": 62.39
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "123 Maple Rd Campbell, CA 95112",
+   "tag": "p",
+   "x": 467.47,
+   "y": 718.75,
+   "w": 145.58,
+   "h": 37.8,
+   "box": {
+    "x": 467.47,
+    "y": 717.75,
+    "w": 146.53,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 806.14,
+   "tag": "table",
+   "bg": "#f3f3f3",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 16,
+   "w": 580,
+   "h": 790.14,
+   "tag": "table",
+   "bg": "#fefefe",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 66.5,
+   "y": 195.89,
+   "w": 547,
+   "h": 191.78,
+   "tag": "th",
+   "bg": "#ebebeb",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#444444",
+   "radius": 0
+  },
+  {
+   "x": 66,
+   "y": 557.36,
+   "w": 548,
+   "h": 2,
+   "tag": "hr",
+   "bg": null,
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#808080",
+   "radius": 0
+  }
+ ],
+ "paper": "#f3f3f3"
+}

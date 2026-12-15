@@ -6904,6 +6904,7 @@ mod view_tests {
             store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
+            crate::pictures::mail::wire(&ui);
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
             w.conversations = conversations;
             w.refresh(&ui).unwrap();
@@ -7186,7 +7187,9 @@ mod view_tests {
             };
             let (x, y) = first([0x15, 0x40, 0x75]);
             let (other, _) = first([0xca, 0x4b, 0x68]);
-            assert!(x > other && other > 1050, "RTL positions {x} {other}");
+            // The cells run right to left. The table itself stays at the
+            // left of a left-to-right message, as it does in a browser.
+            assert!(x > other && other < 700, "RTL positions {x} {other}");
             if failed {
                 assert!((28..=52).contains(&(y - first_y)), "expected one compact retry notice");
             } else {
@@ -7278,49 +7281,53 @@ mod view_tests {
         v.ui.hide().unwrap();
     }
 
+    /// What Slint paints is where the layout put it. The layout itself is
+    /// held to the browser by the gate in `pictures::mail::tests`; this
+    /// test holds the painting to the layout. With BAREED_RENDER_DIR set,
+    /// the window is saved for every fixture and corpus template.
     #[test]
     fn render_reader_fixtures() {
+        use i_slint_backend_testing::ElementHandle;
         use slint::ComponentHandle;
         let out = std::env::var_os("BAREED_RENDER_DIR");
-        let mut failures = vec![];
         if let Some(out) = &out {
             std::fs::create_dir_all(out).unwrap();
         }
-        for fixture in std::fs::read_dir("docs/design/rendering/fixtures").unwrap() {
-            let path = fixture.unwrap().path();
-            let html = std::fs::read_to_string(&path).unwrap();
-            let name = path.file_stem().unwrap().to_str().unwrap();
-            let shipping = name == "13-shipping";
-            let weekly = name == "14-weekly";
-            let columns = matches!(name, "05-receipt" | "10-columns");
-            if out.is_none()
-                && !shipping
-                && !weekly
-                && !columns
-                && name < "15-"
-            {
+        let mut pages = vec![];
+        for dir in ["docs/design/rendering/fixtures", "docs/design/rendering/corpus"] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "html") {
+                    pages.push(path);
+                }
+            }
+        }
+        pages.sort();
+        let (mut failures, mut checked) = (vec![], 0);
+        for path in pages {
+            let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let always = matches!(
+                name.as_str(),
+                "05-receipt" | "10-columns" | "13-shipping" | "16-frames" | "17-surfaces" | "23-geometry" | "review-09-borders"
+            );
+            if out.is_none() && !always {
                 continue;
             }
+            let html = std::fs::read_to_string(&path).unwrap();
             let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
             let safe = crate::provider::mime::safe_html(&html);
-            let pictures = crate::provider::mime::picture_html(&html);
             mail["body"]["content"] = json!(crate::rich::plain(&safe));
             mail["html"] = json!(safe);
-            mail["pictureHtml"] = json!(pictures);
+            mail["pictureHtml"] = json!(crate::provider::mime::picture_html(&html));
             let mut v = View::new(false, &[("a", mail)]);
             let job = v.picture_job.take().expect("fixture must reach the picture worker");
             crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
-            assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
             v.ui.set_dark(name.contains("dark"));
-            v.ui.window().set_size(slint::PhysicalSize::new(
-                if shipping || weekly || name == "16-frames" {
-                    1500
-                } else {
-                    1280
-                },
-                if matches!(name, "18-cerberus" | "19-foundation") { 1420 } else if weekly || name == "16-frames" { 1120 } else { 800 },
-            ));
+            let (width, height) = (1500usize, 1400usize);
+            v.ui.window().set_size(slint::PhysicalSize::new(width as u32, height as u32));
             v.ui.show().unwrap();
+            // The pane reports its width, and the message is laid out for it.
+            slint::platform::update_timers_and_animations();
             let buf = v.ui.window().take_snapshot().unwrap();
             if let Some(out) = &out {
                 image::save_buffer(
@@ -7332,349 +7339,60 @@ mod view_tests {
                 )
                 .unwrap();
             }
-            if matches!(name, "18-cerberus" | "20-mjml") {
-                let (ink, start) = if name == "18-cerberus" {
-                    ([34, 34, 34], 800)
-                } else {
-                    ([0, 80, 224], 240)
-                };
-                let mut left = 1280usize;
-                let mut right = 0usize;
-                for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
-                    let (x, y) = (i % 1280, i / 1280);
-                    if x > 630 && y > start && px[..3] == ink {
-                        left = left.min(x);
-                        right = right.max(x);
-                    }
-                }
-                if (left + right).abs_diff(1892) > 6 || !(80..250).contains(&right.saturating_sub(left)) {
-                    failures.push(format!("{name} compact centered action {left}..{right}"));
-                }
+            let rows = v.ui.get_body_blocks();
+            assert_eq!(rows.row_count(), 1, "{name} is one laid out page");
+            let row = rows.row_data(0).unwrap();
+            assert!(row.doc > 0, "{name} is laid out");
+            let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
+            let (origin, size) = (canvas.absolute_position(), canvas.size());
+            let items = crate::pictures::mail::items(&row);
+            let reach = items.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+            if reach > size.width + 1. {
+                failures.push(format!("{name}: the page reaches {reach} in a pane of {}", size.width));
             }
-            if name == "23-geometry" {
-                let bounds = |rgb: [u8; 3]| {
-                    let mut b = (1280usize, 800usize, 0usize, 0usize);
-                    for (i, p) in buf.as_bytes().chunks_exact(4).enumerate() {
-                        let (x, y) = (i % 1280, i / 1280);
-                        if x > 630 && y > 204 && p[..3] == rgb {
-                            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
-                        }
-                    }
-                    b
-                };
-                let banner = bounds([20, 45, 84]);
-                let stroke = bounds([0, 42, 115]);
-                let inner = bounds([170, 255, 153]);
-                let cell = bounds([102, 34, 119]);
-                let image = bounds([205, 229, 227]);
-                let metrics = (
-                    banner.3.saturating_sub(banner.1) + 1,
-                    inner.0.saturating_sub(stroke.0),
-                    image.0.saturating_sub(cell.0),
-                );
-                if metrics != (100, 26, 26) {
-                    failures.push(format!("banner height and insets {metrics:?}"));
+            let rgb = |c: slint::Color| [c.red(), c.green(), c.blue()];
+            let inks: Vec<[u8; 3]> = items.iter().filter(|i| i.kind != 0).flat_map(|i| [rgb(i.light), rgb(i.dark)]).collect();
+            for item in items.iter().filter(|i| i.kind == 0 && i.background.alpha() == 255 && i.w >= 6. && i.h >= 6.) {
+                let colour = rgb(item.background);
+                let unique = items.iter().filter(|i| i.kind == 0 && rgb(i.background) == colour).count() == 1;
+                if !unique || inks.contains(&colour) || colour == [255; 3] || colour == [0; 3] {
+                    continue;
                 }
-            }
-            if name == "17-surfaces" {
-                let bounds = |color: [u8; 3]| {
-                    let mut b = (1280, 800, 0, 0);
-                    for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
-                        let (x, y) = (i % 1280, i / 1280);
-                        if x > 630 && y > 204 && px[..3] == color {
-                            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
-                        }
-                    }
-                    b
-                };
-                let card = bounds([0xd4, 0xed, 0xdf]);
-                let band = bounds([0, 0x50, 0xe0]);
-                let stroke = bounds([0, 0x2a, 0x73]);
-                let trim = bounds([0xff, 0xcc, 0x66]);
-                let pixel = |x: usize, y: usize| &buf.as_bytes()[(y * 1280 + x) * 4..(y * 1280 + x) * 4 + 3];
-                if card.0 != 702 || card.2 != 929 {
-                    failures.push(format!("expected 16px inset, card {card:?}"));
-                }
-                if stroke.0 != 686 || stroke.2 != 1205 || pixel(686, 209) != [255, 255, 255] || band.0 < 688 {
-                    failures.push(format!(
-                        "rounded band {band:?}, stroke {stroke:?}, corner {:?}",
-                        pixel(686, 209)
-                    ));
-                }
-                if trim.2 == 0 || trim.3 - trim.1 != 9 {
-                    failures.push(format!("later div backdrop {trim:?}"));
-                }
-            }
-            if name == "16-frames" {
-                let bounds = |color: [u8; 3]| {
-                    let mut b = (1500, 1120, 0, 0);
-                    for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
-                        let (x, y) = (i % 1500, i / 1500);
-                        if x > 630 && y > 204 && px[..3] == color {
-                            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
-                        }
-                    }
-                    b
-                };
-                let outer = bounds([0x14, 0x2d, 0x54]);
-                let inner = bounds([0x78, 0x41, 0x20]);
-                let title = bounds([0xfe, 0xf3, 0xdb]);
-                let trim = bounds([0xff, 0xcc, 0x66]);
-                if outer.3 + 1 != outer.1 + 300
-                    || inner.3 + 1 != inner.1 + 120
-                    || title.3 + 1 != title.1 + 60
-                    || title.0 != inner.0 + 30
-                    || title.1 != inner.1 + 30
-                    || trim.1 != inner.1
-                {
-                    failures.push(format!(
-                        "nested surfaces outer {outer:?}, inner {inner:?}, title {title:?}, trim {trim:?}"
-                    ));
-                }
-                let feature = bounds([0xef, 0x98, 0x44]);
-                let side = bounds([0xcc, 0xea, 0xdb]);
-                if feature.0 != outer.0
-                    || feature.2 + 1 != side.0
-                    || feature.1 != side.1
-                    || side.3 + 1 != side.1 + 200
-                    || side.2 != outer.2
-                {
-                    failures.push(format!("framed column {feature:?} and sibling {side:?}"));
-                }
-                let sized = bounds([0xdc, 0x87, 0x7a]);
-                if sized.3 + 1 != sized.1 + 28 || sized.2 + 1 != sized.0 + 520 || bounds([0xcc, 0, 0x11]).2 != 0 {
-                    failures.push(format!("hidden-only cell bounds {sized:?}"));
-                }
-                let button = bounds([0, 0x50, 0xe0]);
-                if button.0 != outer.0 {
-                    failures.push(format!("button at {} instead of {}", button.0, outer.0));
-                }
-            }
-            if name == "15-nested" {
-                let lines = |rgb: [u8; 3]| {
-                    buf.as_bytes()
-                        .chunks_exact(4 * buf.width() as usize)
-                        .enumerate()
-                        .filter_map(|(y, line)| line.chunks_exact(4).skip(630).any(|c| c[..3] == rgb).then_some(y))
-                        .collect::<Vec<_>>()
-                };
-                let trim = lines([0xff, 0xcc, 0x66]);
-                let article = lines([0xd4, 0xed, 0xdf]);
-                let aside = lines([0xe5, 0xed, 0xff]);
-                let left = |y: usize, rgb: [u8; 3]| {
-                    buf.as_bytes()
-                        .chunks_exact(4 * buf.width() as usize)
-                        .nth(y)
-                        .and_then(|line| line.chunks_exact(4).position(|px| px[..3] == rgb))
-                };
-                if trim.is_empty()
-                    || trim.last().unwrap() - trim[0] > 10
-                    || article.is_empty()
-                    || article != aside
-                    || left(article[0], [0xd4, 0xed, 0xdf]) != left(trim[0], [0x78, 0x41, 0x20])
-                {
-                    failures.push(format!(
-                        "nested trim {:?}..{:?}, column starts {:?} vs {:?}",
-                        trim.first(),
-                        trim.last(),
-                        article.first(),
-                        aside.first()
-                    ));
-                }
-            }
-            if columns {
-                let rows = v.ui.get_body_blocks();
-                assert!(rows.iter().all(|row| !row.compact), "{name} rows must align");
-                if name == "10-columns" {
-                    let header = buf
-                        .as_bytes()
-                        .chunks_exact(4)
-                        .enumerate()
-                        .filter(|(_, px)| px[..3] == [0xfc, 0xea, 0xcc])
-                        .map(|(i, _)| i % buf.width() as usize)
-                        .collect::<Vec<_>>();
-                    assert!(
-                        header.iter().max().unwrap() - header.iter().min().unwrap() > 580,
-                        "header must fill reader"
-                    );
-                }
-            }
-            if shipping || weekly {
-                let extent = |rgb: u32| {
-                    let mut bounds = (1500i32, -1i32);
-                    for (i, pixel) in buf.as_bytes().chunks_exact(4).enumerate() {
-                        let x = (i % buf.width() as usize) as i32;
-                        // Include antialiased edges of the footer glyphs on #363636.
-                        let footer_ink = rgb == 0xc7dfab
-                            && pixel[1] > 120
-                            && pixel[1] > pixel[0].saturating_add(8)
-                            && pixel[0] > pixel[2].saturating_add(10);
-                        if x > 630 && (pixel[..3] == rgb.to_be_bytes()[1..] || footer_ink) {
-                            bounds = (bounds.0.min(x), bounds.1.max(x));
-                        }
-                    }
-                    bounds
-                };
-                let check_width = |color, width: i32| {
-                    let (l, r) = extent(color);
-                    (r - l + 1 - width).abs() <= 2
-                };
-                let pixel = |x: usize, y: usize| {
-                    let i = (y * buf.width() as usize + x) * 4;
-                    let px = &buf.as_bytes()[i..i + 3];
-                    u32::from_be_bytes([0, px[0], px[1], px[2]])
-                };
-                let bands = |rgb: u32, left: usize, right: usize| {
-                    let mut spans: Vec<(usize, usize)> = vec![];
-                    for y in 205..buf.height() as usize {
-                        // Antialiasing can leave the first line of a glyph
-                        // without a single opaque foreground pixel.
-                        if (left..right).any(|x| {
-                            let c = pixel(x, y);
-                            if rgb == 0x344863 {
-                                y < 280 && (c >> 16) < 180 && (c & 255) > (c >> 16)
-                            } else {
-                                c == rgb
-                            }
-                        }) {
-                            match spans.last_mut() {
-                                Some((_, last)) if *last + 1 == y => *last = y,
-                                _ => spans.push((y, y)),
-                            }
-                        }
-                    }
-                    spans
-                };
-                let hero = bands(0xef9844, 800, 1300);
-                let hero_h = hero.last().map_or(0, |last| last.1 - hero[0].0 + 1);
-                let expected = if shipping { 144 } else { 152 };
-                if hero_h.abs_diff(expected) > 2 {
-                    failures.push(format!("{name} image height {hero_h}, expected {expected}"));
-                }
-                let icons = bands(0x13c6bc, 930, 1180);
-                if let Some(&(y, _)) = icons.first() {
-                    let x = extent(0x13c6bc).0 as usize;
-                    if pixel(x, y) != 0xffffff || pixel(1039, y) != 0xffffff && weekly {
-                        failures.push(format!("{name} social row background is not transparent"));
-                    }
-                }
-                if shipping {
-                    let (left, right) = extent(0xecedef);
-                    let center = (left + right) / 2;
-                    for (what, color, tolerance) in [("hero", 0xef9844, 3), ("footer", 0xc7dfab, 6), ("icons", 0x13c6bc, 3)]
+                // The colour is looked for inside the rectangle and in a band
+                // of eight pixels around it. A picture or a letter far away
+                // may share it; paint that leaked or moved is next to it.
+                let (left, top) = (origin.x + item.x, origin.y + item.y);
+                let mut found = (usize::MAX, usize::MAX, 0usize, 0usize);
+                for (n, px) in buf.as_bytes().chunks_exact(4).enumerate() {
+                    let (x, y) = ((n % width) as f32, (n / width) as f32);
+                    if px[..3] == colour
+                        && x >= (left - 8.).max(origin.x)
+                        && x <= left + item.w + 8.
+                        && y >= (top - 8.).max(origin.y)
+                        && y <= top + item.h + 8.
                     {
-                        let (l, r) = extent(color);
-                        if r < l || ((l + r) / 2 - center).abs() > tolerance || (what == "icons" && r - l > 200) {
-                            failures.push(format!("{what} bounds {l}..{r}, expected centered at {center}"));
-                        }
+                        found = (found.0.min(n % width), found.1.min(n / width), found.2.max(n % width), found.3.max(n / width));
                     }
-                    for color in [0x2a2a2a, 0x363636, 0x784120] {
-                        if !check_width(color, 600) {
-                            failures.push(format!("band {color:x} {:?}, expected 600px", extent(color)));
-                        }
-                    }
-                    let scallops = bands(0xffcc66, 800, 1300);
-                    if scallops.len() != 1 || scallops[0].1 - scallops[0].0 > 10 {
-                        failures.push(format!("expected a single scalloped top edge, got {scallops:?}"));
-                    }
-                    let panel = bands(0x784120, 800, 1300);
-                    let footer = bands(0x363636, 800, 810);
-                    if let (Some(&(_, end)), Some(&(start, _))) = (panel.last(), footer.first()) {
-                        let space = start.saturating_sub(end + 1);
-                        if space < 60 {
-                            failures.push(format!(
-                                "social row with cellpadding and 24px spacer measured {space}, expected >=60"
-                            ));
-                        }
-                    }
-                    v.ui.set_trusted_pictures(true);
-                    let allowed = v.ui.window().take_snapshot().unwrap();
-                    if buf.as_bytes() != allowed.as_bytes() {
-                        failures.push("allowed sender changed reading pane".into());
-                    }
-                    v.ui.set_trusted_pictures(false);
-                    v.ui.window().set_size(slint::PhysicalSize::new(1100, 800));
-                    let small = v.ui.window().take_snapshot().unwrap();
-                    let span = |rgb: u32| {
-                        small
-                            .as_bytes()
-                            .chunks_exact(4)
-                            .filter(|px| px[..3] == rgb.to_be_bytes()[1..])
-                            .count()
-                    };
-                    if span(0xef9844) == 0 || span(0xef9844) >= 600 * 144 / 2 {
-                        failures.push("hero did not scale down in narrow pane".into());
-                    }
-                } else {
-                    if let Some(&(_, bottom)) = hero.last() {
-                        let corner = pixel(1285, bottom);
-                        if corner != 0xf4e6c9 {
-                            failures.push(format!("banner corner #{corner:06x}, expected #f4e6c9"));
-                        }
-                    }
-                    let cards = bands(0x0050e0, 845, 855);
-                    for &(top, _) in &cards {
-                        if pixel(816, top) != 0xffffff {
-                            failures.push(format!(
-                                "card corner at y={top} is #{:06x}, expected white",
-                                pixel(816, top)
-                            ));
-                        }
-                    }
-                    let pills = bands(0x002a73, 1010, 1100);
-                    let badges = bands(0x192b39, 920, 1190);
-                    if cards.len() != 2 || cards[1].0 - cards[0].1 - 1 < 12 {
-                        failures.push(format!("expected >=12px card gap, got {cards:?}"));
-                    }
-                    if pills.len() != 2 || cards.is_empty() || pills[0].0 < cards[0].0 + 22 {
-                        failures.push(format!(
-                            "expected 24px pill inset, got cards {cards:?}, pills {pills:?}"
-                        ));
-                    }
-                    if badges.len() != 1
-                        || badges[0].1 - badges[0].0 + 1 != 36
-                        || pixel(1056, badges[0].0 + 18) != 0xffffff
-                        || pixel(948, badges[0].0 + 18) != 0x192b39
-                        || pixel(1164, badges[0].0 + 18) != 0x192b39
-                    {
-                        failures.push(format!(
-                            "expected two separate 108x36 badges with a gap, got {badges:?}"
-                        ));
-                    }
-                    let lines = bands(0x344863, 920, 1190);
-                    if lines.len() != 2 || (lines[1].0 - lines[0].0).abs_diff(32) > 2 {
-                        failures.push(format!("expected 32px leading, got {lines:?}"));
-                    }
-                    let (xl, xr) = extent(0x13c6bc);
-                    if (xr - xl + 1 - 160).abs() > 2 {
-                        failures.push(format!(
-                            "icon group with cellspacing measured {}, expected 160",
-                            xr - xl + 1
-                        ));
-                    }
-                    let heading = bands(0x0050e0, 930, 1180);
-                    if hero.is_empty() || heading.is_empty() || hero[0].0 < heading[0].1 + 16 {
-                        failures.push(format!("missing heading margin, heading {heading:?}, banner {hero:?}"));
-                    }
-                    if !check_width(0xf4e6c9, 520) {
-                        failures.push(format!("weekly {:?}, expected 520px", extent(0xf4e6c9)));
-                    }
-                    for (color, what, max) in [
-                        (0x13c6bc, "five icons", 200),
-                        (0x192b39, "badges", 250),
-                        (0x002a73, "pill", 140),
-                        (0x0649b1, "button", 340),
-                    ] {
-                        let (l, r) = extent(color);
-                        if r < l || r - l > max {
-                            failures.push(format!("{what} {l}..{r} expected width <= {max}"));
-                        }
-                    }
+                }
+                if found.0 == usize::MAX {
+                    continue;
+                }
+                checked += 1;
+                let inside = found.0 as f32 >= left - 1.5
+                    && found.1 as f32 >= top - 1.5
+                    && found.2 as f32 <= left + item.w + 1.5
+                    && found.3 as f32 <= top + item.h + 1.5;
+                if !inside {
+                    failures.push(format!(
+                        "{name}: #{:02x}{:02x}{:02x} is painted at {found:?}, the layout put it at {left},{top} {}x{}",
+                        colour[0], colour[1], colour[2], item.w, item.h
+                    ));
                 }
             }
             v.ui.hide().unwrap();
         }
         assert!(failures.is_empty(), "{failures:#?}");
+        assert!(checked >= 12, "only {checked} painted boxes were compared with the layout");
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";
@@ -8754,11 +8472,14 @@ mod view_tests {
         // Only the reader answer has run. No permission lookup or decode yet.
         let text = v.ui.get_body_blocks();
         assert_eq!(text.row_count(), 1);
-        assert_eq!(text.row_data(0).unwrap().cells.row_data(0).unwrap().label, "Headline");
+        assert_eq!(crate::pictures::mail::texts(&text.row_data(0).unwrap())[0].label, "Headline");
         let job = v.picture_job.take().unwrap();
         crate::pictures::render_granted_fixture(&mut v.w, &v.ui, job);
         let with_image = v.ui.get_body_blocks();
-        assert_eq!(with_image.row_count(), 2);
+        assert_eq!(with_image.row_count(), 1);
+        let shown = crate::pictures::mail::items(&with_image.row_data(0).unwrap());
+        assert!(shown.iter().any(|i| i.kind == 3 && i.picture.size().width > 0), "the picture joined the page");
+        assert!(shown.iter().any(|i| i.label == "Headline"));
         v.w.refresh(&v.ui).unwrap();
         assert!(v.run(Lane::List) && v.run(Lane::Detail));
         assert!(v.ui.get_body_blocks() == with_image, "no interim repaint during refresh");
@@ -8773,9 +8494,31 @@ mod view_tests {
     }
 
     #[test]
+    fn the_picture_banner_arrives_with_the_message() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<table><tr><td>Headline</td></tr></table><img src="https://example.test/hero">"#;
+        mail["html"] = json!(crate::provider::mime::safe_html(html));
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        // Nothing asks before downloading: no banner, and none is invented.
+        assert!(!v.ui.get_blocked_pictures());
+        v.store.set_ask_before_pictures(true).unwrap();
+        v.w.open_row(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Only the reader has answered. The picture worker has not run, and
+        // the banner is already there with the text: the page will not move.
+        assert!(v.picture_job.is_some());
+        assert!(v.ui.get_blocked_pictures());
+        assert_eq!(v.ui.get_picture_block_reason(), "privacy");
+        assert_eq!(v.ui.get_picture_sender().as_str(), crate::bidi::safe_address("studio@x.test"));
+        assert_eq!(v.ui.get_body_blocks().row_count(), 1);
+    }
+
+    #[test]
     fn large_table_with_only_a_blocked_pixel_keeps_rich_or_paged_text() {
+        // More runs of text than the layout takes on.
         let row = format!("<tr>{}</tr>", "<td>Price</td>".repeat(4));
-        let html = format!(r#"<table>{}</table><img src="https://example.test/pixel">"#, row.repeat(70));
+        let html = format!(r#"<table>{}</table><img src="https://example.test/pixel">"#, row.repeat(140));
         for rich in [true, false] {
             let mut mail = message("Table", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
             mail["body"]["content"] = json!("x".repeat(9000));

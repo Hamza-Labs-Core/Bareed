@@ -1,0 +1,200 @@
+{
+ "width": 680,
+ "height": 418,
+ "images": [
+  {
+   "x": 65,
+   "y": 114,
+   "w": 550,
+   "h": 146.66
+  }
+ ],
+ "texts": [
+  {
+   "text": "The Saturday edition",
+   "tag": "div",
+   "x": 229.25,
+   "y": 28,
+   "w": 221.48,
+   "h": 27,
+   "box": {
+    "x": 65,
+    "y": 30,
+    "w": 550,
+    "h": 24
+   },
+   "size": 24,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Hello World!",
+   "tag": "div",
+   "x": 65,
+   "y": 279.66,
+   "w": 97.7,
+   "h": 20,
+   "box": {
+    "x": 65,
+    "y": 280.66,
+    "w": 550,
+    "h": 18
+   },
+   "size": 18,
+   "color": "#000000"
+  },
+  {
+   "text": "Three ideas for your weekend, delivered every Friday.",
+   "tag": "div",
+   "x": 65,
+   "y": 317.66,
+   "w": 309.75,
+   "h": 15,
+   "box": {
+    "x": 65,
+    "y": 318.66,
+    "w": 550,
+    "h": 13
+   },
+   "size": 13,
+   "color": "#000000"
+  },
+  {
+   "text": "Open the guide",
+   "tag": "a",
+   "x": 295.55,
+   "y": 361.66,
+   "w": 88.91,
+   "h": 15,
+   "box": {
+    "x": 270.55,
+    "y": 351.66,
+    "w": 138.91,
+    "h": 35.59
+   },
+   "size": 13,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 417.25,
+   "tag": "div",
+   "bg": "#f6f4ed",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 84,
+   "tag": "div",
+   "bg": "#142d54",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 84,
+   "tag": "table",
+   "bg": "#142d54",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 84,
+   "w": 600,
+   "h": 333.25,
+   "tag": "div",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 84,
+   "w": 600,
+   "h": 333.25,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 270.55,
+   "y": 351.66,
+   "w": 138.91,
+   "h": 35.59,
+   "tag": "td",
+   "bg": "#0050e0",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  },
+  {
+   "x": 270.55,
+   "y": 351.66,
+   "w": 138.91,
+   "h": 35.59,
+   "tag": "a",
+   "bg": "#0050e0",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  }
+ ],
+ "paper": "#f6f4ed"
+}

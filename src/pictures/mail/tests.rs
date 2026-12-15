@@ -1,0 +1,695 @@
+//! Tests of the mail layout: the browser gate over the corpus, then one test
+//! for every rule a review found broken, then the limits that must hold.
+use super::engine::{self, Item, Kind, Page, Picture};
+use super::gate;
+use super::tree::{self, Leaf, DARK_PAPER, LIGHT_PAPER};
+use std::path::PathBuf;
+
+fn root() -> PathBuf {
+    PathBuf::from(std::env::var("BAREED_ROOT").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into()))
+}
+
+struct Laid {
+    page: Page,
+    leaves: Vec<Leaf>,
+}
+
+/// A test picture says its size in its name: `cid:600x400`.
+fn sized(leaf: &Leaf) -> Picture {
+    leaf.src
+        .strip_prefix("cid:")
+        .and_then(|s| s.split_once('x'))
+        .and_then(|(w, h)| Some(Picture::Sized(w.parse().ok()?, h.parse().ok()?)))
+        .unwrap_or(Picture::Unknown)
+}
+
+fn lay_with(html: &str, width: f32, natural: &dyn Fn(&Leaf) -> Picture) -> Laid {
+    let copy = crate::provider::mime::picture_html(html);
+    let (tree, leaves) = tree::parse(&copy).expect("the message is laid out");
+    let mut shaper = gate::shaper(&root());
+    let page = engine::layout(&tree, &leaves, &mut shaper, natural, width);
+    Laid { page, leaves }
+}
+
+/// Lay a message out in a 680 pixel pane with no margin around the body.
+fn lay(body: &str) -> Laid {
+    lay_with(
+        &format!(r#"<html><body style="margin:0;padding:0;font-family:sans-serif">{body}</body></html>"#),
+        gate::WIDTH,
+        &sized,
+    )
+}
+
+impl Laid {
+    fn text(&self, needle: &str) -> &Item {
+        self.page
+            .items
+            .iter()
+            .find(|i| i.kind == Kind::Text && self.leaves[i.leaf - 1].label.contains(needle))
+            .unwrap_or_else(|| panic!("no text {needle:?}"))
+    }
+
+    fn leaf(&self, needle: &str) -> &Leaf {
+        self.leaves
+            .iter()
+            .find(|l| l.label.contains(needle))
+            .unwrap_or_else(|| panic!("no leaf {needle:?}"))
+    }
+
+    fn paint(&self, bg: u32) -> &Item {
+        self.page
+            .items
+            .iter()
+            .find(|i| i.kind == Kind::Paint && i.style.own_bg == Some(bg))
+            .unwrap_or_else(|| panic!("nothing is painted #{bg:06x}"))
+    }
+
+    fn pictures(&self) -> Vec<&Item> {
+        self.page.items.iter().filter(|i| i.kind == Kind::Image).collect()
+    }
+}
+
+#[track_caller]
+fn near(what: &str, ours: f32, wanted: f32) {
+    assert!((ours - wanted).abs() <= 1., "{what}: {ours} instead of {wanted}");
+}
+
+#[track_caller]
+fn rect(what: &str, item: &Item, wanted: [f32; 4]) {
+    let ours = [item.x, item.y, item.w, item.h];
+    assert!(
+        (0..4).all(|k| (ours[k] - wanted[k]).abs() <= 1.),
+        "{what}: {:?} instead of {:?}",
+        ours,
+        wanted
+    );
+}
+
+const TABLE: &str = r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0""#;
+
+// The gate.
+
+#[test]
+fn the_layout_matches_the_browser_on_every_corpus_template() {
+    let outcomes = gate::run(&root(), None);
+    for o in &outcomes {
+        println!("{:<28} worst {:>5.1}px  failing {:>2} of {:>2}", o.name, o.worst.min(9999.), o.failed, o.total);
+    }
+    for name in [
+        "cerberus-hybrid",
+        "cerberus-fluid",
+        "cerberus-responsive",
+        "mjml-two-column",
+        "mjml-three-column",
+        "mjml-rtl",
+        "mjml-hero",
+        "mjml-social",
+        "foundation-hero",
+        "foundation-sidebar",
+        "foundation-order",
+        "bulletproof-button",
+        "bulletproof-background",
+        "boilerplate-inlined",
+        "outlook-reply",
+        "arabic-newsletter",
+        "review-01-hybrid-columns",
+        "review-02-margins",
+        "review-03-collapse",
+        "review-04-image-widths",
+        "review-05-image-paint",
+        "review-06-buttons",
+        "review-07-nested-steps",
+        "review-08-inline-images",
+        "review-09-borders",
+        "review-10-rtl",
+        "review-12-typography",
+    ] {
+        let o = outcomes.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("{name} has no reference"));
+        assert!(o.total > 0, "{name} compares nothing");
+    }
+    assert!(outcomes.len() >= 50, "only {} gate cases were found", outcomes.len());
+    let failing: Vec<String> = outcomes
+        .iter()
+        .filter(|o| o.failed > 0)
+        .map(|o| format!("{}: worst {:.1}px, {} of {} boxes\n    {}", o.name, o.worst, o.failed, o.total, o.notes.join("\n    ")))
+        .collect();
+    assert!(failing.is_empty(), "the layout left the browser's:\n{}", failing.join("\n"));
+}
+
+#[test]
+fn the_gate_notices_a_box_that_moved() {
+    let reference: serde_json::Value = serde_json::json!({
+        "images": [],
+        "texts": [{"text": "Moved", "tag": "td", "x": 40.0, "y": 0.0, "w": 44.0, "h": 16.0}],
+        "paints": [{"x": 0.0, "y": 0.0, "w": 300.0, "h": 20.0, "tag": "td", "bg": "#336699", "border": [0, 0, 0, 0]}],
+    });
+    let laid = lay(&format!(
+        r##"{TABLE} width="600"><tr><td bgcolor="#336699" style="font-size:14px;line-height:20px">Moved</td></tr></table>"##
+    ));
+    let outcome = gate::compare("moved", &laid.page, &laid.leaves, &reference);
+    assert_eq!(outcome.total, 2);
+    assert_eq!(outcome.failed, 2, "{:?}", outcome.notes);
+    assert!(outcome.worst >= 40., "{}", outcome.worst);
+}
+
+// 1. Hybrid and MJML columns.
+
+fn column(css: &str, text: &str) -> String {
+    format!(
+        r#"<div style="display:inline-block;vertical-align:top;{css}">{TABLE} width="100%"><tr><td style="font-size:14px;line-height:20px;text-align:left">{text}</td></tr></table></div>"#
+    )
+}
+
+#[test]
+fn review_01_hybrid_columns_that_hold_a_table_sit_side_by_side() {
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td style="font-size:0;text-align:center">{}{}</td></tr></table>"#,
+        column("width:100%;max-width:50%", "Left column"),
+        column("width:100%;max-width:50%", "Right column")
+    ));
+    let (left, right) = (laid.text("Left column"), laid.text("Right column"));
+    near("left column", left.x, 0.);
+    near("right column", right.x, 300.);
+    near("one row", right.y, left.y);
+}
+
+#[test]
+fn review_01_hybrid_columns_keep_their_own_uneven_widths() {
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td style="font-size:0;text-align:left">{}{}</td></tr></table>"#,
+        column("width:100%;max-width:160px", "Narrow"),
+        column("width:100%;max-width:360px", "The wide side of the pair")
+    ));
+    let (narrow, wide) = (laid.text("Narrow"), laid.text("The wide side"));
+    near("narrow column", narrow.x, 0.);
+    near("wide column starts after 160 pixels, not after half", wide.x, 160.);
+    near("one row", wide.y, narrow.y);
+}
+
+#[test]
+fn review_01_hybrid_columns_in_a_div_parent_sit_side_by_side() {
+    let laid = lay(&format!(
+        r#"<div style="width:600px;font-size:0">{}{}</div>"#,
+        column("width:100%;max-width:300px", "First in a div"),
+        column("width:100%;max-width:300px", "Second in a div")
+    ));
+    near("second column", laid.text("Second in a div").x, 300.);
+    near("one row", laid.text("Second in a div").y, laid.text("First in a div").y);
+}
+
+#[test]
+fn review_01_mjml_columns_follow_their_media_rule() {
+    let one = |text: &str| {
+        format!(
+            r#"<div class="mj-column-per-50 mj-outlook-group-fix" style="font-size:0;text-align:left;direction:ltr;display:inline-block;vertical-align:top;width:100%">{TABLE} width="100%"><tr><td style="font-size:13px;line-height:20px">{text}</td></tr></table></div>"#
+        )
+    };
+    let html = format!(
+        r#"<html><head><style>@media only screen and (min-width:480px) {{ .mj-column-per-50 {{ width:50% !important; max-width:50%; }} }}</style></head><body style="margin:0"><div style="margin:0 auto;max-width:600px">{TABLE} width="100%"><tr><td style="direction:ltr;font-size:0;padding:0;text-align:center">{}{}</td></tr></table></div></body></html>"#,
+        one("Mjml one"),
+        one("Mjml two")
+    );
+    let laid = lay_with(&html, gate::WIDTH, &sized);
+    let (one, two) = (laid.text("Mjml one"), laid.text("Mjml two"));
+    near("first column", one.x, 40.);
+    near("second column", two.x, 340.);
+    near("one row", two.y, one.y);
+}
+
+// 2. Margins inside a painted box.
+
+#[test]
+fn review_02_a_child_margin_is_applied_once_inside_a_painted_parent() {
+    let laid = lay(
+        r#"<div style="width:600px"><div style="background:#ffd1dc;width:400px;padding:10px"><div style="margin:20px;height:50px;background:#b5179e"></div></div><div style="font-size:14px;line-height:20px">After</div></div>"#,
+    );
+    rect("pink box", laid.paint(0xffd1dc), [0., 0., 420., 110.]);
+    rect("its child", laid.paint(0xb5179e), [30., 30., 360., 50.]);
+    near("what follows", laid.text("After").y, 110.);
+    near("page", laid.page.height, 130.);
+}
+
+#[test]
+fn review_02_a_margin_leaves_a_painted_parent_without_padding() {
+    let laid = lay(
+        r#"<div style="width:600px"><div style="background:#d8f3dc"><div style="margin:24px;height:30px;background:#2d6a4f"></div></div><div style="font-size:14px;line-height:20px">After</div></div>"#,
+    );
+    // The child's vertical margins collapse through the parent: it paints
+    // only the child's own height.
+    rect("parent", laid.paint(0xd8f3dc), [0., 24., 600., 30.]);
+    rect("child", laid.paint(0x2d6a4f), [24., 24., 552., 30.]);
+    near("what follows", laid.text("After").y, 78.);
+    near("page", laid.page.height, 98.);
+}
+
+#[test]
+fn review_02_max_width_limits_the_content_box() {
+    let laid = lay(
+        r#"<div style="width:600px"><div style="background:#cfe8ff;max-width:300px;padding:20px;font-size:14px;line-height:20px">Limited</div></div>"#,
+    );
+    rect("limited box", laid.paint(0xcfe8ff), [0., 0., 340., 60.]);
+}
+
+// 3. Collapsing margins.
+
+#[test]
+fn review_03_sibling_margins_collapse_inside_a_cell() {
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td style="font-size:14px;line-height:20px"><p style="margin:20px 0">First paragraph</p><p style="margin:20px 0">Second paragraph</p></td></tr></table>"#
+    ));
+    near("first", laid.text("First paragraph").y, 20.);
+    near("second is 20 pixels below, not 40", laid.text("Second paragraph").y, 60.);
+    near("page", laid.page.height, 100.);
+}
+
+#[test]
+fn review_03_the_larger_of_two_margins_wins_in_cards_and_columns() {
+    let laid = lay(
+        r#"<div style="width:600px;font-size:14px;line-height:20px"><div style="background:#fff1c1;padding:10px;border:1px solid #c9a227"><p style="margin:12px 0 30px">Card one</p><p style="margin:18px 0 12px">Card two</p></div><div style="display:inline-block;width:280px;vertical-align:top"><p style="margin:12px 0">Column one</p><p style="margin:12px 0">Column two</p></div></div>"#,
+    );
+    let (one, two) = (laid.text("Card one"), laid.text("Card two"));
+    near("card: first", one.y, 11. + 12.);
+    near("card: 30 wins over 18", two.y - one.y, 20. + 30.);
+    near("column", laid.text("Column two").y - laid.text("Column one").y, 20. + 12.);
+}
+
+// 4. Pictures and the widths around them.
+
+#[test]
+fn review_04_a_picture_does_not_widen_a_percentage_cell() {
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td width="30%"><img src="cid:300x200" width="300" alt="" style="display:block;width:100%;max-width:100%;height:auto"></td><td width="70%" style="font-size:14px;line-height:20px">Beside the picture</td></tr></table>"#
+    ));
+    rect("picture", laid.pictures()[0], [0., 0., 180., 120.]);
+    near("text column", laid.text("Beside the picture").x, 180.);
+}
+
+#[test]
+fn review_04_max_width_caps_a_retina_picture() {
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td style="padding:20px"><img src="cid:600x400" width="600" height="400" alt="" style="display:block;max-width:300px;height:auto"></td></tr></table>"#
+    ));
+    rect("picture", laid.pictures()[0], [20., 20., 300., 200.]);
+}
+
+// 5. What a picture paints.
+
+#[test]
+fn review_05_a_picture_paints_its_own_box_and_no_more() {
+    let laid = lay(&format!(
+        r##"{TABLE} width="600"><tr><td style="padding:20px 0;text-align:center"><img src="cid:200x50" width="200" height="50" alt="" style="background:#dddddd;border:4px solid #e63946;padding:6px"></td></tr></table>"##
+    ));
+    let paint = laid.paint(0xdddddd);
+    near("width", paint.w, 220.);
+    near("height", paint.h, 70.);
+    near("centred", paint.x, 190.);
+    assert_eq!(paint.border, [4.; 4]);
+    rect("picture", laid.pictures()[0], [paint.x + 10., paint.y + 10., 200., 50.]);
+}
+
+// 6. Buttons.
+
+#[test]
+fn review_06_a_bulletproof_button_keeps_its_width_and_line_height_in_a_sized_hero() {
+    let laid = lay(&format!(
+        r##"{TABLE} width="600"><tr><td height="300" bgcolor="#264653" style="text-align:center"><a href="https://example.test/go" style="background:#e76f51;border:1px solid #f4a261;color:#ffffff;display:inline-block;font-size:13px;font-weight:bold;line-height:40px;text-align:center;text-decoration:none;width:200px">Show me how</a></td></tr></table>"##
+    ));
+    let button = laid.paint(0xe76f51);
+    near("width", button.w, 202.);
+    near("height", button.h, 42.);
+    near("centred", button.x, 199.);
+    assert!((120. ..=138.).contains(&button.y), "in the middle of the hero: {}", button.y);
+    rect("hero", laid.paint(0x264653), [0., 0., 600., 300.]);
+    let label = laid.text("Show me how");
+    assert!(label.ink[0] > button.x && label.ink[0] + label.ink[2] < button.x + button.w, "the label is inside");
+}
+
+#[test]
+fn review_06_a_button_table_without_align_stays_left() {
+    let laid = lay(&format!(
+        r##"{TABLE} width="600"><tr><td style="padding:20px">{TABLE} class="button"><tr><td>{TABLE}><tr><td style="background:#2199e8;border:2px solid #2199e8"><a href="https://example.test/a" style="color:#fefefe;display:inline-block;font-size:16px;font-weight:bold;line-height:1.3;padding:8px 16px;text-decoration:none">Stay left</a></td></tr></table></td></tr></table></td></tr></table>"##
+    ));
+    let button = laid.paint(0x2199e8);
+    near("left edge", button.x, 20.);
+    assert!(button.w < 160., "sized to its label: {}", button.w);
+}
+
+// 7. Stepped nested tables.
+
+#[test]
+fn review_07_every_nested_table_keeps_its_own_width() {
+    let colours = [0xf1faee, 0xa8dadc, 0x74b3ce, 0x457b9d, 0x2b5876, 0x1d3557];
+    let widths = [600., 528., 456., 384., 312., 240.];
+    let mut html = format!(
+        r##"{TABLE} width="240" style="background:#1d3557"><tr><td style="font-size:13px;line-height:18px;color:#ffffff">Innermost</td></tr></table>"##
+    );
+    for k in (0..5).rev() {
+        html = format!(
+            r##"{TABLE} width="{}" style="background:#{:06x}"><tr><td style="padding:12px 0 12px 36px">{html}</td></tr></table>"##,
+            widths[k], colours[k]
+        );
+    }
+    let laid = lay(&html);
+    for k in 0..6 {
+        let paint = laid.paint(colours[k]);
+        near(&format!("table {k} width"), paint.w, widths[k]);
+        near(&format!("table {k} left edge"), paint.x, 36. * k as f32);
+    }
+}
+
+// 8. Pictures on a line.
+
+#[test]
+fn review_08_inline_pictures_flow_on_one_line() {
+    let icons: String = (0..4)
+        .map(|k| format!(r#"<a href="https://example.test/s{k}"><img src="cid:32x32" width="32" height="32" alt="" style="border:0"></a> "#))
+        .collect();
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td style="padding:20px;font-size:14px;line-height:20px">{icons}</td></tr></table>"#
+    ));
+    let pictures = laid.pictures();
+    assert_eq!(pictures.len(), 4);
+    for pair in pictures.windows(2) {
+        near("one line", pair[1].y, pair[0].y);
+        assert!(pair[1].x >= pair[0].x + 32. && pair[1].x <= pair[0].x + 40., "{} then {}", pair[0].x, pair[1].x);
+    }
+}
+
+// 9. Borders and frames.
+
+#[test]
+fn review_09_borders_and_wrappers_are_painted() {
+    let laid = lay(&format!(
+        r##"<div style="background-color:#f6f4ed;padding:20px 0">{TABLE} width="600" align="center" style="background:#ffffff"><tr><td width="50%" valign="top" style="padding:10px;font-size:14px;line-height:20px"><p style="margin:0 0 10px">Two runs</p>{TABLE} width="100%"><tr><td style="border:2px solid #bc4749;padding:10px">Bordered cell</td></tr></table></td><td width="50%" valign="top" style="padding:10px;font-size:14px;line-height:20px">Other column</td></tr><tr><td colspan="2" style="padding:10px"><div style="background:#f2e8cf;border:3px solid #386641;padding:12px">{TABLE} width="100%"><tr><td style="font-size:14px;line-height:20px">In a bordered div</td></tr></table></div></td></tr><tr><td colspan="2" style="padding:10px;background:#a7c957">{TABLE} width="100%" style="background:#fefae0;border-radius:12px;border:1px solid #6a994e"><tr><td style="padding:14px;font-size:14px;line-height:20px">Rounded table</td></tr></table></td></tr></table></div>"##
+    ));
+    // The outer wrapper spans the pane, as MJML's does.
+    let wrapper = laid.paint(0xf6f4ed);
+    near("wrapper width", wrapper.w, gate::WIDTH);
+    near("wrapper height", wrapper.h, laid.page.height);
+    let cell = laid
+        .page
+        .items
+        .iter()
+        .find(|i| i.kind == Kind::Paint && i.style.stroke[0] == Some(0xbc4749))
+        .expect("the bordered cell is painted");
+    assert_eq!(cell.border, [2.; 4]);
+    near("bordered cell width", cell.w, 280.);
+    let framed = laid.paint(0xf2e8cf);
+    assert_eq!(framed.border, [3.; 4]);
+    near("framed div width", framed.w, 580.);
+    let rounded = laid.paint(0xfefae0);
+    assert_eq!(rounded.border, [1.; 4]);
+    near("radius", rounded.style.radius, 12.);
+    near("rounded table width", rounded.w, 580.);
+}
+
+// 10. Direction.
+
+#[test]
+fn review_10_direction_reverses_hybrid_columns() {
+    let laid = lay(&format!(
+        r#"{TABLE} width="600"><tr><td style="direction:rtl;font-size:0">{}{}</td></tr></table>"#,
+        column("width:280px;direction:ltr", "First in source"),
+        column("width:280px;direction:ltr", "Second in source")
+    ));
+    near("first column is on the right", laid.text("First in source").x, 320.);
+    near("second column is to its left", laid.text("Second in source").x, 40.);
+}
+
+#[test]
+fn review_10_an_aligned_table_keeps_its_width_and_a_plain_rtl_table_stays_left() {
+    let laid = lay(&format!(
+        r##"{TABLE} width="600"><tr><td style="padding:10px">{TABLE} align="right" width="360" style="background:#9bf6ff"><tr><td style="font-size:14px;line-height:20px">Aligned right</td></tr></table></td></tr></table><table dir="rtl" cellpadding="0" cellspacing="0" border="0" style="background:#bdb2ff"><tr><td style="font-size:14px;line-height:20px;padding:8px">One</td><td style="font-size:14px;line-height:20px;padding:8px">Two</td></tr></table>"##
+    ));
+    let aligned = laid.paint(0x9bf6ff);
+    near("its own width", aligned.w, 360.);
+    near("at the right", aligned.x, 230.);
+    let plain = laid.paint(0xbdb2ff);
+    near("a table without a width stays at the left of a left-to-right body", plain.x, 0.);
+    assert!(plain.w < 200., "sized to its content: {}", plain.w);
+    assert!(laid.text("One").x > laid.text("Two").x, "its cells run right to left");
+}
+
+// 11. The colour of text.
+
+#[test]
+fn review_11_an_author_colour_stays_on_buttons_and_over_pictures() {
+    let laid = lay(&format!(
+        r##"{TABLE} width="600"><tr><td style="background:#2199e8"><a href="https://example.test/a" style="color:#fefefe;display:inline-block;padding:8px 16px;text-decoration:none">Brand button</a></td></tr><tr><td background="https://example.test/hero.png" style="color:#ffffff">Over a picture</td></tr><tr><td style="background:#ffffff;color:#ffffff">Invisible</td></tr><tr><td style="background:#101010;color:#111111">Unreadable</td></tr><tr><td>Plain words</td></tr><tr><td style="color:#f4f4f4">Pale on paper</td></tr></table>"##
+    ));
+    for paper in [LIGHT_PAPER, DARK_PAPER] {
+        assert_eq!(laid.leaf("Brand button").style.ink(paper), 0xfefefe, "white stays on the brand colour");
+        assert_eq!(laid.leaf("Over a picture").style.ink(paper), 0xffffff, "nobody measures contrast against a picture");
+        assert_eq!(laid.leaf("Invisible").style.ink(paper), 0x000000, "text nobody could see is made readable");
+        assert_eq!(laid.leaf("Unreadable").style.ink(paper), 0xffffff);
+    }
+    // On the reader's own paper the theme decides.
+    assert_eq!(laid.leaf("Plain words").style.ink(LIGHT_PAPER), 0x2c2a31);
+    assert_eq!(laid.leaf("Plain words").style.ink(DARK_PAPER), 0xe0dce8);
+    assert_eq!(laid.leaf("Pale on paper").style.ink(LIGHT_PAPER), 0x2c2a31);
+    assert_eq!(laid.leaf("Pale on paper").style.ink(DARK_PAPER), 0xf4f4f4);
+}
+
+// 12. Typography and resets.
+
+#[test]
+fn review_12_headings_follow_an_authored_weight() {
+    let laid = lay(
+        r#"<div style="width:600px"><h1 style="font-weight:normal;font-size:30px;line-height:36px;margin:0">Normal heading words</h1><div style="font-size:30px;line-height:36px">Normal heading words</div><h2 style="font-size:30px;line-height:36px;margin:0">Normal heading words</h2></div>"#,
+    );
+    let runs: Vec<&Item> = laid.page.items.iter().filter(|i| i.kind == Kind::Text).collect();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(laid.leaves[runs[0].leaf - 1].weight(), 400);
+    assert!(laid.leaves[runs[2].leaf - 1].weight() >= 700);
+    near("as wide as plain text", runs[0].ink[2], runs[1].ink[2]);
+    assert!(runs[2].ink[2] > runs[0].ink[2] + 4., "a bold heading is wider");
+}
+
+#[test]
+fn review_12_border_none_resets_and_padding_is_not_clamped() {
+    let laid = lay_with(
+        &format!(
+            r##"<html><body bgcolor="#dee2e6" style="margin:0"><center style="background:#e9ecef;padding:20px 0">{TABLE} width="600" style="background:#ffffff"><tr><td style="padding:48px;text-align:left;font-size:14px;line-height:20px"><div style="border:3px solid #d00000;border:0 none;background:#ffe5d9">Reset border</div></td></tr></table></center></body></html>"##
+        ),
+        gate::WIDTH,
+        &sized,
+    );
+    let body = &laid.page.items[0];
+    assert_eq!(body.style.own_bg, Some(0xdee2e6), "the body background is painted first");
+    rect("body", body, [0., 0., gate::WIDTH, laid.page.height]);
+    rect("center", laid.paint(0xe9ecef), [0., 0., gate::WIDTH, 156.]);
+    let reset = laid.paint(0xffe5d9);
+    assert_eq!(reset.border, [0.; 4]);
+    rect("48 pixels of padding", reset, [40. + 48., 20. + 48., 504., 20.]);
+}
+
+// 13. Direction overrides.
+
+#[test]
+fn review_13_bidi_overrides_never_reach_text_buttons_or_alt_text() {
+    let controls = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+    let all: String = controls.iter().collect();
+    let laid = lay(&format!(
+        "{TABLE} width=\"600\"><tr><td><a href=\"https://example.test/x\">invoice\u{202e}fdp.exe</a> and {all}words</td></tr><tr><td><a href=\"https://example.test/y\" style=\"display:inline-block;background:#2199e8;color:#ffffff;padding:8px 16px;text-decoration:none\">Open \u{2066}\u{202d}report\u{2069}{all}</a></td></tr><tr><td><img src=\"cid:10x10\" width=\"10\" height=\"10\" alt=\"logo\u{202b}{all}x\"></td></tr></table>"
+    ));
+    for leaf in &laid.leaves {
+        for c in controls {
+            assert!(!leaf.label.contains(c), "U+{:04X} in the label {:?}", c as u32, leaf.label);
+            assert!(!leaf.text.contains(c), "U+{:04X} in the text {:?}", c as u32, leaf.text);
+        }
+    }
+    assert!(laid.leaf("invoice").label.contains("invoicefdp.exe"), "{:?}", laid.leaf("invoice").label);
+    assert_eq!(laid.leaf("Open").label, "Open report");
+    assert_eq!(laid.leaf("logo").label, "logox");
+}
+
+// 14. Pictures that arrive later.
+
+#[test]
+fn review_14_a_picture_of_known_size_reserves_its_room_before_it_loads() {
+    let html = format!(
+        r#"{TABLE} width="600"><tr><td><img src="https://example.test/hero.png" width="600" height="" alt="" style="width:100%;max-width:600px;height:auto;display:block"></td></tr><tr><td style="font-size:14px;line-height:20px">Below the picture</td></tr></table>"#
+    );
+    let body = format!(r#"<html><body style="margin:0">{html}</body></html>"#);
+    // Size known from an earlier load: the text is where it will stay.
+    let known = lay_with(&body, gate::WIDTH, &|_| Picture::Sized(600., 300.));
+    near("text below a known picture", known.text("Below the picture").y, 300.);
+    // Declared width and height reserve as well.
+    let declared = lay_with(&body.replace(r#"height="""#, r#"height="300""#).replace("height:auto;", ""), gate::WIDTH, &|_| Picture::Unknown);
+    near("text below a declared picture", declared.text("Below the picture").y, 300.);
+    // A picture that failed says so in a place of its own.
+    let failed = lay_with(&body, gate::WIDTH, &|_| Picture::Failed);
+    let place = failed.pictures()[0];
+    assert!(place.w >= 100. && place.h >= 20., "{}x{}", place.w, place.h);
+    // A blocked picture of unknown size takes no room.
+    let absent = lay_with(&body, gate::WIDTH, &|_| Picture::Absent);
+    near("text without the picture", absent.text("Below the picture").y, 0.);
+}
+
+#[test]
+fn review_14_a_picture_inside_the_message_says_its_size_in_its_first_bytes() {
+    use base64::Engine;
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&600u32.to_be_bytes());
+    png.extend_from_slice(&300u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let src = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+    assert_eq!(engine::data_size(&src), Some((600., 300.)));
+    assert_eq!(engine::data_size("https://example.test/a.png"), None);
+    assert_eq!(engine::data_size("data:image/png;base64,AAAA"), None);
+}
+
+// What must stay true.
+
+#[test]
+fn every_source_is_a_leaf_the_picture_policy_decides_about() {
+    let html = format!(
+        r##"<html><body style="margin:0;background-image:url(https://example.test/body.png)">{TABLE} width="600"><tr><td background="https://example.test/cell.png" style="color:#ffffff">Words<!--[if gte mso 9]><v:rect><v:fill type="tile" src="https://vml.example.test/fill.png" /></v:rect><![endif]--></td></tr><tr><td style="background:url('https://example.test/css.png') no-repeat"><img src="https://example.test/img.png" width="20" height="20" alt="x"><img src="http://plain.example.test/insecure.png" alt=""></td></tr></table></body></html>"##
+    );
+    let copy = crate::provider::mime::picture_html(&html);
+    assert!(!copy.contains("vml.example.test"), "markup for Outlook is not carried over");
+    let (_, leaves) = tree::parse(&copy).unwrap();
+    let mut sources: Vec<&str> = leaves.iter().filter(|l| !l.src.is_empty()).map(|l| l.src.as_str()).collect();
+    sources.sort();
+    assert_eq!(
+        sources,
+        [
+            "https://example.test/body.png",
+            "https://example.test/cell.png",
+            "https://example.test/css.png",
+            "https://example.test/img.png",
+        ],
+        "the layout names every source and loads none"
+    );
+    // A page is laid out without a single picture being resolved.
+    let mut asked = std::cell::Cell::new(0);
+    let laid = lay_with(&html, gate::WIDTH, &|_| {
+        asked.set(asked.get() + 1);
+        Picture::Absent
+    });
+    assert!(*asked.get_mut() > 0);
+    assert!(laid.pictures().iter().all(|p| p.w == 0. && p.h == 0.) || laid.pictures().is_empty());
+}
+
+#[test]
+fn hostile_nesting_falls_back_without_deep_recursion() {
+    let deep = |n: usize| format!("{}words{}", r#"<div style="padding:1px">"#.repeat(n), "</div>".repeat(n));
+    assert!(tree::parse(&deep(97)).is_none(), "nesting past the limit shows rich text instead");
+    assert!(tree::parse(&deep(20_000)).is_none());
+    let tables = |n: usize| format!("{}words{}", "<table><tr><td>".repeat(n), "</td></tr></table>".repeat(n));
+    assert!(tree::parse(&tables(5_000)).is_none());
+    // The deepest tree that is accepted lays out on an ordinary test stack.
+    let (tree, leaves) = tree::parse(&tables(31)).expect("31 nested tables are laid out");
+    let mut shaper = gate::shaper(&root());
+    let page = engine::layout(&tree, &leaves, &mut shaper, &sized, gate::WIDTH);
+    assert_eq!(page.items.iter().filter(|i| i.kind == Kind::Text).count(), 1);
+    let (tree, leaves) = tree::parse(&deep(96)).expect("96 nested blocks are laid out");
+    let page = engine::layout(&tree, &leaves, &mut shaper, &sized, gate::WIDTH);
+    assert!(page.height > 190.);
+}
+
+#[test]
+fn budgets_send_oversized_mail_to_rich_text() {
+    let boxes = "<div style=\"margin:0\"><p>x</p></div>".repeat(2_100);
+    assert!(tree::parse(&boxes).is_none(), "too many boxes");
+    let leaves = "<p style=\"margin:0\">x</p>".repeat(600);
+    assert!(tree::parse(&leaves).is_none(), "too many runs of text");
+    let spacers = "<div style=\"height:1px\"></div>".repeat(5_000) + "<p>x</p>";
+    assert!(tree::parse(&spacers).is_none(), "too much empty markup");
+    // Empty markup under that limit is still bounded: what is over is dropped.
+    let some = "<div style=\"height:1px\"></div>".repeat(2_000) + "<p>x</p>";
+    let (tree, _) = tree::parse(&some).expect("laid out");
+    assert!(tree.root.children.len() <= 1_100, "{}", tree.root.children.len());
+    let long = format!("<p style=\"margin:0\">{}</p>", "word ".repeat(crate::rich::MAX_LEN / 5 + 10));
+    assert!(tree::parse(&long).is_none(), "too much text");
+}
+
+#[test]
+fn the_largest_newsletter_the_reader_takes_lays_out_quickly() {
+    // As large as the reader copy may be, and as senders make it: markup for
+    // Outlook, a long stylesheet and tracking attributes around a few
+    // hundred runs of text in nested tables.
+    let row = |k: usize| {
+        format!(
+            r##"<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0"><tr><td style="padding:12px 16px;font-family:Arial,sans-serif;font-size:13px;line-height:19px">{}</td></tr></table><![endif]--><tr data-track="{}"><td width="30%" valign="top" style="padding:12px 16px;border-bottom:1px solid #e5e5e5;background-color:#fafafa;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:19px;color:#333333;mso-line-height-rule:exactly;-webkit-text-size-adjust:100%">Item {k}</td><td width="70%" valign="top" style="padding:12px 16px;border-bottom:1px solid #e5e5e5;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:19px;color:#333333;mso-line-height-rule:exactly;-webkit-text-size-adjust:100%">{TABLE} width="100%" style="border-collapse:collapse;mso-table-lspace:0pt;mso-table-rspace:0pt"><tr><td style="padding:0 0 6px;font-weight:bold;color:#111111">A product name of some length {k}</td></tr><tr><td style="padding:0;color:#666666">Delivered on a day, in a box, to a door.</td></tr></table></td></tr>"##,
+            "Outlook only. ".repeat(60),
+            "0123456789abcdef".repeat(40)
+        )
+    };
+    let rows: String = (0..160).map(row).collect();
+    let sheet: String = (0..1_500).map(|k| format!(".unused-{k} {{ margin:0 auto; padding:{k}px; color:#333333 }}\n")).collect();
+    let html = format!(
+        r##"<html><head><style>{sheet}</style></head><body style="margin:0;background:#f2f2f2">{TABLE} width="600" align="center" style="background:#ffffff">{rows}</table></body></html>"##
+    );
+    assert!(html.len() > 400_000 && html.len() <= crate::pictures::HTML_LIMIT, "{} bytes", html.len());
+    // Anything larger is not laid out at all: the reader shows its rich text.
+    let start = std::time::Instant::now();
+    assert!(crate::provider::mime::picture_html(&html.repeat(3)).is_empty());
+    assert!(start.elapsed().as_millis() < 50, "{:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    let copy = crate::provider::mime::picture_html(&html);
+    let cleaned = start.elapsed();
+    assert!(copy.len() > 80_000 && copy.len() <= crate::pictures::HTML_LIMIT, "{} bytes", copy.len());
+    let mut shaper = gate::shaper(&root());
+    let mut best = std::time::Duration::MAX;
+    let mut items = 0;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let (tree, leaves) = tree::parse(&copy).expect("within the budgets");
+        let page = engine::layout(&tree, &leaves, &mut shaper, &sized, gate::WIDTH);
+        best = best.min(start.elapsed());
+        items = page.items.len();
+    }
+    println!("{} bytes, cleaned to {} in {cleaned:?}, {items} items laid out in {best:?} (best of five)", html.len(), copy.len());
+    assert!(items > 600);
+    // About 100 ms in a release build. The debug build only has to finish.
+    let limit = if cfg!(debug_assertions) { 5_000 } else { 250 };
+    assert!(best.as_millis() < limit, "{best:?}");
+}
+
+#[test]
+fn a_pane_of_any_width_gets_a_page_that_fits_it() {
+    let html = std::fs::read_to_string(root().join("docs/design/rendering/corpus/cerberus-hybrid.html")).unwrap();
+    let mut shaper = gate::shaper(&root());
+    for width in [320., 480., 680., 1200.] {
+        let (page, _) = gate::page(&html, &mut shaper, width).unwrap();
+        let right = page.items.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+        assert!(right <= width + 1., "at {width} the page reaches {right}");
+        assert!(page.height > 400.);
+    }
+}
+
+#[test]
+fn colours_are_the_same_in_both_themes_wherever_the_author_painted() {
+    let html = std::fs::read_to_string(root().join("docs/design/rendering/corpus/cerberus-hybrid.html")).unwrap();
+    let copy = crate::provider::mime::picture_html(&html);
+    let (_, leaves) = tree::parse(&copy).unwrap();
+    let mut authored = 0;
+    for leaf in leaves.iter().filter(|l| l.src.is_empty()) {
+        let s = &leaf.style;
+        if s.bg.is_some() || s.over_image {
+            authored += 1;
+            assert_eq!(s.ink(LIGHT_PAPER), s.ink(DARK_PAPER), "{:?}", leaf.label);
+        }
+    }
+    assert!(authored > 10);
+}
+
+/// Arial at weight 900 is Arial Black on Windows, a face with taller
+/// metrics. A bold heading laid out after such a run keeps its own leading.
+#[test]
+fn a_heavier_face_seen_first_does_not_lend_its_metrics_to_bold_text() {
+    use super::text::{Font, Shaper};
+    let system = || Shaper::new(parley::fontique::Collection::new(Default::default()), &[], 1.);
+    let font = |weight| Font {
+        family: "Arial".into(),
+        size: 18.,
+        weight,
+        ..Default::default()
+    };
+    let alone = system().metrics(&font(700)).factor(18., 18.);
+    let mut shaper = system();
+    shaper.metrics(&font(900));
+    let after = shaper.metrics(&font(700)).factor(18., 18.);
+    assert!((alone - after).abs() < 0.001, "bold line-height factor alone {alone:.3}, after a black run {after:.3}");
+}

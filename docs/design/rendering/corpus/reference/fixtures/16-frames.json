@@ -1,0 +1,210 @@
+{
+ "width": 680,
+ "height": 682,
+ "images": [],
+ "texts": [
+  {
+   "text": "Weekend selection",
+   "tag": "td",
+   "x": 142.55,
+   "y": 146,
+   "w": 134.91,
+   "h": 17,
+   "box": {
+    "x": 138,
+    "y": 124,
+    "w": 144,
+    "h": 62
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Feature",
+   "tag": "td",
+   "x": 182.42,
+   "y": 459,
+   "w": 55.14,
+   "h": 17,
+   "box": {
+    "x": 82,
+    "y": 458,
+    "w": 256,
+    "h": 20
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Also this week",
+   "tag": "td",
+   "x": 418.86,
+   "y": 459,
+   "w": 102.27,
+   "h": 17,
+   "box": {
+    "x": 340,
+    "y": 368,
+    "w": 260,
+    "h": 200
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Read the issue",
+   "tag": "a",
+   "x": 88,
+   "y": 656,
+   "w": 106.73,
+   "h": 17,
+   "box": {
+    "x": 80,
+    "y": 648,
+    "w": 122.73,
+    "h": 34
+   },
+   "size": 16,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 80,
+   "y": 8,
+   "w": 260,
+   "h": 348,
+   "tag": "td",
+   "bg": "#142d54",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 106,
+   "y": 92,
+   "w": 208,
+   "h": 180,
+   "tag": "td",
+   "bg": "#784120",
+   "image": true,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 138,
+   "y": 124,
+   "w": 144,
+   "h": 62,
+   "tag": "td",
+   "bg": "#fef3db",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 80,
+   "y": 368,
+   "w": 260,
+   "h": 200,
+   "tag": "td",
+   "bg": "#143a33",
+   "image": true,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 340,
+   "y": 368,
+   "w": 260,
+   "h": 200,
+   "tag": "td",
+   "bg": "#cceadb",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 80,
+   "y": 580,
+   "w": 260,
+   "h": 28,
+   "tag": "td",
+   "bg": "#dc877a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 80,
+   "y": 608,
+   "w": 260,
+   "h": 40,
+   "tag": "td",
+   "bg": "#cc0011",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 80,
+   "y": 648,
+   "w": 122.73,
+   "h": 34,
+   "tag": "a",
+   "bg": "#0050e0",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

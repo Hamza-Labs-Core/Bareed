@@ -17,20 +17,20 @@ export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: s
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
-export struct BodyCell {
-    placeholder:bool,
-    text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool,
-    align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
-    link:string, family:string, weight:int, authored-ink:bool, radius:int, stroke:color, border:int,
-    image-height:float, leading:int, lines:int, plain:bool, before:int, after:int, left:int, right:int,
-    fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
-    pad-x:int, pad-y:int, pad-right:int, pad-bottom:int, image-width:float, share:float,
+// One positioned piece of a laid out message. Rust computes every
+// rectangle. Nothing here decides where anything goes.
+// kind: 0 painted box, 1 plain text, 2 rich text, 3 picture.
+export struct MailItem {
+    kind:int, x:float, y:float, w:float, h:float,
+    background:color, radius:float, border:float, stroke:color, backdrop:image, repeat:int,
+    text:styled-text, label:string, link:string, family:string, size:float, weight:int,
+    italic:bool, tracking:float, factor:float, nowrap:bool, align:int,
+    light:color, dark:color, authored:bool, picture:image, failed:bool,
 }
-export struct MailStack { layers:[BodyCell], left:int, right:int, top:int, bottom:int, minimum:int, column:int, placement:int }
-export struct MailGroup { surface:BodyCell, runs:[BodyCell], stack:MailStack }
-export struct MailParts { runs:[BodyCell], groups:[MailGroup], nested:bool }
-export struct MailLine { stack:MailStack, cells:[BodyCell], parts:[MailParts], placement:int, compact:bool, spacing:int }
-export struct BodyBlock { radius:int, margin-left:int, margin-right:int, margin-bottom:int, lines:[MailLine], framed:bool, inset-x:int, inset-y:int, inset-right:int, inset-bottom:int, border:int, stroke:color, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
+export struct MailPage { items:[MailItem], height:float }
+// A laid out message is one block with a page. Other blocks are plain
+// text or a picture, stacked.
+export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -509,174 +509,77 @@ component ThreadCard inherits Rectangle {
         if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; horizontal-alignment:Dir.start; }
     }
 }
-component MailBackdrop inherits Image {
-    in property <BodyCell> cell;
-    source: cell.backdrop;
-    horizontal-tiling: cell.repeat == 0 || cell.repeat == 1 ? repeat : none;
-    vertical-tiling: cell.repeat == 0 || cell.repeat == 2 ? repeat : none;
-    image-fit: preserve;
-    horizontal-alignment:left; vertical-alignment:top;
-}
-
-component MailCell inherits Rectangle {
-    in property <BodyCell> cell;
-    in property <bool> stacked;
-    in property <bool> compact;
+// A message laid out by Rust: every item is painted where the layout put it.
+component MailCanvas inherits Rectangle {
+    in property <MailPage> page;
     in property <bool> junk-message;
     callback open-link(string);
+    callback resized(length);
     min-width:0px;
-    min-height: (cell.cell-height + cell.before + cell.after) * 1px;
-    preferred-height: content.preferred-height + (cell.before + cell.after) * 1px;
-    preferred-width: cell.fixed > 0 && !stacked ? cell.fixed * 1px :
-        compact ? content.preferred-width + (cell.left + cell.right) * 1px : 0px;
-    horizontal-stretch: cell.share * 100;
-    Rectangle {
-        x:cell.left * 1px; y:cell.before * 1px;
-        width:max(0px,parent.width - (cell.left + cell.right) * 1px);
-        height:max(0px,parent.height - (cell.before + cell.after) * 1px);
-        background:cell.background;
-        border-radius:cell.radius > 0 ? cell.radius * 1px : cell.button ? 5px : 0px;
-        border-width:cell.border * 1px; border-color:cell.stroke;
-        clip:cell.radius > 0;
-        if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
-        content := VerticalLayout {
-            alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
-            padding-left: (cell.pad-x + cell.border) * 1px;
-            padding-right: (cell.pad-right + cell.border) * 1px;
-            padding-top: (cell.pad-y + cell.border) * 1px;
-            padding-bottom: (cell.pad-bottom + cell.border) * 1px;
-            if cell.link != "" || cell.plain: Text {
-                text: cell.label;
-                color: root.junk-message && cell.link != "" ? Colors.muted : Colors.dark ? cell.dark : cell.light;
-                font-family: cell.family;
-                font-weight: cell.weight > 0 ? cell.weight : 400;
-                font-size: cell.font-px * 1px;
-                line-height-factor: cell.leading > 0 ? cell.leading * 1px / max(1px, self.font-metrics.ascent - self.font-metrics.descent) : 1;
-                wrap: word-wrap;
-                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
-                accessible-role:text; accessible-label:cell.label;
-                if cell.link != "": TouchArea {
-                    accessible-role:button; accessible-label:cell.label;
-                    enabled:!root.junk-message; mouse-cursor:pointer;
-                    accessible-action-default => { if (!root.junk-message) { root.open-link(cell.link); } }
-                    clicked => { if (!root.junk-message) { root.open-link(cell.link); } }
-                }
+    height:page.height * 1px;
+    clip:true;
+    init => { root.resized(self.width); }
+    changed width => { root.resized(self.width); }
+    for item in page.items: Rectangle {
+        x:item.x * 1px; y:item.y * 1px; width:item.w * 1px; height:item.h * 1px;
+        if item.kind == 0: Rectangle {
+            background:item.background;
+            border-radius:item.radius * 1px;
+            border-width:item.border * 1px; border-color:item.stroke;
+            clip:item.radius > 0 && item.backdrop.width > 0;
+            if item.backdrop.width > 0: Image {
+                source:item.backdrop; width:parent.width; height:parent.height;
+                horizontal-tiling:item.repeat == 0 || item.repeat == 1 ? repeat : none;
+                vertical-tiling:item.repeat == 0 || item.repeat == 2 ? repeat : none;
+                image-fit:preserve; horizontal-alignment:left; vertical-alignment:top;
             }
-            if cell.has-text && cell.link == "" && !cell.plain: StyledText {
-                min-height:cell.leading * cell.lines * 1px;
-                vertical-alignment:center;
-                text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
-                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
-                link-color:root.junk-message ? Colors.muted : cell.tinted || cell.authored-ink ? self.default-color : Colors.accent;
-                default-font-family:cell.family;
-                default-font-size:cell.font-px * 1px; selectable:true;
-                accessible-role:text;accessible-label:cell.label;
-                link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }
+            if item.link != "": TouchArea {
+                enabled:!root.junk-message; mouse-cursor:pointer;
+                clicked => { root.open-link(item.link); }
             }
-            if cell.failed: Label {
-                text:cell.label == "" ? @tr("Image unavailable") : cell.label;
+        }
+        if item.kind == 1: Text {
+            width:parent.width; height:parent.height;
+            text:item.label;
+            color:root.junk-message && item.link != "" ? Colors.muted : Colors.dark ? item.dark : item.light;
+            font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
+            font-italic:item.italic; letter-spacing:item.tracking * 1px;
+            line-height-factor:item.factor;
+            wrap:item.nowrap ? no-wrap : word-wrap;
+            horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+            vertical-alignment:center;
+            accessible-role:text; accessible-label:item.label;
+            if item.link != "": TouchArea {
+                accessible-role:button; accessible-label:item.label;
+                enabled:!root.junk-message; mouse-cursor:pointer;
+                accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
+                clicked => { if (!root.junk-message) { root.open-link(item.link); } }
+            }
+        }
+        if item.kind == 2: StyledText {
+            width:parent.width; height:parent.height;
+            text:item.text; default-color:Colors.dark ? item.dark : item.light;
+            link-color:root.junk-message ? Colors.muted : item.authored ? self.default-color : Colors.accent;
+            default-font-family:item.family; default-font-size:item.size * 1px;
+            horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+            vertical-alignment:center; selectable:true;
+            accessible-role:text; accessible-label:item.label;
+            link-clicked(url) => { if (!root.junk-message) { root.open-link(url); } }
+        }
+        if item.kind == 3: Rectangle {
+            border-radius:item.radius * 1px; clip:item.radius > 0;
+            if item.picture.width > 0: Image {
+                source:item.picture; image-fit:fill; width:parent.width; height:parent.height;
+                accessible-role:image; accessible-label:item.label;
+            }
+            if item.failed: Label {
+                text:item.label == "" ? @tr("Image unavailable") : item.label;
                 color:Colors.muted; font-size:11px; horizontal-alignment:center;
             }
-            if cell.picture.width > 0 || cell.placeholder: Rectangle {
-                min-width:0px;
-                preferred-width:cell.image-width * 1px;
-                height:min(self.width,cell.image-width * 1px) * cell.image-height / max(1,cell.image-width);
-                Rectangle {
-                    width:min(parent.width,cell.image-width * 1px);
-                    height:parent.height;
-                    x:cell.align == 1 ? (parent.width - self.width) / 2 : cell.align == 2 ? parent.width - self.width : 0px;
-                    border-radius:cell.radius * 1px;
-                    clip:cell.radius > 0;
-                    if cell.picture.width > 0: Image { source:cell.picture; image-fit:fill; width:parent.width; height:parent.height; }
-                }
+            if item.link != "" && item.picture.width > 0: TouchArea {
+                enabled:!root.junk-message; mouse-cursor:pointer;
+                clicked => { root.open-link(item.link); }
             }
-        }
-    }
-}
-
-// The margin surrounds the painted rectangle. Insets belong inside it.
-component MailSurface inherits Rectangle {
-    in property <BodyCell> cell;
-    in property <bool> compact;
-    min-width:0px;
-    min-height:(cell.cell-height + cell.before + cell.after) * 1px;
-    preferred-width:cell.fixed > 0 ? cell.fixed * 1px : compact ? content.preferred-width + (cell.left + cell.right) * 1px : 0px;
-    preferred-height:content.preferred-height + (cell.before + cell.after) * 1px;
-    horizontal-stretch:cell.share * 100;
-    Rectangle {
-        x:cell.left * 1px; y:cell.before * 1px;
-        width:max(0px,parent.width - (cell.left + cell.right) * 1px);
-        height:max(0px,parent.height - (cell.before + cell.after) * 1px);
-        background:cell.background;
-        border-radius:cell.radius * 1px;
-        clip:cell.radius > 0;
-        border-width:cell.border * 1px; border-color:cell.stroke;
-        if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
-        content := VerticalLayout {
-            padding-top:(cell.pad-y + cell.border) * 1px; padding-bottom:(cell.pad-bottom + cell.border) * 1px;
-            padding-left:(cell.pad-x + cell.border) * 1px; padding-right:(cell.pad-right + cell.border) * 1px;
-            alignment:cell.valign == 1 ? start : cell.valign == 2 ? end : center;
-            @children
-        }
-    }
-}
-
-component MailRuns inherits VerticalLayout {
-    in property <[BodyCell]> runs;
-    in property <bool> nested;
-    in property <bool> junk-message;
-    callback open-link(string);
-    for item in root.runs: HorizontalLayout {
-        alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
-        MailCell {
-            cell:item; compact:item.button; stacked:!root.nested; junk-message:root.junk-message;
-            open-link(url)=>{root.open-link(url);}
-        }
-    }
-}
-
-// Paint the ancestor path behind a line or run group, outside the
-// layout calculation. Continued frames have open top or bottom edges.
-component MailLayers inherits Rectangle {
-    in property <MailStack> stack;
-    min-width:0px;
-    min-height:max(stack.minimum * 1px, content.min-height);
-    preferred-height:content.preferred-height;
-    Rectangle {
-        width:root.stack.column > 0 ? min(parent.width,root.stack.column * 1px) : parent.width;
-        x:root.stack.placement == 1 ? (parent.width - self.width)/2 : root.stack.placement == 2 ? parent.width - self.width : 0px;
-        height:parent.height;
-        clip:root.stack.layers.length > 0;
-        for layer in root.stack.layers: Rectangle {
-            x:layer.left * 1px; y:layer.before * 1px;
-            width:max(0px,parent.width - (layer.left + layer.right) * 1px);
-            height:max(0px,parent.height - (layer.before + layer.after) * 1px);
-            background:layer.background;
-            border-width:layer.border * 1px; border-color:layer.stroke;
-            border-radius:layer.radius * 1px; clip:layer.radius > 0;
-            if layer.backdrop.width > 0: MailBackdrop { cell:layer; width:parent.width; height:parent.height; }
-        }
-        content := VerticalLayout {
-            padding-top:root.stack.top * 1px; padding-bottom:root.stack.bottom * 1px;
-            padding-left:root.stack.left * 1px; padding-right:root.stack.right * 1px;
-            @children
-        }
-    }
-}
-
-component MailColumn inherits MailSurface {
-    in property <MailParts> parts;
-    in property <bool> junk-message;
-    callback open-link(string);
-    if parts.groups.length == 0: MailRuns {
-        runs:root.parts.runs; nested:root.parts.nested; junk-message:root.junk-message;
-        open-link(url)=>{root.open-link(url);}
-    }
-    for group in parts.groups: MailLayers {
-        stack:group.stack;
-        MailRuns {
-            runs:group.runs; nested:root.parts.nested; junk-message:root.junk-message;
-            open-link(url)=>{root.open-link(url);}
         }
     }
 }
@@ -703,6 +606,8 @@ export component Desktop inherits Window {
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
     in property <[BodyBlock]> body-blocks;
+    // The reading pane reports its width so the message is laid out for it.
+    callback mail-width(length);
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
     out property <string> picture-menu-command: flyout.length > 0 && flyout[0] == "Compose"
@@ -2129,47 +2034,33 @@ export component Desktop inherits Window {
                                 action1 => { root.cmd("Download pictures"); }
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
-                                for block in root.body-blocks: Rectangle {
-                                    min-width:0px;
-                                    height:band.height + (block.gap + block.margin-bottom) * 1px;
-                                    band := Rectangle {
-                                        y:block.gap * 1px;
-                                        property <length> available: max(0px,parent.width - (block.margin-left + block.margin-right) * 1px);
-                                        width:block.column > 0 ? min(available,block.column * 1px) : available;
-                                        x:block.margin-left * 1px + (block.placement == 1 ? (available - self.width) / 2 : block.placement == 2 ? available - self.width : 0px);
-                                        border-radius:block.radius * 1px; clip:block.radius > 0;
-                                        height:max(cells.preferred-height,block.framed ? block.cells[0].cell-height * 1px : 0px);
-                                        background:block.paper;
-                                        border-width:block.border * 1px; border-color:block.stroke;
-                                        if block.framed && block.cells[0].backdrop.width > 0: MailBackdrop {
-                                            cell:block.cells[0]; width:parent.width; height:parent.height;
+                                for block in root.body-blocks: VerticalLayout {
+                                    if block.doc > 0: MailCanvas {
+                                        page:block.page; junk-message:root.junk-message;
+                                        open-link(url) => { root.open-link(url); }
+                                        resized(width) => { root.mail-width(width); }
+                                    }
+                                    if block.doc == 0 && block.has-text: StyledText {
+                                        text:block.text; default-color:Colors.body;
+                                        link-color:root.junk-message ? Colors.muted : Colors.accent;
+                                        default-font-size:block.font-px * 1px; selectable:true;
+                                        horizontal-alignment:block.rtl ? right : left;
+                                        accessible-role:text; accessible-label:block.label;
+                                        link-clicked(url) => { if (!root.junk-message) { root.open-link(url); } }
+                                    }
+                                    if block.doc == 0 && block.picture.width > 0: Rectangle {
+                                        min-width:0px;
+                                        height:min(self.width, block.picture.width * 1px) * block.picture.height / max(1, block.picture.width);
+                                        Image {
+                                            source:block.picture; image-fit:fill;
+                                            width:min(parent.width, block.picture.width * 1px); height:parent.height;
+                                            x:block.rtl ? parent.width - self.width : 0px;
+                                            accessible-role:image; accessible-label:block.label;
                                         }
-                                        cells := VerticalLayout {
-                                            padding-top:(block.inset-y + block.border) * 1px;
-                                            padding-bottom:(block.inset-bottom + block.border) * 1px;
-                                            padding-left:(block.inset-x + block.border) * 1px;
-                                            padding-right:(block.inset-right + block.border) * 1px;
-                                            alignment:block.cells[0].valign == 1 ? start : block.cells[0].valign == 2 ? end : center;
-                                            for line in block.lines: MailLayers {
-                                                stack:line.stack;
-                                                HorizontalLayout {
-                                                    spacing:line.spacing * 1px;
-                                                    alignment:!line.compact ? stretch : line.placement == 2 ? end : line.placement == 1 ? center : start;
-                                                    for item[k] in line.cells: HorizontalLayout {
-                                                        min-width:0px;
-                                                        horizontal-stretch:item.share * 100;
-                                                        if line.parts[k].runs.length == 0: MailCell {
-                                                            cell:item; compact:line.compact; junk-message:root.junk-message;
-                                                            open-link(url)=>{root.open-link(url);}
-                                                        }
-                                                        if line.parts[k].runs.length > 0: MailColumn {
-                                                            cell:item; parts:line.parts[k]; compact:line.compact; junk-message:root.junk-message;
-                                                            open-link(url)=>{root.open-link(url);}
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    }
+                                    if block.doc == 0 && block.failed: Label {
+                                        text:block.label == "" ? @tr("Image unavailable") : block.label;
+                                        color:Colors.muted; font-size:11px; horizontal-alignment:center;
                                     }
                                 }
                             }

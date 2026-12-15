@@ -1078,6 +1078,7 @@ fn start() -> Result<()> {
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
+    pictures::mail::wire(&ui);
     i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());

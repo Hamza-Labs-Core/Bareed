@@ -1,0 +1,59 @@
+{
+ "width": 680,
+ "height": 154,
+ "images": [],
+ "texts": [
+  {
+   "text": "Open studio",
+   "tag": "p",
+   "x": 275.28,
+   "y": 50,
+   "w": 129.42,
+   "h": 27,
+   "box": {
+    "x": 26,
+    "y": 50,
+    "w": 628,
+    "h": 28
+   },
+   "size": 24,
+   "color": "#303f94"
+  },
+  {
+   "text": "Friday at six · Pier 8",
+   "tag": "p",
+   "x": 268.86,
+   "y": 102,
+   "w": 142.27,
+   "h": 17,
+   "box": {
+    "x": 26,
+    "y": 102,
+    "w": 628,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 8,
+   "y": 8,
+   "w": 664,
+   "h": 146,
+   "tag": "div",
+   "bg": "#eef2ff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

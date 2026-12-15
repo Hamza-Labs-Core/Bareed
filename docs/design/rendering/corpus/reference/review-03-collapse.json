@@ -1,0 +1,204 @@
+{
+ "width": 680,
+ "height": 462,
+ "images": [],
+ "texts": [
+  {
+   "text": "First paragraph in a cell.",
+   "tag": "p",
+   "x": 60,
+   "y": 42,
+   "w": 150.19,
+   "h": 16,
+   "box": {
+    "x": 60,
+    "y": 40,
+    "w": 560,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Second paragraph: twenty pixels below, not forty.",
+   "tag": "p",
+   "x": 60,
+   "y": 82,
+   "w": 304.03,
+   "h": 16,
+   "box": {
+    "x": 60,
+    "y": 80,
+    "w": 560,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Card paragraph one.",
+   "tag": "p",
+   "x": 71,
+   "y": 153,
+   "w": 129.2,
+   "h": 16,
+   "box": {
+    "x": 71,
+    "y": 151,
+    "w": 538,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Card paragraph two.",
+   "tag": "p",
+   "x": 71,
+   "y": 193,
+   "w": 127.64,
+   "h": 16,
+   "box": {
+    "x": 71,
+    "y": 191,
+    "w": 538,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "A heading after it",
+   "tag": "h3",
+   "x": 71,
+   "y": 243,
+   "w": 146.03,
+   "h": 20,
+   "box": {
+    "x": 71,
+    "y": 241,
+    "w": 538,
+    "h": 24
+   },
+   "size": 18,
+   "color": "#000000"
+  },
+  {
+   "text": "And a last paragraph.",
+   "tag": "p",
+   "x": 71,
+   "y": 283,
+   "w": 133.88,
+   "h": 16,
+   "box": {
+    "x": 71,
+    "y": 281,
+    "w": 538,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Column paragraph one.",
+   "tag": "p",
+   "x": 60,
+   "y": 362,
+   "w": 147.11,
+   "h": 16,
+   "box": {
+    "x": 60,
+    "y": 360,
+    "w": 280,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Column paragraph two.",
+   "tag": "p",
+   "x": 60,
+   "y": 394,
+   "w": 145.53,
+   "h": 16,
+   "box": {
+    "x": 60,
+    "y": 392,
+    "w": 280,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Uneven margins meet here.",
+   "tag": "p",
+   "x": 340,
+   "y": 362,
+   "w": 172.77,
+   "h": 16,
+   "box": {
+    "x": 340,
+    "y": 360,
+    "w": 280,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "The larger one wins.",
+   "tag": "p",
+   "x": 340,
+   "y": 412,
+   "w": 126.84,
+   "h": 16,
+   "box": {
+    "x": 340,
+    "y": 410,
+    "w": 280,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 462,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 60,
+   "y": 120,
+   "w": 560,
+   "h": 208,
+   "tag": "div",
+   "bg": "#fff1c1",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#c9a227",
+   "radius": 0
+  }
+ ],
+ "paper": "#f2f2f2"
+}

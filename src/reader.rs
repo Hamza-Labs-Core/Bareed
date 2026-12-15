@@ -276,8 +276,17 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
         (_, Ok(Data::Detail(i, value, interim))) => {
+            let blocked = value["pictureBlock"].as_str().map(str::to_owned);
+            let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
             let result = w.detail_arrived(generation, i, value, ui);
             if result.is_ok() {
+                // Pictures already shown were allowed: only the worker may take them back.
+                if let Some(reason) = blocked.filter(|_| w.picture_version.is_none() && !w.detail_pending()) {
+                    ui.set_blocked_pictures(true);
+                    ui.set_picture_block_reason(reason.into());
+                    ui.set_known_sender(!sender.is_empty());
+                    ui.set_picture_sender(crate::bidi::safe_address(&sender).into());
+                }
                 if let Some(blocks) = interim {
                     w.install_interim(ui, blocks);
                 }
@@ -469,6 +478,13 @@ fn read_selected(
                             if let Some(prepared) = crate::pictures::layout(&html) {
                                 fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                                 interim = prepared.interim();
+                                // The banner belongs to the first frame, not to the
+                                // moment the worker has gone through the pictures.
+                                if let Some(reason) =
+                                    crate::pictures::early_block(store, &prepared, &policy, &account, &sender, &html, permission)
+                                {
+                                    fields.insert("pictureBlock".into(), Value::String(reason.into()));
+                                }
                                 *job = Some(crate::pictures::Request {
                                     prepared,
                                     account,

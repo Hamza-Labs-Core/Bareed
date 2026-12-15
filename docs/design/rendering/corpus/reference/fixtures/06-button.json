@@ -1,0 +1,59 @@
+{
+ "width": 680,
+ "height": 92,
+ "images": [],
+ "texts": [
+  {
+   "text": "Your proof is ready for review.",
+   "tag": "p",
+   "x": 8,
+   "y": 16,
+   "w": 211.08,
+   "h": 17,
+   "box": {
+    "x": 8,
+    "y": 16,
+    "w": 664,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "View proof",
+   "tag": "a",
+   "x": 302.34,
+   "y": 62,
+   "w": 75.31,
+   "h": 17,
+   "box": {
+    "x": 282.34,
+    "y": 50,
+    "w": 115.31,
+    "h": 42
+   },
+   "size": 16,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 282.34,
+   "y": 50,
+   "w": 115.31,
+   "h": 42,
+   "tag": "a",
+   "bg": "#19594a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

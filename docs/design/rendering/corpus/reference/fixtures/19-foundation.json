@@ -1,0 +1,242 @@
+{
+ "width": 680,
+ "height": 798,
+ "images": [
+  {
+   "x": 90,
+   "y": 78.2,
+   "w": 500,
+   "h": 200
+  }
+ ],
+ "texts": [
+  {
+   "text": "The Insider",
+   "tag": "h1",
+   "x": 254.95,
+   "y": 27,
+   "w": 170.09,
+   "h": 38,
+   "box": {
+    "x": 66,
+    "y": 24,
+    "w": 548,
+    "h": 44.2
+   },
+   "size": 34,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Ipsa itaque illo doloribus soluta expedita dolores commodi fuga odit.",
+   "tag": "p",
+   "x": 66,
+   "y": 299.2,
+   "w": 534.69,
+   "h": 86,
+   "box": {
+    "x": 66,
+    "y": 294.2,
+    "w": 548,
+    "h": 96
+   },
+   "size": 20,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Architecto reiciendis eos magni deleniti accusamus tempore, consectetur! Maxime amet, exercitationem nihil fugit eius esse voluptatum ab incidunt minima, saepe reiciendis ipsum.",
+   "tag": "p",
+   "x": 66,
+   "y": 401.2,
+   "w": 539.8,
+   "h": 79.39,
+   "box": {
+    "x": 66,
+    "y": 400.2,
+    "w": 548,
+    "h": 83.19
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Architecto reiciendis eos magni deleniti accusamus tempore, consectetur! Maxime amet, exercitationem nihil fugit eius esse voluptatum ab incidunt minima, saepe reiciendis ipsum.",
+   "tag": "p",
+   "x": 66,
+   "y": 494.39,
+   "w": 539.8,
+   "h": 79.39,
+   "box": {
+    "x": 66,
+    "y": 493.39,
+    "w": 548,
+    "h": 83.19
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "More Reading:",
+   "tag": "h4",
+   "x": 66,
+   "y": 588.58,
+   "w": 157.42,
+   "h": 27,
+   "box": {
+    "x": 66,
+    "y": 586.58,
+    "w": 274,
+    "h": 31.2
+   },
+   "size": 24,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem Ipsum Dolor Sit Amet",
+   "tag": "li",
+   "x": 106,
+   "y": 634.78,
+   "w": 200.08,
+   "h": 17,
+   "box": {
+    "x": 106,
+    "y": 633.78,
+    "w": 234,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem Ipsum Dolor Sit Amet",
+   "tag": "li",
+   "x": 106,
+   "y": 655.58,
+   "w": 200.08,
+   "h": 17,
+   "box": {
+    "x": 106,
+    "y": 654.58,
+    "w": 234,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem Ipsum Dolor Sit Amet",
+   "tag": "li",
+   "x": 106,
+   "y": 676.38,
+   "w": 200.08,
+   "h": 17,
+   "box": {
+    "x": 106,
+    "y": 675.38,
+    "w": 234,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Get Involved:",
+   "tag": "h4",
+   "x": 340,
+   "y": 588.58,
+   "w": 141.42,
+   "h": 27,
+   "box": {
+    "x": 340,
+    "y": 586.58,
+    "w": 274,
+    "h": 31.2
+   },
+   "size": 24,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Facebook",
+   "tag": "li",
+   "x": 380,
+   "y": 634.78,
+   "w": 70.27,
+   "h": 17,
+   "box": {
+    "x": 380,
+    "y": 633.78,
+    "w": 234,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Twitter",
+   "tag": "li",
+   "x": 380,
+   "y": 655.58,
+   "w": 47.13,
+   "h": 17,
+   "box": {
+    "x": 380,
+    "y": 654.58,
+    "w": 234,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Instagram",
+   "tag": "li",
+   "x": 380,
+   "y": 676.38,
+   "w": 71.14,
+   "h": 17,
+   "box": {
+    "x": 380,
+    "y": 675.38,
+    "w": 234,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "You received this email because you're signed up to get updates from us. Click here to unsubscribe.",
+   "tag": "p",
+   "x": 66,
+   "y": 731.17,
+   "w": 489.38,
+   "h": 36.8,
+   "box": {
+    "x": 66,
+    "y": 728.17,
+    "w": 548,
+    "h": 43.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  }
+ ],
+ "paints": [
+  {
+   "x": 50,
+   "y": 8,
+   "w": 580,
+   "h": 789.77,
+   "tag": "table",
+   "bg": "#fefefe",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#f3f3f3"
+}

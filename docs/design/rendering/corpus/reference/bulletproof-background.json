@@ -1,0 +1,109 @@
+{
+ "width": 680,
+ "height": 332,
+ "images": [],
+ "texts": [
+  {
+   "text": "Harbour lights festival",
+   "tag": "td",
+   "x": 192.19,
+   "y": 84,
+   "w": 295.63,
+   "h": 31,
+   "box": {
+    "x": 40,
+    "y": 62,
+    "w": 600,
+    "h": 76
+   },
+   "size": 28,
+   "color": "#ffffff"
+  },
+  {
+   "text": "See the programme",
+   "tag": "a",
+   "x": 274.64,
+   "y": 150,
+   "w": 130.72,
+   "h": 16,
+   "box": {
+    "x": 240,
+    "y": 138,
+    "w": 200,
+    "h": 40
+   },
+   "size": 14,
+   "color": "#1c2733"
+  },
+  {
+   "text": "Three evenings of music on the quay, starting Friday at six.",
+   "tag": "td",
+   "x": 80,
+   "y": 287,
+   "w": 391.58,
+   "h": 17,
+   "box": {
+    "x": 40,
+    "y": 260,
+    "w": 600,
+    "h": 72
+   },
+   "size": 15,
+   "color": "#333333"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 260,
+   "tag": "td",
+   "bg": "#3b6ea5",
+   "image": true,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 240,
+   "y": 138,
+   "w": 200,
+   "h": 40,
+   "tag": "a",
+   "bg": "#f4b942",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  },
+  {
+   "x": 40,
+   "y": 260,
+   "w": 600,
+   "h": 72,
+   "tag": "td",
+   "bg": "#f6f6f6",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#ffffff"
+}

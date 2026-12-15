@@ -1,0 +1,128 @@
+{
+ "width": 680,
+ "height": 158,
+ "images": [],
+ "texts": [
+  {
+   "text": "Innermost text at the last step.",
+   "tag": "td",
+   "x": 230,
+   "y": 71,
+   "w": 174.16,
+   "h": 15,
+   "box": {
+    "x": 220,
+    "y": 60,
+    "w": 240,
+    "h": 38
+   },
+   "size": 13,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 158,
+   "tag": "table",
+   "bg": "#f1faee",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 76,
+   "y": 12,
+   "w": 528,
+   "h": 134,
+   "tag": "table",
+   "bg": "#a8dadc",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 112,
+   "y": 24,
+   "w": 456,
+   "h": 110,
+   "tag": "table",
+   "bg": "#74b3ce",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 148,
+   "y": 36,
+   "w": 384,
+   "h": 86,
+   "tag": "table",
+   "bg": "#457b9d",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 184,
+   "y": 48,
+   "w": 312,
+   "h": 62,
+   "tag": "table",
+   "bg": "#2b5876",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 220,
+   "y": 60,
+   "w": 240,
+   "h": 38,
+   "tag": "table",
+   "bg": "#1d3557",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#f2f2f2"
+}

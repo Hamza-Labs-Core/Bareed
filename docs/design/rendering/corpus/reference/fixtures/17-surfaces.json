@@ -1,0 +1,240 @@
+{
+ "width": 680,
+ "height": 436,
+ "images": [],
+ "texts": [
+  {
+   "text": "Weekend reading",
+   "tag": "td",
+   "x": 109,
+   "y": 37,
+   "w": 125.13,
+   "h": 17,
+   "box": {
+    "x": 108,
+    "y": 36,
+    "w": 204,
+    "h": 20
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Two stories from the archive",
+   "tag": "td",
+   "x": 109,
+   "y": 59,
+   "w": 200.08,
+   "h": 17,
+   "box": {
+    "x": 108,
+    "y": 58,
+    "w": 204,
+    "h": 20
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Field notes",
+   "tag": "p",
+   "x": 99,
+   "y": 159,
+   "w": 78.27,
+   "h": 17,
+   "box": {
+    "x": 99,
+    "y": 159,
+    "w": 222,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Early arrivals",
+   "tag": "p",
+   "x": 99,
+   "y": 193,
+   "w": 92.47,
+   "h": 17,
+   "box": {
+    "x": 99,
+    "y": 193,
+    "w": 222,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Also this week",
+   "tag": "td",
+   "x": 418.86,
+   "y": 176,
+   "w": 102.27,
+   "h": 17,
+   "box": {
+    "x": 340,
+    "y": 124,
+    "w": 260,
+    "h": 122
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "From the orchard",
+   "tag": "p",
+   "x": 83,
+   "y": 283,
+   "w": 122.72,
+   "h": 17,
+   "box": {
+    "x": 83,
+    "y": 283,
+    "w": 254,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "First harvest",
+   "tag": "p",
+   "x": 99,
+   "y": 349,
+   "w": 88.02,
+   "h": 17,
+   "box": {
+    "x": 99,
+    "y": 349,
+    "w": 222,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Meet the growers",
+   "tag": "p",
+   "x": 99,
+   "y": 383,
+   "w": 123.61,
+   "h": 17,
+   "box": {
+    "x": 99,
+    "y": 383,
+    "w": 222,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 80,
+   "y": 8,
+   "w": 260,
+   "h": 98,
+   "tag": "td",
+   "bg": "#0050e0",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#002a73",
+   "radius": 14
+  },
+  {
+   "x": 83,
+   "y": 127,
+   "w": 254,
+   "h": 116,
+   "tag": "td",
+   "bg": "#eeeeee",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 99,
+   "y": 159,
+   "w": 222,
+   "h": 18,
+   "tag": "p",
+   "bg": "#d4eddf",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 340,
+   "y": 124,
+   "w": 260,
+   "h": 122,
+   "tag": "td",
+   "bg": "#e5edff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 80,
+   "y": 264,
+   "w": 260,
+   "h": 172,
+   "tag": "td",
+   "bg": null,
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#142d54",
+   "radius": 12
+  },
+  {
+   "x": 83,
+   "y": 317,
+   "w": 254,
+   "h": 116,
+   "tag": "div",
+   "bg": "#784120",
+   "image": true,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

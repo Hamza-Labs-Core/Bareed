@@ -1,0 +1,159 @@
+{
+ "width": 680,
+ "height": 332,
+ "images": [],
+ "texts": [
+  {
+   "text": "Your export is ready. The link stays valid for seven days.",
+   "tag": "td",
+   "x": 80,
+   "y": 62,
+   "w": 372.42,
+   "h": 17,
+   "box": {
+    "x": 40,
+    "y": 30,
+    "w": 600,
+    "h": 82
+   },
+   "size": 15,
+   "color": "#333333"
+  },
+  {
+   "text": "Download export",
+   "tag": "a",
+   "x": 128.27,
+   "y": 125,
+   "w": 105.45,
+   "h": 15,
+   "box": {
+    "x": 80,
+    "y": 112,
+    "w": 202,
+    "h": 42
+   },
+   "size": 13,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Centred call to action",
+   "tag": "a",
+   "x": 258.64,
+   "y": 197,
+   "w": 162.7,
+   "h": 17,
+   "box": {
+    "x": 210,
+    "y": 184,
+    "w": 260,
+    "h": 44
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Padded table button",
+   "tag": "a",
+   "x": 426.83,
+   "y": 271,
+   "w": 144.17,
+   "h": 17,
+   "box": {
+    "x": 397.83,
+    "y": 258,
+    "w": 202.17,
+    "h": 44
+   },
+   "size": 15,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 30,
+   "w": 600,
+   "h": 302,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 80,
+   "y": 112,
+   "w": 202,
+   "h": 42,
+   "tag": "a",
+   "bg": "#556270",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#1e3650",
+   "radius": 4
+  },
+  {
+   "x": 210,
+   "y": 184,
+   "w": 260,
+   "h": 44,
+   "tag": "a",
+   "bg": "#d62828",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 397.83,
+   "y": 258,
+   "w": 202.17,
+   "h": 44,
+   "tag": "td",
+   "bg": "#2199e8",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  },
+  {
+   "x": 397.83,
+   "y": 258,
+   "w": 202.17,
+   "h": 44,
+   "tag": "a",
+   "bg": null,
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#2199e8",
+   "radius": 3
+  }
+ ],
+ "paper": "#f2f2f2"
+}

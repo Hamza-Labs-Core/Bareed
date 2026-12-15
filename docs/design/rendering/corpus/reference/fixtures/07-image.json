@@ -1,0 +1,32 @@
+{
+ "width": 680,
+ "height": 105,
+ "images": [
+  {
+   "x": 280,
+   "y": 8,
+   "w": 120,
+   "h": 60
+  }
+ ],
+ "texts": [
+  {
+   "text": "Sunrise Club · Trail opens at dawn",
+   "tag": "p",
+   "x": 217.7,
+   "y": 88,
+   "w": 244.58,
+   "h": 17,
+   "box": {
+    "x": 8,
+    "y": 88,
+    "w": 664,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [],
+ "paper": null
+}

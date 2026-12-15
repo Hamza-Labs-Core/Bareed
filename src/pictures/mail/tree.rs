@@ -1,0 +1,1384 @@
+//! Parse the sanitized reader copy into a box tree with computed styles.
+//!
+//! Every styled element owns one box. Text between boxes becomes a leaf that
+//! carries its inline formatting as Markdown. Pictures are leaves as well, so
+//! the picture worker can resolve them without knowing the tree.
+use super::super::{tokens, StartTag, Token};
+use super::css::{self, color, unit, Unit};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HtmlDir {
+    Ltr,
+    Rtl,
+    /// `dir="auto"` referencing an index in the parser's table so every
+    /// fragment inside the same element shares one resolved direction.
+    Auto(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) enum Len {
+    #[default]
+    Auto,
+    Px(f32),
+    Pct(f32),
+}
+
+impl Len {
+    pub(crate) fn resolve(self, base: f32) -> Option<f32> {
+        match self {
+            Len::Auto => None,
+            Len::Px(n) => Some(n),
+            Len::Pct(p) => Some(base * p / 100.),
+        }
+    }
+    pub(crate) fn px(self) -> f32 {
+        match self {
+            Len::Px(n) => n,
+            _ => 0.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Display {
+    #[default]
+    Inline,
+    Block,
+    InlineBlock,
+    Table,
+    Row,
+    Cell,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) enum Leading {
+    #[default]
+    Normal,
+    Px(f32),
+    Factor(f32),
+}
+
+pub(crate) const DEFAULT_SIZE: f32 = 16.;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Style {
+    /// Stable identifier of the leaf this style belongs to. Zero for boxes.
+    pub(crate) leaf: usize,
+    pub(crate) display: Display,
+    // Box properties. None of these is inherited.
+    pub(crate) width: Len,
+    pub(crate) height: Len,
+    pub(crate) min_width: Len,
+    pub(crate) max_width: Len,
+    pub(crate) min_height: f32,
+    pub(crate) margin: [Len; 4],
+    pub(crate) padding: [f32; 4],
+    widths: [f32; 4],
+    lines: [bool; 4],
+    pub(crate) stroke: [Option<u32>; 4],
+    pub(crate) radius: f32,
+    pub(crate) own_bg: Option<u32>,
+    pub(crate) backdrop: usize,
+    pub(crate) repeat: i32,
+    pub(crate) is_backdrop: bool,
+    pub(crate) border_box: bool,
+    /// 1 left, 2 right. Set by `float` and by `align` on tables and images.
+    pub(crate) float: i32,
+    /// 0 unset, 1 top, 2 bottom, 3 middle, 4 baseline.
+    pub(crate) valign: i32,
+    pub(crate) centered: bool,
+    pub(crate) colspan: u16,
+    pub(crate) attr_w: f32,
+    pub(crate) attr_h: f32,
+    pub(crate) spacer: bool,
+    hidden: bool,
+    clipped: bool,
+    collapsed: bool,
+    // Table context: a table hands these to its own cells.
+    pub(crate) spacing: f32,
+    cell_pad: f32,
+    pub(crate) fixed: bool,
+    // Inherited text properties.
+    pub fg: Option<u32>,
+    /// The nearest authored surface colour behind this box, for contrast.
+    pub bg: Option<u32>,
+    pub(crate) over_image: bool,
+    pub(crate) size: f32,
+    pub(crate) family: Option<[u8; 64]>,
+    pub(crate) weight: i32,
+    pub(crate) italic: bool,
+    pub(crate) undecorated: bool,
+    pub(crate) underline: bool,
+    pub(crate) leading: Leading,
+    pub(crate) tracking: f32,
+    /// 0 = start, 1 = center, 2 = right, 3 = explicit left.
+    pub align: i32,
+    /// Block-level alignment from an `align` attribute: 1 center, 2 right.
+    pub(crate) legacy: i32,
+    /// The alignment came from an attribute. A table does not inherit it.
+    attributed: bool,
+    /// The author styled this element: it needs the layout, not plain rich text.
+    pub(crate) authored: bool,
+    pub(crate) upper: bool,
+    pub(crate) nowrap: bool,
+    /// Inherited explicit HTML `dir` attribute or CSS `direction`.
+    pub dir: Option<HtmlDir>,
+    pub(crate) rtl: bool,
+    /// Enclosing `<table>`/`<tr>` direction, resolved after tokenization.
+    pub row_dir: Option<HtmlDir>,
+    pub row_rtl: bool,
+    pub button: bool,
+    pub(crate) link_fg: Option<u32>,
+    pub(crate) space_before: bool,
+    pub(crate) space_after: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            leaf: 0,
+            display: Display::Inline,
+            width: Len::Auto,
+            height: Len::Auto,
+            min_width: Len::Auto,
+            max_width: Len::Auto,
+            min_height: 0.,
+            margin: [Len::Px(0.); 4],
+            padding: [0.; 4],
+            widths: [3.; 4],
+            lines: [false; 4],
+            stroke: [None; 4],
+            radius: 0.,
+            own_bg: None,
+            backdrop: 0,
+            repeat: 0,
+            is_backdrop: false,
+            border_box: false,
+            float: 0,
+            valign: 0,
+            centered: false,
+            colspan: 1,
+            attr_w: 0.,
+            attr_h: 0.,
+            spacer: false,
+            hidden: false,
+            clipped: false,
+            collapsed: false,
+            spacing: 0.,
+            cell_pad: 1.,
+            fixed: false,
+            fg: None,
+            bg: None,
+            over_image: false,
+            size: DEFAULT_SIZE,
+            family: None,
+            weight: 0,
+            italic: false,
+            undecorated: false,
+            underline: false,
+            leading: Leading::Normal,
+            tracking: 0.,
+            align: 0,
+            legacy: 0,
+            attributed: false,
+            authored: false,
+            upper: false,
+            nowrap: false,
+            dir: None,
+            rtl: false,
+            row_dir: None,
+            row_rtl: false,
+            button: false,
+            link_fg: None,
+            space_before: false,
+            space_after: false,
+        }
+    }
+}
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+/// The reader's own paper in the light and in the dark theme.
+pub(crate) const LIGHT_PAPER: u32 = 0xffffff;
+pub(crate) const DARK_PAPER: u32 = 0x17161c;
+
+fn luminance(rgb: u32) -> f64 {
+    let channel = |shift: u32| {
+        let v = f64::from((rgb >> shift) & 255) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl Style {
+    /// The colour text is painted in. An author's colour on the author's own
+    /// surface stands unless it cannot be read at all. On the reader's own
+    /// paper a colour has to be readable in the current theme.
+    pub(crate) fn ink(&self, paper: u32) -> u32 {
+        let style = self;
+        let themed = if paper == LIGHT_PAPER { 0x2c2a31 } else { 0xe0dce8 };
+        match (style.bg, style.over_image) {
+            // Nobody can measure contrast against a picture.
+            (_, true) => style.fg.unwrap_or(0),
+            (Some(bg), _) => {
+                let fg = style.fg.unwrap_or(0);
+                if contrast(fg, bg) >= 1.35 {
+                    fg
+                } else if luminance(bg) > 0.179 {
+                    0
+                } else {
+                    0xffffff
+                }
+            }
+            (None, _) => match style.fg {
+                Some(fg) if contrast(fg, paper) >= 3. => fg,
+                _ => themed,
+            },
+        }
+    }
+
+    /// A picture whose size is known before it has been decoded.
+    pub(crate) fn reserve(&self) -> bool {
+        let (w, h) = self.declared();
+        !self.is_backdrop && w > 0. && h > 0. && (w > 1. || h > 1.)
+    }
+
+    /// Width and height an image declares without its pixels.
+    pub(crate) fn declared(&self) -> (f32, f32) {
+        let w = self.width.px().max(0.);
+        let h = self.height.px().max(0.);
+        match (w > 0., h > 0.) {
+            (true, true) => (w, h),
+            (true, false) if self.attr_w > 0. && self.attr_h > 0. => (w, w * self.attr_h / self.attr_w),
+            (false, true) if self.attr_w > 0. && self.attr_h > 0. => (h * self.attr_w / self.attr_h, h),
+            (false, false) => (self.attr_w, self.attr_h),
+            _ => (w, h),
+        }
+    }
+
+    pub(crate) fn border(&self) -> [f32; 4] {
+        std::array::from_fn(|i| if self.lines[i] { self.widths[i] } else { 0. })
+    }
+
+    pub(crate) fn family(&self) -> &str {
+        self.family
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+            .trim_end_matches('\0')
+    }
+
+    /// A box hidden by clipping still takes its place in the flow: the
+    /// margins on either side of it do not meet.
+    pub(crate) fn barrier(&self) -> bool {
+        self.hidden && self.clipped && self.display != Display::None
+    }
+
+    /// Clipped overflow keeps child margins inside the box.
+    pub(crate) fn contains_margins(&self) -> bool {
+        self.clipped
+    }
+
+    pub(crate) fn bold(&self) -> bool {
+        self.weight >= 600
+    }
+
+    fn px(&self, value: &str) -> Option<f32> {
+        match unit(value)? {
+            Unit::Px(n) => Some(n),
+            Unit::Em(n) => Some(n * self.size),
+            Unit::Pct(_) => None,
+        }
+    }
+
+    fn len(&self, value: &str) -> Len {
+        match unit(value) {
+            Some(Unit::Pct(n)) => Len::Pct(n),
+            Some(Unit::Px(n)) => Len::Px(n),
+            Some(Unit::Em(n)) => Len::Px(n * self.size),
+            None => Len::Auto,
+        }
+    }
+
+    fn edge(&mut self, side: usize, value: &str) {
+        let mut parts = value.split_ascii_whitespace();
+        let width = parts.next().and_then(|w| w.parse::<f32>().ok()).unwrap_or(0.);
+        self.lines[side] = width > 0.;
+        if width > 0. {
+            self.widths[side] = width;
+            self.stroke[side] = parts.next().and_then(color);
+        }
+    }
+
+    fn four(value: &str) -> [&str; 4] {
+        let mut parts = value.split_ascii_whitespace();
+        let top = parts.next().unwrap_or("0");
+        let right = parts.next().unwrap_or(top);
+        let bottom = parts.next().unwrap_or(top);
+        let left = parts.next().unwrap_or(right);
+        [top, right, bottom, left]
+    }
+
+    fn set(&mut self, key: &str, value: &str, name: &str, dirs: &mut Dirs) {
+        let key = key.trim().to_ascii_lowercase();
+        let key = key.as_str();
+        let value = value.trim();
+        match key {
+            "text-align" | "align" => {
+                let v = value.to_ascii_lowercase();
+                let attribute = key == "align";
+                if attribute && name == "table" {
+                    match v.as_str() {
+                        "center" => self.centered = true,
+                        "left" => self.float = 1,
+                        "right" => self.float = 2,
+                        _ => {}
+                    }
+                    return;
+                }
+                if attribute && name == "img" {
+                    match v.as_str() {
+                        "left" => self.float = 1,
+                        "right" => self.float = 2,
+                        _ => {}
+                    }
+                    return;
+                }
+                self.align = match v.as_str() {
+                    "center" => 1,
+                    "right" => 2,
+                    "left" => 3,
+                    "end" => {
+                        if self.rtl {
+                            3
+                        } else {
+                            2
+                        }
+                    }
+                    _ => 0,
+                };
+                // Paragraphs and headings map the attribute to plain text
+                // alignment. Containers also align the blocks inside them.
+                let container = attribute && !matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+                self.attributed = container;
+                self.legacy = match (container, self.align) {
+                    (true, 1) => 1,
+                    (true, 2) => 2,
+                    _ => 0,
+                };
+            }
+            "dir" => {
+                if let Some(d) = crate::bidi::parse_html_dir(value) {
+                    dirs.explicit = true;
+                    self.rtl = d == "rtl";
+                    self.dir = Some(match d {
+                        "rtl" => HtmlDir::Rtl,
+                        "ltr" => HtmlDir::Ltr,
+                        _ => {
+                            dirs.auto.push(None);
+                            HtmlDir::Auto(dirs.auto.len() - 1)
+                        }
+                    });
+                }
+            }
+            "direction" => {
+                if let Some(d) = crate::bidi::parse_css_direction_value(value) {
+                    dirs.explicit = true;
+                    self.rtl = d == "rtl";
+                    self.dir = Some(if self.rtl { HtmlDir::Rtl } else { HtmlDir::Ltr });
+                }
+            }
+            "color" | "text" => self.fg = color(value).or(self.fg),
+            "background-color" | "bgcolor" | "background" => {
+                if value == "none" {
+                    self.own_bg = None;
+                } else if let Some(rgb) = color(value) {
+                    self.own_bg = Some(rgb);
+                }
+            }
+            "cellpadding" => self.cell_pad = self.px(value).unwrap_or(1.),
+            "cellspacing" | "border-spacing" => self.spacing = self.px(value).unwrap_or(0.),
+            "border-collapse" => {
+                if value == "collapse" {
+                    self.spacing = 0.
+                }
+            }
+            "margin" => {
+                self.margin = Self::four(value).map(|v| if v == "auto" { Len::Auto } else { Len::Px(self.px(v).unwrap_or(0.)) })
+            }
+            "padding" => self.padding = Self::four(value).map(|v| self.px(v).unwrap_or(0.)),
+            "border" => {
+                for side in 0..4 {
+                    self.edge(side, value)
+                }
+            }
+            "border-width" => {
+                let w = Self::four(value).map(|v| v.parse::<f32>().unwrap_or(0.));
+                self.widths = w;
+            }
+            "border-color" => self.stroke = Self::four(value).map(color),
+            "border-style" => self.lines = Self::four(value).map(|v| v != "none"),
+            "border-radius" => self.radius = self.px(value).unwrap_or(0.),
+            "display" => {
+                self.display = match value {
+                    "none" => Display::None,
+                    "block" | "table" | "table-row" | "table-cell" => match name {
+                        // Structural table elements keep their role unless the
+                        // author turns them into plain blocks.
+                        "table" if value != "block" => Display::Table,
+                        "tr" if value != "block" => Display::Row,
+                        "td" | "th" if value != "block" => Display::Cell,
+                        _ => Display::Block,
+                    },
+                    "inline-block" => Display::InlineBlock,
+                    "inline" => match name {
+                        "table" => Display::InlineBlock,
+                        "tr" => Display::Row,
+                        "td" | "th" => Display::Cell,
+                        _ => Display::Inline,
+                    },
+                    _ => self.display,
+                }
+            }
+            "visibility" => self.hidden = value == "hidden",
+            "opacity" => self.hidden |= value == "0",
+            "overflow" | "overflow-x" | "overflow-y" => self.clipped = value == "hidden",
+            "max-height" => self.collapsed = self.px(value) == Some(0.),
+            "float" => {
+                self.float = match value {
+                    "left" => 1,
+                    "right" => 2,
+                    _ => 0,
+                }
+            }
+            "box-sizing" => self.border_box = value == "border-box",
+            "table-layout" => self.fixed = value == "fixed",
+            "white-space" => self.nowrap = value == "nowrap",
+            "text-transform" => self.upper = value == "uppercase",
+            "font-style" => self.italic = value == "italic",
+            "line-height" => {
+                self.leading = if value == "normal" {
+                    Leading::Normal
+                } else {
+                    match unit(value) {
+                        Some(Unit::Pct(n)) => Leading::Factor(n / 100.),
+                        Some(Unit::Px(n)) => Leading::Px(n),
+                        Some(Unit::Em(n)) => Leading::Factor(n),
+                        None => self.leading,
+                    }
+                }
+            }
+            "letter-spacing" => self.tracking = self.px(value).unwrap_or(0.),
+            "font-family" | "face" if value.len() <= 64 => {
+                let mut family = [0; 64];
+                family[..value.len()].copy_from_slice(value.as_bytes());
+                self.family = Some(family);
+            }
+            "font-weight" => {
+                self.weight = match value {
+                    "bold" | "bolder" => 700,
+                    "normal" | "lighter" => 400,
+                    _ => value.parse().unwrap_or(400),
+                }
+            }
+            "background-repeat" => {
+                self.repeat = match value {
+                    "repeat-x" => 1,
+                    "repeat-y" => 2,
+                    "no-repeat" => 3,
+                    _ => 0,
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                self.undecorated = value == "none";
+                self.underline = value == "underline";
+            }
+            "valign" | "vertical-align" => {
+                self.valign = match value {
+                    "top" => 1,
+                    "bottom" => 2,
+                    "middle" => 3,
+                    "baseline" => 4,
+                    _ => 0,
+                }
+            }
+            "width" => self.width = self.len(value),
+            "height" => self.height = self.len(value),
+            "min-width" => self.min_width = self.len(value),
+            "max-width" => self.max_width = self.len(value),
+            "min-height" => self.min_height = self.px(value).unwrap_or(0.),
+            "colspan" => self.colspan = value.parse().unwrap_or(1).clamp(1, 64),
+            _ => {
+                for (side, label) in SIDES.iter().enumerate() {
+                    let Some(rest) = key.strip_suffix(label).or_else(|| {
+                        key.strip_prefix("border-")
+                            .and_then(|k| k.strip_prefix(label))
+                            .map(|_| "border-part")
+                    }) else {
+                        continue;
+                    };
+                    match rest {
+                        "margin-" => {
+                            self.margin[side] =
+                                if value == "auto" { Len::Auto } else { Len::Px(self.px(value).unwrap_or(0.)) }
+                        }
+                        "padding-" => self.padding[side] = self.px(value).unwrap_or(0.),
+                        "border-" => self.edge(side, value),
+                        "border-part" => {
+                            if key.ends_with("-width") {
+                                self.widths[side] = value.parse().unwrap_or(0.)
+                            } else if key.ends_with("-color") {
+                                self.stroke[side] = color(value)
+                            } else if key.ends_with("-style") {
+                                self.lines[side] = value != "none"
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn child(mut self, tag: &html5ever::tokenizer::Tag, dirs: &mut Dirs) -> Self {
+        let name = &*tag.name;
+        let parent = self;
+        self = Self {
+            // Inherited.
+            fg: parent.fg,
+            bg: parent.bg,
+            over_image: parent.over_image,
+            size: parent.size,
+            family: parent.family,
+            weight: parent.weight,
+            italic: parent.italic,
+            undecorated: parent.undecorated,
+            underline: parent.underline,
+            leading: parent.leading,
+            tracking: parent.tracking,
+            align: parent.align,
+            legacy: parent.legacy,
+            attributed: parent.attributed,
+            upper: parent.upper,
+            nowrap: parent.nowrap,
+            dir: parent.dir,
+            rtl: parent.rtl,
+            row_dir: parent.row_dir,
+            row_rtl: parent.row_rtl,
+            button: parent.button,
+            link_fg: parent.link_fg,
+            hidden: parent.hidden,
+            cell_pad: parent.cell_pad,
+            ..Self::default()
+        };
+        // Font size first: `em` margins and lengths are relative to it.
+        self.size = parent.size
+            * match name {
+                "h1" => 2.,
+                "h2" => 1.5,
+                "h3" => 1.17,
+                "h5" => 0.83,
+                "h6" => 0.67,
+                "small" | "sub" | "sup" => 0.83,
+                _ => 1.,
+            };
+        dirs.explicit = false;
+        // A relative length needs the element's own font size first.
+        let font = |style: &mut Self, value: &str| match unit(value) {
+            Some(Unit::Px(n)) => style.size = n,
+            Some(Unit::Em(n)) => style.size = parent.size * n,
+            _ => {}
+        };
+        if name == "font" {
+            if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "size") {
+                font(&mut self, &a.value)
+            }
+        }
+        css::cascade(tag, |k, v| {
+            if k.trim() == "font-size" {
+                font(&mut self, v.trim())
+            }
+        });
+        let size = self.size;
+        let em = |n: f32| Len::Px(n * size);
+        self.display = match name {
+            "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "center" | "ul" | "ol" | "li"
+            | "dl" | "dt" | "dd" | "hr" | "pre" => Display::Block,
+            "table" => Display::Table,
+            "tr" => Display::Row,
+            "td" | "th" => Display::Cell,
+            _ => Display::Inline,
+        };
+        match name {
+            "p" | "dl" => self.margin = [em(1.), Len::Px(0.), em(1.), Len::Px(0.)],
+            "ul" | "ol" => {
+                self.margin = [em(1.), Len::Px(0.), em(1.), Len::Px(0.)];
+                self.padding[if self.rtl { 1 } else { 3 }] = 40.;
+            }
+            "dd" => self.margin[3] = Len::Px(40.),
+            "blockquote" => self.margin = [em(1.), Len::Px(40.), em(1.), Len::Px(40.)],
+            "center" => {
+                self.align = 1;
+                self.legacy = 1;
+                self.attributed = true;
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let (_, gap) = match name {
+                    "h1" => (2., 0.67),
+                    "h2" => (1.5, 0.83),
+                    "h3" => (1.17, 1.),
+                    "h4" => (1., 1.33),
+                    "h5" => (0.83, 1.67),
+                    _ => (0.67, 2.33),
+                };
+                self.weight = 700;
+                let m = Len::Px(self.size * gap);
+                self.margin = [m, Len::Px(0.), m, Len::Px(0.)];
+            }
+            "table" => {
+                self.spacing = 2.;
+                self.cell_pad = 1.;
+                // Alignment from an `align` attribute or `<center>` stops at
+                // a table. Alignment from CSS passes through it.
+                if self.attributed {
+                    self.align = 0;
+                    self.legacy = 0;
+                    self.attributed = false;
+                }
+            }
+            "td" | "th" => {
+                self.padding = [self.cell_pad; 4];
+                if name == "th" {
+                    self.weight = 700;
+                    self.align = 1;
+                }
+            }
+            "hr" => {
+                self.margin = [Len::Px(8.), Len::Auto, Len::Px(8.), Len::Auto];
+                self.widths = [1.; 4];
+                self.lines = [true; 4];
+                self.stroke = [Some(0x9a9a9a); 4];
+            }
+            "a" => self.button = false,
+            _ => {}
+        }
+        for attr in &tag.attrs {
+            let key = &*attr.name.local;
+            match key {
+                // Browsers size only tables, their cells and pictures from these.
+                "width" | "height" if !matches!(name, "table" | "tr" | "td" | "th" | "img" | "hr") => {}
+                "width" | "height" => {
+                    self.authored = true;
+                    let len = self.len(&attr.value);
+                    if key == "width" {
+                        self.width = len;
+                        self.attr_w = len.px();
+                    } else {
+                        self.height = len;
+                        self.attr_h = len.px();
+                    }
+                }
+                "style" | "class" | "data-reader" | "background" | "size" => self.authored = true,
+                "src" | "href" | "alt" | "target" | "rel" | "title" | "start" => {}
+                _ => {
+                    self.authored |= key != "dir";
+                    self.set(key, &attr.value, name, dirs)
+                }
+            }
+        }
+        css::cascade(tag, |k, v| {
+            if k.trim() != "font-size" {
+                self.set(k, v, name, dirs)
+            }
+        });
+        // A clipped box with no room is the usual way to hide a preheader.
+        if self.display == Display::None
+            || self.clipped && (self.collapsed || self.width == Len::Px(0.) || self.height == Len::Px(0.))
+        {
+            self.hidden = true;
+        }
+        if name == "bdi" && !dirs.explicit {
+            dirs.auto.push(None);
+            self.dir = Some(HtmlDir::Auto(dirs.auto.len() - 1));
+        }
+        if matches!(name, "table" | "tr") {
+            self.row_dir = self.dir;
+            self.row_rtl = matches!(self.dir, Some(HtmlDir::Rtl));
+        }
+        if let Some(rgb) = self.own_bg {
+            self.bg = Some(rgb);
+            self.over_image = false;
+        }
+        if matches!(name, "a" | "span")
+            && self.display == Display::Inline
+            && (self.padding.iter().any(|p| *p > 0.) || self.border().iter().any(|b| *b > 0.))
+            && (self.own_bg.is_some() || self.border().iter().any(|b| *b > 0.))
+        {
+            self.display = Display::InlineBlock;
+        }
+        if name == "a" && self.display != Display::Inline {
+            self.button = true;
+        }
+        if name == "img" && self.display != Display::Block {
+            self.display = Display::Inline;
+        }
+        self
+    }
+}
+
+#[derive(Default)]
+struct Dirs {
+    auto: Vec<Option<bool>>,
+    explicit: bool,
+}
+
+pub(crate) enum Node {
+    Leaf(usize),
+    /// Collapsible white space between two inline boxes.
+    Space(Style),
+    /// Forced line breaks with no text of their own.
+    Break(Style, usize),
+    Box(Box<Element>),
+}
+
+pub(crate) struct Element {
+    pub(crate) style: Style,
+    pub(crate) children: Vec<Node>,
+    pub(crate) link: String,
+    pub(crate) marker: String,
+    pub(crate) id: usize,
+}
+
+pub(crate) struct Leaf {
+    pub(crate) style: Style,
+    pub(crate) text: String,
+    pub(crate) is_markdown: bool,
+    pub(crate) label: String,
+    pub(crate) link: String,
+    pub(crate) src: String,
+    pub(crate) rtl: bool,
+}
+
+impl Leaf {
+    /// A standalone button or undecorated link has a native click target.
+    /// Its address never reaches the Markdown parser.
+    pub(crate) fn native(&self) -> bool {
+        !self.link.is_empty() && (self.style.button || self.style.undecorated)
+    }
+
+    /// The whole run is bold through markup rather than through its style.
+    fn strong(&self) -> bool {
+        self.text.strip_prefix("**").and_then(|t| t.strip_suffix("**")) == Some(self.label.as_str())
+    }
+
+    /// Painted as one plain run rather than as rich text. Only a plain run
+    /// can follow an authored line height exactly.
+    pub(crate) fn plain(&self) -> bool {
+        let unformatted = self.text == self.label || self.strong();
+        self.native() || !self.is_markdown || self.style.leading != Leading::Normal && unformatted
+    }
+
+    /// Weight of a plain run.
+    pub(crate) fn weight(&self) -> i32 {
+        if self.strong() || self.native() && self.style.bold() {
+            self.style.weight.max(700)
+        } else {
+            self.style.weight
+        }
+    }
+}
+
+pub(crate) struct Tree {
+    pub(crate) root: Element,
+}
+
+struct Open {
+    name: String,
+    open: String,
+    style: Style,
+    boxed: bool,
+    start: usize,
+    link: String,
+    marker: String,
+    skipped: bool,
+    id: usize,
+}
+
+// Close and reopen inline markup at box boundaries so an image inside
+// a link cannot orphan the following text.
+#[derive(Default)]
+struct Flow {
+    run: Option<Style>,
+    active_link: String,
+    link: String,
+    link_fg: Option<u32>,
+    stack: Vec<Open>,
+    dirs: Dirs,
+    html: String,
+    leaves: Vec<Leaf>,
+    nodes: Vec<Node>,
+    lists: Vec<Option<i64>>,
+    breaks: usize,
+    /// The run holds visible text, and this many line breaks follow it.
+    inked: bool,
+    trail: usize,
+    blank: bool,
+    space: bool,
+    lead: bool,
+    bytes: usize,
+    lines: usize,
+    images: usize,
+    boxes: usize,
+    spacers: usize,
+    body: Style,
+}
+
+const INLINE: &[&str] = &[
+    "a", "b", "strong", "i", "em", "u", "s", "strike", "del", "sub", "sup", "code", "small", "bdi",
+];
+
+impl Flow {
+    fn current(&self) -> Style {
+        self.stack.last().map(|f| f.style).unwrap_or(self.body)
+    }
+
+    fn flush(&mut self, image: Option<(&str, Style, String)>) -> Option<()> {
+        for Open { name, open, .. } in self.stack.iter().rev() {
+            if !open.is_empty() {
+                self.html.push_str(&format!("</{name}>"))
+            }
+        }
+        self.bytes += self.html.len();
+        if self.bytes > super::super::HTML_LIMIT * 2 {
+            return None;
+        }
+        // Direction overrides can make a link or a file name read as
+        // something else. None reaches the screen.
+        let label = crate::bidi::strip_bidi_controls(&crate::rich::caption(&self.html));
+        let link = std::mem::take(&mut self.link);
+        let link_fg = self.link_fg.take();
+        let run = self.run.take();
+        let current = self.current();
+        if !label.trim().is_empty() {
+            let mut style = run.unwrap_or(current);
+            style.button = current.button;
+            // The whole run is one link only if no other text preceded it.
+            style.link_fg = link_fg;
+            style.space_before = self.lead;
+            style.space_after = self.space;
+            let md = crate::rich::weighted_markdown(&self.html, style.bold());
+            let is_markdown = md.is_some();
+            let mut text = md
+                .map(|md| crate::bidi::strip_bidi_controls(&md))
+                .unwrap_or_else(|| label.clone());
+            let mut label = label;
+            if style.upper {
+                // Markup and link targets must survive: only plain runs change case.
+                if !text.contains(['<', '(']) {
+                    text = text.to_uppercase();
+                }
+                label = label.to_uppercase();
+            }
+            self.lines += 1 + text.matches('\n').count();
+            if self.lines > crate::rich::MAX_LINES {
+                return None;
+            }
+            let rtl = match style.dir {
+                Some(HtmlDir::Rtl) => true,
+                Some(HtmlDir::Ltr) => false,
+                // Auto(id) is finalized once tokenization completes.
+                Some(HtmlDir::Auto(_)) => false,
+                None => crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl()),
+            };
+            // Breaks around the text are not part of it: they end lines.
+            if self.breaks > 0 {
+                self.nodes.push(Node::Break(style, self.breaks));
+            }
+            style.leaf = self.leaves.len() + 1;
+            self.nodes.push(Node::Leaf(style.leaf));
+            self.leaves.push(Leaf {
+                style,
+                label,
+                link,
+                text,
+                is_markdown,
+                src: String::new(),
+                rtl,
+            });
+            if self.trail > 0 {
+                self.nodes.push(Node::Break(style, self.trail));
+            }
+        } else if self.breaks > 0 || self.blank {
+            self.nodes.push(Node::Break(run.unwrap_or(current), self.breaks.max(1)));
+        } else if self.space {
+            self.nodes.push(Node::Space(current));
+        }
+        if let Some((src, mut style, alt)) = image {
+            let rtl = matches!(style.dir, Some(HtmlDir::Rtl));
+            style.leaf = self.leaves.len() + 1;
+            self.nodes.push(Node::Leaf(style.leaf));
+            self.leaves.push(Leaf {
+                style,
+                label: alt,
+                link: self.active_link.clone(),
+                text: String::new(),
+                is_markdown: false,
+                src: src.to_owned(),
+                rtl,
+            });
+        }
+        // Enough for a long newsletter with pictures, still bounded
+        // independently of the aggregate text and image decode limits.
+        if self.leaves.len() > 512 {
+            return None;
+        }
+        self.html.clear();
+        self.breaks = 0;
+        self.inked = false;
+        self.trail = 0;
+        self.blank = false;
+        self.space = false;
+        self.lead = false;
+        for Open { open, .. } in &self.stack {
+            self.html.push_str(open)
+        }
+        Some(())
+    }
+
+    fn push(&mut self, token: Token) -> Option<()> {
+        match token {
+            Token::CharacterTokens(t) => {
+                let style = self.current();
+                if style.hidden {
+                    return Some(());
+                }
+                if let Some(HtmlDir::Auto(id)) = style.dir {
+                    if self.dirs.auto[id].is_none() {
+                        match crate::bidi::first_strong_dir(&t) {
+                            crate::bidi::TextDir::Rtl => self.dirs.auto[id] = Some(true),
+                            crate::bidi::TextDir::Ltr => self.dirs.auto[id] = Some(false),
+                            crate::bidi::TextDir::Neutral => {}
+                        }
+                    }
+                }
+                let visible = t.chars().any(|c| !c.is_whitespace());
+                if visible {
+                    // A different size cannot share one text item. Start a new run.
+                    if let Some(run) = self.run {
+                        if (run.size - style.size).abs() > run.size.max(style.size) * 0.12 {
+                            self.flush(None)?;
+                        }
+                    }
+                    if self.run.is_none() {
+                        self.run = Some(style);
+                        self.link = self.active_link.clone();
+                        self.lead = self.space || t.starts_with(char::is_whitespace);
+                    } else if self.link != self.active_link {
+                        self.link.clear();
+                    }
+                    if !self.active_link.is_empty() && self.link_fg.is_none() {
+                        self.link_fg = style.fg;
+                    }
+                    self.inked = true;
+                    self.trail = 0;
+                    self.space = t.ends_with(|c: char| c.is_whitespace() && c != '\u{a0}');
+                } else if t.contains('\u{a0}') {
+                    self.blank = true;
+                    if self.run.is_none() {
+                        self.run = Some(style);
+                    }
+                } else if !t.is_empty() {
+                    self.space = true;
+                }
+                self.html
+                    .push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
+            }
+            Token::TagToken(tag) => {
+                let name = &*tag.name;
+                if name == "img" {
+                    let image = self.current().child(&tag, &mut self.dirs);
+                    if image.hidden {
+                        return Some(());
+                    }
+                    if let Some(src) = super::super::source(&tag).filter(|_| self.images < super::super::COUNT) {
+                        self.images += 1;
+                        let alt = tag
+                            .attrs
+                            .iter()
+                            .find(|a| &*a.name.local == "alt")
+                            .map(|a| crate::bidi::strip_bidi_controls(&a.value))
+                            .unwrap_or_default();
+                        self.flush(Some((src, image, alt)))?;
+                    }
+                } else if name == "br" {
+                    if self.current().hidden {
+                    } else if self.inked {
+                        // One break stays inside the text. A second one
+                        // leaves an empty line, which the text cannot hold.
+                        self.html.push_str("<br>");
+                        self.trail += 1;
+                        if self.trail == 2 {
+                            self.flush(None)?;
+                        }
+                    } else {
+                        self.breaks += 1;
+                    }
+                } else if name == "hr" {
+                    // A rule has no end tag and no content.
+                    let style = self.current().child(&tag, &mut self.dirs);
+                    if tag.kind == StartTag && !style.hidden {
+                        self.flush(None)?;
+                        self.boxes += 1;
+                        self.spacers += 1;
+                        if self.boxes > 4096 || self.spacers > 1024 {
+                            return None;
+                        }
+                        self.nodes.push(Node::Box(Box::new(Element {
+                            style,
+                            children: Vec::new(),
+                            link: String::new(),
+                            marker: String::new(),
+                            id: self.boxes,
+                        })));
+                    }
+                } else if tag.kind == StartTag {
+                    if self.stack.len() >= 96 {
+                        return None;
+                    }
+                    let mut style = self.current().child(&tag, &mut self.dirs);
+                    if !style.hidden && self.images < super::super::COUNT {
+                        if let Some(src) = css::background(&tag) {
+                            self.images += 1;
+                            style.backdrop = self.leaves.len() + 1;
+                            style.over_image = true;
+                            let mut leaf = Style {
+                                is_backdrop: true,
+                                ..style
+                            };
+                            leaf.leaf = self.leaves.len() + 1;
+                            self.leaves.push(Leaf {
+                                style: leaf,
+                                label: String::new(),
+                                link: String::new(),
+                                text: String::new(),
+                                is_markdown: false,
+                                src,
+                                rtl: false,
+                            });
+                        }
+                    }
+                    let boxed = style.display != Display::Inline;
+                    if style.barrier() && !self.current().hidden {
+                        self.flush(None)?;
+                        self.boxes += 1;
+                        self.spacers += 1;
+                        if self.boxes > 4096 || self.spacers > 1024 {
+                            return None;
+                        }
+                        self.nodes.push(Node::Box(Box::new(Element {
+                            style,
+                            children: Vec::new(),
+                            link: String::new(),
+                            marker: String::new(),
+                            id: self.boxes,
+                        })));
+                    }
+                    if boxed && !style.hidden {
+                        self.flush(None)?;
+                        self.boxes += 1;
+                        if self.boxes > 4096 {
+                            return None;
+                        }
+                    }
+                    let mut marker = String::new();
+                    match name {
+                        "ul" => self.lists.push(None),
+                        "ol" => self.lists.push(Some(
+                            tag.attrs
+                                .iter()
+                                .find(|a| &*a.name.local == "start")
+                                .and_then(|a| a.value.parse().ok())
+                                .unwrap_or(1),
+                        )),
+                        "li" => {
+                            marker = match self.lists.last_mut() {
+                                Some(Some(n)) => {
+                                    *n += 1;
+                                    format!("{}.", *n - 1)
+                                }
+                                _ => "\u{2022}".into(),
+                            }
+                        }
+                        _ => {}
+                    }
+                    let mut open = String::new();
+                    let mut link = String::new();
+                    if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
+                        link = crate::rich::url(&a.value).unwrap_or_default();
+                        self.active_link = link.clone();
+                        if !boxed {
+                            open = format!(
+                                "<a href=\"{}\">",
+                                a.value
+                                    .replace('&', "&amp;")
+                                    .replace('"', "&quot;")
+                                    .replace('>', "&gt;")
+                            );
+                        }
+                    } else if !boxed && INLINE.contains(&name) {
+                        open = format!("<{name}>");
+                    }
+                    self.html.push_str(&open);
+                    self.stack.push(Open {
+                        name: name.into(),
+                        open,
+                        style,
+                        boxed,
+                        start: self.nodes.len(),
+                        link,
+                        marker,
+                        skipped: style.hidden,
+                        id: self.boxes,
+                    });
+                } else {
+                    // An end tag closes its own element. A stray one closes nothing.
+                    if !self.stack.iter().any(|open| open.name == name) {
+                        return Some(());
+                    }
+                    while self.stack.last().is_some_and(|open| open.name != name) {
+                        self.close()?;
+                    }
+                    self.close()?;
+                }
+            }
+            _ => (),
+        }
+        Some(())
+    }
+
+    /// Close the innermost open element.
+    fn close(&mut self) -> Option<()> {
+        let top = self.stack.last()?;
+        if top.boxed && !top.skipped {
+            self.flush(None)?
+        }
+        let Open {
+            name,
+            open,
+            mut style,
+            boxed,
+            start,
+            link,
+            marker,
+            skipped,
+            id,
+        } = self.stack.pop()?;
+        if name == "a" {
+            self.active_link.clear()
+        }
+        if matches!(name.as_str(), "ul" | "ol") {
+            self.lists.pop();
+        }
+        if !open.is_empty() {
+            self.html.push_str(&format!("</{name}>"));
+        }
+        if boxed && !skipped {
+            let children = self.nodes.split_off(start);
+            if children.is_empty() {
+                // Bound empty markup independently of real content.
+                self.spacers += 1;
+                if self.spacers > 1024 {
+                    return Some(());
+                }
+                style.spacer = true;
+            }
+            self.nodes.push(Node::Box(Box::new(Element {
+                style,
+                children,
+                link,
+                marker,
+                id,
+            })));
+        }
+        Some(())
+    }
+}
+
+/// Split the element rules stored ahead of the reader copy from its markup.
+pub(crate) fn prelude(mut html: &str) -> (HashMap<&str, &str>, &str) {
+    let mut elements = HashMap::new();
+    while let Some(header) = html.strip_prefix(r#"<span data-reader=""#) {
+        let Some((rule, rest)) = header.split_once(r#""></span>"#) else {
+            break;
+        };
+        let Some((tag, value)) = rule.split_once(':') else {
+            break;
+        };
+        elements.insert(tag, value);
+        html = rest;
+    }
+    (elements, html)
+}
+
+fn attribute(name: &str, value: &str) -> html5ever::Attribute {
+    html5ever::Attribute {
+        name: html5ever::QualName::new(None, Default::default(), name.into()),
+        value: value.into(),
+    }
+}
+
+/// Resolve stored element rules only on matching tags. The layout worker
+/// and CID collector must see the same background sources.
+pub(crate) fn reader_tokens(html: &str, mut visit: impl FnMut(Token)) {
+    let (elements, html) = prelude(html);
+    if let Some(css) = elements.get("body") {
+        visit(Token::TagToken(html5ever::tokenizer::Tag {
+            kind: StartTag,
+            name: "body".into(),
+            self_closing: false,
+            had_duplicate_attributes: false,
+            attrs: vec![attribute("data-reader", css)],
+        }));
+    }
+    tokens(html, |mut token| {
+        if let Token::TagToken(tag) = &mut token {
+            if tag.kind == StartTag {
+                if let Some(css) = elements.get(&*tag.name) {
+                    tag.attrs.push(attribute("data-reader", css));
+                }
+            }
+        }
+        visit(token);
+    });
+}
+
+fn finish(nodes: &mut [Node], auto: &[Option<bool>]) {
+    let resolve = |s: &mut Style| {
+        if let Some(HtmlDir::Auto(id)) = s.row_dir {
+            s.row_rtl = auto.get(id).copied().flatten().unwrap_or(false);
+        }
+        if let Some(HtmlDir::Auto(id)) = s.dir {
+            s.rtl = auto.get(id).copied().flatten().unwrap_or(false);
+        }
+    };
+    for node in nodes {
+        match node {
+            Node::Box(el) => {
+                resolve(&mut el.style);
+                finish(&mut el.children, auto);
+            }
+            Node::Space(s) | Node::Break(s, _) => resolve(s),
+            Node::Leaf(_) => {}
+        }
+    }
+}
+
+impl Element {
+    /// The message uses tables or authored presentation somewhere.
+    pub(crate) fn styled(&self) -> bool {
+        self.style.authored
+            || self.style.display == Display::Table
+            || self.children.iter().any(|n| matches!(n, Node::Box(el) if el.styled()))
+    }
+}
+
+/// None when the message is over a budget. The caller shows rich text.
+pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
+    let mut flow = Flow::default();
+    // Browsers give the body an eight pixel margin unless the author resets it.
+    flow.body.display = Display::Block;
+    flow.body.margin = [Len::Px(8.); 4];
+    let mut ok = Some(());
+    reader_tokens(html, |t| {
+        if ok.is_none() {
+            return;
+        }
+        if let Token::TagToken(tag) = &t {
+            if &*tag.name == "body" {
+                let mut style = Style::default().child(tag, &mut flow.dirs);
+                style.display = Display::Block;
+                if !tag.attrs.iter().any(|a| a.value.contains("margin")) {
+                    style.margin = [Len::Px(8.); 4];
+                }
+                if flow.images < super::super::COUNT {
+                    if let Some(src) = css::background(tag) {
+                        flow.images += 1;
+                        style.backdrop = flow.leaves.len() + 1;
+                        style.over_image = true;
+                        let mut leaf = Style { is_backdrop: true, ..style };
+                        leaf.leaf = flow.leaves.len() + 1;
+                        flow.leaves.push(Leaf {
+                            style: leaf,
+                            label: String::new(),
+                            link: String::new(),
+                            text: String::new(),
+                            is_markdown: false,
+                            src,
+                            rtl: false,
+                        });
+                    }
+                }
+                flow.body = style;
+                return;
+            }
+        }
+        ok = flow.push(t)
+    });
+    ok?;
+    flow.flush(None)?;
+    let auto = std::mem::take(&mut flow.dirs.auto);
+    finish(&mut flow.nodes, &auto);
+    // 1. Finalize once-per-element `dir="auto"` directions (neutral falls back
+    //    to LTR per the HTML spec) for both row direction and block direction.
+    for leaf in &mut flow.leaves {
+        if let Some(HtmlDir::Auto(id)) = leaf.style.row_dir {
+            leaf.style.row_rtl = auto.get(id).copied().flatten().unwrap_or(false);
+        }
+        if let Some(HtmlDir::Auto(id)) = leaf.style.dir {
+            leaf.rtl = auto.get(id).copied().flatten().unwrap_or(false);
+            leaf.style.rtl = leaf.rtl;
+        }
+    }
+    // 2. Finalize images with no explicit `dir`: inherit an RTL row, else the
+    //    preceding text, else the first following text (for header logos),
+    //    else the UI language.
+    let text = |l: &Leaf| l.src.is_empty() && !l.label.trim().is_empty();
+    let first_text_rtl = flow.leaves.iter().find(|l| text(l)).map(|l| l.rtl);
+    let mut last_text_rtl: Option<bool> = None;
+    for leaf in &mut flow.leaves {
+        if text(leaf) {
+            last_text_rtl = Some(leaf.rtl);
+        } else if !leaf.src.is_empty() && leaf.style.dir.is_none() {
+            leaf.rtl = if leaf.style.row_rtl {
+                true
+            } else {
+                last_text_rtl
+                    .or(first_text_rtl)
+                    .unwrap_or_else(crate::i18n::is_rtl)
+            };
+        }
+    }
+    let bytes: usize = flow.leaves.iter().map(|l| l.text.len()).sum();
+    if flow.leaves.is_empty() || bytes > crate::rich::MAX_LEN {
+        return None;
+    }
+    let root = Element {
+        style: flow.body,
+        children: flow.nodes,
+        link: String::new(),
+        marker: String::new(),
+        id: 0,
+    };
+    Some((Tree { root }, flow.leaves))
+}

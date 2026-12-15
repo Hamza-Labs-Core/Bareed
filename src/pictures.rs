@@ -389,7 +389,8 @@ impl Cache {
 
 #[derive(Clone)]
 pub struct Block {
-    layers: Vec<mail::Frame>,
+    /// The parsed message this block is a leaf of, when it was laid out.
+    doc: Option<std::sync::Arc<mail::Document>>,
     style: mail::Style,
     link: String,
     text: String,
@@ -429,8 +430,6 @@ impl Block {
             .flatten()
             .unwrap_or_else(|| slint::StyledText::from_plain_text(if self.is_markdown { &label } else { &raw_text }));
         crate::BodyBlock {
-            gap: 0,
-            cells: Default::default(),
             text,
             picture: self
                 .pixels
@@ -446,7 +445,7 @@ impl Block {
     }
     pub fn plain_with_rtl(text: String, rtl: bool) -> Self {
         Self {
-            layers: Vec::new(),
+            doc: None,
             style: Default::default(),
             link: String::new(),
             label: text.clone(),
@@ -461,7 +460,7 @@ impl Block {
     }
     pub fn from_json(b: &Value) -> Self {
         Self {
-            layers: Vec::new(),
+            doc: None,
             link: String::new(),
             style: Default::default(),
             text: crate::bidi::strip_bidi_controls(b["text"].as_str().unwrap_or("")),
@@ -560,11 +559,15 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    fn has_remote(&self) -> bool {
+        self.blocks.iter().any(|b| https(&b.src))
+    }
+
     /// Reserve declared image geometry without decoding. The worker owns the
     /// original layout and resolves all sources, including local images.
     pub(crate) fn interim(&self) -> Option<Vec<Block>> {
         self.structured.then(|| {
-            self.blocks.iter().filter(|b| b.style.spacer || !b.text.is_empty() || (!b.src.is_empty() && b.style.reserve())).cloned().collect()
+            self.blocks.iter().filter(|b| !b.text.is_empty() || (!b.src.is_empty() && b.style.reserve())).cloned().collect()
         })
     }
 }
@@ -1088,7 +1091,7 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
             return None;
         }
         return Some(vec![Block {
-            layers: Vec::new(),
+            doc: None,
             link: String::new(),
             style: Default::default(),
             label: crate::rich::plain(html),
@@ -1121,7 +1124,7 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         }
         let label = crate::rich::caption(&piece.fragment);
         blocks.push(Block {
-            layers: Vec::new(),
+            doc: None,
             style: Default::default(),
             link: String::new(),
             label,
@@ -1148,7 +1151,7 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
             let label = crate::rich::plain(html);
             let rtl = crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl());
             vec![Block {
-                layers: Vec::new(),
+                doc: None,
                 style: Default::default(),
                 link: String::new(),
                 label,
@@ -2768,6 +2771,47 @@ pub fn decide_pictures(
     Decision::Allow
 }
 
+/// Why the picture worker is going to block this message's pictures, from
+/// what the store already says. It only puts the banner on the first frame,
+/// so the page does not move when the worker confirms it. Nothing is loaded
+/// or withheld on its word: the worker decides again before any request.
+pub(crate) fn early_block(
+    store: &crate::store::Store,
+    prepared: &Layout,
+    policy: &PolicyInput,
+    account: &str,
+    sender: &str,
+    html: &str,
+    once: bool,
+) -> Option<&'static str> {
+    if !prepared.has_remote() {
+        return None;
+    }
+    let mut policy = policy.clone();
+    policy.account = account.to_owned();
+    policy.sender = sender.to_owned();
+    if policy.html.is_empty() {
+        policy.html = html.to_owned();
+    }
+    policy.once = once;
+    // A store that cannot be read says nothing: the worker reports it.
+    let senders = store.junk_senders(account).ok()?;
+    policy.sender_blocked = senders.is_blocked(sender);
+    policy.picture_blocked = store.is_picture_blocked(account, sender).ok()?;
+    policy.ask_before_downloading = store.ask_before_pictures().ok()?;
+    let allowed = store.pictures_allowed(account, sender, false).ok()?;
+    let decision = decide_pictures(&policy, |account, address| {
+        allowed
+            || senders.is_safe(address)
+            || store.is_correspondent(account, address).unwrap_or(false)
+            || store.is_contact(account, address).unwrap_or(false)
+    });
+    match decision {
+        Decision::Block(reason) => Some(reason.ui_code()),
+        Decision::Allow => None,
+    }
+}
+
 pub(crate) struct BannerState {
     pub blocked: bool,
     pub trusted: bool,
@@ -4034,7 +4078,7 @@ mod tests {
         let deep = format!(r#"<div align="center">{}Text{}</div>"#, "<div>".repeat(100), "</div>".repeat(100));
         let data = base64::engine::general_purpose::STANDARD.encode(png());
         let files = json!([{"contentId":"logo","isInline":true,"contentBytes":data}]);
-        for (content, structured) in [(table(35), true), (table(70), false), (deep, false)] {
+        for (content, structured) in [(table(35), true), (table(140), false), (deep, false)] {
             let html = crate::provider::mime::picture_html(&format!(
                 r#"{content}<img src="cid:logo"><img src="https://example.test/pixel">"#
             ));

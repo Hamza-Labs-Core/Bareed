@@ -1,0 +1,15 @@
+<mjml>
+  <mj-head><mj-title>Three things</mj-title><mj-attributes><mj-all font-family="Arial, sans-serif" /></mj-attributes></mj-head>
+  <mj-body background-color="#eeeeee">
+    <mj-section background-color="#283044" padding="24px"><mj-column><mj-text align="center" color="#ffffff" font-size="26px">Three things this week</mj-text></mj-column></mj-section>
+    <mj-section background-color="#ffffff" padding="20px 10px">
+      <mj-column><mj-image width="96px" src="https://via.placeholder.com/192/78a1bb/ffffff" alt="One" /><mj-text align="center" font-size="16px" font-weight="bold">Plan</mj-text><mj-text align="center" color="#555555">Sketch the route before the light goes.</mj-text></mj-column>
+      <mj-column><mj-image width="96px" src="https://via.placeholder.com/192/bfa89e/ffffff" alt="Two" /><mj-text align="center" font-size="16px" font-weight="bold">Pack</mj-text><mj-text align="center" color="#555555">Two litres of water and a spare layer.</mj-text></mj-column>
+      <mj-column><mj-image width="96px" src="https://via.placeholder.com/192/8b786d/ffffff" alt="Three" /><mj-text align="center" font-size="16px" font-weight="bold">Go</mj-text><mj-text align="center" color="#555555">Leave the car park by seven.</mj-text></mj-column>
+    </mj-section>
+    <mj-section background-color="#ffffff" padding="0 10px 20px">
+      <mj-column width="33%"><mj-text font-size="13px" color="#283044">Narrow column</mj-text></mj-column>
+      <mj-column width="67%"><mj-text font-size="13px" color="#283044">A wider column holds the longer description and wraps across the remaining two thirds.</mj-text></mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

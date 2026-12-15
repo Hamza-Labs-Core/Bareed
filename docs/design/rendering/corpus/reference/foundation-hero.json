@@ -1,0 +1,414 @@
+{
+ "width": 680,
+ "height": 1139,
+ "images": [
+  {
+   "x": 50,
+   "y": 20,
+   "w": 200,
+   "h": 50
+  },
+  {
+   "x": 66,
+   "y": 234.2,
+   "w": 548,
+   "h": 300
+  }
+ ],
+ "texts": [
+  {
+   "text": "HERO",
+   "tag": "p",
+   "x": 583.77,
+   "y": 21,
+   "w": 46.23,
+   "h": 17,
+   "box": {
+    "x": 339.31,
+    "y": 20,
+    "w": 290.69,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Hi, Elijah Baily",
+   "tag": "h1",
+   "x": 66,
+   "y": 109,
+   "w": 217.31,
+   "h": 38,
+   "box": {
+    "x": 66,
+    "y": 106,
+    "w": 548,
+    "h": 44.2
+   },
+   "size": 34,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Nisi impedit sapiente delectus molestias quia.",
+   "tag": "p",
+   "x": 66,
+   "y": 165.2,
+   "w": 530.22,
+   "h": 54,
+   "box": {
+    "x": 66,
+    "y": 160.2,
+    "w": 548,
+    "h": 64
+   },
+   "size": 20,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Veniam assumenda, praesentium qui vitae voluptate dolores. Click it!",
+   "tag": "p",
+   "x": 77,
+   "y": 546.2,
+   "w": 450.88,
+   "h": 37.8,
+   "box": {
+    "x": 77,
+    "y": 545.2,
+    "w": 526,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Title Ipsum This is a note.",
+   "tag": "h2",
+   "x": 66,
+   "y": 626.8,
+   "w": 303.34,
+   "h": 33,
+   "box": {
+    "x": 66,
+    "y": 623.8,
+    "w": 548,
+    "h": 41
+   },
+   "size": 30,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Nisi repellat, harum. Quas nobis id aut, aspernatur, sequi tempora laborum corporis cum debitis, ullam, dolorem dolore quisquam aperiam! Accusantium, ullam, nesciunt. Lorem ipsum dolor sit amet, consectetur adipisicing elit. Ducimus consequuntur commodi, aut sed, quas quam optio accusantium recusandae nesciunt, architecto veritatis. Voluptatibus sunt esse dolor ipsum voluptates, assumenda quisquam.",
+   "tag": "p",
+   "x": 66,
+   "y": 675.8,
+   "w": 539.78,
+   "h": 141.78,
+   "box": {
+    "x": 66,
+    "y": 674.8,
+    "w": 548,
+    "h": 145.58
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Click Me!",
+   "tag": "a",
+   "x": 86,
+   "y": 842.38,
+   "w": 87.81,
+   "h": 22,
+   "box": {
+    "x": 66,
+    "y": 830.38,
+    "w": 127.81,
+    "h": 46
+   },
+   "size": 20,
+   "color": "#fefefe"
+  },
+  {
+   "text": "Connect With Us:",
+   "tag": "h5",
+   "x": 66,
+   "y": 925.38,
+   "w": 147.83,
+   "h": 21,
+   "box": {
+    "x": 66,
+    "y": 924.38,
+    "w": 266,
+    "h": 24.7
+   },
+   "size": 19,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Twitter",
+   "tag": "th",
+   "x": 66,
+   "y": 970.08,
+   "w": 47.13,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 959.08,
+    "w": 266,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Facebook",
+   "tag": "th",
+   "x": 66,
+   "y": 1010.88,
+   "w": 70.27,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 999.88,
+    "w": 266,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Google +",
+   "tag": "th",
+   "x": 66,
+   "y": 1051.67,
+   "w": 65.39,
+   "h": 17,
+   "box": {
+    "x": 66,
+    "y": 1040.67,
+    "w": 266,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Contact Info:",
+   "tag": "h5",
+   "x": 348,
+   "y": 925.38,
+   "w": 107.73,
+   "h": 21,
+   "box": {
+    "x": 348,
+    "y": 924.38,
+    "w": 266,
+    "h": 24.7
+   },
+   "size": 19,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Phone: 408-341-0600",
+   "tag": "p",
+   "x": 348,
+   "y": 960.08,
+   "w": 154.8,
+   "h": 17,
+   "box": {
+    "x": 348,
+    "y": 959.08,
+    "w": 266,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Email: foundation@zurb.com",
+   "tag": "p",
+   "x": 348,
+   "y": 990.88,
+   "w": 205.69,
+   "h": 17,
+   "box": {
+    "x": 348,
+    "y": 989.88,
+    "w": 266,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Terms",
+   "tag": "th",
+   "x": 227.52,
+   "y": 1108.47,
+   "w": 43.56,
+   "h": 17,
+   "box": {
+    "x": 217.52,
+    "y": 1097.47,
+    "w": 63.56,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Privacy",
+   "tag": "th",
+   "x": 291.08,
+   "y": 1108.47,
+   "w": 52.45,
+   "h": 17,
+   "box": {
+    "x": 281.08,
+    "y": 1097.47,
+    "w": 72.45,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "text": "Unsubscribe",
+   "tag": "th",
+   "x": 363.53,
+   "y": 1108.47,
+   "w": 88.94,
+   "h": 17,
+   "box": {
+    "x": 353.53,
+    "y": 1097.47,
+    "w": 108.94,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 1138.27,
+   "tag": "table",
+   "bg": "#f3f3f3",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 90,
+   "tag": "table",
+   "bg": "#8a8a8a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 20,
+   "w": 580,
+   "h": 50,
+   "tag": "table",
+   "bg": "#8a8a8a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 90,
+   "w": 580,
+   "h": 1048.27,
+   "tag": "table",
+   "bg": "#fefefe",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 66.5,
+   "y": 534.7,
+   "w": 547,
+   "h": 72.59,
+   "tag": "th",
+   "bg": "#def0fc",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#0f5f94",
+   "radius": 0
+  },
+  {
+   "x": 66,
+   "y": 830.38,
+   "w": 127.81,
+   "h": 46,
+   "tag": "td",
+   "bg": "#777777",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 908.38,
+   "w": 580,
+   "h": 189.09,
+   "tag": "table",
+   "bg": "#f3f3f3",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#f3f3f3"
+}

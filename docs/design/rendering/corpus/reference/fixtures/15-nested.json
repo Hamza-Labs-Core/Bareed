@@ -1,0 +1,141 @@
+{
+ "width": 680,
+ "height": 328,
+ "images": [],
+ "texts": [
+  {
+   "text": "Orchard Market",
+   "tag": "td",
+   "x": 284.42,
+   "y": 83,
+   "w": 111.14,
+   "h": 17,
+   "box": {
+    "x": 83,
+    "y": 82,
+    "w": 514,
+    "h": 20
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "The weekend selection",
+   "tag": "td",
+   "x": 258.17,
+   "y": 105,
+   "w": 163.66,
+   "h": 17,
+   "box": {
+    "x": 83,
+    "y": 104,
+    "w": 514,
+    "h": 20
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Field Notes",
+   "tag": "h2",
+   "x": 95,
+   "y": 233.91,
+   "w": 129.36,
+   "h": 27,
+   "box": {
+    "x": 95,
+    "y": 233.91,
+    "w": 307.5,
+    "h": 28
+   },
+   "size": 24,
+   "color": "#000000"
+  },
+  {
+   "text": "Fresh from the orchard",
+   "tag": "p",
+   "x": 95,
+   "y": 281.81,
+   "w": 162.73,
+   "h": 17,
+   "box": {
+    "x": 95,
+    "y": 281.81,
+    "w": 307.5,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "text": "Read this issue",
+   "tag": "p",
+   "x": 464.05,
+   "y": 255.91,
+   "w": 109.39,
+   "h": 17,
+   "box": {
+    "x": 441.5,
+    "y": 255.91,
+    "w": 154.5,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#0000ff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 80,
+   "y": 8,
+   "w": 520,
+   "h": 171,
+   "tag": "td",
+   "bg": "#784120",
+   "image": true,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 83,
+   "y": 202,
+   "w": 331.5,
+   "h": 125.81,
+   "tag": "td",
+   "bg": "#d4eddf",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 440.5,
+   "y": 202,
+   "w": 156.5,
+   "h": 125.81,
+   "tag": "td",
+   "bg": "#e5edff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

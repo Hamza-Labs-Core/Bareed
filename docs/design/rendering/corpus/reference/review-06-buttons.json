@@ -1,0 +1,159 @@
+{
+ "width": 680,
+ "height": 443,
+ "images": [],
+ "texts": [
+  {
+   "text": "A sized hero cell",
+   "tag": "h1",
+   "x": 238.05,
+   "y": 103,
+   "w": 203.89,
+   "h": 31,
+   "box": {
+    "x": 60,
+    "y": 102,
+    "w": 560,
+    "h": 34
+   },
+   "size": 28,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Show me how",
+   "tag": "a",
+   "x": 296.66,
+   "y": 169,
+   "w": 86.67,
+   "h": 15,
+   "box": {
+    "x": 239,
+    "y": 156,
+    "w": 202,
+    "h": 42
+   },
+   "size": 13,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Inky button stays left",
+   "tag": "a",
+   "x": 78,
+   "y": 331,
+   "w": 160.03,
+   "h": 17,
+   "box": {
+    "x": 62,
+    "y": 322,
+    "w": 192.03,
+    "h": 36.8
+   },
+   "size": 16,
+   "color": "#fefefe"
+  },
+  {
+   "text": "Right aligned button",
+   "tag": "a",
+   "x": 471.45,
+   "y": 393.8,
+   "w": 124.55,
+   "h": 16,
+   "box": {
+    "x": 447.45,
+    "y": 380.8,
+    "w": 172.55,
+    "h": 42
+   },
+   "size": 14,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 442.8,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 300,
+   "tag": "td",
+   "bg": "#264653",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 239,
+   "y": 156,
+   "w": 202,
+   "h": 42,
+   "tag": "a",
+   "bg": "#e76f51",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#f4a261",
+   "radius": 0
+  },
+  {
+   "x": 60,
+   "y": 320,
+   "w": 196.03,
+   "h": 40.8,
+   "tag": "td",
+   "bg": "#2199e8",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#2199e8",
+   "radius": 0
+  },
+  {
+   "x": 447.45,
+   "y": 380.8,
+   "w": 172.55,
+   "h": 42,
+   "tag": "td",
+   "bg": "#2a9d8f",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  }
+ ],
+ "paper": "#f2f2f2"
+}

@@ -1,0 +1,20 @@
+<mjml>
+  <mj-head><mj-title>Social</mj-title><mj-attributes><mj-all font-family="Arial, sans-serif" /></mj-attributes></mj-head>
+  <mj-body background-color="#f4f4f4">
+    <mj-section background-color="#ffffff"><mj-column>
+      <mj-text align="center" font-size="20px">Keep in touch</mj-text>
+      <mj-social font-size="13px" icon-size="32px" mode="horizontal" align="center">
+        <mj-social-element name="web" src="https://via.placeholder.com/64/4a90d9/ffffff" href="https://example.test/site">Site</mj-social-element>
+        <mj-social-element name="rss" src="https://via.placeholder.com/64/e98b2a/ffffff" href="https://example.test/feed">Feed</mj-social-element>
+        <mj-social-element name="mail" src="https://via.placeholder.com/64/5c8f5c/ffffff" href="mailto:hello@example.test">Mail</mj-social-element>
+      </mj-social>
+      <mj-social icon-size="24px" mode="horizontal" align="left" padding="10px 25px">
+        <mj-social-element src="https://via.placeholder.com/48/333333/ffffff" href="https://example.test/a" />
+        <mj-social-element src="https://via.placeholder.com/48/555555/ffffff" href="https://example.test/b" />
+        <mj-social-element src="https://via.placeholder.com/48/777777/ffffff" href="https://example.test/c" />
+        <mj-social-element src="https://via.placeholder.com/48/999999/ffffff" href="https://example.test/d" />
+      </mj-social>
+      <mj-text align="center" font-size="12px" color="#888888">12 Harbour Road, Portside</mj-text>
+    </mj-column></mj-section>
+  </mj-body>
+</mjml>

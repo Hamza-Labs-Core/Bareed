@@ -1,4 +1,4 @@
-﻿# Reader rendering checks
+# Reader rendering checks
 
 The 23 fixtures include synthetic messages and adapted open-source email templates. Each PNG in [before](before/) and [after](after/) uses the corresponding HTML file in [fixtures](fixtures/). The [Chrome reference](browser.png) shows the first twelve messages, left to right in numeric order, in 600 px viewports with JavaScript and network access disabled. The desktop reader uses its own font metrics and adapts the foreground to the current theme.
 
@@ -27,11 +27,21 @@ The test opens a fresh temporary RocksDB data directory per message, passes both
 | 16 | Nested painted frames, half-width feature beside a sibling, hidden content and a start-aligned button in a centered table |
 | 17 | Bordered band, an inset card in a column, and a child backdrop after an earlier paragraph |
 
-Fixtures 05, 10 and 13 through 23 also run without an output directory. Fixture 13 uses a 1500 x 800 window and fixtures 14 and 16 use 1500 x 1120. The shipping test also resizes to 1100 x 800 and checks that changing sender trust leaves the reading pane unchanged while the menu is closed. The before images use the renderer from `055ab6d` with the fixtures at `37481a8`. For fixtures 18 and 19 the updated window is 1280 x 1420 to show the whole message. The original 1280 x 800 baseline captures show the upper portion. Fixtures 15 and 17 use a 1280 x 800 window. See the [regression evidence](regressions.md) for measurements and review cases.
+Without an output directory the test runs fixtures 05, 10, 13, 16, 17 and 23 and the corpus page `review-09-borders` in a 1500 x 1400 window. With one it saves every fixture and every page of the [corpus](corpus/SOURCES.md). It no longer probes pixels for expected positions: positions are held to the browser by the gate below. It checks that Slint paints each uniquely coloured box inside the rectangle the layout gave it, and that no page reaches past the pane. The before images use the renderer from `055ab6d` with the fixtures at `37481a8`. See the [regression evidence](regressions.md) for measurements and review cases.
 
-For the earlier comparison against `4d77869`, run `cargo test --locked -j 4 -- fidelity_ render_reader_fixtures` at `b484f51`. The shipping fixture originally produced an 840px header and a 581px icon group. The hero and footer text were already centered in this example. The career fixture originally produced an 840px column and a 693px group of five icons. Its baseline screenshot shows an underlined link. Separate assertions check the link label, exact target and fallback when Slint rejects generated Markdown.
+## Layout and the browser gate
 
-The native layout accepts simple element and class selectors and a bounded set of declarations. It keeps the desktop variant while shrinking columns to the available width. It evaluates one level of screen, all and min-width rules against a stable 1024px desktop width. It skips print, max-width, range and color-scheme queries. Background sources follow the same permission, count, decode and cache limits as foreground pictures. Paragraphs stack within each cell. Rows support up to twelve content columns. If a row exceeds 32 columns in total, the renderer removes empty gutters before laying out content. It skips empty spacers beyond the first 512 in a message. The reader does not implement a browser cascade, arbitrary positioning or merged cells. Older cached mail can regain table structure from its saved HTML. Styles stripped before storage require the original HTML to be fetched again.
+The reader does not embed a web engine. `src/pictures/mail` sanitizes the message, builds a box tree with computed styles, and lays it out in Rust the way a browser would at the width of the reading pane. Slint receives a flat list of positioned boxes, runs of text and pictures and paints them. It takes no layout decisions, so the geometry that is tested is the geometry on screen.
+
+The subset is the one HTML mail uses: block flow with collapsing margins, automatic table layout with pixel and percentage columns, spans and spacing, lines of text with pictures and inline blocks, floated and `align`ed tables that sit side by side, and `width`, `max-width`, `min-width`, `height`, padding, borders, radius and backgrounds on any box. It follows the HTML attributes mail still relies on (`align`, `valign`, `bgcolor`, `cellpadding`, `cellspacing`, `width`, `height`, `<center>`, `<font>`). Simple element and class selectors are applied. One level of `screen`, `all` and `min-width` media rules is evaluated against a fixed 1024 pixel desktop width, so the desktop variant of a responsive template is kept. Hybrid templates still respond to the pane, because their columns are sized by `max-width`. A fixed-width message wider than the pane is shown smaller and whole. The engine has no positioning, floats around text, flexbox, grid or merged rows.
+
+Every page of the [corpus](corpus/SOURCES.md) and every fixture has a reference in [corpus/reference](corpus/reference/): the rectangle of each picture, each run of text and each painted box, captured once from headless Edge at 680 CSS pixels. The gate lays the same page out with the same fonts and fails when an edge is more than 4 pixels, or 2 percent of the box's size, away from the browser's. It runs in the ordinary test suite and needs no browser.
+
+```powershell
+cargo test --release --locked -j 4 the_layout_matches_the_browser -- --nocapture
+```
+
+A message leaves the layout for ordinary rich text when it nests more than 96 elements, holds more than 4,096 boxes or 512 runs of text and pictures, or when its reader copy is over 512 KB. Sources of pictures, backgrounds and CSS `url()` values are data for the picture policy: the layout names them and loads nothing.
 
 ## Reader storage regression
 

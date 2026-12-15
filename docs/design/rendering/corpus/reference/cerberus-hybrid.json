@@ -1,0 +1,826 @@
+{
+ "width": 680,
+ "height": 2598,
+ "images": [
+  {
+   "x": 240,
+   "y": 20,
+   "w": 200,
+   "h": 50
+  },
+  {
+   "x": 0,
+   "y": 94,
+   "w": 680,
+   "h": 300
+  },
+  {
+   "x": 21,
+   "y": 907,
+   "w": 310,
+   "h": 310
+  },
+  {
+   "x": 349,
+   "y": 907,
+   "w": 310,
+   "h": 310
+  },
+  {
+   "x": 22,
+   "y": 1350,
+   "w": 200,
+   "h": 200
+  },
+  {
+   "x": 240,
+   "y": 1350,
+   "w": 200,
+   "h": 200
+  },
+  {
+   "x": 458,
+   "y": 1350,
+   "w": 200,
+   "h": 200
+  },
+  {
+   "x": 19,
+   "y": 1713,
+   "w": 200,
+   "h": 200
+  },
+  {
+   "x": 457,
+   "y": 1943,
+   "w": 200,
+   "h": 200
+  }
+ ],
+ "texts": [
+  {
+   "text": "Praesent laoreet malesuada cursus.",
+   "tag": "h1",
+   "x": 20,
+   "y": 415,
+   "w": 400.23,
+   "h": 28,
+   "box": {
+    "x": 20,
+    "y": 414,
+    "w": 640,
+    "h": 30
+   },
+   "size": 25,
+   "color": "#333333"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 20,
+   "y": 455,
+   "w": 636.22,
+   "h": 77,
+   "box": {
+    "x": 20,
+    "y": 454,
+    "w": 640,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "A list item.",
+   "tag": "li",
+   "x": 50,
+   "y": 545,
+   "w": 68.36,
+   "h": 17,
+   "box": {
+    "x": 50,
+    "y": 544,
+    "w": 610,
+    "h": 20
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Another list item here.",
+   "tag": "li",
+   "x": 50,
+   "y": 575,
+   "w": 145.91,
+   "h": 17,
+   "box": {
+    "x": 50,
+    "y": 574,
+    "w": 610,
+    "h": 20
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Everyone gets a list item, list items for everyone!",
+   "tag": "li",
+   "x": 50,
+   "y": 605,
+   "w": 321.8,
+   "h": 17,
+   "box": {
+    "x": 50,
+    "y": 604,
+    "w": 610,
+    "h": 20
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Centered Primary Button",
+   "tag": "a",
+   "x": 257.45,
+   "y": 657,
+   "w": 165.08,
+   "h": 17,
+   "box": {
+    "x": 239.45,
+    "y": 644,
+    "w": 201.08,
+    "h": 43
+   },
+   "size": 15,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 110.7,
+   "y": 748,
+   "w": 458.59,
+   "h": 97,
+   "box": {
+    "x": 110,
+    "y": 747,
+    "w": 460,
+    "h": 100
+   },
+   "size": 15,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 21,
+   "y": 1231,
+   "w": 306.89,
+   "h": 77,
+   "box": {
+    "x": 21,
+    "y": 1230,
+    "w": 310,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 349,
+   "y": 1231,
+   "w": 306.89,
+   "h": 77,
+   "box": {
+    "x": 349,
+    "y": 1230,
+    "w": 310,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 22,
+   "y": 1564,
+   "w": 191.81,
+   "h": 117,
+   "box": {
+    "x": 22,
+    "y": 1563,
+    "w": 200,
+    "h": 120
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 240,
+   "y": 1564,
+   "w": 191.81,
+   "h": 117,
+   "box": {
+    "x": 240,
+    "y": 1563,
+    "w": 200,
+    "h": 120
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 458,
+   "y": 1564,
+   "w": 191.81,
+   "h": 117,
+   "box": {
+    "x": 458,
+    "y": 1563,
+    "w": 200,
+    "h": 120
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Class aptent taciti sociosqu",
+   "tag": "h2",
+   "x": 237,
+   "y": 1724,
+   "w": 238.06,
+   "h": 20,
+   "box": {
+    "x": 237,
+    "y": 1723,
+    "w": 420,
+    "h": 22
+   },
+   "size": 18,
+   "color": "#333333"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 237,
+   "y": 1756,
+   "w": 383.61,
+   "h": 57,
+   "box": {
+    "x": 237,
+    "y": 1755,
+    "w": 420,
+    "h": 60
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Primary Button",
+   "tag": "a",
+   "x": 255,
+   "y": 1838,
+   "w": 99.2,
+   "h": 17,
+   "box": {
+    "x": 237,
+    "y": 1825,
+    "w": 135.2,
+    "h": 43
+   },
+   "size": 15,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Class aptent taciti sociosqu",
+   "tag": "h2",
+   "x": 19,
+   "y": 1954,
+   "w": 238.06,
+   "h": 20,
+   "box": {
+    "x": 19,
+    "y": 1953,
+    "w": 420,
+    "h": 22
+   },
+   "size": 18,
+   "color": "#333333"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+   "tag": "p",
+   "x": 19,
+   "y": 1986,
+   "w": 383.61,
+   "h": 57,
+   "box": {
+    "x": 19,
+    "y": 1985,
+    "w": 420,
+    "h": 60
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "Primary Button",
+   "tag": "a",
+   "x": 37,
+   "y": 2068,
+   "w": 99.2,
+   "h": 17,
+   "box": {
+    "x": 19,
+    "y": 2055,
+    "w": 135.2,
+    "h": 43
+   },
+   "size": 15,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 20,
+   "y": 2224,
+   "w": 636.22,
+   "h": 77,
+   "box": {
+    "x": 20,
+    "y": 2223,
+    "w": 640,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "text": "View as a Web Page Company Name123 Fake Street, SpringField, OR, 97477 US(123) 456-7890unsubscribe",
+   "tag": "td",
+   "x": 221.27,
+   "y": 2353,
+   "w": 237.47,
+   "h": 104,
+   "box": {
+    "x": 0,
+    "y": 2333,
+    "w": 680,
+    "h": 145
+   },
+   "size": 12,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 20,
+   "y": 2499,
+   "w": 636.22,
+   "h": 77,
+   "box": {
+    "x": 20,
+    "y": 2498,
+    "w": 640,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 2598,
+   "tag": "center",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 240,
+   "y": 20,
+   "w": 200,
+   "h": 50,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 94,
+   "w": 680,
+   "h": 300,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 94,
+   "w": 680,
+   "h": 300,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 394,
+   "w": 680,
+   "h": 313,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 239.45,
+   "y": 644,
+   "w": 201.08,
+   "h": 43,
+   "tag": "td",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  },
+  {
+   "x": 239.45,
+   "y": 644,
+   "w": 201.08,
+   "h": 43,
+   "tag": "a",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#000000",
+   "radius": 4
+  },
+  {
+   "x": 0,
+   "y": 707,
+   "w": 680,
+   "h": 180,
+   "tag": "td",
+   "bg": "#222222",
+   "image": true,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 887,
+   "w": 680,
+   "h": 443,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 21,
+   "y": 907,
+   "w": 310,
+   "h": 310,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 349,
+   "y": 907,
+   "w": 310,
+   "h": 310,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 1330,
+   "w": 680,
+   "h": 373,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 22,
+   "y": 1350,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 240,
+   "y": 1350,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 458,
+   "y": 1350,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 1703,
+   "w": 680,
+   "h": 230,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 19,
+   "y": 1713,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 237,
+   "y": 1825,
+   "w": 135.2,
+   "h": 43,
+   "tag": "td",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  },
+  {
+   "x": 237,
+   "y": 1825,
+   "w": 135.2,
+   "h": 43,
+   "tag": "a",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#000000",
+   "radius": 4
+  },
+  {
+   "x": 0,
+   "y": 1933,
+   "w": 680,
+   "h": 230,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 457,
+   "y": 1943,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 19,
+   "y": 2055,
+   "w": 135.2,
+   "h": 43,
+   "tag": "td",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  },
+  {
+   "x": 19,
+   "y": 2055,
+   "w": 135.2,
+   "h": 43,
+   "tag": "a",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#000000",
+   "radius": 4
+  },
+  {
+   "x": 0,
+   "y": 2203,
+   "w": 680,
+   "h": 130,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 2478,
+   "w": 680,
+   "h": 120,
+   "tag": "table",
+   "bg": "#709f2b",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#222222"
+}

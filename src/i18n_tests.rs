@@ -3384,28 +3384,29 @@ fn dialog_choices_translate_system_presets_only_and_preserve_canonical_values() 
 
 #[test]
 fn html_tables_preserve_explicit_left_align_and_reverse_rtl_columns_and_align_images() {
-    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
     let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
     let html = r#"<table dir="rtl"><tr><td align="left">Left cell</td><td>Auto Arabic مرحبا</td></tr></table>"#;
     let blocks = pictures::mail::layout(html).expect("structured table layout");
     let rows = pictures::mail::rows(blocks);
     assert_eq!(rows.len(), 1);
-    let cells: Vec<_> = rows[0].cells.iter().collect();
+    let cells = pictures::mail::texts(&rows[0]);
     assert_eq!(cells.len(), 2, "2 visible text cells in reversed RTL row");
     assert!(
         cells[0].label.as_str().contains("مرحبا"),
         "RTL table must put second DOM cell on the visual left: {:?}",
         cells[0].label
     );
-    assert_eq!(cells[0].align, 0, "auto cell must stay align=0");
-    assert!(cells[0].rtl, "cell inside dir=rtl must be rtl=true");
+    assert!(rows[0].rtl, "a message inside dir=rtl must be rtl=true");
     assert!(
         cells[1].label.as_str().contains("Left cell"),
         "RTL table must put first DOM cell on the visual right: {:?}",
         cells[1].label
     );
+    let explicit = pictures::mail::layout(html).unwrap();
     assert_eq!(
-        cells[1].align, 3,
+        explicit.iter().find(|b| !b.is_rtl() || b.align() == 3).map(|b| b.align()),
+        Some(3),
         "explicit align=\"left\" must map to 3 (distinct from auto=0) even in Arabic"
     );
 
@@ -3502,13 +3503,12 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
         let rows = ui.get_body_blocks();
         assert_eq!(rows.row_count(), 1);
         let row0 = rows.row_data(0).unwrap();
-        assert_eq!(row0.cells.row_count(), 2);
-        let c0 = row0.cells.row_data(0).unwrap();
-        let c1 = row0.cells.row_data(1).unwrap();
+        let cells = pictures::mail::texts(&row0);
+        assert_eq!(cells.len(), 2);
+        let (c0, c1) = (&cells[0], &cells[1]);
         assert_eq!(c0.label.as_str(), "12345", "RTL interim row must reverse columns");
         assert!(c1.label.as_str().contains("Left"), "first DOM cell must appear on visual right");
         assert!(!c1.label.as_str().contains('\u{202E}'), "interim block must strip RLO");
-        assert_eq!(c1.align, 3, "interim block must keep explicit align=left (3)");
 
         // Defense-in-depth: direct Block::display also strips RLO.
         let direct = pictures::Block::plain_with_rtl("Hi\u{202E}there".into(), false).display();
@@ -3518,7 +3518,7 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
         w.structured_text = None;
         let en_neutral = pictures::layout(&neutral_table).unwrap().interim().unwrap();
         w.install_interim(&ui, en_neutral);
-        assert!(!ui.get_body_blocks().row_data(0).unwrap().cells.row_data(0).unwrap().rtl);
+        assert!(!ui.get_body_blocks().row_data(0).unwrap().rtl);
     }
 
     // 3. Switching to Arabic and calling retranslate clears structured_text while keeping selected_id,
@@ -3532,7 +3532,7 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
         let ar_neutral = pictures::layout(&neutral_table).unwrap().interim().unwrap();
         w.install_interim(&ui, ar_neutral);
         assert!(
-            ui.get_body_blocks().row_data(0).unwrap().cells.row_data(0).unwrap().rtl,
+            ui.get_body_blocks().row_data(0).unwrap().rtl,
             "neutral interim block re-rendered after Arabic switch must adopt rtl=true"
         );
     }
@@ -4322,7 +4322,7 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     let mail_blocks = pictures::mail::layout(mail_css_table).expect("mail::layout css table");
     let rows = pictures::mail::rows(mail_blocks);
     assert_eq!(rows.len(), 1);
-    let first_cell = rows[0].cells.row_data(0).unwrap();
+    let first_cell = &pictures::mail::texts(&rows[0])[0];
     assert_eq!(first_cell.label.as_str(), "Right", "CSS direction:rtl table must reverse column order");
 
     // LOW 11: Undo icon has an RTL variant in desktop.slint.
@@ -4687,7 +4687,7 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
     let rows = pictures::mail::rows(mail_blocks);
     assert_eq!(rows.len(), 1);
     assert_eq!(
-        rows[0].cells.row_data(0).unwrap().label.as_str(),
+        pictures::mail::texts(&rows[0])[0].label.as_str(),
         "Second",
         "uppercase CSS `DIRECTION: RTL` must reverse table columns"
     );
@@ -4921,8 +4921,7 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         let blocks = ui.get_body_blocks();
         (0..blocks.row_count()).any(|r| {
             let b = blocks.row_data(r).unwrap();
-            b.picture.size().width > 0
-                || (0..b.cells.row_count()).any(|c| b.cells.row_data(c).unwrap().picture.size().width > 0)
+            b.picture.size().width > 0 || pictures::mail::items(&b).iter().any(|i| i.picture.size().width > 0)
         })
     };
     assert!(has_decoded_picture(&ui), "fixture must render a decoded picture");

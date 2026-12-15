@@ -1,0 +1,242 @@
+{
+ "width": 680,
+ "height": 200,
+ "images": [],
+ "texts": [
+  {
+   "text": "First hybrid column holds a table.",
+   "tag": "td",
+   "x": 60,
+   "y": 22,
+   "w": 205.44,
+   "h": 16,
+   "box": {
+    "x": 50,
+    "y": 10,
+    "w": 290,
+    "h": 40
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Second hybrid column holds a table.",
+   "tag": "td",
+   "x": 350,
+   "y": 22,
+   "w": 225.7,
+   "h": 16,
+   "box": {
+    "x": 340,
+    "y": 10,
+    "w": 290,
+    "h": 40
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Narrow side",
+   "tag": "td",
+   "x": 58,
+   "y": 80,
+   "w": 74.7,
+   "h": 16,
+   "box": {
+    "x": 50,
+    "y": 70,
+    "w": 160,
+    "h": 36
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "The wide side keeps its own three hundred and sixty pixels.",
+   "tag": "td",
+   "x": 218,
+   "y": 80,
+   "w": 325.3,
+   "h": 36,
+   "box": {
+    "x": 210,
+    "y": 70,
+    "w": 360,
+    "h": 56
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Column in a div parent",
+   "tag": "td",
+   "x": 119.95,
+   "y": 170,
+   "w": 140.08,
+   "h": 16,
+   "box": {
+    "x": 40,
+    "y": 156,
+    "w": 300,
+    "h": 44
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "text": "Its neighbour in the same div",
+   "tag": "td",
+   "x": 400.5,
+   "y": 170,
+   "w": 179,
+   "h": 16,
+   "box": {
+    "x": 340,
+    "y": 156,
+    "w": 300,
+    "h": 44
+   },
+   "size": 14,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 136,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 10,
+   "w": 290,
+   "h": 40,
+   "tag": "td",
+   "bg": "#e8f1ff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 340,
+   "y": 10,
+   "w": 290,
+   "h": 40,
+   "tag": "td",
+   "bg": "#ffeede",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 70,
+   "w": 160,
+   "h": 36,
+   "tag": "td",
+   "bg": "#dff5e1",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 210,
+   "y": 70,
+   "w": 360,
+   "h": 56,
+   "tag": "td",
+   "bg": "#fbe4f0",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 156,
+   "w": 600,
+   "h": 44,
+   "tag": "div",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 156,
+   "w": 300,
+   "h": 44,
+   "tag": "td",
+   "bg": "#efe6ff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 340,
+   "y": 156,
+   "w": 300,
+   "h": 44,
+   "tag": "td",
+   "bg": "#fff6cc",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#f2f2f2"
+}

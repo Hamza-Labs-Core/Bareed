@@ -1,10 +1,105 @@
 # Newsletter rendering regressions
 
-These local fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all 23 messages, or run the checks without writing PNGs.
+These local fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture every fixture and corpus page, or run the checks without writing PNGs.
 
 ```powershell
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
+
+## Sixth review of `f384cea`: layout engine and browser gate
+
+Five rounds of fixes to the projection of HTML onto Slint layouts kept trading one template for another, because nothing measured the result against a browser. This round replaces the projection with a layout engine in Rust (see [README](README.md#layout-and-the-browser-gate)) and holds it to [reference boxes](corpus/reference/) captured from headless Edge. The renderer at `f384cea` produced no geometry outside Slint, so it cannot be run through the gate. Its column below is what the reviewers measured in the app. The first-run column is the rewritten engine before any of its browser differences were fixed, which is where every gate case started.
+
+### Gate
+
+Largest distance, in pixels, between an edge of a reference box and the reader's, and the boxes outside the tolerance of 4 pixels or 2 percent.
+
+| Page | First run of the engine | Now |
+| --- | ---: | ---: |
+| cerberus-hybrid | 2598.0, 55 of 55 failing | 3.0, 0 of 55 |
+| cerberus-fluid | 1558.0, 29 of 29 | 1.1, 0 of 29 |
+| cerberus-responsive | 2468.0, 55 of 55 | 2.7, 0 of 55 |
+| boilerplate-inlined | 21.3, 11 of 11 | 0.9, 0 of 11 |
+| mjml-two-column | 18.6, 19 of 19 | 0.6, 0 of 19 |
+| mjml-three-column | 18.5, 19 of 19 | 1.0, 0 of 19 |
+| mjml-hero | 550.0, 9 of 9 | 0.9, 0 of 9 |
+| mjml-social | 32.0, 16 of 16 | 0.7, 0 of 16 |
+| mjml-rtl | 18.6, 12 of 12 | 0.6, 0 of 12 |
+| foundation-hero | 303.3, 26 of 26 | 1.0, 0 of 26 |
+| foundation-sidebar | 21.5, 37 of 37 | 2.0, 0 of 37 |
+| foundation-order | 145.6, 30 of 30 | 1.0, 0 of 30 |
+| bulletproof-button | 159.0, 9 of 9 | 0.9, 0 of 9 |
+| bulletproof-background | 64.2, 6 of 6 | 0.6, 0 of 6 |
+| outlook-reply | 291.9, 1 of 19 | 1.7, 0 of 19 |
+| arabic-newsletter | 18.7, 12 of 12 | 0.7, 0 of 12 |
+| review-01 to review-12 (11 pages) | 2 pages failing, see below | 3.9 at most, 0 of 99 |
+| 23 reading-pane fixtures | all failing | 1.7 at most, 0 of 182 |
+
+Part of the first-run distance was the references, not the engine: the first capture ran in quirks mode and in the system's dark colour scheme, and compared the page title as text. The capture now forces standards mode and the light scheme. The rest were browser rules the engine did not have yet, each found by a failing case: alignment from `align` and `<center>` stops at a table while `text-align` passes through; user-agent margins are in `em` of the element's own font size; `<br><br>` makes an empty line; a clipped zero-height preheader still separates margins; a percentage `max-width` picture asks for no minimum width; a spanning cell widens its columns towards their preferred widths first; `line-height: normal` rounds ascent, descent and gap separately; a table's CSS width is its border box.
+
+### Findings
+
+Each finding has a page in the [corpus](corpus/src/) whose reference the gate checks, and a test in `src/pictures/mail/tests.rs` that states the rule in numbers. The engine was written against the corpus before the review pages existed. Nine of the eleven review pages passed on their first run. The two failures are quoted.
+
+| # | Finding, as measured at `f384cea` | Gate page and test | Now |
+| --- | --- | --- | --- |
+| 1 | Hybrid and MJML columns that wrap a table stack; `max-width:50%` is dropped; 160/360 is forced to 50/50; columns in a `<div>` stack | `review-01-hybrid-columns`, `mjml-*`, `review_01_*` | Side by side at 0, 300; 160 then 360; MJML's `min-width:480px` class rule applies |
+| 2 | A child margin counts twice inside a painted parent: 400 x 250 instead of 420 x 210, outer box 87 px too tall; `max-width` treated as border box | `review-02-margins`, `review_02_*` | Margin applied once; `max-width:300px` with 20 px padding is 340 wide |
+| 3 | Sibling margins never collapse in a cell, card, column or frame: two `margin:20px 0` paragraphs are 40 apart | `review-03-collapse`, `review_03_*` | 20 apart; the larger of two margins wins |
+| 4 | `width` on a picture overrides its cell's percentage (30/70 becomes 50/50); `max-width` ignored (600 x 400 capped at 300 renders 584 x 389) | `review-04-image-widths`, `review_04_*` | 180 x 120 in the 30 percent cell; 300 x 200 |
+| 5 | A picture's background and border paint across the 600 px cell | `review-05-image-paint`, `review_05_*` | Painted on the picture's own 220 x 70 box |
+| 6 | Bulletproof button in a sized hero ignores `width:200px` and `line-height:40px` and stretches to 111 x 158; Inky button tables are centred | `review-06-buttons`, `bulletproof-button`, `review_06_*` | 202 x 42 in the middle of the hero; the button table stays left |
+| 7 | Stepped nested tables are crushed to the innermost width | `review-07-nested-steps`, `review_07_*` | 600, 528, 456, 384, 312, 240 |
+| 8 | Inline pictures in one cell stack | `review-08-inline-images`, `mjml-social`, `review_08_*` | One line |
+| 9 | Borders vanish: a bordered single-child cell in a column of several runs, a painted bordered `<div>` around a table, a rounded table over a painted cell, MJML's outer `#f6f4ed` wrapper | `review-09-borders`, `review_09_*` | All painted with their widths, strokes and radius |
+| 10 | `direction:rtl` on a cell does not reverse hybrid columns; a nested `align=right width=360` table stretches; a `dir=rtl` table without a width moves right in a left-to-right body | `review-10-rtl`, `mjml-rtl`, `arabic-newsletter`, `review_10_*` | Reversed; 360 wide at the right; stays left |
+| 11 | The contrast rule recolours brand colours (white on `#2199e8` becomes black) and ignores backdrop pictures | `review_11_*` | An author's colour on an authored surface stands unless its contrast is under 1.35; over a picture it always stands; only text on the reader's own paper follows the theme |
+| 12 | `font-weight:normal` headings are bold; `border:0 none` does not reset; `<center>` and body backgrounds are dropped; padding is clamped at 32 px | `review-12-typography`, `review_12_*` | Fixed, 48 px of padding kept |
+| 13 | Direction overrides reach rendered text and buttons: a link labelled `invoice`, U+202E, `fdp.exe` displays as `invoiceexe.pdf` | `review_13_*` | U+202A to U+202E and U+2066 to U+2069 are removed from every label, run of text and alternative text before layout |
+| 14 | The page jumps when pictures load (a `height=""` picture reserves nothing and the button below moves 570 px); the "Pictures blocked" banner arrives late and pushes the page 45 px | `review_14_*`, `shown::*`, `the_picture_banner_arrives_with_the_message` | See below |
+
+The two review pages that failed on their first run:
+
+```
+review-05-image-paint        worst    20.0px  failing   2 of   5
+    image 0: ours 240,30 200x50 browser 230,20 220x70
+    image 1: ours 280,123 120x40 browser 270,114 140x60
+review-08-inline-images      worst     7.0px  failing   1 of   8
+    text "alabelbesideitsiconandasecon": ours 84,74 274x16 browser 84,75 281x16
+```
+
+The first was the comparison: a browser measures a picture with its border and padding, and the gate compared the content box. The paint was already where the browser has it. The second was the engine: white space that opens a run of text after a picture was dropped, so each run sat one space too far left.
+
+### Found by looking, not by the gate
+
+The gate compares boxes, and a box can be right while the paint inside it is not. Putting the reader's pixels beside the browser's ([Cerberus hybrid](side/cerberus-hybrid.png), [MJML two columns](side/mjml-two-column.png), [bulletproof button](side/bulletproof-button.png): browser left, reader right) showed two-line bold headings in the MJML page with their lines 14 px apart where the browser has 18. The box was 36 px tall in both.
+
+Slint takes a line height as a factor of the face's natural height, and the engine kept the natural height of a family per "bold or not". Arial at weight 900 is Arial Black, a taller face. Once any message had used it, every bold Arial run after it was given Arial Black's factor:
+
+```
+a_heavier_face_seen_first_does_not_lend_its_metrics_to_bold_text
+bold line-height factor alone 0.870, after a black run 0.709
+```
+
+The metrics are now kept per family, exact weight and slant.
+
+### Pictures that arrive later
+
+Nothing may be fetched before the picture policy has decided, so a picture nobody has seen has no known size. What can be known is used:
+
+1. A picture with a declared width and height reserves that room, as before.
+2. A picture inside the message (`data:`) says its size in its first bytes. It reserves its room before it is decoded.
+3. The size of every picture decoded in this session is remembered by source. A message opened again reserves the room of its pictures from the first frame. A first open of a `height=""` picture still grows when the picture arrives: its height is not knowable without loading it.
+4. A picture that failed keeps a small place with its alternative text.
+
+The reader now evaluates the picture policy from the store while it reads the message, and shows the banner in the same turn as the text. The worker still decides again before any request, and is the only one that loads. A banner the worker later withdraws is the remaining case in which the page can move.
+
+### What stayed
+
+- No source is loaded by the layout. `every_source_is_a_leaf_the_picture_policy_decides_about` checks that `<img>`, `background`, CSS `url()` and body backgrounds become leaves for the policy, that plain `http` sources and Outlook's VML are not carried over, and that a page lays out with every picture absent.
+- Hostile nesting falls back to rich text before any recursion: 97 nested elements, 20,000 nested blocks and 5,000 nested tables return at the parser (`hostile_nesting_falls_back_without_deep_recursion`). The deepest accepted tree lays out on a test thread's stack.
+- A 503 KB newsletter, the largest reader copy accepted, is sanitized to 100 KB and laid out into 802 items in 38 ms in an optimized build (`the_largest_newsletter_the_reader_takes_lays_out_quickly`). A message over 512 KB is not laid out and never was: it shows its rich text.
+- Colours on authored surfaces are identical in the light and the dark theme (`colours_are_the_same_in_both_themes_wherever_the_author_painted`).
 
 ## Fifth review of `055ab6d`
 

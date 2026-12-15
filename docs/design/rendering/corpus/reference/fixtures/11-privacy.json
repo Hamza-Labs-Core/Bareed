@@ -1,0 +1,41 @@
+{
+ "width": 680,
+ "height": 82,
+ "images": [],
+ "texts": [
+  {
+   "text": "Your weekly digest",
+   "tag": "div",
+   "x": 8,
+   "y": 8,
+   "w": 166.03,
+   "h": 22,
+   "box": {
+    "x": 8,
+    "y": 8,
+    "w": 664,
+    "h": 23
+   },
+   "size": 20,
+   "color": "#000000"
+  },
+  {
+   "text": "Three articles saved for later.",
+   "tag": "p",
+   "x": 8,
+   "y": 65,
+   "w": 206.31,
+   "h": 17,
+   "box": {
+    "x": 8,
+    "y": 65,
+    "w": 664,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [],
+ "paper": null
+}

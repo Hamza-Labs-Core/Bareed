@@ -1,0 +1,294 @@
+{
+ "width": 680,
+ "height": 573,
+ "images": [
+  {
+   "x": 280,
+   "y": 30,
+   "w": 120,
+   "h": 40
+  },
+  {
+   "x": 65,
+   "y": 130,
+   "w": 250,
+   "h": 142.84
+  },
+  {
+   "x": 365,
+   "y": 130,
+   "w": 250,
+   "h": 142.84
+  }
+ ],
+ "texts": [
+  {
+   "text": "Herons return to the lower marsh",
+   "tag": "div",
+   "x": 65,
+   "y": 291.84,
+   "w": 225.03,
+   "h": 38,
+   "box": {
+    "x": 65,
+    "y": 292.84,
+    "w": 250,
+    "h": 36
+   },
+   "size": 18,
+   "color": "#1f4d3a"
+  },
+  {
+   "text": "Six pairs were counted on the eastern bank this week, the highest number since the survey began.",
+   "tag": "div",
+   "x": 65,
+   "y": 351.84,
+   "w": 235.03,
+   "h": 60,
+   "box": {
+    "x": 65,
+    "y": 348.84,
+    "w": 250,
+    "h": 66
+   },
+   "size": 14,
+   "color": "#444444"
+  },
+  {
+   "text": "Read the survey",
+   "tag": "a",
+   "x": 142.66,
+   "y": 444.84,
+   "w": 94.67,
+   "h": 15,
+   "box": {
+    "x": 117.66,
+    "y": 434.84,
+    "w": 144.67,
+    "h": 35.59
+   },
+   "size": 13,
+   "color": "#ffffff"
+  },
+  {
+   "text": "Reed cutting starts on Monday",
+   "tag": "div",
+   "x": 365,
+   "y": 291.84,
+   "w": 190.03,
+   "h": 38,
+   "box": {
+    "x": 365,
+    "y": 292.84,
+    "w": 250,
+    "h": 36
+   },
+   "size": 18,
+   "color": "#1f4d3a"
+  },
+  {
+   "text": "Volunteers are welcome from nine. Bring gloves and waterproof boots.",
+   "tag": "div",
+   "x": 365,
+   "y": 351.84,
+   "w": 216.36,
+   "h": 38,
+   "box": {
+    "x": 365,
+    "y": 348.84,
+    "w": 250,
+    "h": 44
+   },
+   "size": 14,
+   "color": "#444444"
+  },
+  {
+   "text": "Sign up",
+   "tag": "a",
+   "x": 467.95,
+   "y": 422.84,
+   "w": 44.09,
+   "h": 15,
+   "box": {
+    "x": 442.95,
+    "y": 412.84,
+    "w": 94.09,
+    "h": 35.59
+   },
+   "size": 13,
+   "color": "#ffffff"
+  },
+  {
+   "text": "You receive this because you joined the marsh group.",
+   "tag": "div",
+   "x": 197.45,
+   "y": 529.44,
+   "w": 285.08,
+   "h": 14,
+   "box": {
+    "x": 65,
+    "y": 530.44,
+    "w": 550,
+    "h": 12
+   },
+   "size": 12,
+   "color": "#777777"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 572.44,
+   "tag": "div",
+   "bg": "#f6f4ed",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 100,
+   "tag": "div",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 100,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 100,
+   "w": 600,
+   "h": 400.44,
+   "tag": "div",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 100,
+   "w": 600,
+   "h": 400.44,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 117.66,
+   "y": 434.84,
+   "w": 144.67,
+   "h": 35.59,
+   "tag": "td",
+   "bg": "#1f4d3a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  },
+  {
+   "x": 117.66,
+   "y": 434.84,
+   "w": 144.67,
+   "h": 35.59,
+   "tag": "a",
+   "bg": "#1f4d3a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  },
+  {
+   "x": 442.95,
+   "y": 412.84,
+   "w": 94.09,
+   "h": 35.59,
+   "tag": "td",
+   "bg": "#1f4d3a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  },
+  {
+   "x": 442.95,
+   "y": 412.84,
+   "w": 94.09,
+   "h": 35.59,
+   "tag": "a",
+   "bg": "#1f4d3a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 3
+  }
+ ],
+ "paper": "#f6f4ed"
+}
