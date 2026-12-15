@@ -6051,7 +6051,7 @@ impl Store {
             return Ok(None);
         };
         let cfg = self.unpack(&raw)?;
-        Ok(crate::pictures::normalized_auth_host(val(&cfg, "/imapHost").as_str()))
+        Ok(crate::pictures::trusted_host_name(&val(&cfg, "/imapHost")))
     }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
     fn provider_of(&self, account: &str) -> Option<String> {

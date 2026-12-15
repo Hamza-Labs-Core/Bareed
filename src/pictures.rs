@@ -2145,10 +2145,32 @@ fn auth_headers_failed(headers: &[&AuthHeader], provider: ReceivingProvider) -> 
     dmarc_actionable_fail
 }
 
+/// Normalizes a server hostname for use as a trusted `authserv-id`, or `None`
+/// when it is not a DNS name: empty, `localhost`, or an IP literal in any
+/// spelling (`127.0.0.1`, `::1`, `[::1]`). A DNS hostname never contains
+/// `[`, `]` or `:`, so anything still holding one is rejected too.
+pub(crate) fn trusted_host_name(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    if inner.is_empty()
+        || inner == "localhost"
+        || inner.parse::<std::net::IpAddr>().is_ok()
+        || inner.contains(['[', ']', ':'])
+    {
+        return None;
+    }
+    Some(host)
+}
+
 fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
     let id = id.trim().trim_end_matches('.').to_ascii_lowercase();
-    let host = trusted_host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if id.is_empty() || host.is_empty() {
+    let Some(host) = trusted_host_name(trusted_host) else {
+        return false;
+    };
+    if id.is_empty() {
         return false;
     }
     if id == host {
