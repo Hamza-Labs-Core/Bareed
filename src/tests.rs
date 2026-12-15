@@ -1467,7 +1467,7 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     let m = |from: &str, subject: &str| json!({"from":from,"subject":subject});
     assert_eq!(
         crate::new_mail_text(&[m("Ann Lee", "Lunch?")], "me@x.test"),
-        ("Ann Lee".to_owned(), "Lunch?".to_owned())
+        ("\u{2068}Ann Lee\u{2069}".to_owned(), "\u{2068}Lunch?\u{2069}".to_owned())
     );
     assert_eq!(
         crate::new_mail_text(&[m("", " ")], ""),
@@ -1476,7 +1476,10 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     let many = [m("Ann", "a"), m("Bo", "b"), m("Ann", "c"), m("Cy", "d"), m("Di", "e")];
     assert_eq!(
         crate::new_mail_text(&many, "me@x.test"),
-        ("5 new messages in me@x.test".to_owned(), "From Ann, Bo, Cy and 1 more".to_owned())
+        (
+            "5 new messages in \u{2066}me@x.test\u{2069}".to_owned(),
+            "From \u{2068}Ann\u{2069}, \u{2068}Bo\u{2069}, \u{2068}Cy\u{2069} and 1 more".to_owned()
+        )
     );
 }
 
@@ -1727,8 +1730,9 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     assert_eq!(s.calendars(&id).unwrap().len(), 3);
     // The invitation's organizer, attendees and responses are kept and shown.
     let details = crate::calendar::details(&w1);
-    assert!(details.contains("Organizer: Ann Lee <ann@x.test>") && details.contains("Your response: No response yet"), "{details}");
-    assert!(details.contains("Bo <bo@y.test> · Accepted, optional") && details.contains("Reminder: 15 minutes before"), "{details}");
+    let clean_details = crate::bidi::strip_bidi_controls(&details);
+    assert!(clean_details.contains("Organizer: Ann Lee <ann@x.test>") && clean_details.contains("Your response: No response yet"), "{details}");
+    assert!(clean_details.contains("Bo <bo@y.test> · Accepted, optional") && clean_details.contains("Reminder: 15 minutes before"), "{details}");
     assert!(crate::calendar::is_invite(&w1));
 
     // Switching a calendar off hides its events from the month, and back on shows them.
@@ -2096,9 +2100,9 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
         !r2.swap(false, SeqCst)
     });
     let wait = std::time::Duration::from_secs(5);
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Call\u{2069}");
     // Refused, so not recorded; it is tried again and then recorded.
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Call\u{2069}");
     let recorded = Instant::now();
     while s.reminded(here).unwrap().is_empty() && recorded.elapsed() < wait {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2107,14 +2111,14 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
     // A new event's reminder registers at once, not on the next poll.
     let added = Instant::now();
     add("Standup");
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Standup");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Standup\u{2069}");
     assert!(added.elapsed() < std::time::Duration::from_secs(2), "{:?}", added.elapsed());
     // Mail traffic doesn't wake it and nothing shows twice.
     s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
     // Switching the calendar back on reminds for it.
     s.show_calendar(&account, "fam", true).unwrap();
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Hidden party");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Hidden party\u{2069}");
     let stopping = Instant::now();
     clock.stop();
     assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
@@ -2380,7 +2384,7 @@ fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_not
     assert_eq!(saved["autoReplies"]["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
     assert_eq!(saved["autoReplies"]["scheduledEndDateTime"]["timeZone"], "Pacific Standard Time");
     // 08:00 Pacific on Dec 20 was 16:00 UTC: on at noon UTC on Dec 21.
-    assert_eq!(banner(&s), "Automatic replies are on for me@outlook.com until Dec 27, 2026 17:00 (Pacific Standard Time).");
+    assert_eq!(banner(&s), "Automatic replies are on for \u{2066}me@outlook.com\u{2069} until Dec 27, 2026 17:00 (Pacific Standard Time).");
 
     // A refused change surfaces and leaves the local copy (and the banner) as they were.
     *fail.lock().unwrap() = true;
@@ -2482,6 +2486,22 @@ fn automatic_replies_need_consent_or_a_microsoft_account_and_failures_change_not
     let err = jobs::execute(&s, &imap, json!({"op":"auto-replies-read"})).unwrap_err();
     assert_eq!(err.to_string(), crate::autoreply::NOT_AVAILABLE);
     assert_eq!(s.auto_replies(&imap).unwrap(), Value::Null);
+}
+
+#[test]
+fn trusted_auth_host_rejects_ip_literals_in_any_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = |email: &str, host: &str| {
+        s.connect_account(json!({"email":email,"provider":"imap","imapHost":host,"smtpHost":"127.0.0.1",
+            "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":email,"password":"x","folders":[]})).unwrap()
+    };
+    for (i, host) in ["[::1]", "[2001:db8::1]", " [::1]. ", "127.0.0.1", "::1", "LOCALHOST.", "[127.0.0.1]"].iter().enumerate() {
+        let id = account(&format!("ip{i}@x.test"), host);
+        assert_eq!(s.trusted_auth_host(&id).unwrap(), None, "{host:?} must never be a trusted authserv-id");
+    }
+    let named = account("named@x.test", " Mail.Example.TEST. ");
+    assert_eq!(s.trusted_auth_host(&named).unwrap().as_deref(), Some("mail.example.test"));
 }
 
 #[test]
@@ -3355,8 +3375,22 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
 
 #[test]
 fn sent_copy_notices_report_submission_and_preserve_cancellation_warnings() {
-    assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
-    assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+    {
+        let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
+        assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+    }
+    {
+        let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        assert_eq!(
+            submission_status(&json!({"notice":"Copy failed"})),
+            format!("{} Copy failed", crate::i18n::tr("Message submitted."))
+        );
+        assert_eq!(
+            submission_status(&json!({"cancelled":true,"notice":"Check Sent"})),
+            format!("{} Check Sent", crate::i18n::tr("Returned to Drafts."))
+        );
+    }
 }
 
 /// An IMAP account with an inbox, an archive and a Junk folder, and no server.
@@ -7826,9 +7860,9 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(html.contains("Content-Security-Policy"));
     assert!(html.contains("Tax &lt;2026&gt; &amp; Notes"));
-    assert!(html.contains("Accountant &lt;cpa@example.test&gt;"));
-    assert!(html.contains("Me &lt;me@example.test&gt;"));
-    assert!(html.contains("Spouse &lt;spouse@example.test&gt;"));
+    assert!(html.contains("\u{2068}Accountant\u{2069} &lt;\u{2066}cpa@example.test\u{2069}&gt;"));
+    assert!(html.contains("\u{2068}Me\u{2069} &lt;\u{2066}me@example.test\u{2069}&gt;"));
+    assert!(html.contains("\u{2068}Spouse\u{2069} &lt;\u{2066}spouse@example.test\u{2069}&gt;"));
     assert!(html.contains("return_&lt;2026&gt;.pdf"));
     assert!(html.contains("<b>attached</b>"));
     assert!(!html.contains("<script>"));
@@ -15065,7 +15099,7 @@ mod toolbar {
     use std::time::Duration;
     slint::slint! {
         #[edition = "1.19"]
-        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/desktop.slint";
+        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/widgets.slint";
         export component Probe inherits Window {
             in property <bool> active;
             in property <string> action;
@@ -15082,9 +15116,11 @@ mod toolbar {
         }
         export component InfoBarProbe inherits Window {
             in property <bool> rtl;
+            in property <string> warning: @tr("Pictures were blocked to protect your privacy");
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
+            in property <bool> wrap;
             out property <length> bar-h: bar.bar-height;
             out property <length> icon-x: bar.icon-x;
             out property <length> icon-w: bar.icon-width;
@@ -15103,7 +15139,8 @@ mod toolbar {
                 y: 0px;
                 width: root.bar-w;
                 rtl: root.rtl;
-                message: @tr("Pictures were blocked to protect your privacy");
+                wrap: root.wrap;
+                message: root.warning;
                 action1-text: @tr("Download pictures");
                 action1-hint: @tr("Download pictures for this message");
                 action2-text: root.a2-text;
@@ -15193,6 +15230,201 @@ mod toolbar {
         assert_eq!(ui.get_tip(), "Focused");
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
         assert_eq!(ui.get_tip(), "");
+    }
+
+    fn link_warning() -> InfoBarProbe {
+        use crate::pictures::{self, BlockReason, Decision, PolicyInput};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = InfoBarProbe::new().unwrap();
+        let desktop = crate::Desktop::new().unwrap();
+        let policy = PolicyInput {
+            sender: "x@airline-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![pictures::AuthHeader {
+                kind: pictures::AuthHeaderKind::Auth,
+                value: "mx.test; dkim=pass header.d=airline-example.test".into(),
+                above_boundary: true,
+            }],
+            html: r#"<a href="https://click.tracker-example.test/abc">airline-example.test</a>
+                <a href="https://click.tracker-example.test/def">payments-example.test</a>"#.into(),
+            ..Default::default()
+        };
+        let (decision, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
+        let Decision::Block(reason) = decision else { panic!("expected link warning") };
+        assert_eq!(reason, BlockReason::LinkDomainMismatch);
+        pictures::set_picture_reason(&desktop, Some(reason), link);
+        assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+        ui.set_warning(desktop.get_suspicious_picture_message());
+        ui.set_wrap(true);
+        ui.set_a2_text("".into());
+        ui
+    }
+
+    #[test]
+    fn suspicious_reasons_wrap() {
+        let ui = link_warning();
+        ui.set_bar_w(260.);
+        for rtl in [false, true] {
+            ui.set_rtl(rtl);
+            let h = ui.get_bar_h();
+            assert!(h > 30., "expected wrapped warning, got {h}px");
+            if rtl {
+                assert!(ui.get_a1_x() + ui.get_a1_w() <= ui.get_msg_x());
+            } else {
+                assert!(ui.get_msg_x() + ui.get_msg_w() <= ui.get_a1_x());
+            }
+        }
+    }
+
+    #[test]
+    fn suspicious_reasons_hosts() {
+        let ui = link_warning();
+        let label = ui.get_bar_label();
+        assert!(label.contains("payments-example.test") && label.contains("click.tracker-example.test"), "{label}");
+        assert!(label.contains(&crate::bidi::safe_address("payments-example.test")));
+        assert!(label.contains(&crate::bidi::safe_address("click.tracker-example.test")));
+        assert!(!label.contains('…') && !label.contains("..."));
+    }
+
+    #[test]
+    fn suspicious_reasons_clear_previous_hosts() {
+        use crate::pictures::{self, BlockReason, PolicyInput};
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        let policy = PolicyInput {
+            html: r#"<a href="https://evil.test">bank-example.test</a>"#.into(),
+            ..Default::default()
+        };
+        let (_, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
+        pictures::set_picture_reason(&desktop, Some(BlockReason::LinkDomainMismatch), link);
+        assert!(desktop.get_suspicious_picture_message().contains("bank-example.test"));
+        for (reason, text) in [
+            (BlockReason::AuthFailure, "failed authentication"),
+            (BlockReason::DisplayNameImpersonation, "different email address"),
+            (BlockReason::ProviderSpamFlag, "marked this message as spam"),
+        ] {
+            pictures::set_picture_reason(&desktop, Some(reason), None);
+            assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+            assert!(desktop.get_suspicious_picture_message().contains(text));
+            assert!(desktop.get_picture_warning().shown.is_empty());
+            assert!(desktop.get_picture_warning().target.is_empty());
+        }
+    }
+
+    #[test]
+    fn suspicious_reasons_name_the_unrelated_organization() {
+        use crate::pictures::{self, AuthHeader, AuthHeaderKind, BlockReason, Decision, PathHints, PolicyInput};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&desktop);
+        // Named by its own stamp, or shown only by stamps too many to keep.
+        for (orgs, more_orgs, text) in [
+            (vec!["relay-example.onmicrosoft.com".to_owned()], false, "relayed this message as if it came from"),
+            (vec![], true, "relayed this message through Microsoft 365"),
+        ] {
+            let named = !orgs.is_empty();
+            let policy = PolicyInput {
+                sender: "noreply@harbor-example.test".into(),
+                trusted_auth_host: "mx.test".into(),
+                auth_headers: vec![AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test".into(),
+                    above_boundary: true,
+                }],
+                path_hints: PathHints {
+                    orgs,
+                    more_orgs,
+                    hybrid: true,
+                    sfp_1501: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let verdict = pictures::judge_pictures(&policy, |_, _| false);
+            let Decision::Block(reason) = verdict.decision else { panic!("expected a warning") };
+            assert_eq!(reason, BlockReason::ForeignTenant);
+            pictures::set_picture_reason(&desktop, Some(reason), verdict.detail);
+            assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+            let message = desktop.get_suspicious_picture_message();
+            assert!(message.contains(text), "{message}");
+            assert_eq!(
+                message.contains(&crate::bidi::safe_address("relay-example.onmicrosoft.com")),
+                named,
+                "{message}"
+            );
+            assert!(message.contains(&crate::bidi::safe_address("harbor-example.test")), "{message}");
+        }
+        // Without a relay marker the same finding is a note, not a warning.
+        let policy = PolicyInput {
+            sender: "noreply@harbor-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test".into(),
+                above_boundary: true,
+            }],
+            path_hints: PathHints {
+                orgs: vec!["parent-example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let verdict = pictures::judge_pictures(&policy, |_, _| false);
+        assert_eq!(verdict.decision, Decision::Allow);
+        assert!(verdict.detail.is_none());
+        pictures::set_picture_reason(&desktop, None, verdict.detail);
+        pictures::set_authorship_note(&desktop, &verdict.authorship, &policy.sender);
+        assert_eq!(desktop.get_picture_block_reason(), "");
+        let note = desktop.get_authorship_message();
+        assert!(
+            note.starts_with("We checked how this message arrived, but couldn't confirm it came from ")
+                && note.contains("It arrived through the Microsoft 365 organization"),
+            "{note}"
+        );
+        assert!(note.contains(&crate::bidi::safe_address("parent-example.test")), "{note}");
+        assert!(note.contains(&crate::bidi::safe_address("harbor-example.test")), "{note}");
+    }
+
+    #[test]
+    fn path_only_mail_shows_a_neutral_note_and_never_a_verified_one() {
+        use crate::pictures::{self, Authorship};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&desktop);
+        let sender = "noreply@harbor-example.test";
+        let domain = crate::bidi::safe_address("harbor-example.test");
+        pictures::set_authorship_note(&desktop, &Authorship::PathOnly { relay: "outlook.com".into() }, sender);
+        let note = desktop.get_authorship_message();
+        assert_eq!(
+            note,
+            format!(
+                "This message came through {}'s mail servers, but we couldn't confirm {domain} sent it.",
+                crate::bidi::safe_address("outlook.com")
+            )
+        );
+        for unnamed in [
+            Authorship::PathOnly { relay: String::new() },
+            Authorship::ForeignTenant { org: String::new(), relayed: false },
+        ] {
+            pictures::set_authorship_note(&desktop, &unnamed, sender);
+            let note = desktop.get_authorship_message();
+            assert_eq!(
+                note,
+                format!("We checked how this message arrived, but couldn't confirm it came from {domain}."),
+                "{unnamed:?}"
+            );
+        }
+        for quiet in [
+            Authorship::Signed("harbor-example.test".into()),
+            Authorship::ForeignTenant { org: "relay-example.onmicrosoft.com".into(), relayed: true },
+            Authorship::Failed,
+            Authorship::Unknown,
+        ] {
+            pictures::set_authorship_note(&desktop, &quiet, sender);
+            assert_eq!(desktop.get_authorship_message(), "", "{quiet:?}");
+        }
     }
 
     #[test]
@@ -17173,7 +17405,9 @@ fn unblock_sender_reports_domain_block_honestly_without_trusting() {
     .unwrap();
     let status = res["status"].as_str().unwrap();
     assert!(
-        status.contains("@spam-domain.test") && status.contains("Settings"),
+        status.contains("@spam-domain.test")
+            && status.contains("Accounts \u{2192} Junk email")
+            && status.contains("More \u{2192} Junk email options\u{2026}"),
         "Unblock sender must honestly report domain block: {status}"
     );
     assert!(
@@ -17965,4 +18199,151 @@ fn tdd_direct_mail_write_note_meeting_clears_legacy_not_junk_override_in_junk() 
         updated.get("notJunkOverride").is_none(),
         "direct Mail write (note_meeting) must clear legacy notJunkOverride on Junk records"
     );
+}
+
+#[test]
+fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::Model;
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    wire_notices(&ui);
+    ui.set_mode("Settings".into());
+    ui.set_release_version(env!("CARGO_PKG_VERSION").into());
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1180., 2400.));
+    let one = |label: &str| {
+        ElementHandle::find_by_accessible_label(&ui, label)
+            .next()
+            .unwrap_or_else(|| panic!("no element labelled {label:?}"))
+    };
+
+    // Slint's royalty-free licence, section 2 (a): the AboutSlint widget in an About screen.
+    let about: Vec<_> = ElementHandle::find_by_element_type_name(&ui, "AboutSlint").collect();
+    assert_eq!(about.len(), 1, "Settings shows AboutSlint once");
+    let size = about[0].size();
+    assert!(size.width >= 200. && size.height >= 60., "AboutSlint is laid out: {size:?}");
+    let badge = one("#MadeWithSlint");
+    let title = one("About Bareed");
+    assert!(badge.absolute_position().y > title.absolute_position().y, "the badge is in About Bareed");
+    assert!(one(&format!("Bareed {}", env!("CARGO_PKG_VERSION"))).is_valid());
+    assert!(one("Licence: MPL-2.0").is_valid());
+    assert!(one("Open the Mozilla Public License 2.0 in your browser").is_valid());
+
+    // The button opens the licences, read from THIRD-PARTY-NOTICES.txt.
+    assert!(!ui.get_notices_open());
+    one("Show the licences of the open-source software in Bareed").invoke_accessible_default_action();
+    assert!(ui.get_notices_open());
+    let text: String = ui.get_notices().iter().map(|l| format!("{l}\n")).collect();
+    for needle in [
+        "THIRD-PARTY SOFTWARE NOTICES FOR BAREED",
+        "Mozilla Public License 2.0",
+        "slint 1.19.1 (GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0)",
+        "Slint Royalty-free Desktop, Mobile, and Web Applications License",
+        "serde_json ",
+        "rustls ",
+        "webpki-roots ",
+        "rocksdb/LICENSE.Apache",
+        "Noto Sans Arabic font",
+        "SIL OPEN FONT LICENSE",
+        "Microsoft.Web.WebView2 1.0.3800.47 (WebView2LoaderStatic.lib, linked into Bareed.exe on Windows",
+        "Copyright (C) Microsoft Corporation. All rights reserved.",
+    ] {
+        assert!(text.contains(needle), "the licences mention {needle:?}");
+    }
+    assert!(!text.contains("GNU GENERAL PUBLIC LICENSE\n                       Version 3"), "Slint's GPL text is not ours to show");
+    let list: Vec<_> = ElementHandle::find_by_element_type_name(&ui, "ListView").collect();
+    assert_eq!(list.len(), 1, "the licences scroll in one list");
+    assert!(list[0].size().height > 300., "the list fills the view: {:?}", list[0].size());
+
+    // Close leaves the licences loaded for the next time.
+    one("Close open-source licences").invoke_accessible_default_action();
+    assert!(!ui.get_notices_open());
+    assert!(ui.get_notices().row_count() > 1000);
+    ui.hide().unwrap();
+}
+
+#[test]
+fn notices_file_lists_shipped_crates_from_cargo_lock() {
+    // Every package Cargo.lock pins for the app is either listed or not shipped
+    // (build tools, test helpers); the ones below always ship.
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap().replace("\r\n", "\n");
+    for name in ["slint", "rustls", "serde_json", "mail-parser", "rocksdb", "ammonia", "fernet", "webpki-roots"] {
+        let version = lock
+            .split("[[package]]")
+            .find_map(|p| {
+                p.contains(&format!("\nname = \"{name}\"\n"))
+                    .then(|| p.split("version = \"").nth(1)?.split('"').next())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("{name} is in Cargo.lock"));
+        assert!(
+            NOTICES.contains(&format!("\n{name} {version} (")),
+            "THIRD-PARTY-NOTICES.txt lists {name} {version}: run cargo xtask notices"
+        );
+    }
+}
+
+/// `BAREED_CAPTURE_ABOUT=1 cargo test capture_about_screenshots` writes the
+/// About Bareed screenshots to docs/design/about/.
+#[test]
+fn capture_about_screenshots() {
+    if std::env::var_os("BAREED_CAPTURE_ABOUT").is_none() {
+        return;
+    }
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        Platform, WindowAdapter,
+    };
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    struct Headless(std::rc::Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless(win.clone())));
+    i18n::register_bundled_fonts();
+    let ui = Desktop::new().unwrap();
+    wire_notices(&ui);
+    let (w, h) = (1180u32, 1500u32);
+    win.set_size(slint::PhysicalSize::new(w, h));
+    ui.set_mode("Settings".into());
+    ui.set_release_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_account_names(workspace::strings(&["alex@contoso.com"]));
+    ui.set_has_account(true);
+    ui.show().unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/about");
+    std::fs::create_dir_all(&dir).unwrap();
+    let capture = |name: &str, dark: bool, lang: i18n::Lang, notices: bool, crop: (u32, u32)| {
+        let _lang = i18n::test_support::ScopedLang::new(lang);
+        i18n::apply_ui_lang(&ui);
+        ui.set_dark(dark);
+        if notices {
+            ui.invoke_open_notices();
+        } else {
+            ui.set_notices_open(false);
+        }
+        slint::platform::update_timers_and_animations();
+        let mut buf = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+        win.request_redraw();
+        win.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, w as usize);
+        });
+        let (top, height) = crop;
+        let rgba: Vec<u8> = buf[(top * w) as usize..((top + height) * w) as usize]
+            .iter()
+            .flat_map(|p| [p.red, p.green, p.blue, p.alpha])
+            .collect();
+        image::save_buffer(dir.join(format!("{name}.png")), &rgba, w, height, image::ColorType::Rgba8).unwrap();
+    };
+    let about = (0, h);
+    capture("about-light", false, i18n::Lang::En, false, about);
+    capture("about-dark", true, i18n::Lang::En, false, about);
+    capture("about-ar-light", false, i18n::Lang::Ar, false, about);
+    capture("about-ar-dark", true, i18n::Lang::Ar, false, about);
+    capture("licences-light", false, i18n::Lang::En, true, (0, 900));
+    capture("licences-ar-dark", true, i18n::Lang::Ar, true, (0, 900));
 }

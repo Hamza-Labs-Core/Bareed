@@ -512,6 +512,37 @@ fn with_settings<T>(
     result
 }
 
+/// Learns a work or school account's own organization once and caches it on
+/// the account, so the picture policy can tell its stamps on a message from a
+/// sender's. It asks for nothing beyond the sign-in's existing `User.Read`.
+/// When the organization cannot be read, the policy keeps treating the
+/// account as before, and the next sync tries again.
+fn learn_tenant(io: &mut Io, config: &mut Value, g: &graph::Graph) -> Result<()> {
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    let home = val(config, "/homeId");
+    let tenant = home.rsplit_once('.').map_or("", |(_, tenant)| tenant);
+    // Only a directory tenant has an organization to read: personal accounts
+    // sign in to one fixed tenant that the policy already knows.
+    let known = config["tenant"].is_object()
+        || crate::pictures::OwnTenant::from_config(config).is_some()
+        || tenant.len() != 36;
+    if known {
+        return Ok(());
+    }
+    match g.organization() {
+        Ok(found) => {
+            config["tenant"] = found.clone();
+            io.emit(&json!({"credentials":{"tenant":found}}))
+        }
+        Err(_) => {
+            WARNING.call_once(|| {
+                eprintln!("Bareed W_TENANT: Could not read the account's organization. Messages are checked without it.")
+            });
+            Ok(())
+        }
+    }
+}
+
 fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env) -> Result<()> {
     let mut refreshed = false;
     io.emit(&json!({"ready":true}))?;
@@ -734,6 +765,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
+                    learn_tenant(io, &mut config, &g)?;
                     if config["categoryConsentMissing"] != true {
                         match with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
                             Ok(json!(g.master_categories()?))
@@ -1505,6 +1537,16 @@ fn carddav_contact_photo(
         }) {
             c
         } else {
+            // Respect persisted discovery-absent cooldown so accounts whose server has no
+            // CardDAV address book do not re-run .well-known/PROPFIND discovery every minute.
+            let recent_absent = !stored_for.is_empty()
+                && stored_for == cache_for
+                && config["carddavDiscoverFailedAt"]
+                    .as_i64()
+                    .is_some_and(|ts| now.saturating_sub(ts) < CARDDAV_REDISCOVER_COOLDOWN_SECS);
+            if recent_absent {
+                return Ok(CardDavOutcome::CollectionMissing);
+            }
             match discover_carddav_addressbook(url_str, &user, &pass, env)? {
                 CardDavDiscovery::AddressBook(found) => {
                     {
@@ -1517,15 +1559,25 @@ fn carddav_contact_photo(
                     config["carddavDiscoveredUrl"] = json!(found);
                     config["carddavDiscoveredFor"] = json!(cache_for);
                     config["carddavRediscoveredAt"] = Value::Null;
+                    config["carddavDiscoverFailedAt"] = Value::Null;
                     freshly_discovered = true;
                     let _ = io.emit(&json!({"credentials":{
                         "carddavDiscoveredUrl": found,
                         "carddavDiscoveredFor": cache_for,
-                        "carddavRediscoveredAt": null
+                        "carddavRediscoveredAt": null,
+                        "carddavDiscoverFailedAt": null
                     }}));
                     found
                 }
-                CardDavDiscovery::Absent => return Ok(CardDavOutcome::CollectionMissing),
+                CardDavDiscovery::Absent => {
+                    config["carddavDiscoveredFor"] = json!(cache_for);
+                    config["carddavDiscoverFailedAt"] = json!(now);
+                    let _ = io.emit(&json!({"credentials":{
+                        "carddavDiscoveredFor": cache_for,
+                        "carddavDiscoverFailedAt": now
+                    }}));
+                    return Ok(CardDavOutcome::CollectionMissing);
+                }
                 CardDavDiscovery::AuthError | CardDavDiscovery::OriginMismatch => {
                     return Ok(CardDavOutcome::AuthError);
                 }

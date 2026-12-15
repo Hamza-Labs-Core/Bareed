@@ -57,11 +57,29 @@ pub enum AvatarSource {
 
 /// Extension hook allowing the BIMI branch (`t3/sender-logos`) to plug brand logos
 /// into priority slot #3 (`AvatarSource::BrandLogo`) without altering contact/directory logic.
-pub type BrandLogoLookup = Arc<dyn Fn(&str, &str) -> Option<DecodedAvatar> + Send + Sync>;
+/// Optional brand-logo lookup hook (tier 3, between organisation directory photo and initials).
+/// Receives `(account, normalized_address, policy)` so the implementation can enforce
+/// picture policy and `AuthorshipVerdict::Signed` before returning any brand logo.
+pub type BrandLogoLookup =
+    Arc<dyn Fn(&str, &str, &AvatarPolicy) -> Option<DecodedAvatar> + Send + Sync>;
 
-/// Picture-policy context passed with an avatar request so junk, suspicious, and
-/// blocked-picture senders never trigger remote photo fetches (while local contact
-/// photos stored in Bareed still display).
+/// Production brand-logo lookup wired into `AvatarLoader` in `main.rs`.
+/// Coordinates with `t3/sender-logos` (`bimi.rs`): reads any verified logo persisted
+/// in the encrypted store only when `policy.allows_photo()` (`AuthorshipVerdict::Signed`,
+/// not suspicious, not on hold). Never performs unverified lookups.
+pub fn default_brand_logo_lookup(store: Arc<Store>) -> BrandLogoLookup {
+    Arc::new(move |account: &str, address: &str, policy: &AvatarPolicy| {
+        if !policy.allows_photo() {
+            return None;
+        }
+        let domain = pictures::address_domain(address)?;
+        let raw = store.cached_brand_logo(account, &domain).ok()??;
+        decode_photo(&raw).ok()
+    })
+}
+
+/// Picture-policy context passed with an avatar request so junk, suspicious, unverified,
+/// and blocked-picture senders never trigger remote photo fetches or show cached photos.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvatarPolicy {
     pub folder: String,
@@ -71,10 +89,8 @@ pub struct AvatarPolicy {
     pub authorship: AuthorshipVerdict,
 }
 
-/// Authorship verdict hook for the `t3/authorship` branch.
-/// Once `t3/authorship` populates verdicts on messages, a same-tenant
-/// organisation directory photo is ONLY looked up for `Signed` senders
-/// (`PathOnly` and `ForeignTenant` are refused).
+/// Sender authorship verdict derived solely from [`crate::pictures::Authorship::signed_domain`].
+/// Fails closed: ONLY [`AuthorshipVerdict::Signed`] allows showing or fetching photos for mail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthorshipVerdict {
     #[default]
@@ -82,15 +98,42 @@ pub enum AuthorshipVerdict {
     Signed,
     PathOnly,
     ForeignTenant,
+    Failed,
 }
 
 impl AuthorshipVerdict {
-    /// Parses an optional persisted authorship verdict (populated by `t3/authorship`).
+    /// Converts a computed [`crate::pictures::Authorship`] using `signed_domain()` as
+    /// the sole positive trust gate.
+    pub fn from_authorship(a: &pictures::Authorship) -> Self {
+        if a.signed_domain().is_some() {
+            return Self::Signed;
+        }
+        match a {
+            pictures::Authorship::Signed(_) => Self::Signed,
+            pictures::Authorship::PathOnly { .. } => Self::PathOnly,
+            pictures::Authorship::ForeignTenant { .. } => Self::ForeignTenant,
+            pictures::Authorship::Failed => Self::Failed,
+            pictures::Authorship::Unknown => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Signed => "signed",
+            Self::PathOnly => "path_only",
+            Self::ForeignTenant => "foreign_tenant",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a persisted authorship verdict from brief or thread JSON.
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "signed" => Self::Signed,
             "path_only" | "pathonly" => Self::PathOnly,
             "foreign_tenant" | "foreigntenant" => Self::ForeignTenant,
+            "failed" => Self::Failed,
             _ => Self::Unknown,
         }
     }
@@ -102,14 +145,20 @@ impl AuthorshipVerdict {
             Self::Unknown => 1,
             Self::PathOnly => 2,
             Self::ForeignTenant => 3,
+            Self::Failed => 4,
         };
         if rank(self) >= rank(other) { self } else { other }
     }
 
-    /// Whether a same-tenant Microsoft directory photo lookup is allowed.
-    /// `PathOnly` and `ForeignTenant` are always blocked; `Signed` is allowed.
+    /// Fails closed: only an aligned DKIM-signed verdict (`signed_domain().is_some()`)
+    /// grants positive trust for displaying or looking up photos on mail.
+    pub fn allows_verified_photo(self) -> bool {
+        matches!(self, Self::Signed)
+    }
+
+    /// Alias kept for clarity at directory lookup call sites.
     pub fn allows_same_tenant_directory(self) -> bool {
-        matches!(self, Self::Signed | Self::Unknown)
+        self.allows_verified_photo()
     }
 }
 
@@ -122,6 +171,27 @@ impl Default for AvatarPolicy {
             pictures_allowed: true,
             authorship: AuthorshipVerdict::Unknown,
         }
+    }
+}
+
+impl AvatarPolicy {
+    /// Policy for non-mail surfaces (People address book, compose recipient chips,
+    /// and verified compose autocomplete candidates) where no incoming email headers exist.
+    pub fn trusted_surface() -> Self {
+        Self {
+            folder: String::new(),
+            folder_role: String::new(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::Signed,
+        }
+    }
+
+    /// Whether ANY photo (cached, local, remote, directory, or brand logo) may be shown
+    /// or looked up under this policy. Fails closed on `PathOnly`, `ForeignTenant`,
+    /// `Failed`, `Unknown`, suspicious messages, and messages on hold (`!pictures_allowed`).
+    pub fn allows_photo(&self) -> bool {
+        self.authorship.allows_verified_photo() && !self.suspicious && self.pictures_allowed
     }
 }
 
@@ -700,7 +770,7 @@ fn remote_photo_allowed(
     true
 }
 
-/// Resolves an avatar for `(account, address)` at timestamp `now` with default policy.
+/// Resolves an avatar for `(account, address)` at timestamp `now` on a trusted non-mail surface.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn fetch_avatar_at(
     store: &Store,
@@ -715,7 +785,7 @@ pub fn fetch_avatar_at(
         name,
         address,
         now,
-        &AvatarPolicy::default(),
+        &AvatarPolicy::trusted_surface(),
         None,
         &|| false,
     )?
@@ -737,7 +807,7 @@ pub fn fetch_avatar_with_brand(
         name,
         address,
         now,
-        &AvatarPolicy::default(),
+        &AvatarPolicy::trusted_surface(),
         brand_logo,
         &|| false,
     )?
@@ -746,8 +816,10 @@ pub fn fetch_avatar_with_brand(
 
 /// Core priority-ordered avatar resolver returning a rich [`FetchOutcome`]:
 /// - Checks setting & cancellation token (never caches disabled/cancelled results)
-/// - Priority 1a: Local contact photo / vCard `PHOTO` (always allowed, even for junk/Proton)
-/// - Enforces picture policy before any remote lookup
+/// - Enforces [`AvatarPolicy::allows_photo`] (`AuthorshipVerdict::Signed`, not suspicious,
+///   not held) BEFORE local contact photos, encrypted cache, remote lookups, or brand logos
+/// - Priority 1a: Local contact photo / vCard `PHOTO` (allowed once authorship/hold gate passes)
+/// - Enforces picture policy before any remote lookup or brand logo
 /// - Runs contact-id check before honoring any negative cache entry
 /// - Preserves original `fetched_at` on cache hit
 /// - Never writes 7-day negative cache for non-fetched, consent-missing, or transient failures
@@ -770,19 +842,20 @@ pub fn resolve_avatar(
         });
     }
 
-    let brand_or_initials = || -> ResolvedAvatar {
-        if let Some(lookup) = brand_logo {
-            if let Some(logo) = lookup(account, &norm) {
-                return ResolvedAvatar::with_photo(AvatarSource::BrandLogo, logo, name, address);
-            }
-        }
-        ResolvedAvatar::initials_only(name, address)
-    };
-
     if cancelled() || !store.show_contact_photos()? {
         trace_avatar(account, &norm, "skipped=disabled-or-cancelled");
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
+            cacheable: false,
+        });
+    }
+
+    // Fail closed: no photo (local, cached, remote, directory, or brand logo) may ever
+    // show for PathOnly, ForeignTenant, Failed, Unknown, suspicious, or held messages.
+    if !policy.allows_photo() {
+        trace_avatar(account, &norm, "skipped=authorship-or-hold");
+        return Ok(FetchOutcome::Skipped {
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
         });
     }
@@ -793,7 +866,7 @@ pub fn resolve_avatar(
     let start_purge_rev = store.avatar_purge_rev(account)?;
 
     // Priority 1a: Local contact photo or vCard PHOTO stored in Bareed (works for ALL accounts,
-    // including Proton, and even when remote pictures are blocked by policy).
+    // including Proton, once authorship/hold gate has passed).
     let contact = store.contact_for_email(account, &norm)?;
     if let Some((ref c, _)) = contact {
         if let Some(local_photo) = local_contact_photo(c) {
@@ -807,20 +880,31 @@ pub fn resolve_avatar(
 
     let Some(config) = store.try_config(account)? else {
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
         });
     };
 
     // Enforce picture policy: junk, suspicious, blocked-sender, and blocked-picture senders
-    // must make ZERO remote photo lookups.
+    // must make ZERO remote photo lookups and must NEVER invoke brand logos.
     if !remote_photo_allowed(store, account, &config, name, &norm, policy) {
         trace_avatar(account, &norm, "skipped=picture-policy");
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
         });
     }
+
+    // Brand logo tier 3 closure is ONLY invoked after both authorship (`Signed`) and
+    // picture policy (`remote_photo_allowed`) have succeeded.
+    let brand_or_initials = || -> ResolvedAvatar {
+        if let Some(lookup) = brand_logo {
+            if let Some(logo) = lookup(account, &norm, policy) {
+                return ResolvedAvatar::with_photo(AvatarSource::BrandLogo, logo, name, address);
+            }
+        }
+        ResolvedAvatar::initials_only(name, address)
+    };
 
     let provider = val(&config, "/provider");
     let contact_id = contact
@@ -831,6 +915,7 @@ pub fn resolve_avatar(
     let had_contact = contact_id.is_some();
 
     // Check encrypted cache (preserving original `fetched_at`!).
+    // Authorship & picture policy are already verified above before honoring any cached photo.
     // Run contact-id check before honoring a negative cache entry: if the sender became a
     // contact since a previous non-contact negative entry, bypass the stale negative cache.
     if let Some(cached) = store.cached_avatar(account, &norm)? {
@@ -847,6 +932,13 @@ pub fn resolve_avatar(
                 }
             } else if !had_contact || cached.had_contact {
                 trace_avatar(account, &norm, "cache-hit=no-photo");
+                let brand = brand_or_initials();
+                if brand.photo.is_some() {
+                    return Ok(FetchOutcome::Photo {
+                        avatar: brand,
+                        fetched_at: cached.fetched_at,
+                    });
+                }
                 return Ok(FetchOutcome::NoPhoto {
                     fetched_at: cached.fetched_at,
                 });
@@ -907,7 +999,7 @@ pub fn resolve_avatar(
     if cancelled() || !store.show_contact_photos()? {
         trace_avatar(account, &norm, "cancelled-before-dispatch");
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
         });
     }
@@ -923,7 +1015,7 @@ pub fn resolve_avatar(
     if cancelled() || !store.show_contact_photos()? {
         trace_avatar(account, &norm, "cancelled-after-dispatch");
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
         });
     }
@@ -944,7 +1036,7 @@ pub fn resolve_avatar(
     if reply["noPhoto"] == true {
         if cancelled() || !store.show_contact_photos()? {
             return Ok(FetchOutcome::Skipped {
-                avatar: brand_or_initials(),
+                avatar: ResolvedAvatar::initials_only(name, address),
                 cacheable: false,
             });
         }
@@ -959,11 +1051,18 @@ pub fn resolve_avatar(
         if !committed {
             trace_avatar(account, &norm, "aborted=purge-rev-changed");
             return Ok(FetchOutcome::Skipped {
-                avatar: brand_or_initials(),
+                avatar: ResolvedAvatar::initials_only(name, address),
                 cacheable: false,
             });
         }
         trace_avatar(account, &norm, "remote=no-photo");
+        let brand = brand_or_initials();
+        if brand.photo.is_some() {
+            return Ok(FetchOutcome::Photo {
+                avatar: brand,
+                fetched_at: now,
+            });
+        }
         return Ok(FetchOutcome::NoPhoto { fetched_at: now });
     }
 
@@ -977,7 +1076,7 @@ pub fn resolve_avatar(
             if let Ok(decoded) = decode_photo(&raw) {
                 if cancelled() || !store.show_contact_photos()? {
                     return Ok(FetchOutcome::Skipped {
-                        avatar: brand_or_initials(),
+                        avatar: ResolvedAvatar::initials_only(name, address),
                         cacheable: false,
                     });
                 }
@@ -994,7 +1093,7 @@ pub fn resolve_avatar(
                     if !committed {
                         trace_avatar(account, &norm, "aborted=purge-rev-changed");
                         return Ok(FetchOutcome::Skipped {
-                            avatar: brand_or_initials(),
+                            avatar: ResolvedAvatar::initials_only(name, address),
                             cacheable: false,
                         });
                     }
@@ -1013,7 +1112,7 @@ pub fn resolve_avatar(
 
     if cancelled() || !store.show_contact_photos()? {
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
         });
     }
@@ -1027,8 +1126,15 @@ pub fn resolve_avatar(
         .unwrap_or(false);
     if !committed {
         return Ok(FetchOutcome::Skipped {
-            avatar: brand_or_initials(),
+            avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
+        });
+    }
+    let brand = brand_or_initials();
+    if brand.photo.is_some() {
+        return Ok(FetchOutcome::Photo {
+            avatar: brand,
+            fetched_at: now,
         });
     }
     Ok(FetchOutcome::NoPhoto { fetched_at: now })
@@ -1064,9 +1170,11 @@ struct LoaderState {
     pending_set: HashSet<(String, String)>,
     purged_accounts: HashMap<String, u64>,
     purge_atoms: HashMap<String, Arc<AtomicU64>>,
-    /// Per-`(account, address)` latest policy + monotonic revision + atomic for instant
+    /// Per-`(account, address)` latest policy + global monotonic revision + atomic for instant
     /// cancellation of superseded in-flight workers when policy tightens or relaxes.
     policy_state: HashMap<(String, String), (AvatarPolicy, u64, Arc<AtomicU64>)>,
+    policy_order: VecDeque<(String, String)>,
+    next_policy_rev: u64,
     active_workers: usize,
 }
 
@@ -1079,35 +1187,61 @@ impl LoaderState {
             .clone()
     }
 
+    fn alloc_policy_rev(&mut self) -> u64 {
+        self.next_policy_rev = self.next_policy_rev.wrapping_add(1).max(1);
+        self.next_policy_rev
+    }
+
+    fn touch_policy(&mut self, key: &(String, String)) {
+        if let Some(pos) = self.policy_order.iter().position(|k| k == key) {
+            self.policy_order.remove(pos);
+            self.policy_order.push_back(key.clone());
+        }
+    }
+
     fn policy_entry(
         &mut self,
         key: &(String, String),
         policy: &AvatarPolicy,
     ) -> (u64, Arc<AtomicU64>, bool) {
-        if let Some((prev_pol, rev, atom)) = self.policy_state.get_mut(key) {
-            if prev_pol != policy {
+        if self.policy_state.contains_key(key) {
+            self.touch_policy(key);
+            let changed = self
+                .policy_state
+                .get(key)
+                .is_some_and(|(prev_pol, _, _)| prev_pol != policy);
+            if changed {
+                let next_rev = self.alloc_policy_rev();
+                let (prev_pol, rev, atom) = self.policy_state.get_mut(key).unwrap();
                 *prev_pol = policy.clone();
-                *rev = rev.wrapping_add(1);
-                atom.store(*rev, Ordering::Release);
-                return (*rev, atom.clone(), true);
+                *rev = next_rev;
+                atom.store(next_rev, Ordering::Release);
+                return (next_rev, atom.clone(), true);
             }
+            let (_, rev, atom) = self.policy_state.get(key).unwrap();
             return (*rev, atom.clone(), false);
         }
-        if self.policy_state.len() > MAX_MEMORY_CACHE * 2 {
-            self.policy_state.clear();
+        // Bounded LRU eviction: never clear the whole map or reset revision numbers.
+        let cap = MAX_MEMORY_CACHE * 2;
+        while self.policy_order.len() >= cap {
+            if let Some(evicted) = self.policy_order.pop_front() {
+                self.policy_state.remove(&evicted);
+            }
         }
-        let atom = Arc::new(AtomicU64::new(0));
+        let rev = self.alloc_policy_rev();
+        let atom = Arc::new(AtomicU64::new(rev));
+        self.policy_order.push_back(key.clone());
         self.policy_state
-            .insert(key.clone(), (policy.clone(), 0, atom.clone()));
-        (0, atom, false)
+            .insert(key.clone(), (policy.clone(), rev, atom.clone()));
+        (rev, atom, false)
     }
 
     fn policy_atom_for(&mut self, key: &(String, String), policy: &AvatarPolicy) -> (u64, Arc<AtomicU64>) {
-        let entry = self
-            .policy_state
-            .entry(key.clone())
-            .or_insert_with(|| (policy.clone(), 0, Arc::new(AtomicU64::new(0))));
-        (entry.1, entry.2.clone())
+        if let Some((_, rev, atom)) = self.policy_state.get(key) {
+            return (*rev, atom.clone());
+        }
+        let (rev, atom, _) = self.policy_entry(key, policy);
+        (rev, atom)
     }
 
     fn touch_mem(&mut self, key: &(String, String)) {
@@ -1144,8 +1278,11 @@ impl LoaderState {
         self.pending.retain(|j| j.account != account);
         self.pending_set.retain(|(a, _)| a != account);
         self.policy_state.retain(|(a, _), _| a != account);
+        self.policy_order.retain(|(a, _)| a != account);
     }
 }
+
+type ReadyCallback = Arc<dyn Fn(String, String, ResolvedAvatar, i64, u64, u64, u64) + Send + Sync>;
 
 /// Bounded background avatar loader with per-address deduplication, cancellation on
 /// disable/account removal, and strict viewport-limited queuing.
@@ -1154,6 +1291,7 @@ pub struct AvatarLoader {
     shared: Arc<(Mutex<LoaderState>, Condvar)>,
     enabled_flag: Arc<AtomicBool>,
     gen_flag: Arc<AtomicU64>,
+    on_ready: ReadyCallback,
 }
 
 impl AvatarLoader {
@@ -1166,10 +1304,11 @@ impl AvatarLoader {
         Self::with_brand_logo(store, enabled, None, on_ready)
     }
 
+    #[cfg(test)]
     pub fn new_stamped(
         store: Arc<Store>,
         enabled: bool,
-        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64) + Send + Sync + 'static,
+        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64, u64) + Send + Sync + 'static,
     ) -> Self {
         Self::with_brand_logo_stamped(store, enabled, None, on_ready)
     }
@@ -1185,7 +1324,7 @@ impl AvatarLoader {
             store,
             enabled,
             brand_logo,
-            move |acct, addr, resolved, fetched_at, _, _| on_ready(acct, addr, resolved, fetched_at),
+            move |acct, addr, resolved, fetched_at, _, _, _| on_ready(acct, addr, resolved, fetched_at),
         )
     }
 
@@ -1193,7 +1332,7 @@ impl AvatarLoader {
         store: Arc<Store>,
         enabled: bool,
         brand_logo: Option<BrandLogoLookup>,
-        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64) + Send + Sync + 'static,
+        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64, u64) + Send + Sync + 'static,
     ) -> Self {
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
         let gen_flag = Arc::new(AtomicU64::new(0));
@@ -1210,11 +1349,13 @@ impl AvatarLoader {
                 purged_accounts: HashMap::new(),
                 purge_atoms: HashMap::new(),
                 policy_state: HashMap::new(),
+                policy_order: VecDeque::new(),
+                next_policy_rev: 0,
                 active_workers: 0,
             }),
             Condvar::new(),
         ));
-        let on_ready = Arc::new(on_ready);
+        let on_ready: ReadyCallback = Arc::new(on_ready);
         for _ in 0..MAX_CONCURRENCY {
             let shared = shared.clone();
             let store = store.clone();
@@ -1322,7 +1463,7 @@ impl AvatarLoader {
                                             transient_backoff: false,
                                         },
                                     );
-                                    Some((avatar, fetched_at))
+                                    Some((avatar, fetched_at, job_pol_rev))
                                 }
                                 FetchOutcome::NoPhoto { fetched_at } => {
                                     st.insert_mem(
@@ -1334,7 +1475,11 @@ impl AvatarLoader {
                                             transient_backoff: false,
                                         },
                                     );
-                                    Some((ResolvedAvatar::initials_only(&job.name, &job.address), fetched_at))
+                                    Some((
+                                        ResolvedAvatar::initials_only(&job.name, &job.address),
+                                        fetched_at,
+                                        job_pol_rev,
+                                    ))
                                 }
                                 FetchOutcome::TransientError => {
                                     // Short backoff in memory; NEVER 7 days, NEVER disk-cached.
@@ -1350,9 +1495,6 @@ impl AvatarLoader {
                                     None
                                 }
                                 FetchOutcome::Skipped { avatar, cacheable } => {
-                                    // Only cache BrandLogo for 7 days when definitively non-remote
-                                    // (`cacheable: true`). Policy-held BrandLogos are delivered
-                                    // without blocking a later Contact/Directory lookup.
                                     if avatar.photo.is_some() {
                                         if cacheable {
                                             st.insert_mem(
@@ -1365,19 +1507,48 @@ impl AvatarLoader {
                                                 },
                                             );
                                         }
-                                        Some((avatar, now))
+                                        Some((avatar, now, job_pol_rev))
+                                    } else if !job.policy.allows_photo() {
+                                        // Policy denied this address: emit initials replacement so
+                                        // the UI never retains a previously displayed photo.
+                                        Some((avatar, now, job_pol_rev))
                                     } else {
                                         None
                                     }
                                 }
                             }
+                        } else if st.enabled
+                            && !st.shutdown
+                            && st.gen == job_gen
+                            && cur_pv == purge_ver
+                            && cur_pol_rev != job_pol_rev
+                            && st
+                                .policy_state
+                                .get(&key)
+                                .is_some_and(|(cur_pol, _, _)| !cur_pol.allows_photo())
+                        {
+                            // Policy tightened while this worker ran: deliver an initials
+                            // replacement stamped with the current policy revision.
+                            Some((
+                                ResolvedAvatar::initials_only(&job.name, &job.address),
+                                now,
+                                cur_pol_rev,
+                            ))
                         } else {
                             None
                         }
                     };
 
-                    if let Some((resolved, fetched_at)) = notify_payload {
-                        on_ready(job.account, job.address, resolved, fetched_at, job_gen, purge_ver);
+                    if let Some((resolved, fetched_at, stamp_pol_rev)) = notify_payload {
+                        on_ready(
+                            job.account,
+                            job.address,
+                            resolved,
+                            fetched_at,
+                            job_gen,
+                            purge_ver,
+                            stamp_pol_rev,
+                        );
                     }
 
                     {
@@ -1394,14 +1565,33 @@ impl AvatarLoader {
             shared,
             enabled_flag,
             gen_flag,
+            on_ready,
         }
     }
 
-    /// Verifies that a UI callback's `(gen, purge_ver)` stamp is still current.
-    pub fn is_stamp_current(&self, account: &str, gen: u64, purge_ver: u64) -> bool {
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Verifies that a UI callback's `(gen, purge_ver, policy_rev)` stamp is still current.
+    pub fn is_stamp_current(
+        &self,
+        account: &str,
+        address: &str,
+        gen: u64,
+        purge_ver: u64,
+        policy_rev: u64,
+    ) -> bool {
         let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let cur_pv = st.purged_accounts.get(account).copied().unwrap_or(0);
-        st.enabled && !st.shutdown && st.gen == gen && cur_pv == purge_ver
+        if !st.enabled || st.shutdown || st.gen != gen || cur_pv != purge_ver {
+            return false;
+        }
+        let key = (account.to_owned(), normalize_email(address));
+        match st.policy_state.get(&key) {
+            Some((_, cur_rev, _)) => *cur_rev == policy_rev,
+            None => true,
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -1432,7 +1622,23 @@ impl AvatarLoader {
         cv.notify_all();
     }
 
-    /// Non-blocking UI-thread cache check. Returns `Some` only for non-transient fresh entries.
+    /// Non-blocking UI-thread cache check gated by `policy`.
+    /// Never returns a cached photo when `!policy.allows_photo()`.
+    pub fn get_cached_for_policy(
+        &self,
+        account: &str,
+        name: &str,
+        address: &str,
+        policy: &AvatarPolicy,
+    ) -> Option<ResolvedAvatar> {
+        if !policy.allows_photo() {
+            return None;
+        }
+        self.get_cached_at(account, name, address, chrono::Utc::now().timestamp())
+    }
+
+    /// Non-blocking UI-thread cache check (tests & trusted non-mail surfaces).
+    #[cfg(test)]
     pub fn get_cached(&self, account: &str, name: &str, address: &str) -> Option<ResolvedAvatar> {
         self.get_cached_at(account, name, address, chrono::Utc::now().timestamp())
     }
@@ -1466,98 +1672,138 @@ impl AvatarLoader {
         self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
     }
 
+    #[cfg(test)]
+    pub fn current_policy_rev(&self, account: &str, address: &str) -> Option<u64> {
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.policy_state
+            .get(&(account.to_owned(), normalize_email(address)))
+            .map(|(_, rev, _)| *rev)
+    }
+
     /// Replaces the viewport queue for `account` with `entries`:
     /// - Cancels pending jobs for `account` that are no longer visible;
     /// - Promotes pending jobs that are visible to the front of the queue;
     /// - Skips addresses already fresh in `mem_cache` or `in_flight`;
+    /// - When policy tightens to deny photos, immediately emits an initials replacement callback;
     /// - Bounds the queue to `MAX_PENDING_QUEUE`.
     pub fn set_visible(&self, account: &str, entries: &[AvatarRequest]) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.enabled || st.shutdown {
-            return;
-        }
         let now = chrono::Utc::now().timestamp();
-        let gen = st.gen;
-        let cur_pv = st.purged_accounts.get(account).copied().unwrap_or(0);
+        let mut denied_replacements: Vec<(String, String, String, u64, u64, u64)> = Vec::new();
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.enabled || st.shutdown {
+                return;
+            }
+            let gen = st.gen;
+            let cur_pv = st.purged_accounts.get(account).copied().unwrap_or(0);
 
-        // Collapse duplicate addresses conservatively (strictest policy wins),
-        // preserving first-seen display priority order.
-        let mut merged: Vec<(String, String, AvatarPolicy)> = Vec::new();
-        let mut index_by_addr: HashMap<String, usize> = HashMap::new();
-        for req in entries {
-            if req.account != account {
-                continue;
-            }
-            let norm = normalize_email(&req.address);
-            if norm.is_empty() {
-                continue;
-            }
-            if let Some(&idx) = index_by_addr.get(&norm) {
-                let merged_policy = merged[idx].2.merge_conservative(&req.policy);
-                merged[idx].2 = merged_policy;
-            } else {
-                index_by_addr.insert(norm.clone(), merged.len());
-                merged.push((norm, req.name.clone(), req.policy.clone()));
-            }
-        }
-
-        // Cancel stale pending jobs for this account that are no longer visible.
-        st.pending
-            .retain(|j| j.account != account || index_by_addr.contains_key(&j.address));
-        st.pending_set
-            .retain(|(a, addr)| a != account || index_by_addr.contains_key(addr));
-
-        // Iterate in reverse and push_front so the first visible item sits at the front.
-        for (norm, name, policy) in merged.into_iter().rev() {
-            let key = (account.to_owned(), norm.clone());
-            let (policy_rev, _, policy_changed) = st.policy_entry(&key, &policy);
-            if policy_changed {
-                // Policy tightened or relaxed: invalidate stale in-memory entry so the
-                // new policy takes effect immediately (and supersedes any in-flight worker).
-                st.mem_cache.remove(&key);
-                st.mem_order.retain(|k| k != &key);
-            }
-            let fresh_mem = st
-                .mem_cache
-                .get(&key)
-                .is_some_and(|cached| now < cached.expires_at);
-            if fresh_mem {
-                st.touch_mem(&key);
-                continue;
-            }
-            if st
-                .in_flight
-                .contains(&(account.to_owned(), norm.clone(), gen, cur_pv, policy_rev))
-            {
-                continue;
-            }
-            if st.pending_set.contains(&key) {
-                // Promote already-pending job to the front with updated conservative policy.
-                st.pending.retain(|j| !(j.account == account && j.address == norm));
-            } else {
-                st.pending_set.insert(key);
-            }
-            st.pending.push_front(PendingJob {
-                account: account.to_owned(),
-                address: norm,
-                name,
-                policy,
-                gen,
-                policy_rev,
-            });
-            while st.pending.len() > MAX_PENDING_QUEUE {
-                if let Some(evicted) = st.pending.pop_back() {
-                    st.pending_set.remove(&(evicted.account, evicted.address));
+            // Collapse duplicate addresses conservatively (strictest policy wins),
+            // preserving first-seen display priority order.
+            let mut merged: Vec<(String, String, AvatarPolicy)> = Vec::new();
+            let mut index_by_addr: HashMap<String, usize> = HashMap::new();
+            for req in entries {
+                if req.account != account {
+                    continue;
+                }
+                let norm = normalize_email(&req.address);
+                if norm.is_empty() {
+                    continue;
+                }
+                if let Some(&idx) = index_by_addr.get(&norm) {
+                    let merged_policy = merged[idx].2.merge_conservative(&req.policy);
+                    merged[idx].2 = merged_policy;
+                } else {
+                    index_by_addr.insert(norm.clone(), merged.len());
+                    merged.push((norm, req.name.clone(), req.policy.clone()));
                 }
             }
+
+            // Cancel stale pending jobs for this account that are no longer visible.
+            st.pending
+                .retain(|j| j.account != account || index_by_addr.contains_key(&j.address));
+            st.pending_set
+                .retain(|(a, addr)| a != account || index_by_addr.contains_key(addr));
+
+            // Iterate in reverse and push_front so the first visible item sits at the front.
+            for (norm, name, policy) in merged.into_iter().rev() {
+                let key = (account.to_owned(), norm.clone());
+                let (policy_rev, _, policy_changed) = st.policy_entry(&key, &policy);
+                if policy_changed {
+                    // Policy tightened or relaxed: invalidate stale in-memory entry so the
+                    // new policy takes effect immediately (and supersedes any in-flight worker).
+                    st.mem_cache.remove(&key);
+                    st.mem_order.retain(|k| k != &key);
+                    if !policy.allows_photo() {
+                        denied_replacements.push((
+                            account.to_owned(),
+                            norm.clone(),
+                            name.clone(),
+                            gen,
+                            cur_pv,
+                            policy_rev,
+                        ));
+                    }
+                }
+                if !policy.allows_photo() {
+                    // Fail closed immediately without queuing a worker when policy denies all photos.
+                    if st.pending_set.remove(&key) {
+                        st.pending.retain(|j| !(j.account == account && j.address == norm));
+                    }
+                    continue;
+                }
+                let fresh_mem = st
+                    .mem_cache
+                    .get(&key)
+                    .is_some_and(|cached| now < cached.expires_at);
+                if fresh_mem {
+                    st.touch_mem(&key);
+                    continue;
+                }
+                if st
+                    .in_flight
+                    .contains(&(account.to_owned(), norm.clone(), gen, cur_pv, policy_rev))
+                {
+                    continue;
+                }
+                if st.pending_set.contains(&key) {
+                    // Promote already-pending job to the front with updated conservative policy.
+                    st.pending.retain(|j| !(j.account == account && j.address == norm));
+                } else {
+                    st.pending_set.insert(key);
+                }
+                st.pending.push_front(PendingJob {
+                    account: account.to_owned(),
+                    address: norm,
+                    name,
+                    policy,
+                    gen,
+                    policy_rev,
+                });
+                while st.pending.len() > MAX_PENDING_QUEUE {
+                    if let Some(evicted) = st.pending.pop_back() {
+                        st.pending_set.remove(&(evicted.account, evicted.address));
+                    }
+                }
+            }
+            if !st.pending.is_empty() {
+                cv.notify_all();
+            }
         }
-        if !st.pending.is_empty() {
-            cv.notify_all();
+        for (acct, addr, name, gen, cur_pv, policy_rev) in denied_replacements {
+            (self.on_ready)(
+                acct,
+                addr.clone(),
+                ResolvedAvatar::initials_only(&name, &addr),
+                now,
+                gen,
+                cur_pv,
+                policy_rev,
+            );
         }
     }
 
-    /// Convenience helper queuing visible `(name, address)` pairs with default policy.
+    /// Convenience helper queuing visible `(name, address)` pairs on a trusted non-mail surface.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_visible(&self, account: &str, entries: &[(String, String)]) {
         let reqs: Vec<AvatarRequest> = entries
@@ -1566,7 +1812,7 @@ impl AvatarLoader {
                 account: account.to_owned(),
                 name: name.clone(),
                 address: addr.clone(),
-                policy: AvatarPolicy::default(),
+                policy: AvatarPolicy::trusted_surface(),
             })
             .collect();
         self.set_visible(account, &reqs);
@@ -1683,7 +1929,7 @@ impl AutocompleteWorker {
     pub fn new(
         store: Arc<Store>,
         debounce: Duration,
-        on_results: impl Fn(u64, String, i32, String, Vec<(String, String)>) + Send + Sync + 'static,
+        on_results: impl Fn(u64, String, i32, String, Vec<(String, String, bool)>) + Send + Sync + 'static,
     ) -> Self {
         let shared = Arc::new((
             Mutex::new(AutocompleteState {
@@ -1732,7 +1978,7 @@ impl AutocompleteWorker {
                 };
 
                 let items = store
-                    .autocomplete_people(&job.account, &job.query, 6)
+                    .autocomplete_people_with_eligibility(&job.account, &job.query, 6)
                     .unwrap_or_default();
 
                 let still_current = {

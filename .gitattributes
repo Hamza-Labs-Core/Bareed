@@ -1,1 +1,4 @@
 *.sh text eol=lf
+THIRD-PARTY-NOTICES.txt text eol=lf
+assets/free-email-domains.txt text eol=lf
+assets/free-email-domains.LICENSE.txt text eol=lf

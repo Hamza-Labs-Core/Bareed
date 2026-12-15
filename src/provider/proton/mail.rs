@@ -20,7 +20,7 @@ fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
             Some("5") => 7,
             _ => 2,
         })
-        .ok_or("Unknown Proton folder.")?;
+        .ok_or(crate::i18n::tr("Unknown Proton folder."))?;
     let recipients = |key: &str| {
         m[key]
             .as_array()
@@ -35,8 +35,8 @@ fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
         .map(|l| &l["Name"])
         .collect::<Vec<_>>();
     let at =
-        chrono::DateTime::from_timestamp(m["Time"].as_i64().ok_or("Missing message time.")?, 0)
-            .ok_or("Invalid message date.")?;
+        chrono::DateTime::from_timestamp(m["Time"].as_i64().ok_or(crate::i18n::tr("Missing message time."))?, 0)
+            .ok_or(crate::i18n::tr("Invalid message date."))?;
     let out = json!({"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
  "from":address(&m["Sender"]),"toRecipients":recipients("ToList"),"ccRecipients":recipients("CCList"),"bccRecipients":recipients("BCCList"),
  "receivedDateTime":at.to_rfc3339(),"isRead":!yes(&m["Unread"]),"isDraft":has("8")||has("1"),
@@ -49,7 +49,7 @@ fn next_endpoint(items: &[Value], endpoints: &mut HashSet<String>) -> Result<Str
     if items.len() >= 100 {
         let end = required(&items[items.len() - 1], "/ID")?;
         if !endpoints.insert(end.clone()) {
-            return Err("Proton repeated a message page.".into());
+            return Err(crate::i18n::tr("Proton repeated a message page.").into());
         }
         return Ok(end);
     }
@@ -68,13 +68,13 @@ impl Client {
                 return Ok(page);
             }
         }
-        Err("Proton repeatedly returned a stale message page.".into())
+        Err(crate::i18n::tr("Proton repeatedly returned a stale message page.").into())
     }
     // Restrict permanent deletion to messages still in Spam or Trash on the
     // server. Snapshot all IDs before deleting so paging cannot skip rows.
     pub(super) fn purge(&self, folder: &str, one: Option<&str>) -> Result<()> {
         if !matches!(folder, "3" | "4") {
-            return Err("Only Trash or Spam can be emptied.".into());
+            return Err(crate::i18n::tr("Only Trash or Spam can be emptied.").into());
         }
         let mut ids = HashSet::new();
         let mut end = String::new();
@@ -92,12 +92,12 @@ impl Client {
             }
             end = required(&messages[messages.len() - 1], "/ID")?;
             if before == ids.len() {
-                return Err("Proton repeated a message page.".into());
+                return Err(crate::i18n::tr("Proton repeated a message page.").into());
             }
         }
         if let Some(id) = one {
             if !ids.contains(id) {
-                return Err("This message has moved. Refresh first.".into());
+                return Err(crate::i18n::tr("This message has moved. Refresh first.").into());
             }
             ids.retain(|s| s == id);
         }
@@ -111,7 +111,7 @@ impl Client {
                 .as_array()
                 .is_some_and(|items| items.iter().any(|i| i["Response"]["Code"] != 1000))
             {
-                return Err("Proton could not delete every message.".into());
+                return Err(crate::i18n::tr("Proton could not delete every message.").into());
             }
         }
         Ok(())
@@ -215,7 +215,7 @@ impl Client {
             let event = self.get(&format!("/core/v4/events/{}", quote(&cursor)))?;
             if event["Refresh"].as_u64().unwrap_or(0) & 1 != 0 {
                 if reset {
-                    return Err("Proton repeatedly requested a mailbox rebuild.".into());
+                    return Err(crate::i18n::tr("Proton repeatedly requested a mailbox rebuild.").into());
                 }
                 catalogue = self.catalogue(io)?;
                 reset = true;
@@ -258,7 +258,7 @@ impl Client {
                         || !item["Subject"].is_string()
                         || !item["Sender"].is_object()
                     {
-                        return Err("Incomplete Proton message.".into());
+                        return Err(crate::i18n::tr("Incomplete Proton message.").into());
                     }
                 }
                 let mut msg = self.describe(io, &item, &mut catalogue)?;
@@ -275,6 +275,7 @@ impl Client {
                         "authResults",
                         "spamFlag",
                         "exchangeScl",
+                        "pathHints",
                         "policyEvidenceVersion",
                     ] {
                         msg[field] = Value::Null;
@@ -286,7 +287,7 @@ impl Client {
             }
             let next = required(&event, "/EventID")?;
             if next == cursor && yes(&event["More"]) {
-                return Err("Proton event cursor did not advance.".into());
+                return Err(crate::i18n::tr("Proton event cursor did not advance.").into());
             }
             cursor = next;
             io.emit(&json!({"cursor":"proton","value":cursor}))?;
@@ -415,7 +416,7 @@ impl Client {
                 bad["Response"]["Error"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Proton rejected this change.")
+                    .unwrap_or(crate::i18n::tr("Proton rejected this change."))
                     .to_owned(),
             )
             .into());

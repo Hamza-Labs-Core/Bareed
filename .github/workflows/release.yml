@@ -30,18 +30,18 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check the tag is on main and matches its Cargo.toml
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           test "$(git show "$GITHUB_SHA:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)" = "${TAG#v}"
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist/release
           merge-multiple: true
@@ -78,7 +78,7 @@ jobs:
             cp "$RUNNER_TEMP/release.json" website/release.json
             cargo xtask site "$VERSION"
             cargo xtask verify-feed
-            git add website/release.json website/index.html
+            git add website/release.json website/index.html website/ar/index.html
             if git diff --cached --quiet; then
               echo "main already points at $VERSION"
               exit 0

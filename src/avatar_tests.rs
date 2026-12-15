@@ -321,6 +321,12 @@ fn contact_photo_is_shown_in_list_row_pixel_test() {
                 "subject": "Quarterly review",
                 "isRead": false,
                 "categories": [],
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "spf=pass smtp.mailfrom=external.test; dkim=pass header.d=external.test; dmarc=pass header.from=external.test"
+                }],
                 "from": {"emailAddress": {"name": "Ann Green", "address": "ann@external.test"}},
                 "body": {"content": "Hello from Ann"},
                 "receivedDateTime": "2026-12-10T10:00:00Z",
@@ -901,7 +907,7 @@ fn bimi_brand_logo_slot_sits_between_directory_photo_and_initials() {
     store
         .save_config("plain", &json!({"id":"plain","provider":"imap","email":"me@x.test"}))
         .unwrap();
-    let hook: BrandLogoLookup = Arc::new(move |_acct, addr| {
+    let hook: BrandLogoLookup = Arc::new(move |_acct, addr, _policy| {
         (addr == "news@acme.test").then(|| bimi_img.clone())
     });
     let res = fetch_avatar_with_brand(&store, "plain", "Acme", "news@acme.test", 1_700_000_000, Some(&hook)).unwrap();
@@ -939,6 +945,7 @@ fn ui_surfaces_rtl_mirroring_arabic_initials_and_no_flicker_in_place_update() {
                 "id": "a1",
                 "provider": "imap",
                 "email": "me@x.test",
+                "imapHost": "mail.x.test",
                 "folders": [{"id":"Inbox","name":"Inbox","role":"inbox"}]
             }),
         )
@@ -965,6 +972,12 @@ fn ui_surfaces_rtl_mirroring_arabic_initials_and_no_flicker_in_place_update() {
                 "subject": "مرحبا",
                 "isRead": false,
                 "categories": [],
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "mail.x.test; spf=pass smtp.mailfrom=x.test; dkim=pass header.d=x.test; dmarc=pass header.from=x.test"
+                }],
                 "from": {"emailAddress": {"name": "أحمد محمود", "address": "ahmad@x.test"}},
                 "body": {"content": "Hello"},
                 "receivedDateTime": "2026-12-10T10:00:00Z",
@@ -1004,22 +1017,24 @@ fn ui_surfaces_rtl_mirroring_arabic_initials_and_no_flicker_in_place_update() {
     assert!(ui.get_show_reading_avatar());
     assert!(ui.get_reading_has_avatar_photo());
 
-    // Pixel test: LTR puts green avatar on the left half of the list column; RTL mirrors it to the right half!
+    // Pixel test: LTR puts green avatar on the left edge of the list column; RTL mirrors
+    // both the list column and the avatar inside it to the right edge!
     ui.show().unwrap();
     ui.window().set_size(slint::PhysicalSize::new(1180, 740));
-    let avg_green_x = |rtl: bool| -> f64 {
+    let avg_green_offset_in_list = |rtl: bool| -> f64 {
         ui.set_rtl(rtl);
         slint::platform::update_timers_and_animations();
         let shot = ui.window().take_snapshot().unwrap();
         let w_px = shot.width() as usize;
-        // Restrict to the message list column (x: 220..570) and first row (y: 120..220).
+        // In 1180px window: LTR list column sits at x=278..602; RTL list column sits at x=578..902.
+        let (x_start, x_end) = if rtl { (575usize, 905usize) } else { (275usize, 605usize) };
         let mut sum_x = 0usize;
         let mut count = 0usize;
-        for y in 120..220 {
-            for x in 220..570 {
+        for y in 120..240 {
+            for x in x_start..x_end {
                 let p = shot.as_slice()[y * w_px + x];
                 if p.g > 180 && p.r < 80 && p.b < 80 {
-                    sum_x += x;
+                    sum_x += x - x_start;
                     count += 1;
                 }
             }
@@ -1027,11 +1042,11 @@ fn ui_surfaces_rtl_mirroring_arabic_initials_and_no_flicker_in_place_update() {
         assert!(count >= 200, "expected green avatar pixels in list row for rtl={rtl}, found {count}");
         sum_x as f64 / count as f64
     };
-    let ltr_x = avg_green_x(false);
-    let rtl_x = avg_green_x(true);
+    let ltr_off = avg_green_offset_in_list(false);
+    let rtl_off = avg_green_offset_in_list(true);
     assert!(
-        rtl_x > ltr_x + 150.0,
-        "RTL must mirror list row avatar from left ({ltr_x:.1}) to right ({rtl_x:.1})"
+        rtl_off > ltr_off + 150.0,
+        "RTL must mirror list row avatar from left ({ltr_off:.1}) to right ({rtl_off:.1}) inside the list column"
     );
     ui.set_rtl(false);
 
@@ -1273,7 +1288,7 @@ fn review_02_picture_policy_blocks_remote_photos_for_junk_suspicious_and_blocked
         folder_role: "junk".into(),
         suspicious: false,
         pictures_allowed: true,
-        ..Default::default()
+        ..AvatarPolicy::trusted_surface()
     };
     let r_junk_folder = resolve_avatar(
         &store,
@@ -1627,7 +1642,7 @@ fn review_09_turning_setting_off_clears_thread_cards_and_autocomplete() {
     store
         .save_config(
             "a1",
-            &json!({"id":"a1","provider":"imap","email":"me@x.test","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]}),
+            &json!({"id":"a1","provider":"imap","email":"me@x.test","imapHost":"mail.x.test","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]}),
         )
         .unwrap();
     store
@@ -1650,6 +1665,12 @@ fn review_09_turning_setting_off_clears_thread_cards_and_autocomplete() {
                     "subject": "Thread",
                     "isRead": false,
                     "categories": [],
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "aboveBoundary": true,
+                        "value": "mail.x.test; spf=pass smtp.mailfrom=x.test; dkim=pass header.d=x.test; dmarc=pass header.from=x.test"
+                    }],
                     "from": {"emailAddress": {"name": "Ann", "address": "ann@x.test"}},
                     "body": {"content": "Msg"},
                     "receivedDateTime": at,
@@ -2216,7 +2237,7 @@ fn review_12_autocomplete_single_debounced_worker_drops_stale_and_cleared_querie
         )
         .unwrap();
 
-    let delivered = Arc::new(Mutex::new(Vec::<(u64, String, Vec<(String, String)>)>::new()));
+    let delivered = Arc::new(Mutex::new(Vec::<(u64, String, Vec<(String, String, bool)>)>::new()));
     let d_cb = delivered.clone();
     let worker = AutocompleteWorker::new(store.clone(), Duration::from_millis(35), move |gen, _acct, _f, q, items| {
         d_cb.lock().unwrap().push((gen, q, items));
@@ -2439,7 +2460,9 @@ fn r2_p1_reading_pane_holds_remote_lookup_until_picture_verdict() {
             trusted: false,
             known_sender: true,
             sender: "spoofed@contoso.test".into(),
-            block_reason: "suspicious",
+            block_reason: Some(crate::pictures::BlockReason::Suspicious),
+            detail: None,
+            authorship: crate::pictures::Authorship::Failed,
             is_junk: false,
             failed_pictures: false,
             enriched_policy: None,
@@ -2488,7 +2511,9 @@ fn r2_p1_reading_pane_holds_remote_lookup_until_picture_verdict() {
             trusted: true,
             known_sender: true,
             sender: "clean@contoso.test".into(),
-            block_reason: "",
+            block_reason: None,
+            detail: None,
+            authorship: crate::pictures::Authorship::Signed("contoso.test".into()),
             is_junk: false,
             failed_pictures: false,
             enriched_policy: None,
@@ -2568,7 +2593,7 @@ fn r2_p2_strict_policy_wins_on_duplicate_address_and_suspicious_list_row_never_f
                 "subject": "Spoofed payroll",
                 "from": {"emailAddress": {"name": "Payroll", "address": "payroll@contoso.test"}},
                 "receivedDateTime": "2026-06-01T09:00:00Z",
-                "policyEvidenceVersion": 2,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
                 "authHeaders": [{
                     "kind": "auth",
                     "aboveBoundary": true,
@@ -3206,7 +3231,7 @@ fn r2_q1_reenable_and_purge_during_active_fetch_requeues_visible() {
         account: acct.into(),
         name: "Q1 User".into(),
         address: "q1@contoso.test".into(),
-        policy: AvatarPolicy::default(),
+        policy: AvatarPolicy::trusted_surface(),
     };
     loader.set_visible(acct, std::slice::from_ref(&req));
 
@@ -3259,7 +3284,7 @@ fn r2_q2_compose_suggestions_and_chips_keep_each_other_in_queue() {
             account: acct.into(),
             name: format!("Block {i}"),
             address: format!("block{i}@contoso.test"),
-            policy: AvatarPolicy::default(),
+            policy: AvatarPolicy::trusted_surface(),
         })
         .collect();
     loader.set_visible(acct, &blockers);
@@ -3329,7 +3354,7 @@ fn r2_q3_stale_in_flight_result_after_purge_writes_neither_disk_nor_ui() {
             account: acct.into(),
             name: "Stale".into(),
             address: "stale@contoso.test".into(),
-            policy: AvatarPolicy::default(),
+            policy: AvatarPolicy::trusted_surface(),
         }],
     );
 
@@ -3500,8 +3525,8 @@ fn r2_q5_thread_card_participants_are_queued_and_patched() {
         "receivedDateTime": "2026-06-01T10:00:00Z",
         "body": {"content": "Hi"},
         "thread": [
-            {"id": "m-prev", "sender": "Bob Thread", "address": "bob@thread.test", "date": "2026-06-01T09:00:00Z", "folder": "inbox", "text": "Earlier", "read": true},
-            {"id": "m-focus", "sender": "Alice", "address": "alice@thread.test", "date": "2026-06-01T10:00:00Z", "folder": "inbox", "text": "Hi", "read": true}
+            {"id": "m-prev", "sender": "Bob Thread", "address": "bob@thread.test", "date": "2026-06-01T09:00:00Z", "folder": "inbox", "text": "Earlier", "read": true, "verdictKnown": true, "authorship": "signed"},
+            {"id": "m-focus", "sender": "Alice", "address": "alice@thread.test", "date": "2026-06-01T10:00:00Z", "folder": "inbox", "text": "Hi", "read": true, "verdictKnown": true, "authorship": "signed"}
         ]
     });
     w.show_detail(0, detail, &ui).unwrap();
@@ -3593,7 +3618,7 @@ fn r2_q7_skipped_brand_logo_is_cached_in_memory_and_delivered() {
     let bimi_img = decode_photo(&solid_png(64, 64, [245, 200, 30])).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_ref = calls.clone();
-    let hook: BrandLogoLookup = Arc::new(move |_, addr| {
+    let hook: BrandLogoLookup = Arc::new(move |_, addr, _policy| {
         calls_ref.fetch_add(1, Ordering::SeqCst);
         (addr == "news@acme.test").then(|| bimi_img.clone())
     });
@@ -3614,7 +3639,7 @@ fn r2_q7_skipped_brand_logo_is_cached_in_memory_and_delivered() {
         account: "plain-q7".into(),
         name: "Acme".into(),
         address: "news@acme.test".into(),
-        policy: AvatarPolicy::default(),
+        policy: AvatarPolicy::trusted_surface(),
     };
     loader.set_visible("plain-q7", std::slice::from_ref(&req));
     assert!(loader.wait_idle(Duration::from_secs(5)));
@@ -3931,7 +3956,9 @@ fn r3_01_switching_from_allowed_message_leaks_previous_policy_to_new_selection()
             trusted: true,
             known_sender: true,
             sender: "clean@example.test".into(),
-            block_reason: "",
+            block_reason: None,
+            detail: None,
+            authorship: crate::pictures::Authorship::Signed("example.test".into()),
             is_junk: false,
             failed_pictures: false,
             enriched_policy: None,
@@ -4035,7 +4062,7 @@ END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:props
                 "subject": "Spoofed Generic IMAP",
                 "from": {"emailAddress": {"name": "Spoof IMAP", "address": "spoof-imap@example.test"}},
                 "receivedDateTime": "2026-06-01T10:00:00Z",
-                "policyEvidenceVersion": 2,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
                 "authHeaders": [{
                     "kind": "auth",
                     "aboveBoundary": true,
@@ -4275,7 +4302,9 @@ fn r3_03_preliminary_picture_verdict_holds_avatar_until_policy_headers_enrichmen
             trusted: false,
             known_sender: true,
             sender: "delayed@example.test".into(),
-            block_reason: "",
+            block_reason: None,
+            detail: None,
+            authorship: crate::pictures::Authorship::Unknown,
             is_junk: false,
             failed_pictures: prelim_failed,
             enriched_policy: None,
@@ -4323,14 +4352,14 @@ fn r3_04_merge_conservative_keeps_inbox_restriction_regardless_of_order() {
         folder_role: "sent".into(),
         suspicious: false,
         pictures_allowed: true,
-        ..Default::default()
+        authorship: AuthorshipVerdict::Signed,
     };
     let inbox_policy = AvatarPolicy {
         folder: "inbox".into(),
         folder_role: "inbox".into(),
         suspicious: false,
         pictures_allowed: true,
-        ..Default::default()
+        authorship: AuthorshipVerdict::Signed,
     };
 
     let loader = AvatarLoader::new(store.clone(), true, |_, _, _, _| {});
@@ -4437,7 +4466,7 @@ fn r3_05_in_flight_dedup_supersedes_and_requeues_when_policy_changes() {
                 folder_role: "inbox".into(),
                 suspicious: false,
                 pictures_allowed: true,
-                ..Default::default()
+                authorship: AuthorshipVerdict::Signed,
             },
         }],
     );
@@ -4529,7 +4558,12 @@ fn r3_06_legacy_briefs_excluded_until_classified_and_backfilled_resumably() {
                 "subject": "Old Clean",
                 "from": {"emailAddress": {"name": "Legacy Clean", "address": "leg-clean@example.test"}},
                 "receivedDateTime": "2026-05-02T10:00:00Z",
-                "policyEvidenceVersion": 2,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                }],
                 "body": {"content": "Hi"},
                 "internetMessageId": "<m-leg-clean@example.test>"
             }),
@@ -4558,11 +4592,13 @@ fn r3_06_legacy_briefs_excluded_until_classified_and_backfilled_resumably() {
         store.put_raw_brief_for_test(acct, id, &legacy_brief).unwrap();
     }
 
-    // BEFORE backfill: autocomplete MUST exclude unclassified legacy suspicious sender!
-    let hits = store.autocomplete_people(acct, "leg-phish", 10).unwrap();
+    // BEFORE backfill: unclassified legacy brief is NOT avatar-eligible (0 remote lookups)!
+    let hits = store
+        .autocomplete_people_with_eligibility(acct, "leg-phish", 10)
+        .unwrap();
     assert!(
-        hits.is_empty(),
-        "R3-6: unclassified legacy brief must NOT appear in remote-eligible autocomplete; got {hits:?}"
+        hits.iter().all(|(_, _, eligible)| !eligible),
+        "R3-6: unclassified legacy brief must NOT be remote-avatar-eligible before backfill; got {hits:?}"
     );
     let before_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     assert!(
@@ -4572,23 +4608,29 @@ fn r3_06_legacy_briefs_excluded_until_classified_and_backfilled_resumably() {
 
     // Run bounded, resumable backfill 1 batch of 1 at a time until complete!
     store.reset_brief_policy_index_for_test().unwrap();
-    assert!(store.index_brief_policy_in(1, 1).unwrap(), "batch 1 must classify 1 legacy brief");
-    assert!(store.index_brief_policy_in(1, 1).unwrap(), "batch 2 must resume and classify remaining brief");
-    let _ = store.index_brief_policy_in(1, 1).unwrap();
+    assert!(store.index_brief_policy_in(1, 1, &|| false).unwrap(), "batch 1 must classify 1 legacy brief");
+    assert!(store.index_brief_policy_in(1, 1, &|| false).unwrap(), "batch 2 must resume and classify remaining brief");
+    let _ = store.index_brief_policy_in(1, 1, &|| false).unwrap();
 
-    // AFTER backfill: suspicious brief stays excluded from autocomplete & marked suspicious=true;
-    // clean brief now has verdict_known=true and is eligible for remote photos & autocomplete!
+    // AFTER backfill: suspicious brief is excluded from autocomplete & marked suspicious=true;
+    // clean Signed brief now has verdict_known=true, authorship=Signed, and avatar_eligible=true!
     assert!(
         store.autocomplete_people(acct, "leg-phish", 10).unwrap().is_empty(),
         "R3-6: classified suspicious legacy sender must stay excluded from autocomplete"
     );
-    let clean_hits = store.autocomplete_people(acct, "leg-clean", 10).unwrap();
+    let clean_hits = store
+        .autocomplete_people_with_eligibility(acct, "leg-clean", 10)
+        .unwrap();
     assert_eq!(clean_hits.len(), 1, "R3-6: classified clean legacy sender must appear in autocomplete");
+    assert!(clean_hits[0].2, "R3-6: classified Signed clean legacy sender must become avatar-eligible");
 
     let after_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     let clean_e = after_entries.iter().find(|e| e.id == "m-leg-clean").unwrap();
     let susp_e = after_entries.iter().find(|e| e.id == "m-leg-susp").unwrap();
-    assert!(clean_e.verdict_known && !clean_e.suspicious, "R3-6: clean legacy row must be classified clean");
+    assert!(
+        clean_e.verdict_known && !clean_e.suspicious && clean_e.authorship == AuthorshipVerdict::Signed,
+        "R3-6: clean legacy row must be classified clean + Signed"
+    );
     assert!(susp_e.suspicious, "R3-6: suspicious legacy row must be classified suspicious");
 }
 
@@ -4623,7 +4665,12 @@ fn r3_07_store_thread_populates_suspicious_and_verdict_known_for_remote_particip
                 "folder": "inbox",
                 "subject": "Project",
                 "conversation": "conv-r3",
-                "policyEvidenceVersion": 2,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                }],
                 "from": {"emailAddress": {"name": "Bob Remote", "address": "bob-remote@example.test"}},
                 "receivedDateTime": "2026-06-01T09:00:00Z",
                 "body": {"content": "First"},
@@ -4640,7 +4687,12 @@ fn r3_07_store_thread_populates_suspicious_and_verdict_known_for_remote_particip
                 "folder": "inbox",
                 "subject": "Re: Project",
                 "conversation": "conv-r3",
-                "policyEvidenceVersion": 2,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                }],
                 "from": {"emailAddress": {"name": "Alice Focus", "address": "alice-focus@example.test"}},
                 "receivedDateTime": "2026-06-01T10:00:00Z",
                 "body": {"content": "Second"},
@@ -4743,7 +4795,12 @@ fn r3_08_layout_failure_and_plain_text_outlook_do_not_hold_avatar_forever() {
             json!({
                 "folder": "inbox",
                 "subject": "No Layout",
-                "policyEvidenceVersion": 2,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                }],
                 "from": {"emailAddress": {"name": "No Layout", "address": "nolayout@example.test"}},
                 "receivedDateTime": "2026-06-01T10:00:00Z",
                 "body": {"content": "Text fallback"},
@@ -4833,7 +4890,8 @@ fn r3_08_layout_failure_and_plain_text_outlook_do_not_hold_avatar_forever() {
         "R3-8a: layout() failure must NOT hold reading-pane avatar forever"
     );
 
-    // Test (b): plain-text Outlook mail without policyEvidenceVersion.
+    // Test (b) (INVERTED per Round-4 #3): plain-text Outlook mail WITHOUT policyEvidenceVersion
+    // MUST hold remote avatar lookups instead of releasing them immediately!
     delivered.lock().unwrap().clear();
     let mut job_b = None;
     let data_b = crate::reader::read(
@@ -4875,12 +4933,12 @@ fn r3_08_layout_failure_and_plain_text_outlook_do_not_hold_avatar_forever() {
     w.show_detail(0, detail_b, &ui).unwrap();
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
-        delivered
+        !delivered
             .lock()
             .unwrap()
             .iter()
             .any(|(a, s)| a == "plainuser@example.test" && *s == AvatarSource::DirectoryPhoto),
-        "R3-8b: plain-text Outlook mail without picture job must evaluate policy and resolve avatar"
+        "R4-3 (inverted R3-8b): unclassified plain-text Outlook mail without evidence MUST hold remote avatar lookups"
     );
 }
 
@@ -5440,7 +5498,7 @@ END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:props
         "Gone",
         "gone@example.test",
         1_700_000_004,
-        &AvatarPolicy::default(),
+        &AvatarPolicy::trusted_surface(),
         None,
         &|| false,
     )
@@ -5479,7 +5537,7 @@ fn r3_13_low_policy_held_skipped_brand_logo_does_not_block_later_real_lookup() {
     let acct = "r3-low-bimi";
     store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
 
-    let hook: BrandLogoLookup = Arc::new(move |_, addr| {
+    let hook: BrandLogoLookup = Arc::new(move |_, addr, _policy| {
         (addr == "sender@example.test").then(|| bimi_img.clone())
     });
     let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5488,7 +5546,7 @@ fn r3_13_low_policy_held_skipped_brand_logo_does_not_block_later_real_lookup() {
         del_ref.lock().unwrap().push(av.source);
     });
 
-    // 1. First request is policy-held (pictures_allowed=false): resolves BrandLogo via Skipped.
+    // 1. First request is policy-held (pictures_allowed=false): must NOT fetch remote or cache BrandLogo!
     loader.set_visible(
         acct,
         &[AvatarRequest {
@@ -5500,14 +5558,14 @@ fn r3_13_low_policy_held_skipped_brand_logo_does_not_block_later_real_lookup() {
                 folder_role: "inbox".into(),
                 suspicious: false,
                 pictures_allowed: false,
-                ..Default::default()
+                authorship: AuthorshipVerdict::Signed,
             },
         }],
     );
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert_eq!(server.count(), 0, "sanity: held policy makes 0 remote calls");
 
-    // 2. Now verdict settles clean (pictures_allowed=true): MUST run the real DirectoryPhoto lookup!
+    // 2. Now verdict settles clean + Signed: MUST run the real DirectoryPhoto lookup!
     loader.set_visible(
         acct,
         &[AvatarRequest {
@@ -5519,7 +5577,7 @@ fn r3_13_low_policy_held_skipped_brand_logo_does_not_block_later_real_lookup() {
                 folder_role: "inbox".into(),
                 suspicious: false,
                 pictures_allowed: true,
-                ..Default::default()
+                authorship: AuthorshipVerdict::Signed,
             },
         }],
     );
@@ -5529,4 +5587,1639 @@ fn r3_13_low_policy_held_skipped_brand_logo_does_not_block_later_real_lookup() {
         "R3-LOW: policy-held BrandLogo must NOT be cached for 7 days and block the real DirectoryPhoto lookup; got {:?}",
         *delivered.lock().unwrap()
     );
+}
+
+// =========================================================================
+// Round-4 regression tests (items 1–12, Authorship::signed_domain() gate)
+// =========================================================================
+
+fn r4_work_outlook_cfg(id: &str, url: &str) -> Value {
+    let own_tid = "11111111-2222-3333-4444-555555555555";
+    json!({
+        "id": id,
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111",
+        "email": "me@example.test",
+        "homeId": format!("00000000-0000-0000-0000-000000000001.{own_tid}"),
+        "tenant": {
+            "id": own_tid,
+            "domains": ["example.test"]
+        },
+        "folders": [
+            {"id": "inbox", "name": "Inbox", "role": "inbox"},
+            {"id": "sentitems", "name": "Sent Items", "role": "sent"},
+            {"id": "junkemail", "name": "Junk Email", "role": "junk"}
+        ],
+        "oauth": {
+            "accessToken": "fixture-token",
+            "refreshToken": "fixture-refresh",
+            "expiresAt": chrono::Utc::now().timestamp() + 3600,
+            "scope": crate::provider::oauth::DIRECTORY_SCOPES
+        },
+        "testEnv": {
+            "graph": format!("{url}/v1.0"),
+            "authority": url
+        }
+    })
+}
+
+/// Round-4 #1 (CRITICAL): `Authorship::signed_domain()` is the sole positive gate.
+/// Briefs, list rows, `Store::thread()` cards, and the reading pane must persist and
+/// enforce `AuthorshipVerdict`, making ZERO directory lookups for `PathOnly` (SoftSeal
+/// repro), `ForeignTenant`, `Failed`, or `Unknown`, and allowing ONLY `Signed`.
+#[test]
+fn r4_01_authorship_signed_domain_gates_list_rows_thread_cards_and_reading_pane() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [24, 128, 224]);
+    let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sq = seen_queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            sq.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r4-01"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r4-01/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-01";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // 1. PathOnly (Opus SoftSeal repro: SPF passes via relay, no DKIM).
+    let mut m_path = json!({
+        "folder": "inbox",
+        "conversationId": "conv-path",
+        "subject": "SoftSeal PathOnly",
+        "from": {"emailAddress": {"name": "Relay Sender", "address": "pathonly@example.test"}},
+        "receivedDateTime": "2026-06-01T10:00:00Z",
+        "body": {"content": "Hello"},
+        "internetMessageId": "<m-path@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_path,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=relay.example.test; dkim=none; dmarc=none",
+        )],
+    );
+    store.ingest(acct, "m-path", m_path, &[]).unwrap();
+
+    // 2. ForeignTenant (SPF-aligned external partner relayed via foreign org, no DKIM).
+    let mut m_foreign = json!({
+        "folder": "inbox",
+        "conversationId": "conv-foreign",
+        "subject": "Foreign Tenant",
+        "from": {"emailAddress": {"name": "Partner", "address": "foreign@partner.example.test"}},
+        "receivedDateTime": "2026-06-01T10:05:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-foreign@partner.example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_foreign,
+        [
+            (
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=partner.example.test; dkim=none; dmarc=pass header.from=partner.example.test",
+            ),
+            ("X-OriginatorOrg", "other-org.onmicrosoft.com"),
+            ("X-MS-Exchange-CrossTenant-Id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        ],
+    );
+    store.ingest(acct, "m-foreign", m_foreign, &[]).unwrap();
+
+    // 3. Failed (DKIM fail).
+    let mut m_failed = json!({
+        "folder": "inbox",
+        "conversationId": "conv-failed",
+        "subject": "Auth Fail",
+        "from": {"emailAddress": {"name": "Spoofer", "address": "failed@example.test"}},
+        "receivedDateTime": "2026-06-01T10:10:00Z",
+        "body": {"content": "Urgent"},
+        "internetMessageId": "<m-failed@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_failed,
+        [(
+            "Authentication-Results",
+            "spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-failed", m_failed, &[]).unwrap();
+
+    // 4. Unknown (no auth headers at all, though policyEvidenceVersion is current).
+    let mut m_unknown = json!({
+        "folder": "inbox",
+        "conversationId": "conv-unknown",
+        "subject": "No Headers",
+        "from": {"emailAddress": {"name": "Unknown", "address": "unknown@example.test"}},
+        "receivedDateTime": "2026-06-01T10:15:00Z",
+        "body": {"content": "Plain"},
+        "internetMessageId": "<m-unknown@example.test>"
+    });
+    crate::pictures::apply_policy_headers(&mut m_unknown, std::iter::empty());
+    store.ingest(acct, "m-unknown", m_unknown, &[]).unwrap();
+
+    // 5. Signed (DKIM aligned with From domain, DMARC pass) in a 2-message thread with PathOnly.
+    let mut m_signed = json!({
+        "folder": "inbox",
+        "conversationId": "conv-thread",
+        "subject": "Signed Message",
+        "from": {"emailAddress": {"name": "Signed Colleague", "address": "signed@example.test"}},
+        "receivedDateTime": "2026-06-01T10:20:00Z",
+        "body": {"content": "Legit"},
+        "internetMessageId": "<m-signed@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_signed,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-signed", m_signed, &[]).unwrap();
+
+    let mut m_thread_path = json!({
+        "folder": "inbox",
+        "conversationId": "conv-thread",
+        "subject": "Signed Message",
+        "from": {"emailAddress": {"name": "Thread Relay", "address": "threadpath@example.test"}},
+        "receivedDateTime": "2026-06-01T10:21:00Z",
+        "body": {"content": "Reply via relay"},
+        "internetMessageId": "<m-thread-path@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_thread_path,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-thread-path", m_thread_path, &[]).unwrap();
+
+    // Verify persisted `Entry.authorship` in Store::mail(), Store::conversations(), and `Store::thread()`.
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    let by_id: HashMap<&str, &crate::store::Entry> =
+        entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    assert_eq!(by_id["m-path"].authorship, AuthorshipVerdict::PathOnly);
+    assert_eq!(by_id["m-foreign"].authorship, AuthorshipVerdict::ForeignTenant);
+    assert_eq!(by_id["m-failed"].authorship, AuthorshipVerdict::Failed);
+    assert_eq!(by_id["m-unknown"].authorship, AuthorshipVerdict::Unknown);
+    assert_eq!(by_id["m-signed"].authorship, AuthorshipVerdict::Signed);
+
+    let conv_entries = store.conversations(acct, "inbox", 0, "", &|| false).unwrap();
+    let mixed_conv = conv_entries
+        .iter()
+        .find(|e| e.members.iter().any(|m| m == "m-signed"))
+        .expect("R4-1: conversation containing m-signed");
+    assert_eq!(
+        mixed_conv.authorship,
+        AuthorshipVerdict::PathOnly,
+        "R4-1: collapsed conversation mixing Signed + PathOnly must merge conservatively to PathOnly"
+    );
+    let thread_rows = store.thread(acct, &mixed_conv.conversation).unwrap();
+    let t_signed = thread_rows.iter().find(|v| v["id"] == "m-signed").unwrap();
+    let t_path = thread_rows.iter().find(|v| v["id"] == "m-thread-path").unwrap();
+    assert_eq!(t_signed["authorship"].as_str(), Some("signed"));
+    assert_eq!(t_path["authorship"].as_str(), Some("path_only"));
+
+    // Wire real Workspace + AvatarLoader: list rows, reading pane, and thread cards.
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, move |_, addr, av, _| {
+        del_ref.lock().unwrap().push((addr, av.source));
+    }));
+    w.set_avatars(loader.clone(), true, &ui);
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    // Open each message in the reading pane as well (attaching real `Store::thread()` rows for m-signed).
+    for (idx, e) in entries.iter().enumerate() {
+        let mut rec = store.record(acct, "Mail", &e.id).unwrap();
+        if e.id == "m-signed" {
+            rec["thread"] = Value::Array(thread_rows.clone());
+        }
+        w.show_detail(idx, rec, &ui).unwrap();
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    let queries = seen_queries.lock().unwrap().clone();
+    assert!(
+        queries.iter().any(|q| q.contains("signed%40example.test") || q.contains("signed@example.test")),
+        "R4-1: Signed message must trigger directory lookup; queries={queries:?}"
+    );
+    for blocked_addr in [
+        "pathonly",
+        "foreign",
+        "failed",
+        "unknown",
+        "threadpath",
+    ] {
+        assert!(
+            !queries.iter().any(|q| q.contains(blocked_addr)),
+            "R4-1: non-Signed sender ({blocked_addr}) must NEVER trigger /v1.0/users; queries={queries:?}"
+        );
+    }
+    let del = delivered.lock().unwrap();
+    assert!(
+        del.iter().any(|(a, s)| a == "signed@example.test" && *s == AvatarSource::DirectoryPhoto),
+        "R4-1: Signed sender must receive DirectoryPhoto; delivered={del:?}"
+    );
+}
+
+/// Round-4 #2 (CRITICAL): A cached `DirectoryPhoto` in encrypted RocksDB, loader memory,
+/// and Workspace `avatar_cache` must NEVER be displayed for either a suspicious spoof
+/// (Opus variant) OR an unsigned, non-suspicious `PathOnly` message (Astra variant).
+#[test]
+fn r4_02_cached_photo_gated_on_signed_verdict_for_suspicious_and_unsigned_messages() {
+    use slint::Model;
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [16, 165, 90]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-cached"}]})),
+        ("GET", "/v1.0/users/u-cached/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-02";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Ingest 3 messages from the exact same colleague address:
+    // 1. Signed legitimate mail
+    let mut m_signed = json!({
+        "folder": "inbox",
+        "subject": "Legit",
+        "from": {"emailAddress": {"name": "Colleague", "address": "colleague@example.test"}},
+        "receivedDateTime": "2026-06-02T10:00:00Z",
+        "body": {"content": "Real"},
+        "internetMessageId": "<m-c-signed@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_signed,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-c-signed", m_signed, &[]).unwrap();
+
+    // 2. Suspicious spoof (DKIM fail) — Opus variant.
+    let mut m_spoof = json!({
+        "folder": "inbox",
+        "subject": "Wire Transfer",
+        "from": {"emailAddress": {"name": "Colleague", "address": "colleague@example.test"}},
+        "receivedDateTime": "2026-06-02T10:05:00Z",
+        "body": {"content": "Wire now"},
+        "internetMessageId": "<m-c-spoof@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_spoof,
+        [(
+            "Authentication-Results",
+            "spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-c-spoof", m_spoof, &[]).unwrap();
+
+    // 3. Unsigned, NOT suspicious (SPF pass via relay, no DKIM -> PathOnly) — Astra variant.
+    let mut m_unsigned = json!({
+        "folder": "inbox",
+        "subject": "Forwarded note",
+        "from": {"emailAddress": {"name": "Colleague", "address": "colleague@example.test"}},
+        "receivedDateTime": "2026-06-02T10:10:00Z",
+        "body": {"content": "FYI"},
+        "internetMessageId": "<m-c-unsigned@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_unsigned,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-c-unsigned", m_unsigned, &[]).unwrap();
+
+    // Pre-populate encrypted RocksDB cache, loader memory cache, AND Workspace avatar_cache.
+    let now = chrono::Utc::now().timestamp();
+    let signed_policy = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: false,
+        pictures_allowed: true,
+        authorship: AuthorshipVerdict::Signed,
+    };
+    let loaded = resolve_avatar(
+        &store,
+        acct,
+        "Colleague",
+        "colleague@example.test",
+        now,
+        &signed_policy,
+        None,
+        &|| false,
+    )
+    .unwrap();
+    let loaded_av = match loaded {
+        FetchOutcome::Photo { avatar, .. } => avatar,
+        other => panic!("expected cached DirectoryPhoto, got {other:?}"),
+    };
+    assert_eq!(loaded_av.source, AvatarSource::DirectoryPhoto);
+
+    // Verify `resolve_avatar` NEVER returns the encrypted disk cache for PathOnly or suspicious!
+    let path_only_policy = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: false,
+        pictures_allowed: true,
+        authorship: AuthorshipVerdict::PathOnly,
+    };
+    let spoof_policy = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: true,
+        pictures_allowed: false,
+        authorship: AuthorshipVerdict::Failed,
+    };
+    for (label, pol) in [("PathOnly (Astra)", &path_only_policy), ("Failed spoof (Opus)", &spoof_policy)] {
+        let out = resolve_avatar(
+            &store,
+            acct,
+            "Colleague",
+            "colleague@example.test",
+            now,
+            pol,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, FetchOutcome::Skipped { ref avatar, .. } if avatar.photo.is_none()),
+            "R4-2 ({label}): encrypted disk cache must NOT bypass authorship gate; got {out:?}"
+        );
+    }
+
+    // Now test the full UI + Workspace `avatar_cache` + loader memory cache boundary.
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+    // Warm loader memory cache for Signed policy.
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "Colleague".into(),
+            address: "colleague@example.test".into(),
+            policy: signed_policy.clone(),
+        }],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        loader.get_cached_for_policy(acct, "Colleague", "colleague@example.test", &signed_policy).is_some(),
+        "sanity: Signed policy reads loader mem cache"
+    );
+    assert!(
+        loader.get_cached_for_policy(acct, "Colleague", "colleague@example.test", &path_only_policy).is_none(),
+        "R4-2: PathOnly policy must NOT read loader mem cache"
+    );
+    assert!(
+        loader.get_cached_for_policy(acct, "Colleague", "colleague@example.test", &spoof_policy).is_none(),
+        "R4-2: Failed/suspicious policy must NOT read loader mem cache"
+    );
+
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+    // Apply loaded photo into Workspace `avatar_cache` and UI models.
+    w.apply_avatar(acct, "colleague@example.test", loaded_av, &ui);
+
+    // Check list rows: ONLY `m-c-signed` has a photo; `m-c-spoof` and `m-c-unsigned` show initials!
+    let rows = ui.get_rows();
+    for (idx, e) in entries.iter().enumerate() {
+        let row = rows.row_data(idx).unwrap();
+        if e.id == "m-c-signed" {
+            assert!(row.has_avatar_photo, "R4-2: Signed row must show cached photo");
+        } else {
+            assert!(
+                !row.has_avatar_photo,
+                "R4-2: non-Signed row {} (authorship={:?}) must NOT show cached photo",
+                e.id, e.authorship
+            );
+        }
+    }
+
+    // Check reading pane for each of the 3 messages!
+    for (idx, e) in entries.iter().enumerate() {
+        let rec = store.record(acct, "Mail", &e.id).unwrap();
+        w.show_detail(idx, rec, &ui).unwrap();
+        if e.id == "m-c-signed" {
+            assert!(
+                ui.get_reading_has_avatar_photo(),
+                "R4-2: Signed reading pane must show cached photo"
+            );
+        } else {
+            assert!(
+                !ui.get_reading_has_avatar_photo(),
+                "R4-2: reading pane for {} must NOT show cached photo",
+                e.id
+            );
+        }
+    }
+}
+
+/// Round-4 #3 (HIGH): Unclassified Outlook mail with NO `<img>` (image-free HTML or
+/// plain text) and NO current `policyEvidenceVersion` must hold remote avatar lookups,
+/// spawn policy-header enrichment directly, and only release once enrichment settles
+/// with `Signed` authorship.
+#[test]
+fn r4_03_unclassified_image_free_outlook_holds_and_spawns_direct_enrichment() {
+    use std::sync::Condvar;
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [30, 140, 210]);
+    let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let ge = gate_entered.clone();
+    let gr = gate_release.clone();
+    let user_lookups: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ul = user_lookups.clone();
+    let header_hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hh = header_hits.clone();
+
+    let server = MockServer::start(move |method, path, query| {
+        if method == "GET" && path == "/v1.0/me/messages/r-noimg-path" {
+            hh.lock().unwrap().push(path.to_owned());
+            {
+                let mut e = ge.0.lock().unwrap();
+                *e = true;
+                ge.1.notify_all();
+            }
+            let mut go = gr.0.lock().unwrap();
+            while !*go {
+                go = gr.1.wait(go).unwrap();
+            }
+            return BinaryReply::json_ok(json!({
+                "id": "r-noimg-path",
+                "internetMessageHeaders": [{
+                    "name": "Authentication-Results",
+                    "value": "spf=pass smtp.mailfrom=relay.example.test; dkim=none"
+                }]
+            }));
+        }
+        if method == "GET" && path == "/v1.0/me/messages/r-noimg-signed" {
+            hh.lock().unwrap().push(path.to_owned());
+            return BinaryReply::json_ok(json!({
+                "id": "r-noimg-signed",
+                "internetMessageHeaders": [{
+                    "name": "Authentication-Results",
+                    "value": "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                }]
+            }));
+        }
+        if path == "/v1.0/users" {
+            ul.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-enr"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-enr/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-03";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Unclassified image-free HTML Outlook message (Opus repro: `<p>Please wire</p>`).
+    store
+        .ingest(
+            acct,
+            "m-noimg-path",
+            json!({
+                "folder": "inbox",
+                "remote": "r-noimg-path",
+                "subject": "Wire request",
+                "from": {"emailAddress": {"name": "CFO", "address": "cfo-path@example.test"}},
+                "receivedDateTime": "2026-06-03T10:00:00Z",
+                "html": "<p>Please wire</p>",
+                "body": {"content": "Please wire"},
+                "internetMessageId": "<m-noimg-path@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // Unclassified plain-text Outlook message whose enrichment returns Signed.
+    store
+        .ingest(
+            acct,
+            "m-noimg-signed",
+            json!({
+                "folder": "inbox",
+                "remote": "r-noimg-signed",
+                "subject": "Signed Plain",
+                "from": {"emailAddress": {"name": "Colleague", "address": "cfo-signed@example.test"}},
+                "receivedDateTime": "2026-06-03T10:05:00Z",
+                "body": {"content": "Hello"},
+                "internetMessageId": "<m-noimg-signed@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, move |_, addr, av, _| {
+        del_ref.lock().unwrap().push((addr, av.source));
+    }));
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    // 1. Open image-free HTML message: MUST spawn direct policy-header enrichment AND make 0 /v1.0/users calls!
+    let idx_path = entries.iter().position(|e| e.id == "m-noimg-path").unwrap();
+    let rec_path = store.record(acct, "Mail", "m-noimg-path").unwrap();
+    w.show_detail(idx_path, rec_path, &ui).unwrap();
+
+    // Wait until background direct enrichment hits mock Graph `/v1.0/me/messages/r-noimg-path`.
+    {
+        let e = gate_entered.0.lock().unwrap();
+        let (e, timed_out) = gate_entered
+            .1
+            .wait_timeout_while(e, Duration::from_secs(5), |entered| !*entered)
+            .unwrap();
+        assert!(
+            *e && !timed_out.timed_out(),
+            "R4-3: show_detail must directly spawn policy-header enrichment for image-free unclassified Outlook mail"
+        );
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        user_lookups.lock().unwrap().is_empty(),
+        "R4-3: image-free unclassified Outlook mail must make ZERO /v1.0/users lookups while enrichment is pending; got {:?}",
+        *user_lookups.lock().unwrap()
+    );
+
+    // Release enrichment returning PathOnly; wait for store persistence, then settle Workspace.
+    {
+        let mut go = gate_release.0.lock().unwrap();
+        *go = true;
+        gate_release.1.notify_all();
+    }
+    let mut enriched_path = Value::Null;
+    for _ in 0..100 {
+        let r = store.record(acct, "Mail", "m-noimg-path").unwrap();
+        if r["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+            enriched_path = r;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        enriched_path["policyEvidenceVersion"].as_u64(),
+        Some(crate::pictures::POLICY_EVIDENCE_VERSION),
+        "R4-3: direct enrichment must persist policyEvidenceVersion"
+    );
+    w.selected = enriched_path;
+    w.on_policy_enrichment_settled(&ui, true);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        user_lookups.lock().unwrap().is_empty(),
+        "R4-3: PathOnly enrichment must keep /v1.0/users at 0; got {:?}",
+        *user_lookups.lock().unwrap()
+    );
+
+    // 2. Now test failed enrichment (`succeeded=false`) keeps remote lookups held.
+    let idx_signed = entries.iter().position(|e| e.id == "m-noimg-signed").unwrap();
+    let rec_signed = store.record(acct, "Mail", "m-noimg-signed").unwrap();
+    w.show_detail(idx_signed, rec_signed, &ui).unwrap();
+    w.on_policy_enrichment_settled(&ui, false);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        user_lookups.lock().unwrap().is_empty(),
+        "R4-3: failed enrichment must keep /v1.0/users at 0"
+    );
+
+    // Wait for `r-noimg-signed` enrichment to finish caching Signed headers, then settle (`succeeded=true`).
+    let mut enriched_signed = Value::Null;
+    for _ in 0..100 {
+        let r = store.record(acct, "Mail", "m-noimg-signed").unwrap();
+        if r["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+            enriched_signed = r;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        enriched_signed["policyEvidenceVersion"].as_u64(),
+        Some(crate::pictures::POLICY_EVIDENCE_VERSION),
+        "R4-3: signed plain-text message enrichment must persist policyEvidenceVersion"
+    );
+    w.selected = enriched_signed;
+    w.on_policy_enrichment_settled(&ui, true);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, s)| a == "cfo-signed@example.test" && *s == AvatarSource::DirectoryPhoto),
+        "R4-3: Signed enrichment settlement must release directory photo lookup; delivered={:?}",
+        *delivered.lock().unwrap()
+    );
+    assert!(
+        header_hits.lock().unwrap().iter().any(|p| p == "/v1.0/me/messages/r-noimg-path"),
+        "R4-3: direct enrichment hit expected Graph message endpoint"
+    );
+}
+
+/// Round-4 #4 (HIGH): Late UI callbacks carrying an older `policy_rev` must be dropped
+/// when the message policy tightens, and tightening must emit an initials replacement
+/// callback and immediately revert the UI to initials.
+#[test]
+fn r4_04_late_ui_callback_dropped_on_policy_tightening_and_reverts_to_initials() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [60, 120, 240]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-late"}]})),
+        ("GET", "/v1.0/users/u-late/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-04";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let mut m_signed = json!({
+        "folder": "inbox",
+        "subject": "Initially Signed",
+        "from": {"emailAddress": {"name": "Tighten User", "address": "tighten@example.test"}},
+        "receivedDateTime": "2026-06-04T10:00:00Z",
+        "body": {"content": "Hello"},
+        "internetMessageId": "<m-tighten@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_signed,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-tighten", m_signed, &[]).unwrap();
+
+    let callbacks: Arc<Mutex<Vec<(String, ResolvedAvatar, i64, u64, u64, u64)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let cb = callbacks.clone();
+    let loader = Arc::new(AvatarLoader::new_stamped(
+        store.clone(),
+        true,
+        move |_, addr, av, ts, gen, pv, pol_rev| {
+            cb.lock().unwrap().push((addr, av, ts, gen, pv, pol_rev));
+        },
+    ));
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec = store.record(acct, "Mail", "m-tighten").unwrap();
+    w.show_detail(0, rec, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    // Capture the stamped photo delivery from before policy tightened.
+    let (stale_av, stale_ts, stale_gen, stale_pv, stale_pol_rev) = {
+        let cbs = callbacks.lock().unwrap();
+        let (_, av, ts, gen, pv, pol_rev) = cbs
+            .iter()
+            .find(|(a, av, ..)| a == "tighten@example.test" && av.photo.is_some())
+            .expect("R4-4: initial Signed fetch must deliver photo")
+            .clone();
+        (av, ts, gen, pv, pol_rev)
+    };
+    w.apply_avatar_stamped(
+        acct,
+        "tighten@example.test",
+        stale_av.clone(),
+        stale_ts,
+        stale_gen,
+        stale_pv,
+        stale_pol_rev,
+        &ui,
+    );
+    assert!(
+        ui.get_reading_has_avatar_photo(),
+        "sanity: reading pane displays photo while Signed"
+    );
+
+    // Now tighten the message's verdict to `Failed` (as when late auth verdict arrives).
+    callbacks.lock().unwrap().clear();
+    let mut tightened_rec = w.selected.clone();
+    crate::pictures::apply_policy_headers(
+        &mut tightened_rec,
+        [(
+            "Authentication-Results",
+            "spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test",
+        )],
+    );
+    w.selected = tightened_rec;
+    w.on_picture_verdict(&ui, false, Some(&crate::pictures::Authorship::Failed));
+
+    // 1. UI immediately reverted to initials.
+    assert!(
+        !ui.get_reading_has_avatar_photo(),
+        "R4-4: tightening policy must immediately revert reading pane avatar to initials"
+    );
+    // 2. Policy revision bumped and loader emitted an initials replacement callback carrying the new rev.
+    let new_rev = loader
+        .current_policy_rev(acct, "tighten@example.test")
+        .expect("policy_rev tracked");
+    assert!(
+        new_rev > stale_pol_rev,
+        "R4-4: tightening must advance policy_rev ({new_rev} > {stale_pol_rev})"
+    );
+    let replacement = callbacks.lock().unwrap().clone();
+    assert!(
+        replacement.iter().any(|(a, av, _, _, _, rev)| {
+            a == "tighten@example.test" && av.photo.is_none() && *rev == new_rev
+        }),
+        "R4-4: policy tightening must emit an initials replacement callback with new policy_rev; got {replacement:?}"
+    );
+    // 3. Delivering the stale photo callback with old `stale_pol_rev` MUST be rejected!
+    assert!(
+        !loader.is_stamp_current(acct, "tighten@example.test", stale_gen, stale_pv, stale_pol_rev),
+        "R4-4: old policy_rev stamp must be rejected as stale"
+    );
+    w.apply_avatar_stamped(
+        acct,
+        "tighten@example.test",
+        stale_av,
+        stale_ts,
+        stale_gen,
+        stale_pv,
+        stale_pol_rev,
+        &ui,
+    );
+    assert!(
+        !ui.get_reading_has_avatar_photo(),
+        "R4-4: late UI callback with stale policy_rev must NEVER re-apply a photo after tightening"
+    );
+}
+
+/// Round-4 #5 (HIGH/MED): Production `default_brand_logo_lookup(store)` is wired into
+/// `AvatarLoader::with_brand_logo_stamped`, requires `Signed` + clean policy, and is
+/// NEVER invoked on blocked/unverified/held/disabled/cancelled paths.
+#[test]
+fn r4_05_brand_logo_production_lookup_requires_signed_and_skips_when_blocked() {
+    let brand_png = solid_png(64, 64, [240, 180, 20]);
+    let server = MockServer::start(move |_, _, _| BinaryReply::not_found());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-05";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+    store
+        .put_cached_brand_logo_for_test(acct, "brand.example.test", &brand_png)
+        .unwrap();
+
+    // (a) Production `default_brand_logo_lookup(store)` via `with_brand_logo_stamped` works ONLY for Signed!
+    let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let del = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo_stamped(
+        store.clone(),
+        true,
+        Some(default_brand_logo_lookup(store.clone())),
+        move |_, addr, av, _, _, _, _| {
+            del.lock().unwrap().push((addr, av.source));
+        },
+    );
+    loader.set_visible(
+        acct,
+        &[
+            AvatarRequest {
+                account: acct.into(),
+                name: "Unsigned Brand".into(),
+                address: "news@brand.example.test".into(),
+                policy: AvatarPolicy {
+                    folder: "inbox".into(),
+                    folder_role: "inbox".into(),
+                    suspicious: false,
+                    pictures_allowed: true,
+                    authorship: AuthorshipVerdict::PathOnly,
+                },
+            },
+            AvatarRequest {
+                account: acct.into(),
+                name: "Signed Brand".into(),
+                address: "verified@brand.example.test".into(),
+                policy: AvatarPolicy {
+                    folder: "inbox".into(),
+                    folder_role: "inbox".into(),
+                    suspicious: false,
+                    pictures_allowed: true,
+                    authorship: AuthorshipVerdict::Signed,
+                },
+            },
+        ],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    let del_snap = delivered.lock().unwrap().clone();
+    assert!(
+        del_snap
+            .iter()
+            .any(|(a, s)| a == "verified@brand.example.test" && *s == AvatarSource::BrandLogo),
+        "R4-5a: production default_brand_logo_lookup must deliver BrandLogo for Signed sender; got {del_snap:?}"
+    );
+    assert!(
+        !del_snap
+            .iter()
+            .any(|(a, s)| a == "news@brand.example.test" && *s == AvatarSource::BrandLogo),
+        "R4-5a: PathOnly sender must NEVER receive BrandLogo; got {del_snap:?}"
+    );
+
+    // (b) Counting BrandLogoLookup closure must receive ZERO invocations on every blocked/held/unverified/disabled path!
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let inv = invocations.clone();
+    let img = decode_photo(&brand_png).unwrap();
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| {
+        inv.fetch_add(1, Ordering::SeqCst);
+        Some(img.clone())
+    });
+    let now = chrono::Utc::now().timestamp();
+    let denied_policies = [
+        AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::PathOnly,
+        },
+        AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::ForeignTenant,
+        },
+        AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::Failed,
+        },
+        AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::Unknown,
+        },
+        AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: true,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::Signed,
+        },
+        AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: false,
+            authorship: AuthorshipVerdict::Signed,
+        },
+        AvatarPolicy {
+            folder: "junkemail".into(),
+            folder_role: "junk".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::Signed,
+        },
+    ];
+    for (i, pol) in denied_policies.iter().enumerate() {
+        let out = resolve_avatar(
+            &store,
+            acct,
+            "Brand",
+            &format!("denied{i}@brand.example.test"),
+            now,
+            pol,
+            Some(&hook),
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, FetchOutcome::Skipped { ref avatar, .. } if avatar.photo.is_none()),
+            "R4-5b: denied policy #{i} must skip without brand logo; got {out:?}"
+        );
+    }
+    // Cancelled path must also never invoke the brand logo hook.
+    let _ = resolve_avatar(
+        &store,
+        acct,
+        "Brand",
+        "cancelled@brand.example.test",
+        now,
+        &AvatarPolicy::trusted_surface(),
+        Some(&hook),
+        &|| true,
+    )
+    .unwrap();
+    // Setting-off path must also never invoke the brand logo hook.
+    store.set_show_contact_photos(false).unwrap();
+    let _ = resolve_avatar(
+        &store,
+        acct,
+        "Brand",
+        "disabled@brand.example.test",
+        now,
+        &AvatarPolicy::trusted_surface(),
+        Some(&hook),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        0,
+        "R4-5b: BrandLogoLookup must NEVER be called on blocked, unverified, held, cancelled, or disabled paths"
+    );
+}
+
+/// Round-4 #6 (MED): `backfill_brief_policy_batch` must lock `Mail` BEFORE `brief`
+/// (matching `write_mail` lock order `account → Mail → brief`) so concurrent `ingest`
+/// and `index_brief_policy_in` never deadlock.
+#[test]
+fn r4_06_backfill_brief_policy_batch_respects_mail_before_brief_lock_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-06";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+
+    for i in 0..40 {
+        let id = format!("m-lock-{i:02}");
+        let mut msg = json!({
+            "folder": "inbox",
+            "subject": format!("Lock test {i}"),
+            "from": {"emailAddress": {"name": format!("User {i}"), "address": format!("u{i}@example.test")}},
+            "receivedDateTime": format!("2026-06-05T10:{:02}:00Z", i),
+            "body": {"content": "Hi"},
+            "internetMessageId": format!("<{id}@example.test>")
+        });
+        crate::pictures::apply_policy_headers(
+            &mut msg,
+            [(
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+            )],
+        );
+        store.ingest(acct, &id, msg, &[]).unwrap();
+        let legacy = json!({
+            "id": id,
+            "title": format!("Lock test {i}"),
+            "sender": format!("User {i}"),
+            "address": format!("u{i}@example.test"),
+            "date": format!("2026-06-05T10:{:02}:00Z", i),
+            "read": true,
+            "flagged": false,
+            "preview": "Hi",
+            "categories": [],
+            "tab": "focused",
+            "folder": "inbox"
+        });
+        store.put_raw_brief_for_test(acct, &id, &legacy).unwrap();
+    }
+    store.reset_brief_policy_index_for_test().unwrap();
+
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let writer = std::thread::spawn(move || {
+        for round in 0..3 {
+            for i in 0..40 {
+                let id = format!("m-lock-{i:02}");
+                let mut msg = json!({
+                    "folder": "inbox",
+                    "subject": format!("Lock test {i} r{round}"),
+                    "from": {"emailAddress": {"name": format!("User {i}"), "address": format!("u{i}@example.test")}},
+                    "receivedDateTime": format!("2026-06-05T10:{:02}:00Z", i),
+                    "body": {"content": "Updated"},
+                    "internetMessageId": format!("<{id}@example.test>")
+                });
+                crate::pictures::apply_policy_headers(
+                    &mut msg,
+                    [(
+                        "Authentication-Results",
+                        "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+                    )],
+                );
+                s1.ingest(acct, &id, msg, &[]).unwrap();
+            }
+        }
+    });
+    let backfiller = std::thread::spawn(move || {
+        while s2.index_brief_policy_in(4, 5, &|| false).unwrap() {}
+    });
+
+    writer.join().expect("R4-6: concurrent ingest thread must complete without deadlock");
+    backfiller.join().expect("R4-6: concurrent backfill thread must complete without deadlock");
+
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    assert_eq!(entries.len(), 40);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.verdict_known && e.authorship == AuthorshipVerdict::Signed),
+        "R4-6: all concurrently backfilled briefs must be classified as Signed"
+    );
+}
+
+/// Round-4 #7 (MED): Directory reconnect dialog title, status, error messages, and
+/// Cancel label must be localized in Arabic RTL.
+#[test]
+fn r4_07_directory_reconnect_dialog_and_errors_are_translated_in_arabic_rtl() {
+    ensure_headless_slint();
+    let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r4-07";
+    let mut cfg = r4_work_outlook_cfg(acct, "http://127.0.0.1:9");
+    cfg["directoryConsentMissing"] = json!(true);
+    store.save_config(acct, &cfg).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    crate::i18n::apply_ui_lang(&ui);
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.section = "Accounts".into();
+    w.present(
+        vec![crate::store::Entry {
+            id: acct.into(),
+            title: "me@example.test".into(),
+            subtitle: "outlook".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.show_detail(0, Value::Null, &ui).unwrap();
+
+    let detail_body = ui.get_body().to_string();
+    assert!(
+        detail_body.contains("تتطلب صور دليل المؤسسة"),
+        "R4-7: Accounts detail notice for missing directory consent must be Arabic; got {detail_body:?}"
+    );
+
+    let _ = w.command("Enable directory photos", &ui).unwrap().unwrap();
+    let form_title = ui.get_form_title().to_string();
+    let status = ui.get_status().to_string();
+    assert!(
+        form_title.contains("تفعيل صور الدليل") && !form_title.contains("Enable directory photos"),
+        "R4-7: reconnect dialog title must be Arabic; got {form_title:?}"
+    );
+    assert!(
+        status.contains("سجّل الدخول") && !status.contains("Sign in with this Microsoft account"),
+        "R4-7: reconnect dialog status must be Arabic; got {status:?}"
+    );
+    assert_eq!(
+        crate::i18n::tr_str("Cancel"),
+        "إلغاء",
+        "R4-7: Cancel button label must translate to Arabic"
+    );
+    assert_eq!(
+        crate::i18n::tr_str("Enable directory photos"),
+        "تفعيل صور الدليل",
+        "R4-7: toolbar action must translate to Arabic"
+    );
+
+    // Simulate OAuth error surfaced via `finish_sign_in`: must render in Arabic.
+    assert!(w.begin_sign_in(&ui));
+    let form_ver = w.form_version;
+    let err_msg = crate::i18n::tr(
+        "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos.",
+    );
+    assert!(
+        err_msg.contains("حساب Microsoft مختلف"),
+        "R4-7: wrong-account OAuth error must translate to Arabic; got {err_msg:?}"
+    );
+    w.finish_sign_in(form_ver, Err(err_msg), &ui);
+    let sign_in_status = ui.get_sign_in_status().to_string();
+    assert!(
+        sign_in_status.contains("حساب Microsoft مختلف"),
+        "R4-7: dialog sign_in_status must show Arabic error; got {sign_in_status:?}"
+    );
+    assert!(
+        crate::i18n::tr("Cannot verify account identity for directory photos. Reconnect this account first.")
+            .contains("تعذّر التحقق"),
+        "R4-7: empty expectedHomeId error must translate to Arabic"
+    );
+    assert!(
+        crate::i18n::tr("Microsoft did not grant organisation directory permission (User.ReadBasic.All).")
+            .contains("لم تمنح Microsoft"),
+        "R4-7: missing scope error must translate to Arabic"
+    );
+}
+
+/// Round-4 #8 (LOW): Brief policy backfill must honour `cancelled` (`stop_indexing`)
+/// between batches without marking done, preserve its checkpoint, and resume cleanly
+/// across a large profile.
+#[test]
+fn r4_08_backfill_honours_stop_indexing_and_handles_large_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r4-08";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+
+    let total = 180usize;
+    for i in 0..total {
+        let id = format!("m-bulk-{i:04}");
+        let mut msg = json!({
+            "folder": "inbox",
+            "subject": format!("Bulk {i}"),
+            "from": {"emailAddress": {"name": format!("Bulk {i}"), "address": format!("bulk{i}@example.test")}},
+            "receivedDateTime": format!("2026-06-06T{:02}:{:02}:00Z", (i / 60) % 24, i % 60),
+            "body": {"content": "Body"},
+            "internetMessageId": format!("<{id}@example.test>")
+        });
+        crate::pictures::apply_policy_headers(
+            &mut msg,
+            [(
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+            )],
+        );
+        store.ingest(acct, &id, msg, &[]).unwrap();
+        let legacy = json!({
+            "id": id,
+            "title": format!("Bulk {i}"),
+            "sender": format!("Bulk {i}"),
+            "address": format!("bulk{i}@example.test"),
+            "date": format!("2026-06-06T{:02}:{:02}:00Z", (i / 60) % 24, i % 60),
+            "read": true,
+            "flagged": false,
+            "preview": "Body",
+            "categories": [],
+            "tab": "focused",
+            "folder": "inbox"
+        });
+        store.put_raw_brief_for_test(acct, &id, &legacy).unwrap();
+    }
+    store.reset_brief_policy_index_for_test().unwrap();
+
+    // Stop after ~1 batch of 20 items via `cancelled` closure.
+    let checks = AtomicUsize::new(0);
+    let stopped_early = store
+        .index_brief_policy_in(20, usize::MAX, &|| checks.fetch_add(1, Ordering::SeqCst) >= 25)
+        .unwrap();
+    assert!(stopped_early, "R4-8: first batch must commit before cancellation");
+
+    // Verify NOT all messages were classified yet (stopped early) and backfill is NOT marked done.
+    let mut classified_mid = 0usize;
+    let mut seen_mid = std::collections::HashSet::new();
+    for page in 0..6 {
+        let rows = store.mail(acct, "inbox", "", page, false, false, &|| false).unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        for e in rows {
+            if seen_mid.insert(e.id.clone())
+                && e.verdict_known
+                && e.authorship == AuthorshipVerdict::Signed
+            {
+                classified_mid += 1;
+            }
+        }
+    }
+    assert!(
+        classified_mid >= 20 && classified_mid < total,
+        "R4-8: backfill must stop promptly when cancelled (classified {classified_mid}/{total})"
+    );
+
+    // Resume from checkpoint with `cancelled = false`: must finish ALL remaining items!
+    assert!(
+        store.index_brief_policy(&|| false).unwrap(),
+        "R4-8: resuming after cancellation must continue classifying remaining legacy briefs"
+    );
+    assert!(
+        !store.index_brief_policy(&|| false).unwrap(),
+        "R4-8: once completed, subsequent call must be a no-op"
+    );
+
+    let mut classified_all = 0usize;
+    let mut seen_ids = std::collections::HashSet::new();
+    for page in 0..10 {
+        let rows = store.mail(acct, "inbox", "", page, false, false, &|| false).unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        for e in rows {
+            if seen_ids.insert(e.id.clone())
+                && e.verdict_known
+                && e.authorship == AuthorshipVerdict::Signed
+            {
+                classified_all += 1;
+            }
+        }
+    }
+    assert_eq!(
+        classified_all, total,
+        "R4-8: resuming from checkpoint must classify all {total} legacy briefs"
+    );
+}
+
+/// Round-4 #9 (LOW): Compose autocomplete must keep non-junk, non-suspicious unclassified
+/// Outlook senders in the candidate list, gating ONLY their remote avatar lookup until
+/// classified and `Signed`.
+#[test]
+fn r4_09_autocomplete_keeps_unclassified_outlook_senders_while_gating_avatars() {
+    use slint::Model;
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [25, 135, 195]);
+    let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sq = seen_queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            sq.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-ac"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-ac/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-09";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // 1. Unclassified Outlook Inbox sender (no policyEvidenceVersion -> verdictKnown=false, suspicious=false).
+    store
+        .ingest(
+            acct,
+            "m-ac-unclass",
+            json!({
+                "folder": "inbox",
+                "subject": "Unclassified",
+                "from": {"emailAddress": {"name": "Unclass Alice", "address": "unclass@example.test"}},
+                "receivedDateTime": "2026-06-07T10:00:00Z",
+                "body": {"content": "Hi"},
+                "internetMessageId": "<m-ac-unclass@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // 2. Classified Signed Inbox sender.
+    let mut m_signed = json!({
+        "folder": "inbox",
+        "subject": "Signed",
+        "from": {"emailAddress": {"name": "Signed Bob", "address": "signedbob@example.test"}},
+        "receivedDateTime": "2026-06-07T10:05:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-ac-signed@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_signed,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-ac-signed", m_signed, &[]).unwrap();
+
+    // 3. Junk-only sender (must be excluded completely).
+    store
+        .ingest(
+            acct,
+            "m-ac-junk",
+            json!({
+                "folder": "junkemail",
+                "subject": "Spam",
+                "from": {"emailAddress": {"name": "Junk Eve", "address": "junkeve@example.test"}},
+                "receivedDateTime": "2026-06-07T10:10:00Z",
+                "body": {"content": "Buy"},
+                "internetMessageId": "<m-ac-junk@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let hits = store
+        .autocomplete_people_with_eligibility(acct, "example.test", 20)
+        .unwrap();
+    let unclass = hits.iter().find(|(_, a, _)| a == "unclass@example.test");
+    let signed = hits.iter().find(|(_, a, _)| a == "signedbob@example.test");
+    let junk = hits.iter().find(|(_, a, _)| a == "junkeve@example.test");
+    assert!(
+        matches!(unclass, Some((_, _, false))),
+        "R4-9: unclassified Outlook sender MUST stay in autocomplete with avatar_eligible=false; hits={hits:?}"
+    );
+    assert!(
+        matches!(signed, Some((_, _, true))),
+        "R4-9: Signed sender must be in autocomplete with avatar_eligible=true; hits={hits:?}"
+    );
+    assert!(
+        junk.is_none(),
+        "R4-9: Junk-only sender must remain excluded from autocomplete; hits={hits:?}"
+    );
+
+    // Feed through Workspace `set_autocomplete_with_eligibility` and verify ONLY `signedbob` fetches!
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+    w.set_autocomplete_with_eligibility(0, hits, &ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    assert_eq!(
+        ui.get_autocomplete_items().row_count(),
+        2,
+        "R4-9: both unclassified and Signed senders must appear in autocomplete dropdown"
+    );
+    let queries = seen_queries.lock().unwrap().clone();
+    assert!(
+        queries.iter().any(|q| q.contains("signedbob")),
+        "R4-9: Signed autocomplete candidate must trigger directory lookup; queries={queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|q| q.contains("unclass") || q.contains("junkeve")),
+        "R4-9: unclassified/junk autocomplete candidates must make ZERO /v1.0/users lookups; queries={queries:?}"
+    );
+}
+
+/// Round-4 #10 (LOW): CardDAV `Absent` discovery must persist a discovery cooldown
+/// (`carddavDiscoverFailedAt` + `carddavDiscoveredFor`) so subsequent lookups across
+/// provider processes skip repeat discovery until cooldown expires or `carddavUrl` changes.
+#[test]
+fn r4_10_carddav_absent_discovery_persists_cooldown_and_skips_repeat_discovery() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let server = MockServer::start(move |_, _, _| {
+        h.fetch_add(1, Ordering::SeqCst);
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r4-10";
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct,
+                "provider": "imap",
+                "email": "me@example.test",
+                "username": "me@example.test",
+                "password": "pw",
+                "imapHost": "127.0.0.1",
+                "imapPort": 993,
+                "smtpHost": "127.0.0.1",
+                "smtpPort": 465,
+                "carddavUrl": format!("{}/.well-known/carddav", server.url)
+            }),
+        )
+        .unwrap();
+
+    crate::provider::clear_carddav_cache_for_test();
+    let now = chrono::Utc::now().timestamp();
+    let out1 = resolve_avatar(
+        &store,
+        acct,
+        "NoDav One",
+        "nodav1@example.test",
+        now,
+        &AvatarPolicy::trusted_surface(),
+        None,
+        &|| false,
+    )
+    .unwrap();
+    assert!(
+        matches!(out1, FetchOutcome::TransientError),
+        "R4-10: Absent CardDAV discovery must not become 7-day NoPhoto; got {out1:?}"
+    );
+    let hits_after_1 = hits.load(Ordering::SeqCst);
+    assert!(hits_after_1 >= 1, "sanity: first call ran CardDAV discovery");
+
+    let cfg1 = store.config(acct).unwrap();
+    assert!(
+        cfg1["carddavDiscoverFailedAt"].as_i64().unwrap_or(0) > 0,
+        "R4-10: Absent discovery must persist carddavDiscoverFailedAt; cfg={cfg1}"
+    );
+    assert!(
+        cfg1["carddavDiscoveredFor"].as_str().is_some_and(|s| !s.is_empty()),
+        "R4-10: Absent discovery must bind cooldown to carddavDiscoveredFor; cfg={cfg1}"
+    );
+
+    // Simulate a fresh provider subprocess (empty in-process cache): call 2 must make 0 HTTP calls!
+    crate::provider::clear_carddav_cache_for_test();
+    hits.store(0, Ordering::SeqCst);
+    let _ = resolve_avatar(
+        &store,
+        acct,
+        "NoDav Two",
+        "nodav2@example.test",
+        now + 10,
+        &AvatarPolicy::trusted_surface(),
+        None,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "R4-10: fresh subprocess within persisted discovery cooldown must make 0 CardDAV HTTP requests"
+    );
+
+    // Changing carddavUrl path invalidates the persisted cooldown and allows immediate rediscovery!
+    let mut cfg2 = store.config(acct).unwrap();
+    cfg2["carddavUrl"] = json!(format!("{}/new-dav/.well-known/carddav", server.url));
+    store.save_config(acct, &cfg2).unwrap();
+    crate::provider::clear_carddav_cache_for_test();
+    let _ = resolve_avatar(
+        &store,
+        acct,
+        "NoDav Three",
+        "nodav3@example.test",
+        now + 20,
+        &AvatarPolicy::trusted_surface(),
+        None,
+        &|| false,
+    )
+    .unwrap();
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "R4-10: changing carddavUrl path must bypass stale cooldown and rediscover"
+    );
+}
+
+/// Round-4 #11 (LOW): `policy_state` LRU eviction above `MAX_MEMORY_CACHE * 2` must NEVER
+/// clear the table or reset global monotonic policy revisions.
+#[test]
+fn r4_11_policy_state_lru_eviction_never_resets_global_monotonic_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r4-11";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+    let loader = AvatarLoader::new(store, true, |_, _, _, _| {});
+
+    let held_policy = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: false,
+        pictures_allowed: false,
+        authorship: AuthorshipVerdict::Unknown,
+    };
+
+    // Insert initial target and capture its policy revision.
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "First".into(),
+            address: "first@example.test".into(),
+            policy: held_policy.clone(),
+        }],
+    );
+    let rev_first = loader
+        .current_policy_rev(acct, "first@example.test")
+        .expect("initial policy_rev");
+
+    // Push more than `MAX_MEMORY_CACHE * 2` (= 1024) distinct addresses so `first@example.test`
+    // is evicted by LRU.
+    let overflow = MAX_MEMORY_CACHE * 2 + 64;
+    for chunk_start in (0..overflow).step_by(64) {
+        let batch: Vec<AvatarRequest> = (chunk_start..(chunk_start + 64).min(overflow))
+            .map(|i| AvatarRequest {
+                account: acct.into(),
+                name: format!("U{i}"),
+                address: format!("evict{i}@example.test"),
+                policy: held_policy.clone(),
+            })
+            .collect();
+        loader.set_visible(acct, &batch);
+    }
+    assert!(
+        loader.current_policy_rev(acct, "first@example.test").is_none(),
+        "R4-11: oldest entry must be LRU-evicted past cap"
+    );
+    assert!(
+        loader
+            .current_policy_rev(acct, &format!("evict{}@example.test", overflow - 1))
+            .is_some(),
+        "R4-11: most recent entries must survive LRU eviction (not wiped by .clear())"
+    );
+
+    // Re-insert `first@example.test`: its revision must be strictly greater than `rev_first`
+    // and strictly greater than the overflow count (global monotonic counter never resets!).
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "First".into(),
+            address: "first@example.test".into(),
+            policy: held_policy,
+        }],
+    );
+    let rev_after = loader
+        .current_policy_rev(acct, "first@example.test")
+        .expect("re-inserted policy_rev");
+    assert!(
+        rev_after > rev_first && rev_after > overflow as u64,
+        "R4-11: global monotonic policy_rev must never reset after LRU eviction (first={rev_first}, after={rev_after})"
+    );
+}
+
+/// Round-4 #12 (LOW): Directory reconnect (`directoryConsent: true`) must fail closed
+/// when `expectedHomeId` is empty or omitted, rather than skipping homeId verification.
+#[test]
+fn r4_12_directory_reconnect_fails_closed_when_expected_home_id_is_empty() {
+    let make_b64 = |v: Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
+    };
+    let client_info = make_b64(json!({"uid": "u1", "utid": "11111111-2222-3333-4444-555555555555"}));
+    let id_token = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({
+            "preferred_username": "me@example.test",
+            "oid": "u1",
+            "tid": "11111111-2222-3333-4444-555555555555"
+        }))
+    );
+    let auth_server = MockServer::start(move |method, path, _| match (method, path) {
+        ("POST", "/token") => BinaryReply::json_ok(json!({
+            "access_token": "tok-dir",
+            "refresh_token": "ref-dir",
+            "expires_in": 3600,
+            "scope": crate::provider::oauth::DIRECTORY_SIGN_IN_SCOPES,
+            "client_info": client_info,
+            "id_token": id_token
+        })),
+        _ => BinaryReply::not_found(),
+    });
+    let env = crate::provider::Env {
+        authority: auth_server.url.clone(),
+        graph: format!("{}/v1.0", auth_server.url),
+        https_only: false,
+        ..Default::default()
+    };
+    let grant = || -> crate::provider::oauth::Grant {
+        serde_json::from_value(json!({
+            "code": "fixture-code",
+            "redirect": "http://localhost:12345",
+            "verifier": "fixture-verifier"
+        }))
+        .unwrap()
+    };
+
+    for (label, cfg) in [
+        (
+            "empty string",
+            json!({
+                "provider": "outlook",
+                "clientId": "11111111-1111-1111-1111-111111111111",
+                "directoryConsent": true,
+                "expectedHomeId": ""
+            }),
+        ),
+        (
+            "whitespace",
+            json!({
+                "provider": "outlook",
+                "clientId": "11111111-1111-1111-1111-111111111111",
+                "directoryConsent": true,
+                "expectedHomeId": "   "
+            }),
+        ),
+        (
+            "missing field",
+            json!({
+                "provider": "outlook",
+                "clientId": "11111111-1111-1111-1111-111111111111",
+                "directoryConsent": true
+            }),
+        ),
+    ] {
+        let err = crate::provider::oauth::sign_in(&cfg, &env, grant())
+            .expect_err(&format!("R4-12 ({label}): directory reconnect with empty expectedHomeId must fail closed"));
+        assert!(
+            err.to_string().contains("Cannot verify account identity"),
+            "R4-12 ({label}): unexpected error: {err}"
+        );
+    }
 }

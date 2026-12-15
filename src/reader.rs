@@ -61,7 +61,7 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64)),
+    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
@@ -225,7 +225,15 @@ impl Reader {
             pictures.cancel();
         }
     }
-    #[cfg(test)]
+    pub fn detail_epoch(&self) -> Arc<AtomicU64> {
+        self.generations.detail_epoch()
+    }
+    pub fn detail_generation(&self) -> u64 {
+        self.generations.detail.load(Ordering::Acquire)
+    }
+    pub fn picture_epoch(&self) -> Arc<AtomicU64> {
+        self.generations.picture_epoch()
+    }
     pub fn picture_generation(&self) -> u64 {
         self.generations.pictures.load(Ordering::Acquire)
     }
@@ -266,7 +274,9 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts, local, unread))) => w.present_list(generation, entries, accounts, local, unread, ui),
+        (_, Ok(Data::List(entries, accounts, local, unread, incomplete))) => {
+            w.present_list(generation, entries, accounts, local, unread, incomplete, ui)
+        }
         (_, Ok(Data::Month(account, month, accounts, local))) => {
             w.present_month(generation, &account, month, accounts, local, ui)
         }
@@ -450,6 +460,9 @@ fn read_selected(
                                 provider,
                                 check_html,
                             );
+                            policy.own_domain =
+                                store.account_domain(&account).ok().flatten().unwrap_or_default();
+                            policy.own_tenant = store.account_tenant(&account).ok().flatten();
                             if provider == crate::pictures::ReceivingProvider::Generic {
                                 policy.trusted_auth_host = store
                                     .trusted_auth_host(&account)
@@ -492,6 +505,14 @@ fn read_selected(
                     }
                     let html = fields.remove("html");
                     if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
+                        if let Some(blocks) = crate::pictures::bidi_blocks(html) {
+                            if blocks.len() > 1 {
+                                let serialized: Vec<Value> = blocks.iter().map(crate::pictures::Block::to_json).collect();
+                                fields.insert("richBlocks".into(), Value::Array(serialized));
+                            } else if let Some(only) = blocks.first() {
+                                fields.insert("richRtl".into(), Value::Bool(only.is_rtl()));
+                            }
+                        }
                         if let Some(rich) = crate::rich::markdown(html) {
                             fields.insert("richBody".into(), Value::String(rich));
                         }
@@ -534,6 +555,7 @@ fn read_selected(
                 None => crate::store::Start::Page(page),
             };
             let accounts = store.accounts()?;
+            let mut search_incomplete = false;
             let rows = match kind.as_str() {
                 "Settings" | "none" => vec![],
                 "Accounts" => accounts
@@ -566,17 +588,18 @@ fn read_selected(
                     } else {
                         crate::store::Scope::Folder(folder.clone())
                     };
-                    let mut rows = store.search_mail(&account, &scope, &filter, start, &cancelled)?;
+                    let (mut rows, incomplete) = store.search_mail_checked(&account, &scope, &filter, start, &cancelled)?;
+                    search_incomplete = incomplete;
                     // Name each result's folder in a search of all of them.
                     let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
                     for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
                         let name = match names.iter().find(|f| f.0 == row.folder) {
-                            Some(f) => f.1.as_str(),
+                            Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
                             // Waiting for the server's Snoozed folder.
-                            None if row.folder == "@snoozed" => "Snoozed",
-                            None => row.folder.as_str(),
+                            None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
+                            None => row.folder.clone(),
                         };
-                        row.preview = format!("In {name} · {}", row.preview);
+                        row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
                     }
                     rows
                 }
@@ -597,7 +620,7 @@ fn read_selected(
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
                 _ => (0, 0),
             };
-            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread))
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, search_incomplete))
         }
     }
 }
@@ -656,7 +679,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
         account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,
         folder: String::new(), query: String::new(), expanded: String::new(),
     };
-    let Data::List(_, _, local, _) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
+    let Data::List(_, _, local, _, _) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
     assert_eq!(local[0].name, "Work");
     // A refused restore can remove the master while both confirmations are open.
     w.start_edit_category(&local[0].id, &ui);

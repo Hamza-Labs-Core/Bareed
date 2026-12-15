@@ -9,7 +9,7 @@ use crate::{
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
-use slint::{Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ pub fn color_presets() -> ModelRc<ColorPreset> {
             .iter()
             .map(|p| ColorPreset {
                 code: p.code.into(),
-                label: p.label.into(),
+                label: crate::i18n::tr(p.label).into(),
                 swatch: slint::Color::from_rgb_u8(p.rgb.0, p.rgb.1, p.rgb.2),
             })
             .collect(),
@@ -107,7 +107,8 @@ fn sync_tools(ui: &Desktop, tools: &[&str]) {
 }
 fn field(label: &str, value: String) -> Field {
     Field {
-        label: label.into(),
+        key: label.into(),
+        label: crate::i18n::tr_str(label).into(),
         value: value.into(),
         ..Default::default()
     }
@@ -118,28 +119,135 @@ fn multiline_field(label: &str, value: String) -> Field {
         ..field(label, value)
     }
 }
-/// A choice field showing `current`, which should be one of `options`.
+/// A choice field whose system options are translated for display while keeping
+/// their canonical English keys in `choice_keys` for submission.
 fn choose_value(label: &str, options: &[&str], current: String) -> Field {
+    let translated: Vec<SharedString> = options
+        .iter()
+        .map(|o| crate::i18n::tr_str(o).into())
+        .collect();
+    let shown = crate::i18n::tr_str(&current);
+    Field {
+        value_key: current.into(),
+        choices: model(translated),
+        choice_keys: strings(options),
+        ..field(label, shown)
+    }
+}
+/// A choice field backed by explicit `(key, display_label)` pairs, such as
+/// folders where system folder names are localized for display while the
+/// canonical folder ID stays in `choice_keys` / `value_key`.
+fn choose_mapped_value(label: &str, pairs: &[(String, String)], current_key: &str) -> Field {
+    let keys: Vec<SharedString> = pairs.iter().map(|(k, _)| k.as_str().into()).collect();
+    let labels: Vec<SharedString> = pairs.iter().map(|(_, l)| l.as_str().into()).collect();
+    let shown = pairs
+        .iter()
+        .find(|(k, _)| k == current_key)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    Field {
+        value_key: current_key.into(),
+        choices: model(labels),
+        choice_keys: model(keys),
+        ..field(label, shown)
+    }
+}
+fn choose_mapped(label: &str, pairs: &[(String, String)]) -> Field {
+    let first = pairs.first().map(|(k, _)| k.as_str()).unwrap_or("");
+    choose_mapped_value(label, pairs, first)
+}
+/// A choice field whose options are user-defined or technical identifiers
+/// (calendar names, quick step names, protocol tokens) and must never be translated.
+fn choose_raw_value(label: &str, options: &[&str], current: String) -> Field {
     Field {
         choices: strings(options),
         ..field(label, current)
     }
+}
+fn choose_raw(label: &str, options: &[&str]) -> Field {
+    choose_raw_value(label, options, options[0].into())
+}
+/// Maps a field's selected value back to its canonical option key when the
+/// field holds `choice_keys`. Prefers `value_key` when it matches the displayed
+/// `value` so duplicate display labels (e.g. a custom folder sharing a system
+/// folder's translated name) stay unambiguous, while still honoring direct
+/// `field.value` edits in tests.
+fn canonical_field_value(f: &Field) -> String {
+    use slint::Model;
+    let val = f.value.trim();
+    if f.choice_keys.row_count() > 0 && f.choice_keys.row_count() == f.choices.row_count() {
+        let vk = f.value_key.trim();
+        if !vk.is_empty() {
+            for idx in 0..f.choice_keys.row_count() {
+                if f.choice_keys.row_data(idx).is_some_and(|k| k.as_str() == vk)
+                    && f.choices.row_data(idx).is_some_and(|label| label.as_str() == val)
+                {
+                    return vk.to_owned();
+                }
+            }
+        }
+        for idx in 0..f.choices.row_count() {
+            if f.choices.row_data(idx).is_some_and(|label| label.as_str() == val) {
+                if let Some(canon) = f.choice_keys.row_data(idx) {
+                    return canon.to_string();
+                }
+            }
+        }
+    }
+    val.to_owned()
+}
+/// Returns the displayed label for canonical choice `key` inside `field`.
+fn display_choice_for_key(f: &Field, key: &str) -> String {
+    use slint::Model;
+    if f.choice_keys.row_count() > 0 && f.choice_keys.row_count() == f.choices.row_count() {
+        for idx in 0..f.choice_keys.row_count() {
+            if f.choice_keys.row_data(idx).is_some_and(|k| k.as_str() == key) {
+                if let Some(label) = f.choices.row_data(idx) {
+                    return label.to_string();
+                }
+            }
+        }
+    }
+    crate::i18n::tr_str(key)
 }
 const CUSTOM_TIME: &str = "Custom date and time (YYYY-MM-DD HH:MM)";
 
 pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: ModelRc<Field>) {
     use slint::Model;
     let Some(field) = fields.get_mut(i) else { return };
-    field.value = value;
+    if field.choice_keys.row_count() > 0 && field.choice_keys.row_count() == field.choices.row_count() {
+        if let Some(idx) = (0..field.choice_keys.row_count())
+            .find(|&idx| field.choice_keys.row_data(idx).is_some_and(|k| k == value))
+        {
+            field.value_key = value;
+            if let Some(shown) = field.choices.row_data(idx) {
+                field.value = shown;
+            }
+        } else if let Some(idx) = (0..field.choices.row_count())
+            .find(|&idx| field.choices.row_data(idx).is_some_and(|l| l == value))
+        {
+            field.value = value;
+            field.value_key = field.choice_keys.row_data(idx).unwrap_or_default();
+        } else {
+            field.value = value;
+            field.value_key = SharedString::default();
+        }
+    } else {
+        field.value = value;
+    }
     if field.choices.row_count() > 0 {
         // Keep the source model current even after the widget has changed
         // its own selection, so another change to Custom is observable.
         model.set_row_data(i, field.clone());
     }
-    if field.label == CUSTOM_TIME && i > 0 && fields[i - 1].value != "Custom" {
-        // Update only the combo box so typing keeps focus and the caret.
-        fields[i - 1].value = "Custom".into();
-        model.set_row_data(i - 1, fields[i - 1].clone());
+    if field.key == CUSTOM_TIME && i > 0 {
+        let custom_label = display_choice_for_key(&fields[i - 1], "Custom");
+        if fields[i - 1].value.as_str() != custom_label || fields[i - 1].value_key.as_str() != "Custom" {
+            // Update only the combo box so typing keeps focus and the caret.
+            fields[i - 1].value_key = "Custom".into();
+            fields[i - 1].value = custom_label.into();
+            model.set_row_data(i - 1, fields[i - 1].clone());
+        }
     }
 }
 
@@ -276,10 +384,7 @@ fn event_tint(
     source_tint(calendars, calendar)
 }
 fn choose(label: &str, options: &[&str]) -> Field {
-    Field {
-        choices: strings(options),
-        ..field(label, options[0].into())
-    }
+    choose_value(label, options, options[0].into())
 }
 /// Captures an optimistic category toggle so the UI can revert it if the
 /// background worker queue rejects the job or the provider call fails.
@@ -374,6 +479,12 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+#[derive(Clone, Debug)]
+enum SyncNote {
+    Synced(String),
+    Failed,
+}
+
 pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
@@ -409,6 +520,7 @@ pub struct Workspace {
     day: NaiveDate,
     month: Option<Month>,
     pub cal_view: CalendarView,
+    pub hijri_dates: bool,
     mini_anchor: NaiveDate,
     mini_picker_open: bool,
     mini_picker_year: i32,
@@ -433,7 +545,7 @@ pub struct Workspace {
     pub writes_pending: usize,
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
-    sync_note: std::collections::HashMap<String, String>,
+    sync_note: std::collections::HashMap<String, SyncNote>,
     pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
@@ -496,6 +608,13 @@ pub struct Workspace {
     /// The item the open "Delete selected item?" dialog deletes, fixed
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
+    /// Per-direction text blocks for mixed-direction mail, preserved across
+    /// `restore_text` when the picture worker finds no structured/image layout.
+    bidi_blocks: Vec<crate::BodyBlock>,
+    /// Set by `retranslate` so the next `show_detail` re-renders headers, body,
+    /// and blocks in the new language without clearing `selected`/`detail_account`
+    /// (which would briefly hide the toolbar between list and detail deliveries).
+    retranslating_detail: bool,
     recent_moves: std::collections::HashMap<String, Vec<String>>,
     /// Background avatar loader (bounded concurrency, encrypted cache, deduplicated).
     pub avatars: Option<Arc<AvatarLoader>>,
@@ -510,15 +629,15 @@ pub struct Workspace {
     reading_avatar_policy: avatar::AvatarPolicy,
     /// Whether the reading pane's picture policy verdict has arrived for the open message.
     reading_verdict_known: bool,
-    /// Cached per-message picture verdicts `(suspicious, pictures_allowed)` observed via
+    /// Cached per-message picture verdicts `(suspicious, pictures_allowed, authorship)` observed via
     /// `install_with_banner`, bounded to 512 entries so list rows stay consistent with the banner.
-    message_verdicts: std::collections::HashMap<String, (bool, bool)>,
+    message_verdicts: std::collections::HashMap<String, (bool, bool, avatar::AuthorshipVerdict)>,
     /// Pending local contact photo change in the open Contact dialog:
     /// `None` = untouched, `Some("")` = cleared, `Some(b64)` = new PNG bytes.
     contact_photo_png: Option<String>,
     /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
     autocomplete_field: i32,
-    autocomplete_candidates: Vec<(String, String)>,
+    autocomplete_candidates: Vec<(String, String, bool)>,
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
@@ -529,7 +648,7 @@ fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) 
         && matches!(action, "Edit" | "Edit time" | "Send now" | "Cancel send" | "Cancel & edit")
         && (pending > 0 || stale)
     {
-        return Err("Wait for the draft to finish saving.".into());
+        return Err(crate::i18n::tr("Wait for the draft to finish saving.").into());
     }
     Ok(())
 }
@@ -584,6 +703,7 @@ impl Workspace {
             day: Local::now().date_naive(),
             month: None,
             cal_view: CalendarView::Month,
+            hijri_dates: false,
             mini_anchor: calendar::first_of_month(Local::now().date_naive()),
             mini_picker_open: false,
             mini_picker_year: Local::now().date_naive().year(),
@@ -631,6 +751,8 @@ impl Workspace {
             cursors: vec![],
             cursor_view: String::new(),
             delete_target: None,
+            bidi_blocks: vec![],
+            retranslating_detail: false,
             recent_moves: Default::default(),
             avatars: None,
             show_contact_photos: true,
@@ -695,9 +817,15 @@ impl Workspace {
         self.viewport_height = height.max(0.0);
         self.request_visible_avatars();
     }
-    fn resolve_ui_avatar(&self, account: &str, name: &str, address: &str) -> ResolvedAvatar {
+    fn resolve_ui_avatar(
+        &self,
+        account: &str,
+        name: &str,
+        address: &str,
+        policy: &avatar::AvatarPolicy,
+    ) -> ResolvedAvatar {
         let norm = avatar::normalize_email(address);
-        if !self.show_contact_photos || norm.is_empty() {
+        if !self.show_contact_photos || norm.is_empty() || !policy.allows_photo() {
             return ResolvedAvatar::initials_only(name, address);
         }
         let now = chrono::Utc::now().timestamp();
@@ -705,11 +833,112 @@ impl Workspace {
             return cached;
         }
         if let Some(loader) = &self.avatars {
-            if let Some(cached) = loader.get_cached(account, name, address) {
+            if let Some(cached) = loader.get_cached_for_policy(account, name, address, policy) {
                 return cached;
             }
         }
         ResolvedAvatar::initials_only(name, address)
+    }
+    fn record_authorship(&self, v: &Value) -> avatar::AuthorshipVerdict {
+        let Some(map) = v.as_object() else {
+            return avatar::AuthorshipVerdict::Unknown;
+        };
+        if map.contains_key("authHeaders") || map.contains_key("policyEvidenceVersion") {
+            let folder = val(v, "/folder");
+            let role = self.folder_role_of(&folder);
+            let provider = self.receiving_provider();
+            let html = val(v, "/html");
+            let mut pi = crate::pictures::policy_input_from_map(
+                &self.current().id,
+                map,
+                (!role.is_empty()).then_some(role),
+                provider,
+                &html,
+            );
+            pi.own_domain = self.current().own_domain.clone();
+            pi.own_tenant = self.current().own_tenant.clone();
+            pi.trusted_auth_host = self.current().trusted_auth_host.clone();
+            return avatar::AuthorshipVerdict::from_authorship(&crate::pictures::authorship(&pi));
+        }
+        let persisted = val(v, "/authorship");
+        if !persisted.is_empty() {
+            return avatar::AuthorshipVerdict::parse(&persisted);
+        }
+        avatar::AuthorshipVerdict::Unknown
+    }
+    fn entry_avatar_policy(&self, acct: &str, e: &Entry) -> avatar::AvatarPolicy {
+        if self.section != "Mail" {
+            return avatar::AvatarPolicy::trusted_surface();
+        }
+        if !e.id.is_empty() && e.id == self.selected_id && self.reading_avatar_account == acct {
+            return self.reading_avatar_policy.clone();
+        }
+        let f = if e.folder.is_empty() {
+            self.folder.clone()
+        } else {
+            e.folder.clone()
+        };
+        let r = self.folder_role_of(&f).to_owned();
+        let is_junk = crate::pictures::is_junk_folder(&f, &r, self.receiving_provider());
+        let (suspicious, pictures_allowed, authorship) =
+            if let Some(&(s, a, auth)) = self.message_verdicts.get(&e.id) {
+                (
+                    s || e.suspicious || is_junk,
+                    a && !e.suspicious && !is_junk,
+                    auth.merge_conservative(e.authorship),
+                )
+            } else {
+                let susp = e.suspicious || is_junk;
+                let known = e.verdict_known || crate::pictures::is_own_mail_folder(&f, &r);
+                (susp, known && !susp, e.authorship)
+            };
+        avatar::AvatarPolicy {
+            folder: f,
+            folder_role: r,
+            suspicious,
+            pictures_allowed,
+            authorship,
+        }
+    }
+    fn thread_item_avatar_policy(&self, acct: &str, m: &Value) -> avatar::AvatarPolicy {
+        let mid = val(m, "/id");
+        if !mid.is_empty() && mid == self.selected_id && self.reading_avatar_account == acct {
+            return self.reading_avatar_policy.clone();
+        }
+        let folder = val(m, "/folder");
+        let role = self.folder_role_of(&folder).to_owned();
+        let is_junk = crate::pictures::is_junk_folder(&folder, &role, self.receiving_provider());
+        let item_auth = avatar::AuthorshipVerdict::parse(&val(m, "/authorship"));
+        let (suspicious, pictures_allowed, authorship) =
+            if let Some(&(s, a, auth)) = self.message_verdicts.get(&mid) {
+                (s || is_junk, a && !is_junk, auth.merge_conservative(item_auth))
+            } else {
+                let susp = m["suspicious"] == true || is_junk;
+                let known =
+                    m["verdictKnown"] == true || crate::pictures::is_own_mail_folder(&folder, &role);
+                (susp, known && !susp, item_auth)
+            };
+        avatar::AvatarPolicy {
+            folder,
+            folder_role: role,
+            suspicious,
+            pictures_allowed,
+            authorship,
+        }
+    }
+    fn autocomplete_avatar_policy(&self, addr: &str, avatar_eligible: bool) -> avatar::AvatarPolicy {
+        let norm = avatar::normalize_email(addr);
+        let blocked = self.current().junk.blocked.contains(&norm);
+        if avatar_eligible && !blocked {
+            avatar::AvatarPolicy::trusted_surface()
+        } else {
+            avatar::AvatarPolicy {
+                suspicious: blocked,
+                pictures_allowed: false,
+                authorship: avatar::AuthorshipVerdict::Unknown,
+                ..Default::default()
+            }
+        }
     }
     fn entry_avatar_target(&self, e: &Entry) -> Option<(String, String)> {
         match self.section.as_str() {
@@ -779,7 +1008,12 @@ impl Workspace {
     /// open reading-pane message. If `enrichment_pending` is true (Microsoft/Proton policy
     /// headers are still in flight), remote avatar lookups stay held until
     /// `on_policy_enrichment_settled` fires.
-    pub fn on_picture_verdict(&mut self, ui: &Desktop, enrichment_pending: bool) {
+    pub fn on_picture_verdict(
+        &mut self,
+        ui: &Desktop,
+        enrichment_pending: bool,
+        banner_authorship: Option<&crate::pictures::Authorship>,
+    ) {
         if self.kind() != "Mail" || !self.selected.is_object() {
             return;
         }
@@ -787,11 +1021,25 @@ impl Workspace {
         let role = self.folder_role_of(&folder).to_owned();
         let reason = ui.get_picture_block_reason().to_string();
         let record_susp = self.record_is_suspicious(&self.selected);
-        let suspicious =
-            ui.get_junk_message() || matches!(reason.as_str(), "suspicious" | "junk") || record_susp;
+        let record_auth = self.record_authorship(&self.selected);
+        let authorship = if enrichment_pending {
+            avatar::AuthorshipVerdict::Unknown
+        } else if let Some(ba) = banner_authorship {
+            let from_banner = avatar::AuthorshipVerdict::from_authorship(ba);
+            if self.selected["authHeaders"].is_array() {
+                record_auth.merge_conservative(from_banner)
+            } else {
+                from_banner
+            }
+        } else {
+            record_auth
+        };
+        let suspicious = ui.get_junk_message()
+            || matches!(reason.as_str(), "suspicious" | "junk")
+            || record_susp
+            || authorship == avatar::AuthorshipVerdict::Failed;
         self.reading_verdict_known = !enrichment_pending || suspicious;
         let pictures_allowed = self.reading_verdict_known && !ui.get_blocked_pictures() && !suspicious;
-        let authorship = avatar::AuthorshipVerdict::parse(&val(&self.selected, "/authorship"));
         self.reading_avatar_policy = avatar::AvatarPolicy {
             folder,
             folder_role: role,
@@ -803,24 +1051,31 @@ impl Workspace {
             if self.message_verdicts.len() >= 512 {
                 self.message_verdicts.clear();
             }
-            self.message_verdicts
-                .insert(self.selected_id.clone(), (suspicious, pictures_allowed));
+            self.message_verdicts.insert(
+                self.selected_id.clone(),
+                (suspicious, pictures_allowed, authorship),
+            );
         }
+        self.refresh_all_visible_avatars(ui);
         self.request_visible_avatars();
     }
 
     /// Called by `pictures::spawn_policy_headers_fetch` when asynchronous policy-header
     /// enrichment settles without tightening (or fails). Releases held remote avatar
-    /// lookups only when enrichment succeeded and the reconciled record is clean.
+    /// lookups only when enrichment succeeded and the reconciled record is clean and `Signed`.
     pub fn on_policy_enrichment_settled(&mut self, ui: &Desktop, succeeded: bool) {
         if self.kind() != "Mail" || !self.selected.is_object() {
             return;
         }
         if !succeeded {
-            // Enrichment failed (network/auth error): keep remote lookup held safely.
+            // Enrichment failed (network/auth error): keep remote lookup held and show initials.
+            self.reading_verdict_known = false;
+            self.reading_avatar_policy.pictures_allowed = false;
+            self.reading_avatar_policy.authorship = avatar::AuthorshipVerdict::Unknown;
+            self.refresh_all_visible_avatars(ui);
             return;
         }
-        self.on_picture_verdict(ui, false);
+        self.on_picture_verdict(ui, false, None);
     }
 
     pub fn request_visible_avatars(&self) {
@@ -831,10 +1086,8 @@ impl Workspace {
             return;
         };
         let acct = self.current().id.clone();
-        let current_folder = self.folder.clone();
-        let current_role = self.folder_role_of(&current_folder).to_owned();
         let mut targets: Vec<avatar::AvatarRequest> = Vec::new();
-        // 1. Reading pane header avatar (carries the active message's picture verdict).
+        // 1. Reading pane header avatar (carries the active message's picture verdict & authorship).
         if self.reading_avatar_account == acct && !self.reading_avatar_addr.is_empty() {
             targets.push(avatar::AvatarRequest {
                 account: acct.clone(),
@@ -858,35 +1111,7 @@ impl Workspace {
                     continue;
                 }
                 let name = val(m, "/sender");
-                let mid = val(m, "/id");
-                let folder = val(m, "/folder");
-                let role = self.folder_role_of(&folder).to_owned();
-                let is_selected = !mid.is_empty() && mid == self.selected_id;
-                let policy = if is_selected && self.reading_avatar_account == acct {
-                    self.reading_avatar_policy.clone()
-                } else {
-                    let is_junk = crate::pictures::is_junk_folder(
-                        &folder,
-                        &role,
-                        self.receiving_provider(),
-                    );
-                    let (suspicious, pictures_allowed) =
-                        if let Some(&(s, a)) = self.message_verdicts.get(&mid) {
-                            (s || is_junk, a && !is_junk)
-                        } else {
-                            let susp = m["suspicious"] == true || is_junk;
-                            let known = m["verdictKnown"] == true
-                                || crate::pictures::is_own_mail_folder(&folder, &role);
-                            (susp, known && !susp)
-                        };
-                    avatar::AvatarPolicy {
-                        folder,
-                        folder_role: role,
-                        suspicious,
-                        pictures_allowed,
-                        ..Default::default()
-                    }
-                };
+                let policy = self.thread_item_avatar_policy(&acct, m);
                 targets.push(avatar::AvatarRequest {
                     account: acct.clone(),
                     name,
@@ -895,7 +1120,7 @@ impl Workspace {
                 });
             }
         }
-        // 3. Visible list rows in viewport (never trigger remote lookups for suspicious/junk/unknown-verdict mail).
+        // 3. Visible list rows in viewport (never trigger remote lookups for unverified/suspicious/junk/held mail).
         if matches!(self.section.as_str(), "Mail" | "People") && !self.entries.is_empty() {
             let mut y = 0.0f32;
             let top = self.viewport_top;
@@ -914,48 +1139,7 @@ impl Workspace {
                 if y + h >= min_y && y <= bottom {
                     if let Some((name, addr)) = self.entry_avatar_target(e) {
                         if !addr.is_empty() {
-                            let policy = if self.section == "Mail" {
-                                if !e.id.is_empty()
-                                    && e.id == self.selected_id
-                                    && self.reading_avatar_account == acct
-                                {
-                                    self.reading_avatar_policy.clone()
-                                } else {
-                                    let f = if e.folder.is_empty() {
-                                        current_folder.clone()
-                                    } else {
-                                        e.folder.clone()
-                                    };
-                                    let r = if f == current_folder {
-                                        current_role.clone()
-                                    } else {
-                                        self.folder_role_of(&f).to_owned()
-                                    };
-                                    let is_junk = crate::pictures::is_junk_folder(
-                                        &f,
-                                        &r,
-                                        self.receiving_provider(),
-                                    );
-                                    let (suspicious, pictures_allowed) =
-                                        if let Some(&(s, a)) = self.message_verdicts.get(&e.id) {
-                                            (s || e.suspicious || is_junk, a && !e.suspicious && !is_junk)
-                                        } else {
-                                            let susp = e.suspicious || is_junk;
-                                            let known = e.verdict_known
-                                                || crate::pictures::is_own_mail_folder(&f, &r);
-                                            (susp, known && !susp)
-                                        };
-                                    avatar::AvatarPolicy {
-                                        folder: f,
-                                        folder_role: r,
-                                        suspicious,
-                                        pictures_allowed,
-                                        ..Default::default()
-                                    }
-                                }
-                            } else {
-                                avatar::AvatarPolicy::default()
-                            };
+                            let policy = self.entry_avatar_policy(&acct, e);
                             targets.push(avatar::AvatarRequest {
                                 account: acct.clone(),
                                 name,
@@ -970,7 +1154,7 @@ impl Workspace {
         }
         // 4. Visible compose recipient chips (To/Cc/Bcc) combined with autocomplete so
         // neither compose surface ever wipes the other's pending queue.
-        if self.fields.first().is_some_and(|f| f.label == "To") {
+        if self.fields.first().is_some_and(|f| f.key == "To" || f.label == "To") {
             for fi in 0..3 {
                 let Some(f) = self.fields.get(fi) else { continue };
                 for (name, addr) in parse_recipient_entries(f.value.as_str()) {
@@ -979,35 +1163,33 @@ impl Workspace {
                             account: acct.clone(),
                             name,
                             address: addr,
-                            policy: avatar::AvatarPolicy::default(),
+                            policy: avatar::AvatarPolicy::trusted_surface(),
                         });
                     }
                 }
             }
         }
-        // 5. Visible compose autocomplete suggestions (excluding blocked senders).
+        // 5. Visible compose autocomplete suggestions (candidate list keeps unclassified
+        // Outlook senders; only avatar lookup is gated by `avatar_eligible`).
         if self.autocomplete_field >= 0 {
-            for (name, addr) in &self.autocomplete_candidates {
+            for (name, addr, avatar_eligible) in &self.autocomplete_candidates {
                 if !addr.is_empty() {
-                    let norm = avatar::normalize_email(addr);
-                    let blocked = self.current().junk.blocked.contains(&norm);
+                    let policy = self.autocomplete_avatar_policy(addr, *avatar_eligible);
                     targets.push(avatar::AvatarRequest {
                         account: acct.clone(),
                         name: name.clone(),
                         address: addr.clone(),
-                        policy: avatar::AvatarPolicy {
-                            suspicious: blocked,
-                            pictures_allowed: !blocked,
-                            ..Default::default()
-                        },
+                        policy,
                     });
                 }
             }
         }
         loader.set_visible(&acct, &targets);
     }
-    /// Stamped UI callback entry point: verifies that the loader's `(gen, purge_ver)`
-    /// stamp is still current before caching or patching UI models.
+    /// Stamped UI callback entry point: verifies that the loader's `(gen, purge_ver, policy_rev)`
+    /// stamp is still current before caching or patching UI models. If stale (e.g. policy
+    /// tightened after the worker finished), drops the stale photo and refreshes visible slots.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_avatar_stamped(
         &mut self,
         account: &str,
@@ -1016,10 +1198,12 @@ impl Workspace {
         fetched_at: i64,
         gen: u64,
         purge_ver: u64,
+        policy_rev: u64,
         ui: &Desktop,
     ) {
         if let Some(loader) = &self.avatars {
-            if !loader.is_stamp_current(account, gen, purge_ver) {
+            if !loader.is_stamp_current(account, address, gen, purge_ver, policy_rev) {
+                self.refresh_all_visible_avatars(ui);
                 return;
             }
         }
@@ -1027,7 +1211,8 @@ impl Workspace {
     }
     /// Quietly replaces initials with a loaded photo across list rows, reading pane,
     /// thread cards, recipient chips and compose autocomplete without re-laying out the list.
-    /// Drops late callbacks for non-current or removed accounts.
+    /// Drops late callbacks for non-current or removed accounts and gates every Mail slot
+    /// on that slot's own current [`avatar::AvatarPolicy::allows_photo`] verdict.
     #[cfg(test)]
     pub fn apply_avatar(&mut self, account: &str, address: &str, resolved: ResolvedAvatar, ui: &Desktop) {
         self.apply_avatar_with_ts(account, address, resolved, chrono::Utc::now().timestamp(), ui);
@@ -1048,48 +1233,80 @@ impl Workspace {
         if self.current().id != account {
             return;
         }
-        self.avatar_cache.insert(account, &norm, fetched_at, resolved.clone());
+        if resolved.photo.is_some() {
+            self.avatar_cache.insert(account, &norm, fetched_at, resolved.clone());
+        }
         let photo = resolved.slint_image();
         let has_photo = resolved.photo.is_some();
         let bg = resolved.slint_bg();
         let fg = resolved.slint_fg();
-        // 1. Patch matching rows in-place via VecModel::set_row_data (no scroll jump, no flicker).
+        // 1. Patch matching rows in-place via VecModel::set_row_data (no scroll jump, no flicker),
+        // strictly gating each row on its OWN authorship & picture policy.
         if let Some(vec_model) = ui.get_rows().as_any().downcast_ref::<VecModel<Row>>() {
             for (idx, e) in self.entries.iter().enumerate() {
                 if let Some((name, addr)) = self.entry_avatar_target(e) {
                     if avatar::normalize_email(&addr) == norm {
+                        let allowed = self.entry_avatar_policy(account, e).allows_photo();
                         if let Some(mut row) = vec_model.row_data(idx) {
-                            row.avatar_photo = photo.clone();
-                            row.has_avatar_photo = has_photo;
-                            row.avatar_initials = avatar::initials(&name, &addr).into();
-                            row.avatar_bg = bg;
-                            row.avatar_fg = fg;
+                            if allowed {
+                                row.avatar_photo = photo.clone();
+                                row.has_avatar_photo = has_photo;
+                                row.avatar_initials = avatar::initials(&name, &addr).into();
+                                row.avatar_bg = bg;
+                                row.avatar_fg = fg;
+                            } else {
+                                let init = ResolvedAvatar::initials_only(&name, &addr);
+                                row.avatar_photo = slint::Image::default();
+                                row.has_avatar_photo = false;
+                                row.avatar_initials = init.initials.as_str().into();
+                                row.avatar_bg = init.slint_bg();
+                                row.avatar_fg = init.slint_fg();
+                            }
                             vec_model.set_row_data(idx, row);
                         }
                     }
                 }
             }
         }
-        // 2. Patch reading-pane / People detail header avatar.
+        // 2. Patch reading-pane / People detail header avatar, gated on reading_avatar_policy.
         if self.reading_avatar_account == account && self.reading_avatar_addr == norm {
-            ui.set_reading_avatar_photo(photo.clone());
-            ui.set_reading_has_avatar_photo(has_photo);
-            ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
-            ui.set_reading_avatar_bg(bg);
-            ui.set_reading_avatar_fg(fg);
+            if self.reading_avatar_policy.allows_photo() {
+                ui.set_reading_avatar_photo(photo.clone());
+                ui.set_reading_has_avatar_photo(has_photo);
+                ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
+                ui.set_reading_avatar_bg(bg);
+                ui.set_reading_avatar_fg(fg);
+            } else {
+                let init = ResolvedAvatar::initials_only(&self.reading_avatar_name, &norm);
+                ui.set_reading_avatar_photo(slint::Image::default());
+                ui.set_reading_has_avatar_photo(false);
+                ui.set_reading_avatar_initials(init.initials.as_str().into());
+                ui.set_reading_avatar_bg(init.slint_bg());
+                ui.set_reading_avatar_fg(init.slint_fg());
+            }
         }
-        // 3. Patch ThreadCard avatars in-place.
+        // 3. Patch ThreadCard avatars in-place, gated on each card's own authorship & policy.
         let focus = ui.get_thread_focus();
         if focus >= 0 {
             let at = focus as usize;
             if let Some(before) = ui.get_thread_before().as_any().downcast_ref::<VecModel<ThreadItem>>() {
                 for (i, m) in self.thread.iter().take(at).enumerate() {
                     if avatar::normalize_email(&val(m, "/address")) == norm {
+                        let allowed = self.thread_item_avatar_policy(account, m).allows_photo();
                         if let Some(mut card) = before.row_data(i) {
-                            card.avatar_photo = photo.clone();
-                            card.has_avatar_photo = has_photo;
-                            card.avatar_bg = bg;
-                            card.avatar_fg = fg;
+                            if allowed {
+                                card.avatar_photo = photo.clone();
+                                card.has_avatar_photo = has_photo;
+                                card.avatar_bg = bg;
+                                card.avatar_fg = fg;
+                            } else {
+                                let init = ResolvedAvatar::initials_only(&val(m, "/sender"), &norm);
+                                card.avatar_photo = slint::Image::default();
+                                card.has_avatar_photo = false;
+                                card.avatar_initials = init.initials.as_str().into();
+                                card.avatar_bg = init.slint_bg();
+                                card.avatar_fg = init.slint_fg();
+                            }
                             before.set_row_data(i, card);
                         }
                     }
@@ -1098,11 +1315,21 @@ impl Workspace {
             if let Some(after) = ui.get_thread_after().as_any().downcast_ref::<VecModel<ThreadItem>>() {
                 for (i, m) in self.thread.iter().skip(at + 1).enumerate() {
                     if avatar::normalize_email(&val(m, "/address")) == norm {
+                        let allowed = self.thread_item_avatar_policy(account, m).allows_photo();
                         if let Some(mut card) = after.row_data(i) {
-                            card.avatar_photo = photo.clone();
-                            card.has_avatar_photo = has_photo;
-                            card.avatar_bg = bg;
-                            card.avatar_fg = fg;
+                            if allowed {
+                                card.avatar_photo = photo.clone();
+                                card.has_avatar_photo = has_photo;
+                                card.avatar_bg = bg;
+                                card.avatar_fg = fg;
+                            } else {
+                                let init = ResolvedAvatar::initials_only(&val(m, "/sender"), &norm);
+                                card.avatar_photo = slint::Image::default();
+                                card.has_avatar_photo = false;
+                                card.avatar_initials = init.initials.as_str().into();
+                                card.avatar_bg = init.slint_bg();
+                                card.avatar_fg = init.slint_fg();
+                            }
                             after.set_row_data(i, card);
                         }
                     }
@@ -1128,10 +1355,23 @@ impl Workspace {
                 for i in 0..sugs.row_count() {
                     if let Some(mut sug) = sugs.row_data(i) {
                         if avatar::normalize_email(sug.address.as_str()) == norm {
-                            sug.avatar_photo = photo.clone();
-                            sug.has_avatar_photo = has_photo;
-                            sug.avatar_bg = bg;
-                            sug.avatar_fg = fg;
+                            let eligible = self
+                                .autocomplete_candidates
+                                .get(i)
+                                .is_some_and(|(_, a, ok)| *ok && avatar::normalize_email(a) == norm);
+                            let allowed = self.autocomplete_avatar_policy(sug.address.as_str(), eligible).allows_photo();
+                            if allowed {
+                                sug.avatar_photo = photo.clone();
+                                sug.has_avatar_photo = has_photo;
+                                sug.avatar_bg = bg;
+                                sug.avatar_fg = fg;
+                            } else {
+                                let init = ResolvedAvatar::initials_only(sug.name.as_str(), sug.address.as_str());
+                                sug.avatar_photo = slint::Image::default();
+                                sug.has_avatar_photo = false;
+                                sug.avatar_bg = init.slint_bg();
+                                sug.avatar_fg = init.slint_fg();
+                            }
                             sugs.set_row_data(i, sug);
                         }
                     }
@@ -1144,7 +1384,8 @@ impl Workspace {
         if let Some(vec_model) = ui.get_rows().as_any().downcast_ref::<VecModel<Row>>() {
             for (idx, e) in self.entries.iter().enumerate() {
                 if let Some((name, addr)) = self.entry_avatar_target(e) {
-                    let av = self.resolve_ui_avatar(&acct, &name, &addr);
+                    let pol = self.entry_avatar_policy(&acct, e);
+                    let av = self.resolve_ui_avatar(&acct, &name, &addr, &pol);
                     if let Some(mut row) = vec_model.row_data(idx) {
                         row.avatar_photo = av.slint_image();
                         row.has_avatar_photo = av.photo.is_some();
@@ -1157,7 +1398,12 @@ impl Workspace {
             }
         }
         if self.reading_avatar_account == acct && !self.reading_avatar_addr.is_empty() {
-            let av = self.resolve_ui_avatar(&acct, &self.reading_avatar_name, &self.reading_avatar_addr);
+            let av = self.resolve_ui_avatar(
+                &acct,
+                &self.reading_avatar_name,
+                &self.reading_avatar_addr,
+                &self.reading_avatar_policy,
+            );
             ui.set_reading_avatar_photo(av.slint_image());
             ui.set_reading_has_avatar_photo(av.photo.is_some());
             ui.set_reading_avatar_initials(av.initials.as_str().into());
@@ -1170,7 +1416,8 @@ impl Workspace {
             let at = focus as usize;
             if let Some(before) = ui.get_thread_before().as_any().downcast_ref::<VecModel<ThreadItem>>() {
                 for (i, m) in self.thread.iter().take(at).enumerate() {
-                    let av = self.resolve_ui_avatar(&acct, &val(m, "/sender"), &val(m, "/address"));
+                    let pol = self.thread_item_avatar_policy(&acct, m);
+                    let av = self.resolve_ui_avatar(&acct, &val(m, "/sender"), &val(m, "/address"), &pol);
                     if let Some(mut card) = before.row_data(i) {
                         card.avatar_photo = av.slint_image();
                         card.has_avatar_photo = av.photo.is_some();
@@ -1183,7 +1430,8 @@ impl Workspace {
             }
             if let Some(after) = ui.get_thread_after().as_any().downcast_ref::<VecModel<ThreadItem>>() {
                 for (i, m) in self.thread.iter().skip(at + 1).enumerate() {
-                    let av = self.resolve_ui_avatar(&acct, &val(m, "/sender"), &val(m, "/address"));
+                    let pol = self.thread_item_avatar_policy(&acct, m);
+                    let av = self.resolve_ui_avatar(&acct, &val(m, "/sender"), &val(m, "/address"), &pol);
                     if let Some(mut card) = after.row_data(i) {
                         card.avatar_photo = av.slint_image();
                         card.has_avatar_photo = av.photo.is_some();
@@ -1200,7 +1448,12 @@ impl Workspace {
             if let Some(sugs) = ui.get_autocomplete_items().as_any().downcast_ref::<VecModel<AutocompleteItem>>() {
                 for i in 0..sugs.row_count() {
                     if let Some(mut sug) = sugs.row_data(i) {
-                        let av = self.resolve_ui_avatar(&acct, sug.name.as_str(), sug.address.as_str());
+                        let eligible = self
+                            .autocomplete_candidates
+                            .get(i)
+                            .is_some_and(|(_, _, ok)| *ok);
+                        let pol = self.autocomplete_avatar_policy(sug.address.as_str(), eligible);
+                        let av = self.resolve_ui_avatar(&acct, sug.name.as_str(), sug.address.as_str(), &pol);
                         sug.avatar_photo = av.slint_image();
                         sug.has_avatar_photo = av.photo.is_some();
                         sug.avatar_initials = av.initials.as_str().into();
@@ -1215,12 +1468,13 @@ impl Workspace {
     /// Parses completed addresses in `To` / `Cc` / `Bcc` into `RecipientChip`s with avatars.
     pub fn refresh_recipient_chips(&self, ui: &Desktop) {
         let acct = self.current().id.clone();
+        let trusted = avatar::AvatarPolicy::trusted_surface();
         let mut chips = Vec::new();
         let mut to_fetch = Vec::new();
         for fi in 0..3 {
             let Some(f) = self.fields.get(fi) else { continue };
             for (name, addr) in parse_recipient_entries(f.value.as_str()) {
-                let av = self.resolve_ui_avatar(&acct, &name, &addr);
+                let av = self.resolve_ui_avatar(&acct, &name, &addr, &trusted);
                 to_fetch.push((name.clone(), addr.clone()));
                 chips.push(RecipientChip {
                     field_index: fi as i32,
@@ -1251,8 +1505,13 @@ impl Workspace {
         }
         Some(tail.to_owned())
     }
-    /// Installs compose autocomplete suggestions with their avatars and queues photo fetches.
-    pub fn set_autocomplete(&mut self, field: i32, items: Vec<(String, String)>, ui: &Desktop) {
+    /// Installs compose autocomplete suggestions with explicit per-candidate avatar eligibility.
+    pub fn set_autocomplete_with_eligibility(
+        &mut self,
+        field: i32,
+        items: Vec<(String, String, bool)>,
+        ui: &Desktop,
+    ) {
         if ui.get_form() != "New message" {
             self.autocomplete_field = -1;
             self.autocomplete_candidates.clear();
@@ -1265,8 +1524,9 @@ impl Workspace {
         self.autocomplete_candidates = items.clone();
         let rows: Vec<AutocompleteItem> = items
             .iter()
-            .map(|(name, addr)| {
-                let av = self.resolve_ui_avatar(&acct, name, addr);
+            .map(|(name, addr, eligible)| {
+                let pol = self.autocomplete_avatar_policy(addr, *eligible);
+                let av = self.resolve_ui_avatar(&acct, name, addr, &pol);
                 AutocompleteItem {
                     name: name.clone().into(),
                     address: addr.clone().into(),
@@ -1281,6 +1541,11 @@ impl Workspace {
         ui.set_autocomplete_field(self.autocomplete_field);
         ui.set_autocomplete_items(model(rows));
         self.request_visible_avatars();
+    }
+    /// Installs compose autocomplete suggestions with their avatars and queues photo fetches.
+    pub fn set_autocomplete(&mut self, field: i32, items: Vec<(String, String)>, ui: &Desktop) {
+        let with_elig = items.into_iter().map(|(n, a)| (n, a, true)).collect();
+        self.set_autocomplete_with_eligibility(field, with_elig, ui);
     }
     /// Removes a recipient chip from compose field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
     pub fn remove_recipient(&mut self, field_idx: usize, address: &str, ui: &Desktop) {
@@ -1342,7 +1607,9 @@ impl Workspace {
                         return;
                     }
                 }
-                ui.set_status("Choose a JPEG or PNG photo up to 256 KB.".into());
+                ui.set_status(
+                    crate::i18n::tr("Choose a JPEG or PNG photo up to 256 KB.").into(),
+                );
             }
             _ => {
                 self.contact_photo_png = Some(String::new());
@@ -1368,9 +1635,9 @@ impl Workspace {
             return;
         };
         let note = if ok {
-            format!("Synced {}", Local::now().format("%H:%M"))
+            SyncNote::Synced(Local::now().format("%H:%M").to_string())
         } else {
-            "Sync failed".into()
+            SyncNote::Failed
         };
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
@@ -1380,16 +1647,20 @@ impl Workspace {
     pub fn show_sync_state(&self, ui: &Desktop) {
         if !self.connected() {
             ui.set_syncing(false);
-            ui.set_sync_state("On this computer".into());
+            ui.set_sync_state(crate::i18n::tr("On this computer").into());
             return;
         }
         let id = &self.current().id;
         let busy = self.syncing.get(id).copied().unwrap_or(0) > 0;
         ui.set_syncing(busy);
         ui.set_sync_state(if busy {
-            "Syncing...".into()
+            crate::i18n::tr("Syncing...").into()
         } else {
-            self.sync_note.get(id).cloned().unwrap_or_default().into()
+            match self.sync_note.get(id) {
+                Some(SyncNote::Synced(at)) => crate::i18n::tr1("Synced {}", at).into(),
+                Some(SyncNote::Failed) => crate::i18n::tr("Sync failed").into(),
+                None => "".into(),
+            }
         });
     }
     /// Whether a mail sync for `account` is already in the background.
@@ -1455,29 +1726,29 @@ impl Workspace {
     /// Junk, Not junk, Block sender, Unblock sender and Never block sender on the picked
     /// list row; the sender is the one of the message the reading pane shows.
     fn junk_command(&self, action: &str) -> Result<Option<Value>> {
-        let target = self.list_target().ok_or("Select an item first.")?;
+        let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
         Ok(Some(match action {
             "Junk" => {
-                let junk = self.role(crate::junk::ROLE).ok_or("This mailbox has no Junk folder.")?;
+                let junk = self.role(crate::junk::ROLE).ok_or(crate::i18n::tr("This mailbox has no Junk folder."))?;
                 if self.in_junk() {
-                    return Err("This message is already in Junk.".into());
+                    return Err(crate::i18n::tr("This message is already in Junk.").into());
                 }
                 target.job(&self.folder, crate::junk::move_to(&junk, Some("junk")))
             }
             "Not junk" => {
                 if !self.in_junk() && !self.selected_is_hard_junk() {
-                    return Err("Not junk moves mail out of the Junk folder. Open Junk first.".into());
+                    return Err(crate::i18n::tr("Not junk moves mail out of the Junk folder. Open Junk first.").into());
                 }
-                let inbox = self.role("inbox").ok_or("This mailbox has no inbox.")?;
+                let inbox = self.role("inbox").ok_or(crate::i18n::tr("This mailbox has no inbox."))?;
                 target.job(&self.folder, json!({"type":"move","value":inbox,"report":"notJunk"}))
             }
             _ => {
                 if action == "Block sender" && self.in_virtual_folder() {
-                    return Err("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.".into());
+                    return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
                 }
                 let address = crate::junk::sender(&self.selected);
                 if address.is_empty() {
-                    return Err(crate::junk::NO_ADDRESS.into());
+                    return Err(crate::i18n::tr(crate::junk::NO_ADDRESS).into());
                 }
                 let list = match action {
                     "Block sender" => "blocked",
@@ -1517,9 +1788,18 @@ impl Workspace {
 
     fn destination(&self, action: &str, name: &str) -> Result<String> {
         let mut choices = self.destinations(action).into_iter().filter(|f| f.1 == name);
-        let folder = choices.next().ok_or("Choose an available folder.")?;
-        if choices.next().is_some() { return Err("Choose a folder with a unique name.".into()); }
+        let folder = choices.next().ok_or(crate::i18n::tr("Choose an available folder."))?;
+        if choices.next().is_some() { return Err(crate::i18n::tr("Choose a folder with a unique name.").into()); }
         Ok(folder.0.clone())
+    }
+    /// Resolves a dialog folder choice submitted via `choose_mapped`: matches the
+    /// canonical folder ID directly when present (avoiding name collisions with
+    /// translated system folder labels), falling back to unique name lookup.
+    fn destination_id(&self, action: &str, picked: &str) -> Result<String> {
+        if let Some(folder) = self.destinations(action).into_iter().find(|f| f.0 == picked) {
+            return Ok(folder.0.clone());
+        }
+        self.destination(action, picked)
     }
 
     fn recent_folders(&self) -> Vec<&(String, String, String, bool)> {
@@ -1633,7 +1913,7 @@ impl Workspace {
         ui.set_cal_invite(false);
         ui.set_cal_can_categorize(false);
         ui.set_cal_sync_note("".into());
-        ui.set_cal_empty_agenda("No events scheduled.".into());
+        ui.set_cal_empty_agenda(crate::i18n::tr("No events scheduled.").into());
     }
     /// Clears the loaded calendar range and view models during in-calendar
     /// navigation or view changes so stale slots/events can never be clicked
@@ -1698,7 +1978,7 @@ impl Workspace {
                 .into_iter()
                 .map(|d| MiniDay {
                     label: d.date.day().to_string().into(),
-                    date_label: d.date.format("%-d %B %Y").to_string().into(),
+                    date_label: crate::i18n::format_dmy(d.date).into(),
                     in_month: d.in_month,
                     today: d.today,
                     selected: d.selected,
@@ -1714,11 +1994,15 @@ impl Workspace {
         let query = ui.get_search();
         let q = query.trim();
         let empty_text = if !q.is_empty() {
-            format!("No events matching \"{q}\" in {title}.")
+            crate::i18n::tr2("No events matching \"{}\" in {}.", &q, &title)
         } else if self.anchor == today {
-            format!("No events scheduled in the next {} days.", self.agenda_days)
+            crate::i18n::tr_n(
+                "No events scheduled in the next {} day.",
+                "No events scheduled in the next {} days.",
+                self.agenda_days as i64,
+            )
         } else {
-            format!("No events scheduled for {title}.")
+            crate::i18n::tr1("No events scheduled for {}.", &title)
         };
         ui.set_cal_empty_agenda(empty_text.into());
         let note = if self.connected() && self.current().provider == "outlook" {
@@ -1797,16 +2081,19 @@ impl Workspace {
     }
     fn show_account_names(&self, ui: &Desktop) {
         let names = ui.get_account_names();
-        if names.row_count() != self.accounts.len()
-            || names.iter().zip(&self.accounts).any(|(name, account)| name.as_str() != account.email)
-        {
-            ui.set_account_names(model(self.accounts.iter().map(|a| a.email.clone().into()).collect()));
+        let expected: Vec<SharedString> = self
+            .accounts
+            .iter()
+            .map(|a| crate::bidi::safe_address(&a.email).into())
+            .collect();
+        if !names.iter().eq(expected.iter().cloned()) {
+            ui.set_account_names(model(expected));
         }
     }
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         let acc = self.current();
-        ui.set_account_name(acc.email.clone().into());
+        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
@@ -1814,7 +2101,7 @@ impl Workspace {
         self.show_account_names(ui);
         let folders = self.sidebar();
         let nav = folders.iter().map(|f| Nav {
-            name: f.1.clone().into(),
+            name: crate::i18n::format_folder_name(&f.0, &f.1, &f.2).into(),
             icon_index: match f.2.as_str() {
                 "inbox" => 0,
                 "starred" => 1,
@@ -1841,9 +2128,11 @@ impl Workspace {
         }
         ui.set_heading(
             if mail || self.folder == "@scheduled" && self.section == "Drafts" {
-                folder.map(|f| f.1.as_str()).unwrap_or("Inbox")
+                folder
+                    .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
+                    .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
             } else {
-                &self.section
+                crate::i18n::tr_str(&self.section)
             }
             .into(),
         );
@@ -1859,9 +2148,13 @@ impl Workspace {
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
             ui.set_cal_agenda_days(self.agenda_days as i32);
             ui.set_cal_account(if self.connected() {
-                format!("{} · {}", acc.email, provider_label(&acc.provider))
+                format!(
+                    "{} · {}",
+                    crate::bidi::safe_address(&acc.email),
+                    provider_label(&acc.provider)
+                )
             } else {
-                "On this computer".into()
+                crate::i18n::tr("On this computer").into()
             }.into());
             self.refresh_mini_picker_ui(ui);
             self.update_calendar_banners(ui);
@@ -1974,7 +2267,7 @@ impl Workspace {
                 self.folder = self.role("inbox").unwrap_or_default();
             }
             let acc = self.current();
-            ui.set_account_name(acc.email.clone().into());
+            ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
             ui.set_account_provider(provider_label(&acc.provider).into());
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
@@ -2079,7 +2372,7 @@ impl Workspace {
         self.show_mini_picker(ui, false);
     }
     fn show_mini_picker(&self, ui: &Desktop, keep_draft: bool) {
-        ui.set_mini_title(self.mini_anchor.format("%B %Y").to_string().into());
+        ui.set_mini_title(crate::i18n::format_month_year(self.mini_anchor).into());
         ui.set_mini_picker_open(self.mini_picker_open);
         if !keep_draft {
             ui.set_mini_picker_year(self.mini_picker_year.to_string().into());
@@ -2141,14 +2434,30 @@ impl Workspace {
                     month
                         .days
                         .iter()
+                        .enumerate()
                         .zip(more)
-                        .map(|(d, more)| CalDay {
-                            label: d.date.day().to_string().into(),
-                            date_label: d.date.format("%A, %-d %B %Y").to_string().into(),
-                            in_month: d.date.month() == month.anchor.month(),
-                            today: d.date == today,
-                            selected: d.date == self.day,
-                            more: more as i32,
+                        .map(|((idx, d), more)| {
+                            let hijri = if self.hijri_dates {
+                                crate::hijri::format_cell(d.date, idx == 0)
+                            } else {
+                                String::new()
+                            };
+                            let mut date_label = crate::i18n::format_accessible_date(d.date);
+                            if self.hijri_dates {
+                                let hl = crate::hijri::format_long(d.date);
+                                if !hl.is_empty() {
+                                    date_label = format!("{date_label} ({hl})");
+                                }
+                            }
+                            CalDay {
+                                label: d.date.day().to_string().into(),
+                                hijri: hijri.into(),
+                                date_label: date_label.into(),
+                                in_month: d.date.month() == month.anchor.month(),
+                                today: d.date == today,
+                                selected: d.date == self.day,
+                                more: more as i32,
+                            }
                         })
                         .collect(),
                 ));
@@ -2186,12 +2495,28 @@ impl Workspace {
                     range
                         .days
                         .iter()
-                        .map(|d| CalCol {
-                            label: d.date.format("%a").to_string().into(),
-                            sublabel: d.date.day().to_string().into(),
-                            date_label: d.date.format("%A, %-d %B %Y").to_string().into(),
-                            today: d.date == today,
-                            selected: d.date == self.day,
+                        .enumerate()
+                        .map(|(idx, d)| {
+                            let hijri = if self.hijri_dates {
+                                crate::hijri::format_cell(d.date, idx == 0)
+                            } else {
+                                String::new()
+                            };
+                            let mut date_label = crate::i18n::format_accessible_date(d.date);
+                            if self.hijri_dates {
+                                let hl = crate::hijri::format_long(d.date);
+                                if !hl.is_empty() {
+                                    date_label = format!("{date_label} ({hl})");
+                                }
+                            }
+                            CalCol {
+                                label: crate::i18n::weekday_short(d.date.weekday()).into(),
+                                sublabel: d.date.day().to_string().into(),
+                                hijri: hijri.into(),
+                                date_label: date_label.into(),
+                                today: d.date == today,
+                                selected: d.date == self.day,
+                            }
                         })
                         .collect(),
                 ));
@@ -2293,7 +2618,7 @@ impl Workspace {
                             date_label: date_label.clone().into(),
                             time: calendar::time_label(&e, g.date).into(),
                             title: if e.subject.is_empty() {
-                                "(No title)".into()
+                                crate::i18n::tr("(No title)").into()
                             } else {
                                 e.subject.clone().into()
                             },
@@ -2323,7 +2648,7 @@ impl Workspace {
                 None => (vec![], vec![]),
             },
         };
-        ui.set_agenda_title(day.format("%A, %B %-d").to_string().into());
+        ui.set_agenda_title(crate::i18n::format_weekday_month_day(day).into());
         let tints: Vec<(slint::Color, bool)> = events
             .iter()
             .map(|e| event_tint(&calendars, &master, &e.calendar, &e.categories))
@@ -2336,7 +2661,7 @@ impl Workspace {
                     tint,
                     tinted,
                     time: calendar::time_label(e, day).into(),
-                    title: if e.subject.is_empty() { "(No title)".into() } else { e.subject.clone().into() },
+                    title: if e.subject.is_empty() { crate::i18n::tr("(No title)").into() } else { e.subject.clone().into() },
                     place: e.location.clone().into(),
                 })
                 .collect(),
@@ -2376,6 +2701,38 @@ impl Workspace {
         } else {
             &["New event"]
         });
+    }
+    /// Toggles optional Umm al-Qura Hijri dates on calendar day cells and
+    /// immediately redraws the active calendar view.
+    pub fn set_hijri_dates(&mut self, on: bool, ui: &Desktop) {
+        self.hijri_dates = on;
+        ui.set_hijri_dates(on);
+        if self.section == "Calendar" && self.cal_range.is_some() {
+            self.draw_calendar(ui);
+        }
+    }
+    /// Refreshes every Rust-supplied localized UI string, calendar grid, and
+    /// view after a live language switch in Settings.
+    pub fn retranslate(&mut self, ui: &Desktop) -> Result<()> {
+        // search_scope and filter_date hold canonical keys; desktop.slint translates
+        // their displayed labels automatically via @tr when the language changes.
+        if self.cal_view == CalendarView::WorkWeek {
+            self.day = calendar::snap_work_week(self.day);
+            self.anchor = calendar::snap_work_week(self.anchor);
+        }
+        self.cal_range = None;
+        self.cal_range_view = None;
+        self.month = None;
+        // Force rows, detail, and bidi blocks to re-render in the new language
+        // while keeping `selected`, `detail_account`, `selected_id`, and any
+        // finished `picture_version` intact so neither the toolbar nor rendered
+        // pictures flash away between list, detail, and picture deliveries.
+        self.entries.clear();
+        self.retranslating_detail = true;
+        self.bidi_blocks.clear();
+        self.structured_text = None;
+        self.show_sync_state(ui);
+        self.refresh(ui)
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
     pub fn set_calendar_view(&mut self, view: CalendarView, ui: &Desktop) -> Result<()> {
@@ -2547,12 +2904,13 @@ impl Workspace {
     }
     /// Jumps the year picker directly to a typed 4-digit year.
     pub fn mini_jump_year(&mut self, text: &str, ui: &Desktop) -> Result<()> {
-        let year: i32 = text
+        let normalized = crate::search::normalize_digits(text);
+        let year: i32 = normalized
             .trim()
             .parse()
-            .map_err(|_| format!("Enter a year between {} and {}.", calendar::MIN_YEAR, calendar::MAX_YEAR))?;
+            .map_err(|_| crate::i18n::tr2("Enter a year between {} and {}.", &calendar::MIN_YEAR, &calendar::MAX_YEAR))?;
         if !(calendar::MIN_YEAR..=calendar::MAX_YEAR).contains(&year) {
-            return Err(format!("Enter a year between {} and {}.", calendar::MIN_YEAR, calendar::MAX_YEAR).into());
+            return Err(crate::i18n::tr2("Enter a year between {} and {}.", &calendar::MIN_YEAR, &calendar::MAX_YEAR).into());
         }
         self.mini_picker_year = year;
         ui.set_status("".into());
@@ -2562,7 +2920,8 @@ impl Workspace {
     /// Picks a month (1..=12) in the year picker, jumping both mini-month and main view there.
     pub fn mini_pick_month(&mut self, month: u32, ui: &Desktop) -> Result<()> {
         // A year typed in the box counts even before Enter or Go.
-        if let Ok(year) = ui.get_mini_picker_year().trim().parse::<i32>() {
+        let normalized_year = crate::search::normalize_digits(&ui.get_mini_picker_year());
+        if let Ok(year) = normalized_year.trim().parse::<i32>() {
             if (calendar::MIN_YEAR..=calendar::MAX_YEAR).contains(&year) {
                 self.mini_picker_year = year;
             }
@@ -2667,6 +3026,7 @@ impl Workspace {
             self.expanded.clear();
         }
         let master = self.current().categories.clone();
+        let section = self.section.as_str();
         // Keep the ListView delegates (and their scroll position) across sync ticks.
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
             || ui.get_rows().row_count() != entries.len()
@@ -2677,15 +3037,29 @@ impl Workspace {
                     .iter()
                     .map(|e| {
                         let (show_avatar, av) = match self.entry_avatar_target(e) {
-                            Some((name, addr)) => (true, self.resolve_ui_avatar(&acct, &name, &addr)),
+                            Some((name, addr)) => {
+                                let pol = self.entry_avatar_policy(&acct, e);
+                                (true, self.resolve_ui_avatar(&acct, &name, &addr, &pol))
+                            }
                             None => (false, ResolvedAvatar::initials_only("", "")),
                         };
+                        let row_title = match section {
+                            "People" => crate::bidi::safe_identity(&e.title),
+                            "Accounts" => crate::bidi::safe_address(&e.title),
+                            _ => crate::bidi::strip_bidi_controls(&e.title),
+                        };
+                        let row_subtitle = match section {
+                            "Mail" => crate::bidi::safe_sender_list(&e.subtitle),
+                            "Drafts" => crate::bidi::safe_recipient_list(&e.subtitle),
+                            "People" => crate::bidi::safe_address(&e.subtitle),
+                            _ => crate::bidi::strip_bidi_controls(&e.subtitle),
+                        };
                         Row {
-                            title: e.title.clone().into(),
-                            subtitle: e.subtitle.clone().into(),
+                            title: row_title.into(),
+                            subtitle: row_subtitle.into(),
                             meta: e.meta.clone().into(),
                             unread: e.unread,
-                            preview: e.preview.clone().into(),
+                            preview: crate::bidi::strip_bidi_controls(&e.preview).into(),
                             count: e.count.min(i32::MAX as usize) as i32,
                             child: e.child,
                             expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
@@ -2769,8 +3143,10 @@ impl Workspace {
                 if id != self.selected_id {
                     self.text_part = 0;
                 }
-                let same = self.kind() == "Mail" && id == self.selected_id
-                    && self.detail_account == self.current().id && self.selected.is_object();
+                let same = (self.kind() == "Mail" || self.retranslating_detail)
+                    && id == self.selected_id
+                    && self.detail_account == self.current().id
+                    && self.selected.is_object();
                 if !same {
                     self.selection_id = self.selection_id.saturating_add(1);
                 }
@@ -2796,12 +3172,33 @@ impl Workspace {
         self.loading.detail_settled();
         self.show_detail(i, Value::Null, ui)
     }
+    /// Called on the UI thread when background search-v2 indexing completes.
+    /// If a mail search is currently active, reruns it asynchronously so the
+    /// generation-checked result replaces any incomplete rows and clears the
+    /// incomplete-results warning; otherwise clears the warning immediately.
+    pub fn search_index_ready(&mut self, ui: &Desktop) {
+        if self.section == "Mail" && !ui.get_search().trim().is_empty() {
+            let _ = self.refresh(ui);
+        } else {
+            ui.set_search_incomplete(false);
+        }
+    }
     /// A list read answered: shows it if it is the one the view waits on.
-    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, local: Vec<Category>, unread: (u64, u64), ui: &Desktop) -> Result<()> {
+    pub fn present_list(
+        &mut self,
+        token: u64,
+        entries: Vec<Entry>,
+        accounts: Vec<Account>,
+        local: Vec<Category>,
+        unread: (u64, u64),
+        incomplete: bool,
+        ui: &Desktop,
+    ) -> Result<()> {
         if !self.loading.list_done(token) {
             return Ok(());
         }
         ui.set_search_error("".into());
+        ui.set_search_incomplete(incomplete);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -2819,6 +3216,7 @@ impl Workspace {
             self.selected_id.clear();
             self.loading.detail_settled();
             ui.set_search_error(error.into());
+            ui.set_search_incomplete(false);
             self.show_day(ui);
             return;
         }
@@ -2827,6 +3225,7 @@ impl Workspace {
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
+        ui.set_search_incomplete(false);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
@@ -2850,6 +3249,7 @@ impl Workspace {
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.retranslating_detail = false;
         self.selection_id = self.selection_id.saturating_add(1);
         self.clear_thread(ui);
         ui.set_subject("".into());
@@ -2867,6 +3267,7 @@ impl Workspace {
         ui.set_reading_avatar_initials("".into());
         ui.set_rich(false);
         self.picture_version = None;
+        self.bidi_blocks.clear();
         self.structured_text = None;
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
@@ -2875,6 +3276,8 @@ impl Workspace {
         ui.set_known_sender(false);
         ui.set_picture_sender("".into());
         ui.set_picture_block_reason("".into());
+        ui.set_picture_warning(Default::default());
+        ui.set_authorship_note(Default::default());
         ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
@@ -2917,8 +3320,20 @@ impl Workspace {
         Ok(())
     }
     pub(crate) fn install_interim(&mut self, ui: &Desktop, blocks: Vec<crate::pictures::Block>) {
-        // A sync refresh must never replace a completed layout with text.
-        if self.structured_text.is_some() || self.picture_version.is_some() {
+        // A sync refresh or retranslate must never replace a completed picture
+        // layout with text-only interim blocks. When retranslating a message
+        // whose pictures are already rendered, silently refresh `structured_text`
+        // (for "Block pictures") without touching the displayed `body_blocks`.
+        if self.picture_version.is_some() {
+            if self.structured_text.is_none() {
+                let rows = crate::pictures::mail::rows(blocks);
+                if !rows.is_empty() {
+                    self.structured_text = Some(model(rows));
+                }
+            }
+            return;
+        }
+        if self.structured_text.is_some() {
             return;
         }
         let rows = crate::pictures::mail::rows(blocks);
@@ -2942,10 +3357,12 @@ impl Workspace {
 
     /// Return to the selected message's text without discarding its page state.
     fn restore_text(&self, ui: &Desktop) {
-        if ui.get_body_blocks().row_count() > 0 {
+        if !self.bidi_blocks.is_empty() {
+            ui.set_body_blocks(model(self.bidi_blocks.clone()));
+        } else if ui.get_body_blocks().row_count() > 0 {
             ui.set_body_blocks(model(vec![]));
         }
-        ui.set_text_next(!ui.get_rich() && self.selected["moreText"] == true);
+        ui.set_text_next(!ui.get_rich() && self.bidi_blocks.is_empty() && self.selected["moreText"] == true);
     }
 
     // Account and list state can change while the reading pane stays identical.
@@ -2958,7 +3375,7 @@ impl Workspace {
         ui.set_ribbon_junk(self.in_junk() || self.selected_is_hard_junk());
         ui.set_ribbon_virtual(self.in_virtual_folder());
         let recent = self.recent_folders();
-        let names = recent.iter().map(|f| SharedString::from(f.1.as_str()));
+        let names = recent.iter().map(|f| SharedString::from(crate::i18n::format_folder_name(&f.0, &f.1, &f.2)));
         if !ui.get_ribbon_recents().iter().eq(names.clone()) {
             ui.set_ribbon_recents(model(names.collect()));
         }
@@ -2983,9 +3400,15 @@ impl Workspace {
         // Each successful read still settles its generation. Compare the projected
         // record (including pending category edits) before touching any delegates.
         let mut v = v;
-        let same_mail = self.kind() == "Mail" && v.is_object() && self.selected.is_object()
-            && !self.selected_id.is_empty() && self.entries.get(i).is_some()
-            && self.detail_account == self.current().id && v["id"] == self.selected_id;
+        let force_retranslate = std::mem::take(&mut self.retranslating_detail);
+        let same_record = self.kind() == "Mail"
+            && v.is_object()
+            && self.selected.is_object()
+            && !self.selected_id.is_empty()
+            && self.entries.get(i).is_some()
+            && self.detail_account == self.current().id
+            && v["id"] == self.selected_id;
+        let same_mail = !force_retranslate && same_record;
         if same_mail {
             v["categories"] = json!(self.overlay_pending(categories::names_of(&v)));
             if v == self.selected && ui.get_picked() == i as i32 && ui.get_tools().row_count() != 0
@@ -3000,19 +3423,29 @@ impl Workspace {
                 return Ok(());
             }
         }
-        // Only body fields decide `same_body` so policy-only enrichment (Graph
-        // policy-headers, Proton body headers, IMAP backfill, Gmail label refresh)
-        // never clears rendered blocks to plain text and causes flicker. Policy
-        // changes still run a fresh picture job whose `install_with_banner` updates
-        // the InfoBar and atomically replaces blocks if the decision tightened.
-        let same_body = same_mail
+        // Only body fields decide `same_content`/`same_body` so policy-only
+        // enrichment (Graph policy-headers, Proton body headers, IMAP backfill,
+        // Gmail label refresh) never clears rendered blocks to plain text and
+        // causes flicker. Policy changes still run a fresh picture job whose
+        // `install_with_banner` updates the InfoBar and atomically replaces
+        // blocks if the decision tightened.
+        let same_content = same_record
             && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
                 .iter()
                 .all(|key| v[*key] == self.selected[*key]);
+        let same_body = same_mail
+            && same_content
+            && v["richBlocks"] == self.selected["richBlocks"]
+            && v["richRtl"] == self.selected["richRtl"];
+        let keep_blocks = force_retranslate && same_content;
+        let keep_pictures = keep_blocks
+            && v["pictureKey"].is_string()
+            && self.picture_version.is_some();
         self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.retranslating_detail = false;
         if !same_body {
             // Reset reading-pane avatar policy & verdict hold BEFORE show_thread runs
             // so switching from an allowed message A to a suspicious message B can never
@@ -3022,16 +3455,23 @@ impl Workspace {
             self.reading_avatar_name.clear();
             self.reading_avatar_policy = Default::default();
             self.reading_verdict_known = false;
-            self.picture_version = None;
+            if !keep_pictures {
+                self.picture_version = None;
+                ui.set_blocked_pictures(false);
+                ui.set_trusted_pictures(false);
+                ui.set_failed_pictures(false);
+                ui.set_known_sender(false);
+                ui.set_picture_sender("".into());
+                ui.set_picture_block_reason("".into());
+                ui.set_picture_warning(Default::default());
+                ui.set_authorship_note(Default::default());
+                ui.set_junk_message(false);
+            }
+            self.bidi_blocks.clear();
             self.structured_text = None;
-            ui.set_body_blocks(model(vec![]));
-            ui.set_blocked_pictures(false);
-            ui.set_trusted_pictures(false);
-            ui.set_failed_pictures(false);
-            ui.set_known_sender(false);
-            ui.set_picture_sender("".into());
-            ui.set_picture_block_reason("".into());
-            ui.set_junk_message(false);
+            if !keep_blocks {
+                ui.set_body_blocks(model(vec![]));
+            }
             ui.set_text_previous(false);
             ui.set_text_next(false);
         }
@@ -3050,6 +3490,8 @@ impl Workspace {
         let mut info = String::new();
         let mut body = String::new();
         let mut rich: Option<String> = None;
+        let mut rich_blocks: Option<Vec<crate::BodyBlock>> = None;
+        let mut rich_rtl: Option<bool> = None;
         let mut styled: Option<slint::StyledText> = None;
         if let Some(row) = self.entries.get(i).cloned() {
             self.selected_id = row.id.clone();
@@ -3061,40 +3503,44 @@ impl Workspace {
                 if !shown.is_empty() {
                     self.selected_id = shown;
                 }
-                title = val(&v, "/subject");
-                sender = val(&v, "/from/emailAddress/name");
-                if sender.is_empty() {
-                    sender = val(&v, "/from/emailAddress/address");
-                }
+                title = crate::bidi::strip_bidi_controls(&val(&v, "/subject"));
+                let name = val(&v, "/from/emailAddress/name");
+                sender = if !name.is_empty() {
+                    crate::bidi::safe_identity(&name)
+                } else {
+                    crate::bidi::safe_address(&val(&v, "/from/emailAddress/address"))
+                };
                 self.show_thread_inner(&row.conversation, &v, ui, false);
             }
             if self.section == "Accounts" {
                 self.picked_account = row.id.clone();
+                title = crate::bidi::safe_address(&title);
                 sender = provider_label(&row.subtitle).into();
                 let dir_missing = self
                     .accounts
                     .iter()
                     .find(|a| a.id == row.id)
                     .is_some_and(|a| a.directory_consent_missing);
-                body = format!(
-                    "Signed in as {title}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched."
+                body = crate::i18n::tr1(
+                    "Signed in as {}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched.",
+                    &title,
                 );
                 if dir_missing {
-                    body.push_str(
-                        "\n\nOrganisation directory photos need additional Microsoft permission (User.ReadBasic.All). Choose \"Enable directory photos\" to reconnect this account and allow directory photos.",
-                    );
+                    body.push_str("\n\n");
+                    body.push_str(&crate::i18n::tr(
+                        "Organisation directory photos need additional Microsoft permission (User.ReadBasic.All). Choose \"Enable directory photos\" to reconnect this account and allow directory photos.",
+                    ));
                 }
             } else {
                 match self.kind() {
                     "Mail" => {
+                        let addr = val(&v, "/from/emailAddress/address");
+                        let addr_shown = crate::bidi::safe_address(&addr);
                         info = format!(
                             "{}   ·   {}",
-                            val(&v, "/from/emailAddress/address"),
+                            addr_shown,
                             chrono::DateTime::parse_from_rfc3339(&val(&v, "/receivedDateTime"))
-                                .map(|d| d
-                                    .with_timezone(&chrono::Local)
-                                    .format("%b %d, %Y · %H:%M")
-                                    .to_string())
+                                .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
                                 .unwrap_or_default()
                         );
                         let unplaced = unplaced_note(&v);
@@ -3103,13 +3549,13 @@ impl Workspace {
                             info.push_str(&unplaced);
                         }
                         if let Some(signature) = v["protonSignature"].as_str() {
-                            info.push_str(&format!("  ·  {signature}"));
+                            info.push_str(&format!("  ·  {}", crate::i18n::tr_str(signature)));
                         }
                         if v["wakeAt"].is_number() {
-                            info.push_str(&format!(" - Wakes {}", crate::timed::display(&v["wakeAt"])));
+                            info.push_str(&format!(" - {}", crate::i18n::tr1("Wakes {}", &crate::timed::display(&v["wakeAt"]))));
                         }
                         if confirmed_invitation(&v) {
-                            info.push_str("   ·   Meeting invitation");
+                            info.push_str(&format!("   ·   {}", crate::i18n::tr("Meeting invitation")));
                         } else if v["meeting"].is_null()
                             && self.current().provider == "outlook"
                             && invitation_candidate(&v, self.role("inbox").as_deref() == Some(self.folder.as_str()))
@@ -3126,7 +3572,7 @@ impl Workspace {
                                 }
                             }
                         }
-                        body = val(&v, "/body/content");
+                        body = crate::bidi::strip_bidi_controls(&val(&v, "/body/content"));
                         let msg_folder = val(&v, "/folder");
                         let is_junk = crate::pictures::record_is_hard_junk(
                             &v,
@@ -3142,48 +3588,73 @@ impl Workspace {
                         self.show_attachments(&v, ui);
                         let formatted = val(&v, "/richBody");
                         if !formatted.is_empty() {
-                            rich = Some(formatted);
+                            rich = Some(crate::bidi::strip_bidi_controls(&formatted));
+                        }
+                        if let Some(arr) = v["richBlocks"].as_array().filter(|a| a.len() > 1) {
+                            let parsed = crate::pictures::mail::rows(
+                                arr.iter().map(crate::pictures::Block::from_json).collect(),
+                            );
+                            if !parsed.is_empty() {
+                                rich_blocks = Some(parsed);
+                            }
+                        } else if let Some(rtl) = v["richRtl"].as_bool() {
+                            rich_rtl = Some(rtl);
+                        } else if let Some(html) = v["html"].as_str().filter(|h| !h.trim().is_empty()) {
+                            if let Some(blocks) = crate::pictures::bidi_blocks(html) {
+                                if blocks.len() > 1 {
+                                    rich_blocks = Some(crate::pictures::mail::rows(blocks));
+                                } else if let Some(only) = blocks.first() {
+                                    rich_rtl = Some(only.is_rtl());
+                                }
+                            }
                         }
                     }
                     "drafts" => {
                         if !self.stale_draft(&row.id, &v) {
                             self.written_drafts.remove(&row.id);
                         }
-                        info = format!("To {}", val(&v, "/to"));
+                        title = crate::bidi::strip_bidi_controls(&title);
+                        sender = crate::bidi::safe_recipient_list(&sender);
+                        info = crate::i18n::tr1("To {}", &crate::bidi::safe_recipient_list(&val(&v, "/to")));
                         if crate::timed::checking(&v) {
-                            info.push_str(" - Checking delivery...");
+                            info.push_str(&format!(" - {}", crate::i18n::tr("Checking delivery...")));
                         } else if v["sendAt"].is_number() {
-                            info.push_str(&format!(" · Scheduled {}", crate::timed::display(&v["sendAt"])));
+                            info.push_str(&format!(" · {}", crate::i18n::tr1("Scheduled {}", &crate::timed::display(&v["sendAt"]))));
                         }
-                        body = val(&v, "/body");
+                        body = crate::bidi::strip_bidi_controls(&val(&v, "/body"));
                         self.show_attachments(&v, ui);
                         if let Some(note) = v["deliveryNote"].as_str() {
-                            info.push_str(&format!(" - {note}"));
+                            info.push_str(&format!(" - {}", crate::bidi::strip_bidi_controls(note)));
                         }
                         if v["delivery"].is_string() {
-                            info.push_str(" · Check Sent before resending");
+                            info.push_str(&format!(" · {}", crate::i18n::tr("Check Sent before resending")));
                         }
                     }
                     "calendar" => {
+                        title = crate::bidi::strip_bidi_controls(&title);
                         info = format!(
                             "{} – {}",
                             val(&v, "/start/dateTime"),
                             val(&v, "/end/dateTime")
                         );
-                        body = val(&v, "/location/displayName");
+                        body = crate::bidi::strip_bidi_controls(&val(&v, "/location/displayName"));
                     }
                     "people" => {
-                        body = val(&v, "/companyName");
+                        title = crate::bidi::safe_identity(&title);
+                        sender = crate::bidi::safe_address(&sender);
+                        body = crate::bidi::strip_bidi_controls(&val(&v, "/companyName"));
                     }
                     "tasks" => {
-                        body = val(&v, "/dueDateTime/dateTime");
+                        title = crate::bidi::strip_bidi_controls(&title);
+                        body = crate::bidi::strip_bidi_controls(&val(&v, "/dueDateTime/dateTime"));
                     }
                     "Rules" => {
+                        title = crate::store::display_rule_name(&v);
                         body = format_rule(&v);
                         info = if v["enabled"] == true {
-                            "Enabled"
+                            crate::i18n::tr("Enabled")
                         } else {
-                            "Disabled"
+                            crate::i18n::tr("Disabled")
                         }
                         .into();
                     }
@@ -3193,8 +3664,9 @@ impl Workspace {
                 // formatting StyledText refused, is paged.
                 if !same_body {
                     styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
-                    ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
-                    ui.set_text_next(styled.is_none() && v["moreText"] == true);
+                    let formatted_whole = styled.is_some() || rich_blocks.is_some();
+                    ui.set_text_previous(!formatted_whole && v["textPart"].as_u64().unwrap_or(0) > 0);
+                    ui.set_text_next(!formatted_whole && v["moreText"] == true);
                 }
                 self.selected = v;
                 if self.section == "Mail" && self.selected.is_object() {
@@ -3204,23 +3676,26 @@ impl Workspace {
                 }
             }
         } else if self.needs_mailbox() && !self.connected() {
-            title = "Connect a mailbox".into();
-            body = "Add your email account to read and send mail, keep drafts and run rules. Calendar, People and Tasks already work on this computer.".into();
+            title = crate::i18n::tr("Connect a mailbox").into();
+            body = crate::i18n::tr("Add your email account to read and send mail, keep drafts and run rules. Calendar, People and Tasks already work on this computer.").into();
         } else if self.section == "Accounts" {
             self.picked_account.clear();
-            title = "No accounts yet".into();
-            body = "Add Outlook.com, Microsoft 365, Gmail, iCloud, Yahoo, Proton or any other IMAP mailbox. Start with your email address.".into();
+            title = crate::i18n::tr("No accounts yet").into();
+            body = crate::i18n::tr("Add Outlook.com, Microsoft 365, Gmail, iCloud, Yahoo, Proton or any other IMAP mailbox. Start with your email address.").into();
         } else if self.section != "Settings" {
             title = if ui.get_search().is_empty() {
-                format!("No items in {}", ui.get_heading())
+                crate::i18n::tr1("No items in {}", &ui.get_heading())
             } else {
-                "No matching items".into()
+                crate::i18n::tr("No matching items").into()
             };
         }
+        let ui_rtl = crate::i18n::is_rtl();
+        ui.set_subject_rtl(crate::bidi::is_rtl_subject(&title, ui_rtl));
+        ui.set_body_rtl(rich_rtl.unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&body, ui_rtl)));
         ui.set_subject(title.into());
         ui.set_sender(sender.clone().into());
         ui.set_info(info.into());
-        ui.set_body(body.into());
+        ui.set_body(body.clone().into());
         // Update reading-pane / People detail header avatar.
         let (show_reading_avatar, detail_name, detail_addr) = if self.entries.get(i).is_some() {
             match self.kind() {
@@ -3256,33 +3731,72 @@ impl Workspace {
                 .find(|f| f.0 == folder)
                 .map(|f| f.2.clone())
                 .unwrap_or_default();
-            // Only hold for an asynchronous picture verdict when a real picture job was
-            // submitted (`pictureJobPending == true`), or in legacy fixtures that set
-            // `pictureKey` without `pictureJobPending`. Layout failures and plain-text
-            // mail without a picture job evaluate policy explicitly right away.
+            let provider = self.receiving_provider();
+            let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
+                || crate::pictures::record_is_hard_junk(&self.selected, &role, provider);
+            let is_own = crate::pictures::is_own_mail_folder(&folder, &role);
+            let has_current_evidence = self.selected["policyEvidenceVersion"].as_u64()
+                == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
+            let needs_enrichment = !is_junk
+                && !is_own
+                && matches!(
+                    provider,
+                    crate::pictures::ReceivingProvider::Microsoft
+                        | crate::pictures::ReceivingProvider::Proton
+                )
+                && !has_current_evidence;
+            // Hold for an asynchronous verdict whenever a picture job was submitted OR
+            // Microsoft/Proton mail lacks current policy evidence (even plain-text or
+            // HTML with no <img>). When no picture job will run, spawn policy-header
+            // enrichment directly and hold until `on_policy_enrichment_settled`.
             let has_picture_job = self.selected["pictureJobPending"] == true
                 || (self.selected["pictureJobPending"].is_null()
                     && !val(&self.selected, "/pictureKey").is_empty());
             if !same_body {
-                self.reading_verdict_known = !has_picture_job;
+                self.reading_verdict_known = !(has_picture_job || needs_enrichment);
+                if needs_enrichment && !has_picture_job && !self.selected_id.is_empty() {
+                    if let Some(store) = self.avatars.as_ref().map(|a| a.store().clone()) {
+                        let _ = crate::pictures::spawn_policy_headers_enrichment_for_detail(
+                            store,
+                            ui.as_weak(),
+                            self.reader.detail_epoch(),
+                            self.reader.detail_generation(),
+                            self.reader.picture_epoch(),
+                            self.reader.picture_generation(),
+                            provider,
+                            acct.clone(),
+                            self.selected_id.clone(),
+                            detail_addr.clone(),
+                            role.clone(),
+                            val(&self.selected, "/html"),
+                        );
+                    }
+                }
             }
             let record_susp = self.record_is_suspicious(&self.selected);
+            let authorship = if self.reading_verdict_known {
+                self.record_authorship(&self.selected)
+            } else {
+                avatar::AuthorshipVerdict::Unknown
+            };
             let reason = ui.get_picture_block_reason().to_string();
-            let suspicious =
-                ui.get_junk_message() || matches!(reason.as_str(), "suspicious" | "junk") || record_susp;
+            let suspicious = ui.get_junk_message()
+                || matches!(reason.as_str(), "suspicious" | "junk")
+                || record_susp
+                || authorship == avatar::AuthorshipVerdict::Failed;
             avatar::AvatarPolicy {
                 folder,
                 folder_role: role,
                 suspicious,
                 pictures_allowed: self.reading_verdict_known && !ui.get_blocked_pictures() && !suspicious,
-                ..Default::default()
+                authorship,
             }
         } else {
             self.reading_verdict_known = true;
-            avatar::AvatarPolicy::default()
+            avatar::AvatarPolicy::trusted_surface()
         };
         if show_reading_avatar {
-            let av = self.resolve_ui_avatar(&acct, &detail_name, &detail_addr);
+            let av = self.resolve_ui_avatar(&acct, &detail_name, &detail_addr, &self.reading_avatar_policy);
             ui.set_show_reading_avatar(true);
             ui.set_reading_avatar_photo(av.slint_image());
             ui.set_reading_has_avatar_photo(av.photo.is_some());
@@ -3303,13 +3817,49 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
         }
         // A message whose HTML StyledText cannot hold still reads as plain text.
+        // For mixed-direction HTML or plain-text mail (both RTL and LTR paragraphs),
+        // split into per-direction BodyBlocks so each paragraph aligns naturally.
         if !same_body {
-            match styled {
-                Some(text) => {
-                    ui.set_rich_body(text);
-                    ui.set_rich(true);
+            if let Some(blocks) = rich_blocks {
+                ui.set_rich(false);
+                self.bidi_blocks = blocks.clone();
+                if !keep_pictures {
+                    ui.set_body_blocks(model(blocks));
                 }
-                None => ui.set_rich(false),
+            } else {
+                let mut replaced_blocks = false;
+                match styled {
+                    Some(text) => {
+                        ui.set_rich_body(text);
+                        ui.set_rich(true);
+                    }
+                    None => {
+                        ui.set_rich(false);
+                        if self.kind() == "Mail" && crate::bidi::has_rtl(&body) {
+                            let parts = crate::bidi::split_paragraphs_by_dir(&body, ui_rtl);
+                            if parts.len() > 1 {
+                                let blocks = crate::pictures::mail::rows(
+                                    parts
+                                        .into_iter()
+                                        .map(|(rtl, chunk)| crate::pictures::Block::plain_with_rtl(chunk, rtl))
+                                        .collect(),
+                                );
+                                self.bidi_blocks = blocks.clone();
+                                if !keep_pictures {
+                                    ui.set_body_blocks(model(blocks));
+                                }
+                                replaced_blocks = true;
+                            }
+                        }
+                    }
+                }
+                if keep_blocks
+                    && !keep_pictures
+                    && !replaced_blocks
+                    && self.selected["pictureKey"].is_null()
+                {
+                    ui.set_body_blocks(model(vec![]));
+                }
             }
         }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
@@ -3369,7 +3919,9 @@ impl Workspace {
         self.form_version += 1;
         self.sign_in = Some(Default::default());
         ui.set_status("".into());
-        ui.set_sign_in_status("Waiting for sign-in in your browser. Choose Cancel to stop.".into());
+        ui.set_sign_in_status(
+            crate::i18n::tr("Waiting for sign-in in your browser. Choose Cancel to stop.").into(),
+        );
         true
     }
 
@@ -3381,14 +3933,16 @@ impl Workspace {
         self.sign_in = None;
         ui.set_busy(false);
         match result {
-            Err(error) => ui.set_sign_in_status(error.into()),
+            Err(error) => ui.set_sign_in_status(
+                crate::i18n::tr_str(&crate::bidi::strip_bidi_controls(&error)).into(),
+            ),
             Ok(v) => {
                 if let Some(aid) = v["account"].as_str().filter(|s| !s.is_empty()) {
                     self.purge_account_avatars(aid);
                 }
                 self.close_form(ui);
                 match self.refresh(ui) {
-                    Ok(()) => ui.set_status("Account connected.".into()),
+                    Ok(()) => ui.set_status(crate::i18n::tr("Account connected.").into()),
                     Err(e) => ui.set_status(e.to_string().into()),
                 }
             }
@@ -3417,7 +3971,7 @@ impl Workspace {
             .sum();
         let height = 150.0 + fields_height + if body.is_some() { 190.0 } else { 0.0 };
         ui.set_form_height(height.clamp(240.0, 680.0));
-        ui.set_form_title(name.into());
+        ui.set_form_title(crate::i18n::tr_str(name).into());
         ui.set_fields(model(self.fields.clone()));
         ui.set_preview_blocks(model(vec![]));
         ui.set_form(name.into());
@@ -3481,25 +4035,71 @@ impl Workspace {
         }
     }
     fn form_value(&self, i: usize) -> String {
-        self.fields
-            .get(i)
-            .map(|f| f.value.trim().to_owned())
-            .unwrap_or_default()
+        self.fields.get(i).map(canonical_field_value).unwrap_or_default()
+    }
+    /// Returns `(folder_id, display_name)` pairs for every folder in the active
+    /// account (system folders localized, custom folders verbatim) for rule pickers.
+    fn rule_folder_pairs(&self) -> Vec<(String, String)> {
+        self.current()
+            .folders
+            .iter()
+            .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+            .collect()
+    }
+    /// Handles a field edit from the UI, updating dependent fields such as
+    /// switching the rule editor's destination between a mapped folder picker
+    /// (for `move` rules) and free text (for `categorize` rules).
+    pub fn edit_field(&mut self, i: usize, value: SharedString, ui: &Desktop) {
+        use slint::Model;
+        let model = ui.get_fields();
+        change_field(&mut self.fields, i, value, model.clone());
+        let form = ui.get_form();
+        if matches!(form.as_str(), "New rule" | "Edit rule") && i == 4 && self.fields.len() > 5 {
+            let action = canonical_field_value(&self.fields[4]);
+            let pairs = self.rule_folder_pairs();
+            if action == "move" && !pairs.is_empty() {
+                if self.fields[5].choices.row_count() == 0 {
+                    let prev = canonical_field_value(&self.fields[5]);
+                    let current = pairs
+                        .iter()
+                        .find(|(id, _)| id == &prev)
+                        .map(|(id, _)| id.as_str())
+                        .unwrap_or_else(|| pairs[0].0.as_str());
+                    self.fields[5] = choose_mapped_value("Destination folder or category", &pairs, current);
+                    model.set_row_data(5, self.fields[5].clone());
+                }
+            } else if self.fields[5].choices.row_count() > 0 {
+                self.fields[5] = field("Destination folder or category", String::new());
+                model.set_row_data(5, self.fields[5].clone());
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn settle_loading_for_test(&mut self) {
+        if let Some((_, view)) = self.loading.list.take() {
+            self.loading.shown = view;
+        }
+        self.loading.list_dropped = false;
+        self.loading.edited = false;
+        self.loading.detail_settled();
     }
     fn step_editor(&mut self, ui: &Desktop, step: Value) -> Result<()> {
         let folders = self.destinations("Quick step");
-        let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
-        if labels.is_empty() { return Err("No destination folder available.".into()); }
+        let pairs: Vec<(String, String)> = folders
+            .iter()
+            .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+            .collect();
+        if pairs.is_empty() { return Err(crate::i18n::tr("No destination folder available.").into()); }
         let selected = folders.iter().find(|f| f.0 == step["destination"]);
         let missing = step.is_object() && selected.is_none();
-        let current = selected.map(|f| f.1.as_str()).unwrap_or(if missing { "" } else { labels[0] });
+        let current_id = selected.map(|f| f.0.as_str()).unwrap_or(if missing { "" } else { pairs[0].0.as_str() });
         let fields = vec![field("Name", val(&step, "/name")),
             choose_value("First action", &["Mark read", "Mark unread", "Flag", "Reply"],
                 step["first"].as_str().unwrap_or("Mark read").into()),
-            choose_value("Then move to (choose Trash to delete)", &labels, current.into())];
+            choose_mapped_value("Then move to (choose Trash to delete)", &pairs, current_id)];
         self.draft_base = step;
         self.dialog(ui, "Quick step", fields, None, &["Cancel", "Save"]);
-        if missing { ui.set_status("The previous folder is unavailable. Choose a new destination.".into()); }
+        if missing { ui.set_status(crate::i18n::tr("The previous folder is unavailable. Choose a new destination.").into()); }
         Ok(())
     }
 
@@ -3512,23 +4112,23 @@ impl Workspace {
             let index = index.parse::<usize>()?;
             let Some(step) = self.current().quick_steps.get(index).cloned() else {
                 self.sync_ribbon(ui);
-                return Err("Quick step no longer exists.".into());
+                return Err(crate::i18n::tr("Quick step no longer exists.").into());
             };
             if ui.get_quick_steps().row_data(index).as_deref() != step["name"].as_str() {
                 self.sync_ribbon(ui);
-                return Err("Quick steps changed. Choose the step again.".into());
+                return Err(crate::i18n::tr("Quick steps changed. Choose the step again.").into());
             }
-            if self.selected_id.is_empty() { return Err("Select a message first.".into()); }
+            if self.selected_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
             if !self.destinations("Quick step").iter().any(|f| f.0 == step["destination"]) {
-                return Err("Quick step destination is unavailable. Choose a new folder in Manage quick steps.".into());
+                return Err(crate::i18n::tr("Quick step destination is unavailable. Choose a new folder in Manage quick steps.").into());
             }
             if step["first"] == "Reply" {
                 let folder = val(&self.selected, "/folder");
-                if folder.is_empty() { return Err("The original folder is unavailable.".into()); }
+                if folder.is_empty() { return Err(crate::i18n::tr("The original folder is unavailable.").into()); }
                 self.command("Reply", ui)?;
                 self.draft_base["afterReply"] = step;
                 self.draft_base["afterReply"]["originalFolder"] = json!(folder);
-                ui.set_status("The original will move only after the reply is sent.".into());
+                ui.set_status(crate::i18n::tr("The original will move only after the reply is sent.").into());
                 return Ok(None);
             }
             return Ok(Some(json!({"op":"run-step","id":self.selected_id,"body":step})));
@@ -3563,7 +4163,7 @@ impl Workspace {
             }
             "Download pictures" | "Always allow pictures" | "Block pictures" if self.section == "Mail" => {
                 if id.is_empty() {
-                    return Err("Select an item first.".into());
+                    return Err(crate::i18n::tr("Select an item first.").into());
                 }
                 if let Some(i) = self.picked_row() {
                     let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
@@ -3650,11 +4250,11 @@ impl Workspace {
                 // detail, which may still be on its way.
                 if id.is_empty() && !(ROW_ACTIONS.contains(&action) && self.picked_row().is_some()) =>
             {
-                return Err("Select an item first.".into());
+                return Err(crate::i18n::tr("Select an item first.").into());
             }
             "Categorize" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&self.selected) {
-                    return Err(EXPANDED_OCCURRENCE_MSG.into());
+                    return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
                 }
                 if ui.get_cat_menu_open() {
                     ui.set_cat_menu_open(false);
@@ -3676,11 +4276,13 @@ impl Workspace {
                         &["Cancel", "Print"],
                     );
                     ui.set_status(
-                        format!(
+                        crate::i18n::tr_fmt(
                             "Day: {} · Week: {} – {}",
-                            self.day.format("%b %-d, %Y"),
-                            monday.format("%b %-d"),
-                            sunday.format("%b %-d, %Y")
+                            &[
+                                &crate::i18n::format_month_day_year_long(self.day),
+                                &crate::i18n::format_weekday_month_day(monday),
+                                &crate::i18n::format_month_day_year_long(sunday),
+                            ],
                         )
                         .into(),
                     );
@@ -3697,13 +4299,13 @@ impl Workspace {
                         &id,
                     )?));
                 }
-                return Err("Print is available for messages and the calendar.".into());
+                return Err(crate::i18n::tr("Print is available for messages and the calendar.").into());
             }
             "Move to Focused" | "Move to Other" => {
                 if !inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
-                    return Err("Focused Inbox actions apply only to Inbox messages.".into());
+                    return Err(crate::i18n::tr("Focused Inbox actions apply only to Inbox messages.").into());
                 }
-                let target = self.list_target().ok_or("Select an item first.")?;
+                let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let tab = if action == "Move to Focused" {
                     crate::focused::FOCUSED
                 } else {
@@ -3713,7 +4315,7 @@ impl Workspace {
             }
             "Always move to Focused" | "Always move to Other" => {
                 if !inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
-                    return Err("Focused Inbox actions apply only to Inbox messages.".into());
+                    return Err(crate::i18n::tr("Focused Inbox actions apply only to Inbox messages.").into());
                 }
                 let (address, name) = inbox_row_sender(
                     &self.entries,
@@ -3723,7 +4325,7 @@ impl Workspace {
                     &self.selected_id,
                     &self.selected,
                 )
-                .ok_or("This message has no sender address.")?;
+                .ok_or(crate::i18n::tr("This message has no sender address."))?;
                 let tab = if action == "Always move to Focused" {
                     crate::focused::FOCUSED
                 } else {
@@ -3741,20 +4343,20 @@ impl Workspace {
             }
             "New event" => return self.command("New", ui),
             "Download attachments" => {
-                ui.set_status("Downloading attachments...".into());
+                ui.set_status(crate::i18n::tr("Downloading attachments...").into());
                 return Ok(Some(json!({"op":"download-attachments","id":id})));
             }
             "Accept" | "Tentative" | "Decline" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
-                    return Err(EXPANDED_OCCURRENCE_MSG.into());
+                    return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
                 }
                 let target = match self.section.as_str() {
                     "Calendar" if calendar::is_invite(&v) => json!({"event":id}),
                     "Mail" if confirmed_invitation(&v) => json!({"message":id}),
-                    _ => return Err("Select a meeting invitation first.".into()),
+                    _ => return Err(crate::i18n::tr("Select a meeting invitation first.").into()),
                 };
                 if self.current().provider != "outlook" {
-                    return Err("Answering meeting invitations needs a Microsoft account.".into());
+                    return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
                 }
                 let mut options = vec!["Accept", "Tentative", "Decline"];
                 options.retain(|o| *o != action);
@@ -3773,7 +4375,7 @@ impl Workspace {
                 self.draft_base = target;
                 let subject = val(&v, "/subject");
                 if !subject.is_empty() {
-                    ui.set_form_title(format!("Respond to {subject}").into());
+                    ui.set_form_title(crate::i18n::tr1("Respond to {}", &subject).into());
                 }
             }
             "Signature" | "Automatic replies" | "Junk email" | "Junk email options…" => {
@@ -3786,23 +4388,34 @@ impl Workspace {
                 if self.current().provider != "outlook" {
                     return Err(crate::autoreply::NOT_AVAILABLE.into());
                 }
-                ui.set_status("Turning off automatic replies...".into());
+                ui.set_status(crate::i18n::tr("Turning off automatic replies...").into());
                 return Ok(Some(json!({"op":"auto-replies","account":self.current().id,"body":{"status":"disabled"}})));
             }
             "Enable directory photos" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account).cloned() else {
-                    return Err("Select an account first.".into());
+                    return Err(crate::i18n::tr("Select an account first.").into());
                 };
                 if acc.provider != "outlook" {
-                    return Err("Organisation directory photos are only available for Microsoft accounts.".into());
+                    return Err(crate::i18n::tr(
+                        "Organisation directory photos are only available for Microsoft accounts.",
+                    )
+                    .into());
                 }
                 // Open a visible reconnect dialog so browser sign-in status, errors, and
-                // Cancel are always visible to the user.
+                // Cancel are always visible to the user (localized in RTL).
                 self.dialog(ui, "Enable directory photos", vec![], None, &["Cancel"]);
-                ui.set_form_title(format!("Enable directory photos for {}", acc.email).into());
+                ui.set_form_title(
+                    crate::i18n::tr1(
+                        "Enable directory photos for {}",
+                        &crate::bidi::safe_address(&acc.email),
+                    )
+                    .into(),
+                );
                 ui.set_status(
-                    "Sign in with this Microsoft account in your browser to allow organisation directory photos."
-                        .into(),
+                    crate::i18n::tr(
+                        "Sign in with this Microsoft account in your browser to allow organisation directory photos.",
+                    )
+                    .into(),
                 );
                 return Ok(Some(json!({
                     "op": "account",
@@ -3816,11 +4429,17 @@ impl Workspace {
             }
             "Remove account" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
-                    return Err("Select an account first.".into());
+                    return Err(crate::i18n::tr("Select an account first.").into());
                 };
                 let email = acc.email.clone();
                 self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                ui.set_status(format!("Remove {email} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.").into());
+                ui.set_status(
+                    crate::i18n::tr1(
+                        "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
+                        &crate::bidi::safe_address(&email),
+                    )
+                    .into(),
+                );
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -3840,34 +4459,34 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Flag custom" => {
-                let target = self.list_target().ok_or("Select an item first.")?;
+                let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 self.dialog(ui, "Flag custom", vec![field("Due date (YYYY-MM-DD)", Local::now().date_naive().to_string())],
                     None, &["Cancel", "Flag"]);
                 self.draft_base = target.job(&self.folder, Value::Null);
             }
             "Flag today" | "Flag tomorrow" | "Flag this week" | "Flag next week" | "Flag no date" | "Mark complete" | "Clear flag" => {
-                let target = self.list_target().ok_or("Select an item first.")?;
+                let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let change = follow_up(action, Local::now().date_naive(), None)?;
                 return Ok(Some(target.job(&self.folder, change)));
             }
             "Report phishing" => {
-                if id.is_empty() { return Err("Select a message first.".into()); }
+                if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                 let microsoft = self.current().provider == "outlook";
                 let job = if microsoft {
                     json!({"op":"report-phishing","id":id})
                 } else {
                     let junk = self.role("junk").or_else(|| self.role("spam"))
-                        .ok_or("Report phishing in your provider's webmail. No Junk folder is available.")?;
-                    if self.folder == junk { return Err("Report phishing in your provider's webmail.".into()); }
+                        .ok_or(crate::i18n::tr("Report phishing in your provider's webmail. No Junk folder is available."))?;
+                    if self.folder == junk { return Err(crate::i18n::tr("Report phishing in your provider's webmail.").into()); }
                     json!({"op":"mail","id":id,"body":{"type":"move","value":junk}})
                 };
                 self.dialog(ui, "Report phishing", vec![], None, &["Cancel", if microsoft { "Report" } else { "Move to Junk" }]);
                 self.draft_base = job;
-                ui.set_status(if microsoft {
+                ui.set_status(crate::i18n::tr(if microsoft {
                     "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
                 } else {
                     "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
-                }.into());
+                }).into());
             }
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Tomorrow 08:00" | "Monday 08:00" => {
@@ -3875,7 +4494,7 @@ impl Workspace {
             }
             "Pin" | "Unpin" | "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // The picked list row, whichever message the reading pane shows.
-                let target = self.list_target().ok_or("Select an item first.")?;
+                let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let source = self.picked_row().map(|i| self.entries[i].folder.as_str())
                     .filter(|f| !f.is_empty()).unwrap_or(&self.folder);
                 let change = match action {
@@ -3887,11 +4506,11 @@ impl Workspace {
                     "Archive" => match archive_action(self.current(), source)? {
                         Some(change) => change,
                         None => {
-                            ui.set_status("This message is already in All Mail.".into());
+                            ui.set_status(crate::i18n::tr("This message is already in All Mail.").into());
                             return Ok(None);
                         }
                     },
-                    _ => json!({"type":"move","value":self.role("trash").ok_or("This mailbox has no matching destination folder")?}),
+                    _ => json!({"type":"move","value":self.role("trash").ok_or(crate::i18n::tr("This mailbox has no matching destination folder"))?}),
                 };
                 if change["lookupInbox"] == true {
                     return Ok(Some(json!({"op":"archive-inbox","messages":target.messages})));
@@ -3901,7 +4520,7 @@ impl Workspace {
             "Junk" | "Not junk" | "Block sender" | "Unblock sender" | "Never block sender" => return self.junk_command(action),
             "Retry placing" | "Discard waiting changes" => {
                 if self.kind() != "Mail" || unplaced_note(&self.selected).is_empty() {
-                    return Err("This message isn't waiting to be found on the server.".into());
+                    return Err(crate::i18n::tr("This message isn't waiting to be found on the server.").into());
                 }
                 let discard = action == "Discard waiting changes";
                 return Ok(Some(json!({"op":"placement","body":{"message":self.selected_id,"discard":discard}})));
@@ -3917,53 +4536,59 @@ impl Workspace {
                 let names: Vec<_> = self.current().quick_steps.iter().filter_map(|s| s["name"].as_str()).collect();
                 if names.is_empty() { self.step_editor(ui, Value::Null)?; }
                 else {
-                    let fields = vec![choose("Quick step", &names)];
+                    let fields = vec![choose_raw("Quick step", &names)];
                     self.dialog(ui, action, fields, None, &["Cancel", "New", "Edit", "Delete"]);
                 }
             }
             "Sweep" => {
                 if !self.current().folders.iter().any(|f| f.0 == self.folder && crate::store::physical_folder(&f.2, f.3)) {
-                    return Err("Choose a physical folder to Sweep.".into());
+                    return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
                 }
                 let sender = val(&v, "/from/emailAddress/address");
-                if sender.trim().is_empty() || v["folder"] != self.folder { return Err("Choose a sender in this folder.".into()); }
+                if sender.trim().is_empty() || v["folder"] != self.folder { return Err(crate::i18n::tr("Choose a sender in this folder.").into()); }
                 let mut folders = self.destinations("Sweep");
                 folders.sort_by_key(|f| f.2 != "trash");
-                if folders.is_empty() { return Err("No destination folder available.".into()); }
-                let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
+                let pairs: Vec<(String, String)> = folders
+                    .iter()
+                    .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                    .collect();
+                if pairs.is_empty() { return Err(crate::i18n::tr("No destination folder available.").into()); }
                 let fields = vec![choose("Messages from this sender", &["All messages", "Keep latest", "Older than 10 days"]),
-                    choose("Move to (choose Trash to delete)", &labels), choose("Always do this for future messages", &["No", "Yes"])];
+                    choose_mapped("Move to (choose Trash to delete)", &pairs), choose("Always do this for future messages", &["No", "Yes"])];
                 self.draft_base = json!({"folder":self.folder,"sender":sender});
                 self.dialog(ui, action, fields, None, &["Cancel", "Sweep"]);
-                ui.set_form_title(format!("Sweep messages from {sender}").into());
+                ui.set_form_title(crate::i18n::tr1("Sweep messages from {}", &crate::bidi::safe_address(&sender)).into());
             }
             "Edit" if self.section == "Rules" && (v["ignore"] == true || v["conditions"].as_array()
                 .is_some_and(|conditions| conditions.iter().any(|c| matches!(c["field"].as_str(), Some("conversationId" | "reference"))))) => {
-                return Err("Disable or delete this Ignore rule and create a new one from Mail.".into());
+                return Err(crate::i18n::tr("Disable or delete this Ignore rule and create a new one from Mail.").into());
             }
             "Edit" if self.section == "Rules" && v["sweep"].is_object() => {
-                return Err("Disable or delete this Sweep rule and create a new one from Mail.".into());
+                return Err(crate::i18n::tr("Disable or delete this Sweep rule and create a new one from Mail.").into());
             }
             "Ignore conversation" => {
-                let trash = self.role("trash").ok_or("This mailbox has no Trash folder.")?;
+                let trash = self.role("trash").ok_or(crate::i18n::tr("This mailbox has no Trash folder."))?;
                 self.dialog(ui, action, vec![], None, &["Cancel", "Ignore"]);
                 self.draft_base = json!({"op":"ignore-conversation","id":self.row_id,"body":{"folder":self.folder,"trash":trash}});
-                ui.set_status("Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules.".into());
+                ui.set_status(crate::i18n::tr("Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules.").into());
             }
             "Empty folder" | "Delete permanently" => {
                 let empty = action == "Empty folder";
                 let purge = self.purge_folder();
-                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err("Choose a message in Trash or Junk.".into()); }
+                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into()); }
                 let native = self.current().provider == "proton-native";
-                if native && !purge { return Err("Choose Trash or Spam in Proton Mail.".into()); }
+                if native && !purge { return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into()); }
                 self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
                 self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":id,
                     "body":{"folder":self.folder,"empty":empty,"purge":purge}});
-                let prompt = format!("Permanently delete \"{}\"? This cannot be undone.", val(&v, "/subject"));
+                let prompt = crate::i18n::tr1(
+                    "Permanently delete \"{}\"? This cannot be undone.",
+                    &crate::bidi::safe_identity(&val(&v, "/subject")),
+                );
                 ui.set_status(match (empty, purge, native) {
-                    (true, true, true) => "Permanently delete every message in this Proton Mail folder?",
-                    (true, true, _) => "Permanently delete all messages cached in this folder? This cannot be undone.",
-                    (true, false, _) => "Move every message cached in this folder to Trash?",
+                    (true, true, true) => crate::i18n::tr("Permanently delete every message in this Proton Mail folder?"),
+                    (true, true, _) => crate::i18n::tr("Permanently delete all messages cached in this folder? This cannot be undone."),
+                    (true, false, _) => crate::i18n::tr("Move every message cached in this folder to Trash?"),
                     _ => prompt.as_str(),
                 }.into());
             }
@@ -4024,26 +4649,31 @@ impl Workspace {
                 let slot = match action { "Recent 1" => 0, "Recent 2" => 1, _ => 2 };
                 use slint::Model;
                 let choices = self.recent_folders();
-                let folder = choices.get(slot).ok_or("Folder is no longer available.")?;
-                if ui.get_ribbon_recents().row_data(slot).as_deref() != Some(folder.1.as_str()) {
-                    return Err("Recent folders changed. Choose the folder again.".into());
+                let folder = choices.get(slot).ok_or(crate::i18n::tr("Folder is no longer available."))?;
+                let shown_name = crate::i18n::format_folder_name(&folder.0, &folder.1, &folder.2);
+                if ui.get_ribbon_recents().row_data(slot).as_deref() != Some(shown_name.as_str()) {
+                    return Err(crate::i18n::tr("Recent folders changed. Choose the folder again.").into());
                 }
-                let row = self.list_target().ok_or("Select an item first.")?;
+                let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
                 if action == "Copy to" {
-                    if id.is_empty() || v["pendingPurge"].is_string() { return Err("Select an available message first.".into()); }
+                    if id.is_empty() || v["pendingPurge"].is_string() { return Err(crate::i18n::tr("Select an available message first.").into()); }
                     self.draft_base = json!({"id":id});
                 }
-                let fs: Vec<_> = self.destinations(action).into_iter().map(|f| f.1.as_str()).collect();
-                if fs.is_empty() {
-                    return Err("No folders available".into());
+                let pairs: Vec<(String, String)> = self
+                    .destinations(action)
+                    .into_iter()
+                    .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                    .collect();
+                if pairs.is_empty() {
+                    return Err(crate::i18n::tr("No folders available").into());
                 }
                 self.dialog(
                     ui,
                     action,
-                    vec![choose("Folder", &fs)],
+                    vec![choose_mapped("Folder", &pairs)],
                     None,
                     &["Cancel", "Apply"],
                 );
@@ -4056,44 +4686,44 @@ impl Workspace {
                 &["Cancel", "Create"],
             ),
             "Reply with meeting" => {
-                if id.is_empty() { return Err("Select a message first.".into()); }
-                if self.current().provider != "outlook" { return Err("Sending meeting invitations needs a Microsoft account.".into()); }
+                if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+                if self.current().provider != "outlook" { return Err(crate::i18n::tr("Sending meeting invitations needs a Microsoft account.").into()); }
                 let (to, cc) = reply_all(&v, &self.current().email);
                 let people = [to, cc].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
                 self.command("New event", ui)?;
-                self.fields[0].value = val(&v, "/subject").into();
-                if let Some(invite) = self.fields.iter_mut().find(|f| f.label == INVITE) {
+                self.fields[0].value = crate::bidi::strip_bidi_controls(&val(&v, "/subject")).into();
+                if let Some(invite) = self.fields.iter_mut().find(|f| f.key == INVITE) {
                     invite.value = people.into();
                 }
                 ui.set_fields(model(self.fields.clone()));
             }
             "Forward as attachment" => {
-                if id.is_empty() { return Err("Select a message first.".into()); }
+                if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                 if v["hasAttachments"] == true && v["attachmentsCached"] != true {
-                    return Err("Download this message's attachments before forwarding it.".into());
+                    return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
                 }
                 self.command("Compose", ui)?;
-                self.fields[3].value = format!("Fwd: {}", val(&v, "/subject")).into();
+                self.fields[3].value = format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))).into();
                 ui.set_fields(model(self.fields.clone()));
                 self.draft_base["attachedMessage"] = json!(id);
                 self.compose_files.push(ComposeFile {
                     quoted_picture:false, id:"original-eml".into(), name:"Original message.eml".into(), size:0, picked:None,
                 });
                 self.show_compose_files(ui);
-                ui.set_status("The attached .eml is rebuilt from the saved message when you send or save.".into());
+                ui.set_status(crate::i18n::tr("The attached .eml is rebuilt from the saved message when you send or save.").into());
             }
             "Compose" | "Reply" | "Reply all" | "Forward" if !self.connected() => {
-                return Err("Add an email account before writing messages.".into());
+                return Err(crate::i18n::tr("Add an email account before writing messages.").into());
             }
             "Compose" | "Reply" | "Reply all" | "Forward" | "Edit"
                 if action != "Edit" || self.section == "Drafts" =>
             {
                 if action == "Edit" && (v["delivery"].is_string() || v["sendAt"].is_number()) {
-                    return Err("This draft is locked by its delivery status.".into());
+                    return Err(crate::i18n::tr("This draft is locked by its delivery status.").into());
                 }
                 let long = v["moreText"] == true || v["textPart"].as_u64().unwrap_or(0) > 0;
                 if action == "Edit" && long && !v["editorText"].is_string() {
-                    return Err("This draft exceeds the native editor's current size limit.".into());
+                    return Err(crate::i18n::tr("This draft exceeds the native editor's current size limit.").into());
                 }
                 self.editing = if action == "Edit" {
                     id.clone()
@@ -4109,32 +4739,35 @@ impl Workspace {
                     "Edit" => v.clone(),
                     "Forward" => {
                         if v["hasAttachments"] == true && v["attachmentsCached"] != true {
-                            return Err(
-                                "Download this message's attachments before forwarding it.".into()
-                            );
+                            return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
                         }
                         json!({"forwardSource":id})
                     }
                     _ => json!({}),
                 };
                 let (to, subject, body) = match action {
-                    "Edit" => (val(&v, "/to"), val(&v, "/subject"), v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body"))),
+                    "Edit" => (
+                        crate::bidi::strip_bidi_controls(&val(&v, "/to")),
+                        crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
+                        v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
+                    ),
                     "Reply" => (
-                        v.pointer("/replyTo/0/emailAddress/address")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| val(&v, "/from/emailAddress/address")),
-                        format!("Re: {}", val(&v, "/subject")),
+                        crate::bidi::strip_bidi_controls(
+                            v.pointer("/replyTo/0/emailAddress/address")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&val(&v, "/from/emailAddress/address")),
+                        ),
+                        format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
                         String::new(),
                     ),
                     "Reply all" => (
-                        reply_all(&v, &self.current().email).0,
-                        format!("Re: {}", val(&v, "/subject")),
+                        crate::bidi::strip_bidi_controls(&reply_all(&v, &self.current().email).0),
+                        format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
                         String::new(),
                     ),
                     "Forward" => (
                         String::new(),
-                        format!("Fwd: {}", val(&v, "/subject")),
+                        format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
                         String::new(),
                     ),
                     _ => Default::default(),
@@ -4157,8 +4790,8 @@ impl Workspace {
                     "New message",
                     vec![
                         field("To", to),
-                        field("Cc", val(&self.draft_base, "/cc")),
-                        field("Bcc", val(&self.draft_base, "/bcc")),
+                        field("Cc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"))),
+                        field("Bcc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"))),
                         field("Subject", subject),
                     ],
                     Some(body),
@@ -4194,13 +4827,15 @@ impl Workspace {
                         .filter_map(|n| n.as_str().map(str::to_owned))
                         .collect();
                     if !skipped.is_empty() {
-                        ui.set_status(format!("Not included: {}", skipped.join(" ")).into());
+                        ui.set_status(
+                            crate::i18n::tr1("Not included: {}", &skipped.join(" ")).into(),
+                        );
                     }
                 }
             }
             "Delete" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
-                    return Err(EXPANDED_OCCURRENCE_MSG.into());
+                    return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
                 }
                 // The row picked now, even if its detail has not arrived:
                 // the dialog deletes this item and no other.
@@ -4232,22 +4867,22 @@ impl Workspace {
                     None,
                     &["Cancel", "Advanced setup", "Continue"],
                 );
-                ui.set_status("Enter your email address. Bareed finds the right settings.".into());
+                ui.set_status(crate::i18n::tr("Enter your email address. Bareed finds the right settings.").into());
             }
             "New" | "Edit" => {
                 self.editing = if action == "Edit" { id } else { String::new() };
                 let v = if action == "Edit" { v } else { Value::Null };
                 if action == "Edit" && self.kind() == "calendar" {
                     if calendar::is_expanded_occurrence(&v) {
-                        return Err(EXPANDED_OCCURRENCE_MSG.into());
+                        return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
                     }
                     if v["recurrence"].is_object() || v["seriesMasterId"].is_string() {
-                        return Err("Recurring series need the existing calendar editor.".into());
+                        return Err(crate::i18n::tr("Recurring series need the existing calendar editor.").into());
                     }
                 }
                 // Times are edited as local date + clock times, like Outlook.
                 let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
-                let all_day = existing.as_ref().is_some_and(|e| calendar::time_label(e, e.start.date()) == "All day");
+                let all_day = existing.as_ref().is_some_and(calendar::is_all_day);
                 let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
                 let slot = self.new_event_slot.take();
                 let (date, start, end_date, end) = match &existing {
@@ -4305,7 +4940,7 @@ impl Workspace {
                         if action == "New" && writable.len() > 1 {
                             let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
                             let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
-                            fields.push(choose_value("Calendar", &names, writable[default].1.clone()));
+                            fields.push(choose_raw_value("Calendar", &names, writable[default].1.clone()));
                             self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
                             self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
                         }
@@ -4373,26 +5008,30 @@ impl Workspace {
                 };
                 if name == "Edit rule" {
                     let target = val(&v, "/actions/0/value");
-                    let destination = if v["actions"][0]["type"] == "move" {
-                        self.current()
-                            .folders
-                            .iter()
-                            .find(|f| f.0 == target)
-                            .map(|f| f.1.clone())
-                            .unwrap_or(target)
-                    } else {
-                        target
-                    };
+                    let is_move = v["actions"][0]["type"] == "move";
+                    let pairs = self.rule_folder_pairs();
+                    if is_move && !pairs.is_empty() {
+                        fields[5] = choose_mapped_value(
+                            "Destination folder or category",
+                            &pairs,
+                            &target,
+                        );
+                    }
                     let current = [
                         val(&v, "/name"),
                         val(&v, "/conditions/0/field"),
                         val(&v, "/conditions/0/op"),
                         val(&v, "/conditions/0/value"),
                         val(&v, "/actions/0/type"),
-                        destination,
+                        target,
                     ];
                     for (field, value) in fields.iter_mut().zip(current) {
-                        field.value = value.into();
+                        if field.choice_keys.row_count() > 0 {
+                            field.value_key = value.clone().into();
+                            field.value = display_choice_for_key(field, &value).into();
+                        } else {
+                            field.value = value.into();
+                        }
                     }
                 }
                 self.dialog(ui, name, fields, None, &["Cancel", "Save"]);
@@ -4441,26 +5080,26 @@ impl Workspace {
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
             "Manage quick steps" => {
-                let step = self.current().quick_steps.iter().find(|step| step["name"] == f(0)).cloned().ok_or("Step no longer available.")?;
+                let step = self.current().quick_steps.iter().find(|step| step["name"] == f(0)).cloned().ok_or(crate::i18n::tr("Step no longer available."))?;
                 if action == "Delete" { return Ok(Some(json!({"op":"remove-step","id":step["id"]}))); }
                 self.step_editor(ui, if action == "New" { Value::Null } else { step })?;
                 return Ok(None);
             }
             "Quick step" => {
-                let folder = self.destination(&form, &f(2))?;
+                let folder = self.destination_id(&form, &f(2))?;
                 let mut step = json!({"name":f(0),"first":f(1),"destination":folder});
                 if self.draft_base["id"].is_string() { step["id"] = self.draft_base["id"].clone(); }
                 return Ok(Some(json!({"op":"save-step","body":step})));
             }
             "Sweep" => {
                 let mut spec = self.draft_base.clone();
-                spec["destination"] = json!(self.destination(&form, &f(1))?);
+                spec["destination"] = json!(self.destination_id(&form, &f(1))?);
                 spec["scope"] = json!(f(0));
                 spec["always"] = json!(f(2) == "Yes");
                 return Ok(Some(json!({"op":"sweep","body":spec})));
             }
             "Flag custom" => {
-                let due = NaiveDate::parse_from_str(f(0).trim(), "%Y-%m-%d").map_err(|_| "Enter a date as YYYY-MM-DD.")?;
+                let due = NaiveDate::parse_from_str(f(0).trim(), "%Y-%m-%d").map_err(|_| crate::i18n::tr("Enter a date as YYYY-MM-DD."))?;
                 let mut job = self.draft_base.clone();
                 let change = follow_up("Flag custom", Local::now().date_naive(), Some(due))?;
                 if job["op"] == "conversation" { job["body"]["action"] = change; } else { job["body"] = change; }
@@ -4469,7 +5108,7 @@ impl Workspace {
             "Report phishing" => {
                 if !matches!((action, self.draft_base["op"].as_str()),
                     ("Report", Some("report-phishing")) | ("Move to Junk", Some("mail"))) {
-                    return Err("Confirm the action first.".into());
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
                 }
                 return Ok(Some(self.draft_base.clone()));
             }
@@ -4495,14 +5134,14 @@ impl Workspace {
                 })));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                let target = self.destination(&form, &f(0))?;
+                let target = self.destination_id(&form, &f(0))?;
                 if form == "Copy to" {
                     let id = val(&self.draft_base, "/id");
-                    if id.is_empty() { return Err("Select a message first.".into()); }
+                    if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                     return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
                 }
                 if form == "Move" {
-                    let row = self.list_target().ok_or("Select an item first.")?;
+                    let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                     return Ok(Some(row.job(&self.folder, move_action(self.current(), &target))));
                 }
                 return Ok(Some(
@@ -4511,14 +5150,14 @@ impl Workspace {
             }
             "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0)}}))),
             "Delete selected item?" => {
-                let (kind, target) = self.delete_target.clone().ok_or("Select an item first.")?;
+                let (kind, target) = self.delete_target.clone().ok_or(crate::i18n::tr("Select an item first."))?;
                 return Ok(Some(
                     json!({"op":if kind=="Rules"{"remove-rule"}else{"remove-item"},"kind":kind,"id":target}),
                 ))
             }
             "New message" => {
                 if self.attaching > 0 {
-                    return Err("Wait for the files to finish attaching.".into());
+                    return Err(crate::i18n::tr("Wait for the files to finish attaching.").into());
                 }
                 // Ctrl+Enter asks to "Send": once a send time is being
                 // chosen, that is the Schedule button, never sending now.
@@ -4526,11 +5165,11 @@ impl Workspace {
                 if action == "Send later" {
                     self.fields.extend(time_fields(&Value::Null));
                     ui.set_fields(model(self.fields.clone()));
-                    ui.set_form_title("Schedule send".into());
+                    ui.set_form_title(crate::i18n::tr("Schedule send").into());
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Back", "Schedule"]));
                     self.show_compose_files(ui);
                     if self.current().provider != "outlook" {
-                        ui.set_status("Keep Bareed open to send on time. Otherwise it sends on next start.".into());
+                        ui.set_status(crate::i18n::tr("Keep Bareed open to send on time. Otherwise it sends on next start.").into());
                     }
                     return Ok(None);
                 }
@@ -4538,7 +5177,7 @@ impl Workspace {
                     self.fields.truncate(4);
                     ui.set_fields(model(self.fields.clone()));
                     self.show_compose_files(ui);
-                    ui.set_form_title("New message".into());
+                    ui.set_form_title(crate::i18n::tr("New message").into());
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Send later", "Send"]));
                     ui.set_status("".into());
                     return Ok(None);
@@ -4575,18 +5214,29 @@ impl Workspace {
             }
             "Enable directory photos" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account).cloned() else {
-                    return Err("Select an account first.".into());
+                    return Err(crate::i18n::tr("Select an account first.").into());
                 };
                 if acc.provider != "outlook" {
-                    return Err("Organisation directory photos are only available for Microsoft accounts.".into());
+                    return Err(crate::i18n::tr(
+                        "Organisation directory photos are only available for Microsoft accounts.",
+                    )
+                    .into());
                 }
                 // Open a visible reconnect dialog so browser sign-in status, errors, and
-                // Cancel are always visible to the user.
+                // Cancel are always visible to the user (localized in RTL).
                 self.dialog(ui, "Enable directory photos", vec![], None, &["Cancel"]);
-                ui.set_form_title(format!("Enable directory photos for {}", acc.email).into());
+                ui.set_form_title(
+                    crate::i18n::tr1(
+                        "Enable directory photos for {}",
+                        &crate::bidi::safe_address(&acc.email),
+                    )
+                    .into(),
+                );
                 ui.set_status(
-                    "Sign in with this Microsoft account in your browser to allow organisation directory photos."
-                        .into(),
+                    crate::i18n::tr(
+                        "Sign in with this Microsoft account in your browser to allow organisation directory photos.",
+                    )
+                    .into(),
                 );
                 return Ok(Some(json!({
                     "op": "account",
@@ -4604,7 +5254,7 @@ impl Workspace {
             "Ignore conversation" | "Empty folder" | "Delete permanently" => {
                 let expected = if form == "Ignore conversation" { "Ignore" }
                     else if self.draft_base["body"]["purge"] == true { "Permanently delete" } else { "Move to Trash" };
-                if action != expected { return Err("Confirm the action first.".into()); }
+                if action != expected { return Err(crate::i18n::tr("Confirm the action first.").into()); }
                 return Ok(Some(self.draft_base.clone()));
             }
             "Signature" => {
@@ -4614,7 +5264,7 @@ impl Workspace {
             }
             "Junk email" => {
                 if self.junk_saving.contains(&self.settings_account) {
-                    return Err("Wait for the previous Junk email settings save to finish.".into());
+                    return Err(crate::i18n::tr("Wait for the previous Junk email settings save to finish.").into());
                 }
                 let blocked_text = f(0);
                 let safe_text = f(1);
@@ -4648,7 +5298,7 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
+                        vec![choose_raw("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
                         None,
                         &["Cancel", "Continue"],
                     );
@@ -4673,7 +5323,7 @@ impl Workspace {
                         Ok(None)
                     }
                     Preset::Unknown => {
-                        ui.set_status("Looking up settings for this address...".into());
+                        ui.set_status(crate::i18n::tr("Looking up settings for this address...").into());
                         Ok(Some(json!({"op":"autoconfig","body":{"email":normalized}})))
                     }
                 };
@@ -4698,7 +5348,7 @@ impl Workspace {
             }
             "Proton Mail" => {
                 if f(0).is_empty() || self.fields[1].value.is_empty() {
-                    return Err("Enter your Proton username and password.".into());
+                    return Err(crate::i18n::tr("Enter your Proton username and password.").into());
                 }
                 return Ok(Some(
                     json!({"op":"account","body":{"provider":"proton-native","email":f(0),
@@ -4735,10 +5385,14 @@ impl Workspace {
                     }
                     _ => {}
                 }
-                for (key, label) in [("email", "your email address"), ("password", "your password"),
-                                     ("imapHost", "the incoming (IMAP) server"), ("smtpHost", "the outgoing (SMTP) server")] {
+                for (key, msg) in [
+                    ("email", crate::i18n::tr("Enter your email address.")),
+                    ("password", crate::i18n::tr("Enter your password.")),
+                    ("imapHost", crate::i18n::tr("Enter the incoming (IMAP) server.")),
+                    ("smtpHost", crate::i18n::tr("Enter the outgoing (SMTP) server.")),
+                ] {
                     if val(&values, &format!("/{key}")).trim().is_empty() {
-                        return Err(format!("Enter {label}.").into());
+                        return Err(msg.into());
                     }
                 }
                 let mut config = json!({"provider":if form == "Proton Mail Bridge" {"proton"} else {"imap"}});
@@ -4759,8 +5413,14 @@ impl Workspace {
             "New rule" | "Edit rule" => {
                 let mut change = json!({"type":f(4)});
                 if f(4) == "move" {
-                    let target = self.current().folders.iter().find(|v| v.1 == f(5))
-                        .ok_or("Enter an existing folder name")?;
+                    let picked = f(5);
+                    let target = self
+                        .current()
+                        .folders
+                        .iter()
+                        .find(|v| v.0 == picked)
+                        .or_else(|| self.current().folders.iter().find(|v| v.1 == picked))
+                        .ok_or(crate::i18n::tr("Enter an existing folder name"))?;
                     change = move_action(self.current(), &target.0);
                 }
                 if f(4) == "categorize" {
@@ -4779,7 +5439,12 @@ impl Workspace {
             "Event" => {
                 let (start, end) = event_times(&f(1), &f(2), &f(3), &f(4), f(6) == "Yes")?;
                 let mut event = json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"});
-                let named = |label: &str| self.fields.iter().position(|f| f.label == label).map(|i| self.form_value(i));
+                let named = |key: &str| {
+                    self.fields
+                        .iter()
+                        .position(|f| f.key == key)
+                        .map(|i| self.form_value(i))
+                };
                 if let Some(choice) = named("Reminder") {
                     let minutes = calendar::REMINDERS.iter().find(|r| r.0 == choice).map(|r| r.1);
                     // An unlisted lead time (set in Outlook) is kept as it is.
@@ -4793,11 +5458,11 @@ impl Workspace {
                         event["attendees"] = json!(line);
                     }
                 }
-                if let Some(i) = self.fields.iter().position(|f| f.label == "Calendar") {
+                if let Some(i) = self.fields.iter().position(|f| f.key == "Calendar") {
                     let picked = self.form_value(i);
                     match picked_calendar(&self.draft_base, &picked) {
                         Some(id) => event["calendar"] = json!(id),
-                        None => return Err("Pick a calendar for the event.".into()),
+                        None => return Err(crate::i18n::tr("Pick a calendar for the event.").into()),
                     }
                 }
                 event
@@ -4860,7 +5525,7 @@ impl Workspace {
         let known = !val(&settings, "/imapHost").is_empty() && !val(&settings, "/smtpHost").is_empty();
         let full = full || !known;
         let security = |label: &str, v: String| {
-            if v == "STARTTLS" { choose(label, &["STARTTLS", "TLS"]) } else { choose(label, &["TLS", "STARTTLS"]) }
+            if v == "STARTTLS" { choose_raw(label, &["STARTTLS", "TLS"]) } else { choose_raw(label, &["TLS", "STARTTLS"]) }
         };
         let password = Field {
             secret: true,
@@ -4897,17 +5562,17 @@ impl Workspace {
         self.dialog(ui, kind, rows.into_iter().map(|r| r.1).collect(), None, actions);
         let who = val(&self.setup, "/email");
         if !who.is_empty() {
-            ui.set_form_title(format!("Connect {who}").into());
+            ui.set_form_title(crate::i18n::tr1("Connect {}", &crate::bidi::safe_address(&who)).into());
         }
         ui.set_status(
             if !note.is_empty() {
-                note
+                crate::i18n::tr_str(&note)
             } else if proton {
-                "Proton Mail needs the Proton Mail Bridge app running on this computer.".into()
+                crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
             } else if known {
-                "Enter your password to connect.".into()
+                crate::i18n::tr("Enter your password to connect.").to_owned()
             } else {
-                "Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.".into()
+                crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
             }
             .into(),
         );
@@ -4926,7 +5591,10 @@ impl Workspace {
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
-                v["note"] = json!(format!("Found settings published by {}. Enter your password.", val(&v, "/source")));
+                v["note"] = json!(crate::i18n::tr1(
+                    "Found settings published by {}. Enter your password.",
+                    &crate::bidi::safe_identity(&val(&v, "/source")),
+                ));
                 v
             }
             Ok(v) if v["imapHost"].is_string() => v,
@@ -4934,7 +5602,7 @@ impl Workspace {
         };
         let found = settings["note"].is_string();
         if !found {
-            settings["note"] = json!("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider.");
+            settings["note"] = json!(crate::i18n::tr("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider."));
         }
         self.setup_form("IMAP / SMTP", &settings, !found, ui);
     }
@@ -4948,24 +5616,26 @@ impl Workspace {
     }
     fn open_account_setting(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() else {
-            return Err("Select an account first.".into());
+            return Err(crate::i18n::tr("Select an account first.").into());
         };
         if action == "Automatic replies" {
             if acc.provider != "outlook" {
-                return Err(format!(
+                return Err(crate::i18n::tr1(
                     "Automatic replies aren't available for {} accounts in Bareed. Set them up on your email provider's website.",
-                    provider_label(&acc.provider)
+                    &provider_label(&acc.provider),
                 )
                 .into());
             }
             // Microsoft has the setting: read it first, off the UI thread;
             // the form opens when it arrives.
-            ui.set_status(format!("Reading automatic replies for {}...", acc.email).into());
+            ui.set_status(
+                crate::i18n::tr1("Reading automatic replies for {}...", &crate::bidi::safe_address(&acc.email)).into(),
+            );
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
         if action == "Junk email" {
             if self.junk_saving.contains(&acc.id) {
-                return Err("Wait for the previous Junk email settings save to finish.".into());
+                return Err(crate::i18n::tr("Wait for the previous Junk email settings save to finish.").into());
             }
             self.settings_account = acc.id.clone();
             self.junk_edit = Some(crate::junk::PagedSenders::new(&acc.junk, acc.junk_version));
@@ -4985,8 +5655,8 @@ impl Workspace {
             &["Cancel", "Save"],
         );
         self.settings_account = acc.id.clone();
-        ui.set_form_title(format!("Signature for {}", acc.email).into());
-        ui.set_status("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.".into());
+        ui.set_form_title(crate::i18n::tr1("Signature for {}", &crate::bidi::safe_address(&acc.email)).into());
+        ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
         Ok(None)
     }
     /// Renders the current page of `self.junk_edit` into the Junk email dialog.
@@ -5008,9 +5678,14 @@ impl Workspace {
         }
         actions.push("Save");
         self.dialog(ui, "Junk email", fields, None, &actions);
-        ui.set_form_title(format!("Junk email for {email}").into());
+        let shown_email = if crate::i18n::is_rtl() {
+            crate::bidi::safe_address(email)
+        } else {
+            crate::bidi::strip_bidi_controls(email)
+        };
+        ui.set_form_title(crate::i18n::tr1("Junk email for {}", &shown_email).into());
         let note = if provider == "outlook" { crate::junk::MICROSOFT_NOTE } else { crate::junk::NOTE };
-        ui.set_status(note.into());
+        ui.set_status(crate::i18n::tr(note).into());
     }
     /// The automatic replies form, filled with the setting just read for `account`.
     pub fn auto_replies_form(&mut self, account: &str, setting: &Value, ui: &Desktop) {
@@ -5063,8 +5738,10 @@ impl Workspace {
         self.draft_base = json!({"internal":internal,"external":external,
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
             "shownStart":start,"shownEnd":end,"shownZone":zone});
-        ui.set_form_title(format!("Automatic replies for {}", acc.email).into());
-        ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.".into());
+        ui.set_form_title(
+            crate::i18n::tr1("Automatic replies for {}", &crate::bidi::safe_address(&acc.email)).into(),
+        );
+        ui.set_status(crate::i18n::tr("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.").into());
     }
     /// A signature, automatic replies or master categories setting was saved or
     /// read: the account list (and any open banner/dialog) use it at once.
@@ -5123,7 +5800,7 @@ impl Workspace {
     pub fn sync_category_ui(&self, ui: &Desktop) {
         let master = &self.current().categories;
         if ui.get_cat_manage_open() {
-            ui.set_cat_manage_account(self.current().email.clone().into());
+            ui.set_cat_manage_account(crate::bidi::safe_address(&self.current().email).into());
             ui.set_cat_manage_list(model(category_options(&[], master)));
             if missing_category(master, &ui.get_cat_edit_id()) {
                 self.cancel_edit_category(ui);
@@ -5151,10 +5828,10 @@ impl Workspace {
         }
         let id = self.selected_id.clone();
         if id.is_empty() {
-            return Err("Select an item first.".into());
+            return Err(crate::i18n::tr("Select an item first.").into());
         }
         if self.section == "Calendar" && calendar::is_expanded_occurrence(&self.selected) {
-            return Err(EXPANDED_OCCURRENCE_MSG.into());
+            return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
         }
         let name = categories::clean_name(name)?;
         let previous = categories::names_of(&self.selected);
@@ -5221,7 +5898,7 @@ impl Workspace {
     /// Opens the Manage / New Category dialog behind the Categorize menu.
     pub fn open_category_dialog(&mut self, _new_only: bool, ui: &Desktop) {
         ui.set_cat_menu_open(false);
-        ui.set_cat_manage_account(self.current().email.clone().into());
+        ui.set_cat_manage_account(crate::bidi::safe_address(&self.current().email).into());
         ui.set_cat_manage_list(model(category_options(&[], &self.current().categories)));
         self.cancel_edit_category(ui);
         self.cancel_delete_category(ui);
@@ -5238,7 +5915,7 @@ impl Workspace {
     pub fn pick_category_color(&self, code: &str, ui: &Desktop) {
         if let Some(p) = categories::preset(code) {
             ui.set_cat_edit_color(p.code.into());
-            ui.set_cat_edit_color_label(p.label.into());
+            ui.set_cat_edit_color_label(crate::i18n::tr(p.label).into());
         }
     }
     pub fn start_edit_category(&self, id: &str, ui: &Desktop) {
@@ -5264,7 +5941,7 @@ impl Workspace {
         };
         ui.set_cat_delete_id(cat.id.clone().into());
         ui.set_cat_delete_name(cat.name.clone().into());
-        ui.set_cat_delete_note(categories::DELETE_NOTE.into());
+        ui.set_cat_delete_note(crate::i18n::tr(categories::DELETE_NOTE).into());
         ui.set_status("".into());
     }
     pub fn cancel_delete_category(&self, ui: &Desktop) {
@@ -5356,12 +6033,12 @@ impl Workspace {
                 .into_iter()
                 .flatten()
                 .map(|a| Attachment {
-                    name: val(a, "/name").into(),
+                    name: crate::bidi::strip_bidi_controls(&val(a, "/name")).into(),
                     size: {
                         let mut label =
                             crate::attachments::size_label(a["size"].as_u64().unwrap_or(0));
                         if let Some(status) = a["protonSignature"].as_str() {
-                            label.push_str(&format!(" - {status}"));
+                            label.push_str(&format!(" - {}", crate::i18n::tr_str(status)));
                         }
                         label.into()
                     },
@@ -5378,7 +6055,7 @@ impl Workspace {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|n| n.as_str().map(str::to_owned))
+            .filter_map(|n| n.as_str().map(crate::bidi::strip_bidi_controls))
             .collect();
         ui.set_attachment_note(skipped.join(" ").into());
     }
@@ -5454,7 +6131,7 @@ impl Workspace {
     /// What the toolbar's folder actions act on: the picked list row, not
     /// the message the reading pane shows.
     fn timed_job(&self, op: &str, at: Value) -> Result<Value> {
-        let target = self.list_target().ok_or("Select an item first.")?;
+        let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
         let mut request = target.job(&self.folder, Value::Null);
         request["op"] = json!(op);
         request["at"] = at;
@@ -5501,19 +6178,31 @@ impl Workspace {
         let folders = &self.current().folders;
         let card = |m: &Value| {
             let date = chrono::DateTime::parse_from_rfc3339(&val(m, "/date"))
-                .map(|d| d.with_timezone(&chrono::Local).format("%b %d, %H:%M").to_string())
+                .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
                 .unwrap_or_default();
             let folder = val(m, "/folder");
-            let place = folders.iter().find(|f| f.0 == folder).map(|f| f.1.clone()).unwrap_or_default();
+            let place = folders
+                .iter()
+                .find(|f| f.0 == folder)
+                .map(|f| crate::bidi::safe_identity(&crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                .unwrap_or_default();
             let info = if place.is_empty() { date } else { format!("{date} · {place}") };
-            let text = val(m, "/text");
+            let text = crate::bidi::strip_bidi_controls(&val(m, "/text"));
             let sender_name = val(m, "/sender");
             let sender_addr = val(m, "/address");
-            let av = self.resolve_ui_avatar(&acct, &sender_name, &sender_addr);
+            let pol = self.thread_item_avatar_policy(&acct, m);
+            let av = self.resolve_ui_avatar(&acct, &sender_name, &sender_addr, &pol);
             ThreadItem {
-                sender: sender_name.into(),
+                sender: crate::bidi::safe_identity(&sender_name).into(),
                 info: info.into(),
-                preview: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>().into(),
+                preview: text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+                    .into(),
                 text: text.into(),
                 open: self.thread_open.contains(&val(m, "/id")),
                 unread: m["read"] != true,
@@ -5582,6 +6271,13 @@ impl Workspace {
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
     }
+    /// Reads the open message again so its pictures are judged afresh, after
+    /// evidence about it arrived late.
+    pub(crate) fn rejudge_pictures(&mut self, ui: &Desktop) {
+        if let Some(i) = self.picked_row() {
+            let _ = self.open_row(i, ui);
+        }
+    }
     /// True while the reading pane is waiting on a detail read (not yet shown).
     pub fn detail_pending(&self) -> bool {
         self.loading.detail.is_some() || self.loading.detail_awaits_list
@@ -5633,10 +6329,11 @@ impl Workspace {
                 continue;
             }
             if self.compose_bytes + size > crate::attachments::SEND_LIMIT {
-                problems.push(format!(
+                let safe_name = crate::bidi::isolate_auto(&crate::bidi::strip_bidi_controls(&f.name));
+                problems.push(crate::i18n::tr2(
                     "{} would take this message past the {} limit.",
-                    f.name,
-                    crate::attachments::size_label(crate::attachments::SEND_LIMIT)
+                    &safe_name,
+                    &crate::attachments::size_label(crate::attachments::SEND_LIMIT),
                 ));
                 continue;
             }
@@ -5644,7 +6341,11 @@ impl Workspace {
             self.compose_files.push(ComposeFile { quoted_picture:false, id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
         }
         if refused > 0 {
-            problems.push(format!("{} {refused} not attached.", crate::attachments::too_many()));
+            problems.push(crate::i18n::tr2(
+                "{} {} not attached.",
+                &crate::attachments::too_many(),
+                &refused,
+            ));
         }
         self.show_compose_files(ui);
         ui.set_status(problems.join(" ").into());
@@ -5761,7 +6462,13 @@ const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to sen
 /// when it was edited, so formatting set in Outlook survives other changes.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
-    let get = |label: &str| fields.iter().find(|f| f.label == label).map(|f| f.value.trim().to_owned()).unwrap_or_default();
+    let get = |key: &str| {
+        fields
+            .iter()
+            .find(|f| f.key == key)
+            .map(canonical_field_value)
+            .unwrap_or_default()
+    };
     let status = value(&STATUSES, &STATUS_CHOICES, &get("Automatic replies"));
     let audience = value(&AUDIENCES, &AUDIENCE_CHOICES, &get("Send replies outside your organization"));
     let internal = internal.replace("\r\n", "\n").trim().to_owned();
@@ -5770,13 +6477,13 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         e => e,
     };
     if status != "disabled" && internal.is_empty() {
-        return Err("Write the automatic reply.".into());
+        return Err(crate::i18n::tr("Write the automatic reply.").into());
     }
     let mut change = json!({"status":status,"externalAudience":audience});
     if status == "scheduled" {
         let zone = get(AUTO_ZONE);
         if zone.is_empty() {
-            return Err("Enter the time zone of the start and end times.".into());
+            return Err(crate::i18n::tr("Enter the time zone of the start and end times.").into());
         }
         let time = |label: &str, key: &str, shown: &str| -> Result<Value> {
             let text = get(label);
@@ -5795,7 +6502,7 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
                 && parse_time(&val(&end, "/dateTime")) <= parse_time(&val(&start, "/dateTime")),
         };
         if backwards {
-            return Err("Automatic replies must end after they start.".into());
+            return Err(crate::i18n::tr("Automatic replies must end after they start.").into());
         }
         change["scheduledStartDateTime"] = start;
         change["scheduledEndDateTime"] = end;
@@ -5905,7 +6612,7 @@ pub(crate) fn apply_junk_form_action(
 /// Normalizes an address entered in Add account and picks its setup preset.
 fn add_account_plan(raw_email: &str) -> Result<(String, Preset)> {
     let Some(normalized) = crate::junk::normalize_address(raw_email) else {
-        return Err("Enter your full email address, like name@example.com.".into());
+        return Err(crate::i18n::tr("Enter your full email address, like name@example.com.").into());
     };
     let (_, domain) = normalized.rsplit_once('@').unwrap();
     Ok((normalized.clone(), preset(domain)))
@@ -5929,9 +6636,12 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
 /// queue couldn't place on the server yet (their changes wait).
 pub fn sync_status(v: &Value) -> String {
     match v["unplaced"].as_u64().unwrap_or(0) {
-        0 => "Sync complete.".into(),
-        1 => format!("Sync complete. 1 message {UNPLACED_HINT}"),
-        n => format!("Sync complete. {n} messages {UNPLACED_HINT}"),
+        0 => crate::i18n::tr("Sync complete.").into(),
+        n => crate::i18n::tr_n(
+            "Sync complete. {} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            "Sync complete. {} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            n as i64,
+        ),
     }
 }
 /// The status line after a background sync (`v`) of `account`, when the
@@ -5947,12 +6657,14 @@ pub fn unplaced_changed(shown: &mut std::collections::HashMap<String, u64>, acco
         return None;
     }
     Some(match n {
-        0 => "Every message the change queue was looking for on the server is settled.".into(),
-        1 => format!("1 message {UNPLACED_HINT}"),
-        n => format!("{n} messages {UNPLACED_HINT}"),
+        0 => crate::i18n::tr("Every message the change queue was looking for on the server is settled.").into(),
+        n => crate::i18n::tr_n(
+            "{} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            "{} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            n as i64,
+        ),
     })
 }
-const UNPLACED_HINT: &str = "couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.";
 /// The note the reading pane shows on a message the change queue couldn't
 /// place on the server yet; empty for any other.
 pub fn unplaced_note(v: &Value) -> String {
@@ -5962,19 +6674,24 @@ pub fn unplaced_note(v: &Value) -> String {
     }
     let why = val(note, "/why");
     let why = why.trim().trim_end_matches('.');
-    let mut out = "Not found on the server for certain".to_owned();
-    if !why.is_empty() {
-        out.push_str(&format!(" ({why})"));
+    if why.is_empty() {
+        crate::i18n::tr(
+            "Not found on the server for certain; changes wait. More: Retry placing or Discard waiting changes",
+        )
+        .to_owned()
+    } else {
+        crate::i18n::tr1(
+            "Not found on the server for certain ({}); changes wait. More: Retry placing or Discard waiting changes",
+            &crate::bidi::strip_bidi_controls(&crate::i18n::tr_str(why)),
+        )
     }
-    out.push_str("; changes wait. More: Retry placing or Discard waiting changes");
-    out
 }
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "proton" => "Proton Mail Bridge",
         "proton-native" => "Proton Mail",
         "outlook" => "Microsoft (Outlook.com / Microsoft 365)",
-        "local" => "On this computer",
+        "local" => crate::i18n::tr("On this computer"),
         _ => "IMAP / SMTP",
     }
 }
@@ -6045,16 +6762,16 @@ pub fn complete_task(id: &str, v: &Value) -> Value {
 fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool) -> Result<(String, String)> {
     let parse = |d: &str| {
         NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d")
-            .map_err(|_| format!("Enter dates as YYYY-MM-DD, for example 2026-12-24 (got \"{}\").", d.trim()))
+            .map_err(|_| crate::i18n::tr1("Enter dates as YYYY-MM-DD, for example 2026-12-24 (got \"{}\").", &d.trim()))
     };
     let day = parse(date)?;
     let last = if end_date.trim().is_empty() { day } else { parse(end_date)? };
     if last < day {
-        return Err("The end date is before the start date.".into());
+        return Err(crate::i18n::tr("The end date is before the start date.").into());
     }
     let clock = |t: &str| {
         chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
-            .map_err(|_| format!("Enter times as HH:MM, for example 09:30 (got \"{}\").", t.trim()))
+            .map_err(|_| crate::i18n::tr1("Enter times as HH:MM, for example 09:30 (got \"{}\").", &t.trim()))
     };
     let (from, mut to) = if all_day {
         (day.and_time(chrono::NaiveTime::MIN), (last + chrono::Duration::days(1)).and_time(chrono::NaiveTime::MIN))
@@ -6063,7 +6780,7 @@ fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool
     };
     if to <= from {
         if last != day {
-            return Err("The event ends before it starts.".into());
+            return Err(crate::i18n::tr("The event ends before it starts.").into());
         }
         to += chrono::Duration::days(1);
     }
@@ -6074,16 +6791,16 @@ fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool
             .earliest()
             .or_else(|| Local.from_local_datetime(&(t + chrono::Duration::hours(1))).earliest())
             .map(|t| t.format("%Y-%m-%dT%H:%M:%S%:z").to_string())
-            .ok_or("That time doesn't exist in your time zone.")
+            .ok_or(crate::i18n::tr("That time doesn't exist in your time zone."))
     };
     Ok((local(from)?, local(to)?))
 }
 fn format_rule(v: &Value) -> String {
     let mut lines = vec![];
     for (key, title) in [
-        ("conditions", "Conditions"),
-        ("exceptions", "Exceptions"),
-        ("actions", "Actions"),
+        ("conditions", crate::i18n::tr("Conditions")),
+        ("exceptions", crate::i18n::tr("Exceptions")),
+        ("actions", crate::i18n::tr("Actions")),
     ] {
         if let Some(rows) = v[key].as_array() {
             if rows.is_empty() {
@@ -6122,7 +6839,7 @@ pub(crate) fn archive_action(account: &Account, source: &str) -> Result<Option<V
             if source == dest {
                 return Ok(None);
             }
-            let inbox = by_role("inbox").ok_or("No Inbox for this account.")?;
+            let inbox = by_role("inbox").ok_or(crate::i18n::tr("No Inbox for this account."))?;
             if source != inbox {
                 return Ok(Some(json!({"lookupInbox":true})));
             }
@@ -6131,7 +6848,7 @@ pub(crate) fn archive_action(account: &Account, source: &str) -> Result<Option<V
             return Ok(Some(action));
         }
     }
-    Err("This mailbox has no matching destination folder".into())
+    Err(crate::i18n::tr("This mailbox has no matching destination folder").into())
 }
 
 /// What the toolbar's folder actions (read, star, archive, delete, move)
@@ -6193,7 +6910,7 @@ fn print_request(
     selected_id: &str,
 ) -> Result<Value> {
     if selected_id.is_empty() {
-        return Err("Select a message to print first.".into());
+        return Err(crate::i18n::tr("Select a message to print first.").into());
     }
     if section == "Mail" && focus.is_empty() {
         if let Some(row) = entries.iter().find(|e| e.id == row_id && e.child == row_child) {
@@ -6277,12 +6994,12 @@ fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Resul
         "Flag tomorrow" => today + chrono::Duration::days(1),
         "Flag this week" => end,
         "Flag next week" => end + chrono::Duration::days(7),
-        "Flag custom" => custom.ok_or("Choose a follow-up date.")?,
+        "Flag custom" => custom.ok_or(crate::i18n::tr("Choose a follow-up date."))?,
         "Flag no date" => return Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged"}})),
         "Clear flag" => return Ok(json!({"type":"unflag"})),
         "Mark complete" => return Ok(json!({"type":"unflag","followUp":{"flagStatus":"complete",
             "completedDateTime":{"dateTime":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S.0000000").to_string(),"timeZone":"UTC"}}})),
-        _ => return Err("Unknown follow-up action.".into()),
+        _ => return Err(crate::i18n::tr("Unknown follow-up action.").into()),
     };
     let date = |day: NaiveDate| json!({"dateTime":format!("{day}T00:00:00.0000000"),"timeZone":"UTC"});
     Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged","startDateTime":date(today.min(due)),"dueDateTime":date(due)}}))
@@ -6398,9 +7115,9 @@ impl Loading {
         // for that row, so two quick clicks never pass a page unread.
         let page = matches!(action, "Next page" | "Previous page");
         if (row || detail) && self.rows_stale() || page && (self.edited || self.list.is_some()) {
-            Some("Wait for the list to finish loading.")
+            Some(crate::i18n::tr("Wait for the list to finish loading."))
         } else if detail && (self.detail.is_some() || self.detail_awaits_list) {
-            Some("Wait for the item to finish loading.")
+            Some(crate::i18n::tr("Wait for the item to finish loading."))
         } else {
             None
         }
@@ -6944,11 +7661,15 @@ mod event_form_tests {
 
 /// "Name <address>", quoting a name that would otherwise read as several recipients.
 fn mailbox(entry: &Value) -> Option<(String, String)> {
-    let address = entry.pointer("/emailAddress/address")?.as_str()?.trim();
+    let raw_addr = entry.pointer("/emailAddress/address")?.as_str()?.trim();
+    let address = crate::bidi::strip_bidi_controls(raw_addr);
+    let address = address.trim();
     if address.is_empty() {
         return None;
     }
-    let name = entry.pointer("/emailAddress/name").and_then(Value::as_str).unwrap_or("").trim();
+    let raw_name = entry.pointer("/emailAddress/name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = crate::bidi::strip_bidi_controls(raw_name);
+    let name = name.trim();
     let text = if name.is_empty() || name.eq_ignore_ascii_case(address) {
         address.to_owned()
     } else if name.contains([',', ';', '<', '>', '"', '(', ')', '@', ':', '\\']) {
@@ -7500,6 +8221,179 @@ mod view_tests {
     }
 
     #[test]
+    fn picture_warning_does_not_linger_on_the_next_message() {
+        use crate::pictures::{BlockReason, Decision};
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<a href="https://login.evil-example.test/x">bank-example.test</a><img src="https://cdn.x.test/hero.png">"#;
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        let job = v.picture_job.take().unwrap();
+        let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false);
+        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+        crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), link);
+        assert_eq!(v.ui.get_picture_warning().kind, "link");
+        let mut changed = v.w.selected.clone();
+        changed["body"]["content"] = json!("Corrected");
+        changed["richBody"] = Value::Null;
+        changed["pictureKey"] = Value::Null;
+        v.w.show_detail(0, changed, &v.ui).unwrap();
+        let warning = v.ui.get_picture_warning();
+        assert_eq!(
+            (warning.kind.as_str(), warning.shown.as_str(), warning.target.as_str()),
+            ("", "", ""),
+            "the previous message's warning is still set"
+        );
+    }
+
+    #[test]
+    fn unrelated_tenant_warning_reaches_the_reading_pane_in_both_languages() {
+        use crate::pictures::{Authorship, BannerState, BlockReason, Decision};
+        for (lang, text) in [
+            (crate::i18n::Lang::En, "relayed this message as if it came from"),
+            (crate::i18n::Lang::Ar, "مرّرت مؤسسة Microsoft 365"),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut mail = message("Your account", "Harbor", "2026-12-09T09:00:00Z", "<a@x>", "");
+            mail["from"]["emailAddress"]["address"] = json!("noreply@harbor-example.test");
+            let html = r#"<p>Hi</p><img src="https://cdn.harbor-example.test/hero.png">"#;
+            mail["pictureHtml"] = json!(html);
+            mail["html"] = json!(html);
+            // The evidence as the header scan stores it on the record.
+            mail["authHeaders"] = json!([{"kind": "auth", "aboveBoundary": true,
+                "value": "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test"}]);
+            mail["pathHints"] = json!({"orgs": ["relay-example.onmicrosoft.com"],
+                "entities": ["HybridOnPrem"], "sfp1501": true});
+            mail["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
+            let mut v = View::new(false, &[("a", mail)]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut job = v.picture_job.take().unwrap();
+            assert_eq!(job.policy.own_domain, "x.test");
+            assert_eq!(job.policy.path_hints.orgs, ["relay-example.onmicrosoft.com"]);
+            // The fixture account names no server, so name the one that wrote the results.
+            job.policy.trusted_auth_host = "mx.test".into();
+            let verdict = crate::pictures::judge_pictures(&job.policy, |_, _| false);
+            assert_eq!(verdict.decision, Decision::Block(BlockReason::ForeignTenant));
+            crate::pictures::render_local_with_banner(
+                &mut v.w,
+                &v.ui,
+                &job.html,
+                BannerState {
+                    blocked: true,
+                    trusted: false,
+                    known_sender: true,
+                    sender: "noreply@harbor-example.test".into(),
+                    block_reason: Some(BlockReason::ForeignTenant),
+                    detail: verdict.detail,
+                    authorship: verdict.authorship,
+                    is_junk: false,
+                    failed_pictures: false,
+                    enriched_policy: None,
+                    enrichment_pending: false,
+                },
+            );
+            assert!(v.ui.get_blocked_pictures());
+            assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+            let shown = v.ui.get_suspicious_picture_message();
+            assert!(shown.contains(text), "{lang:?}: {shown}");
+            for host in ["relay-example.onmicrosoft.com", "harbor-example.test"] {
+                assert!(shown.contains(&crate::bidi::safe_address(host)), "{lang:?}: {shown}");
+            }
+            // A warning replaces the neutral note; it is never shown as verified.
+            assert_eq!(v.ui.get_authorship_message(), "");
+
+            // A path-only message that is not suspicious shows the neutral note.
+            crate::pictures::render_local_with_banner(
+                &mut v.w,
+                &v.ui,
+                &job.html,
+                BannerState {
+                    blocked: false,
+                    trusted: false,
+                    known_sender: true,
+                    sender: "noreply@harbor-example.test".into(),
+                    block_reason: None,
+                    detail: None,
+                    authorship: Authorship::PathOnly { relay: "outlook.com".into() },
+                    is_junk: false,
+                    failed_pictures: false,
+                    enriched_policy: None,
+                    enrichment_pending: false,
+                },
+            );
+            assert_eq!(v.ui.get_picture_warning().kind, "");
+            let note = v.ui.get_authorship_message();
+            let expected = if lang == crate::i18n::Lang::Ar { "وصلت هذه الرسالة عبر خوادم بريد" } else { "This message came through" };
+            assert!(note.contains(expected), "{lang:?}: {note}");
+            assert!(note.contains(&crate::bidi::safe_address("outlook.com")), "{lang:?}: {note}");
+
+            // The path-only note and the sending-organization note.
+            for (authorship, en, ar) in [
+                (
+                    Authorship::PathOnly { relay: String::new() },
+                    "We checked how this message arrived, but couldn't confirm it came from",
+                    "تحققنا من طريقة وصول هذه الرسالة، لكن تعذّر تأكيد أنها من",
+                ),
+                (
+                    Authorship::ForeignTenant { org: "parent-example.test".into(), relayed: false },
+                    "It arrived through the Microsoft 365 organization",
+                    "وصلت عبر مؤسسة",
+                ),
+            ] {
+                crate::pictures::set_authorship_note(&v.ui, &authorship, "noreply@harbor-example.test");
+                let note = v.ui.get_authorship_message();
+                let expected = if lang == crate::i18n::Lang::Ar { ar } else { en };
+                assert!(note.contains(expected), "{lang:?}: {note}");
+                assert!(note.contains(&crate::bidi::safe_address("harbor-example.test")), "{lang:?}: {note}");
+                if let Authorship::ForeignTenant { org, .. } = &authorship {
+                    assert!(note.contains(&crate::bidi::safe_address(org)), "{lang:?}: {note}");
+                }
+            }
+
+            // Opening other content clears both.
+            let mut changed = v.w.selected.clone();
+            changed["body"]["content"] = json!("Corrected");
+            changed["richBody"] = Value::Null;
+            changed["pictureKey"] = Value::Null;
+            v.w.show_detail(0, changed, &v.ui).unwrap();
+            assert_eq!(v.ui.get_authorship_message(), "");
+            assert_eq!(v.ui.get_picture_warning().kind, "");
+        }
+    }
+
+    #[test]
+    fn picture_banner_sender_is_bidi_isolated_for_display() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<p>Hi</p><img src="https://cdn.x.test/hero.png">"#;
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        let job_html = v.picture_job.take().unwrap().html;
+        crate::pictures::render_local_with_banner(
+            &mut v.w,
+            &v.ui,
+            &job_html,
+            crate::pictures::BannerState {
+                blocked: true,
+                trusted: false,
+                known_sender: true,
+                sender: "\u{202E}عمر@example.test".into(),
+                block_reason: Some(crate::pictures::BlockReason::BlockedSender),
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
+                is_junk: false,
+                failed_pictures: false,
+                enriched_policy: None,
+                enrichment_pending: false,
+            },
+        );
+        assert_eq!(
+            v.ui.get_picture_sender().as_str(),
+            crate::bidi::safe_address("عمر@example.test")
+        );
+    }
+
+    #[test]
     fn policy_only_change_updates_banner_without_reinstalling_body_and_policy_fields_break_same_body() {
         let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
         let html = r#"<table><tr><td>Original</td><td><img src="https://cdn.x.test/hero.png"></td></tr></table>"#;
@@ -7516,7 +8410,9 @@ mod view_tests {
                 trusted: false,
                 known_sender: true,
                 sender: "studio@x.test".into(),
-                block_reason: "privacy",
+                block_reason: Some(crate::pictures::BlockReason::AskBeforeDownloading),
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: false,
                 enriched_policy: None,
@@ -7542,7 +8438,9 @@ mod view_tests {
                 trusted: false,
                 known_sender: true,
                 sender: "studio@x.test".into(),
-                block_reason: "suspicious",
+                block_reason: Some(crate::pictures::BlockReason::AuthFailure),
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: false,
                 enriched_policy: Some(json!({
@@ -7571,7 +8469,9 @@ mod view_tests {
                 trusted: true,
                 known_sender: true,
                 sender: "studio@x.test".into(),
-                block_reason: "",
+                block_reason: None,
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: true,
                 enriched_policy: None,
@@ -8314,7 +9214,7 @@ mod view_tests {
             ("b2", message("Re: Budget", "Bo", "2026-12-08T09:00:00Z", "<b2@x>", "<b1@x>")),
         ]);
         assert_eq!(v.w.entries.len(), 2, "two collapsed conversations: {:?}", v.rows());
-        assert_eq!(v.ui.get_sender(), "Ann", "Trip's newest message is shown");
+        assert_eq!(v.ui.get_sender(), crate::bidi::safe_identity("Ann").as_str(), "Trip's newest message is shown");
         // Picking Budget's collapsed row lists its messages under it first.
         v.w.pick(1, &v.ui).unwrap();
         // The rows change with the expanded conversation: nothing acts on
@@ -8719,7 +9619,7 @@ mod view_tests {
             ("b", message("Budget", "Bo", "2026-12-08T09:00:00Z", "<b@x>", "")),
         ]);
         // Trip's conversation is shown, its messages as cards.
-        assert_eq!(v.ui.get_sender(), "Ann");
+        assert_eq!(v.ui.get_sender(), crate::bidi::safe_identity("Ann").as_str());
         assert!(!v.ui.get_body().is_empty());
         assert!(v.ui.get_thread_before().row_count() + v.ui.get_thread_after().row_count() > 0);
         assert!(!v.tools().is_empty());
