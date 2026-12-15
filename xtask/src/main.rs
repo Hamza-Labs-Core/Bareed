@@ -18,6 +18,7 @@ use std::{
 use zeroize::Zeroizing;
 
 mod notices;
+mod nuget;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -604,7 +605,9 @@ fn write_notices(check: bool) -> Result {
         )
         .into());
     }
-    let text = notices::render(&packages, &bundled_extras()?)?;
+    let mut extras = bundled_extras()?;
+    extras.extend(nuget::extras(&packages, Path::new("target/notices-cache"))?);
+    let text = notices::render(&packages, &extras)?;
     if check {
         let committed = fs::read_to_string(notices::FILE).unwrap_or_default();
         if !notices::same(&committed, &text) {
@@ -619,10 +622,10 @@ fn write_notices(check: bool) -> Result {
 }
 
 /// Parts of Bareed that are not crates but ship in it, with their licences.
-fn bundled_extras() -> Result<Vec<(&'static str, &'static str, String)>> {
+fn bundled_extras() -> Result<Vec<(String, String, String)>> {
     Ok(vec![(
-        "Noto Sans Arabic font (assets/fonts/NotoSansArabic-Variable.ttf)",
-        "OFL-1.1",
+        "Noto Sans Arabic font (assets/fonts/NotoSansArabic-Variable.ttf)".into(),
+        "OFL-1.1".into(),
         fs::read_to_string("assets/fonts/OFL.txt")?,
     )])
 }

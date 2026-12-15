@@ -1,0 +1,93 @@
+name: Third-party notices
+# Dependency pull requests (Dependabot's and anyone's that changes Cargo.lock)
+# get THIRD-PARTY-NOTICES.txt regenerated and committed to their branch.
+# Desktop CI still fails on a stale file; this only saves doing it by hand.
+#
+# Safety, following GitHub's guidance for Dependabot and pull_request runs:
+# - Same-repository branches only: fork pull requests never run either job.
+# - No secrets. `regenerate` runs the pull request's code (build scripts of
+#   new dependencies included) with a read-only token that is not kept in
+#   the checkout. It hands back only the generated file, as an artifact.
+# - `commit` has write access but never builds or runs the pull request's
+#   code: it copies that one text file onto the branch and pushes it.
+on:
+  pull_request:
+    paths: ['Cargo.lock']
+permissions:
+  contents: read
+concurrency:
+  group: notices-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  regenerate:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: cargo xtask notices
+      - id: diff
+        run: |
+          if git diff --quiet -- THIRD-PARTY-NOTICES.txt; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: THIRD-PARTY-NOTICES.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  commit:
+    needs: regenerate
+    if: needs.regenerate.outputs.changed == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      # A push made with GITHUB_TOKEN starts no workflows, except a dispatch:
+      # Desktop is started for the new commit so the pull request shows its checks.
+      actions: write
+    env:
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+      - name: Stop if the branch moved since the notices were generated
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+          path: ${{ runner.temp }}/notices
+      - name: Commit the regenerated notices
+        run: |
+          file="$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES.txt"
+          # Exactly the one expected text file, nothing else.
+          test "$(ls -A "$RUNNER_TEMP/notices")" = "THIRD-PARTY-NOTICES.txt"
+          test -f "$file" && ! test -L "$file"
+          head -n 1 "$file" | grep -qx 'THIRD-PARTY SOFTWARE NOTICES FOR BAREED'
+          cp "$file" THIRD-PARTY-NOTICES.txt
+          git diff --quiet -- THIRD-PARTY-NOTICES.txt && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add THIRD-PARTY-NOTICES.txt
+          git commit -m "Regenerate THIRD-PARTY-NOTICES.txt for Cargo.lock"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh workflow run desktop.yml --ref "$BRANCH"

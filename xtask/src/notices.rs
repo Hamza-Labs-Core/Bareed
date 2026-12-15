@@ -254,7 +254,7 @@ fn clean(text: &str) -> String {
 }
 
 /// The full notices text. `extra` holds (title, licence, text) for bundled non-crate parts such as fonts.
-pub fn render(packages: &[Package], extra: &[(&str, &str, String)]) -> Result<String, String> {
+pub fn render(packages: &[Package], extra: &[(String, String, String)]) -> Result<String, String> {
     let mut out = String::new();
     out.push_str("THIRD-PARTY SOFTWARE NOTICES FOR BAREED\n");
     out.push_str("=======================================\n\n");
@@ -413,7 +413,7 @@ mod tests {
             package(&empty, "gamma", "Zlib"),
             package(&slint, "slint", "GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0"),
         ];
-        let font = ("A font", "OFL-1.1", "Font licence".to_owned());
+        let font = ("A font".to_owned(), "OFL-1.1".to_owned(), "Font licence".to_owned());
         let text = render(&packages, &[font]).unwrap();
         assert!(text.contains("alpha 1.0.0 (MIT)\nbeta 1.0.0 (MIT)"));
         assert_eq!(text.matches("MIT text\nCopyright A").count(), 1, "{text}");

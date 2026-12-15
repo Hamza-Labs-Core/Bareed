@@ -18032,6 +18032,8 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
         "rocksdb/LICENSE.Apache",
         "Noto Sans Arabic font",
         "SIL OPEN FONT LICENSE",
+        "Microsoft.Web.WebView2 1.0.3800.47 (WebView2LoaderStatic.lib, linked into Bareed.exe on Windows",
+        "Copyright (C) Microsoft Corporation. All rights reserved.",
     ] {
         assert!(text.contains(needle), "the licences mention {needle:?}");
     }
