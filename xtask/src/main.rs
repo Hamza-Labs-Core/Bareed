@@ -637,11 +637,18 @@ fn write_notices(check: bool) -> Result {
 
 /// Parts of Bareed that are not crates but ship in it, with their licences.
 fn bundled_extras() -> Result<Vec<(String, String, String)>> {
-    Ok(vec![(
-        "Noto Sans Arabic font (assets/fonts/NotoSansArabic-Variable.ttf)".into(),
-        "OFL-1.1".into(),
-        fs::read_to_string("assets/fonts/OFL.txt")?,
-    )])
+    Ok(vec![
+        (
+            "Noto Sans Arabic font (assets/fonts/NotoSansArabic-Variable.ttf)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/OFL.txt")?,
+        ),
+        (
+            "free-email-domains list (assets/free-email-domains.txt)".into(),
+            "MIT".into(),
+            fs::read_to_string("assets/free-email-domains.LICENSE.txt")?,
+        ),
+    ])
 }
 
 fn hex(bytes: &[u8]) -> String {
