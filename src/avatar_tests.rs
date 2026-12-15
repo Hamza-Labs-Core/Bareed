@@ -5673,17 +5673,17 @@ fn r4_01_authorship_signed_domain_gates_list_rows_thread_cards_and_reading_pane(
         "folder": "inbox",
         "conversationId": "conv-foreign",
         "subject": "Foreign Tenant",
-        "from": {"emailAddress": {"name": "Partner", "address": "foreign@partner.example.test"}},
+        "from": {"emailAddress": {"name": "Partner", "address": "foreign@partner-example.test"}},
         "receivedDateTime": "2026-06-01T10:05:00Z",
         "body": {"content": "Hi"},
-        "internetMessageId": "<m-foreign@partner.example.test>"
+        "internetMessageId": "<m-foreign@partner-example.test>"
     });
     crate::pictures::apply_policy_headers(
         &mut m_foreign,
         [
             (
                 "Authentication-Results",
-                "spf=pass smtp.mailfrom=partner.example.test; dkim=none; dmarc=pass header.from=partner.example.test",
+                "spf=pass smtp.mailfrom=partner-example.test; dkim=none; dmarc=pass header.from=partner-example.test",
             ),
             ("X-OriginatorOrg", "other-org.onmicrosoft.com"),
             ("X-MS-Exchange-CrossTenant-Id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
@@ -6961,6 +6961,7 @@ fn r4_09_autocomplete_keeps_unclassified_outlook_senders_while_gating_avatars() 
     let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
     let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
     w.set_avatars(loader.clone(), true, &ui);
+    let _ = w.command("Compose", &ui).unwrap();
     w.set_autocomplete_with_eligibility(0, hits, &ui);
     assert!(loader.wait_idle(Duration::from_secs(5)));
 
@@ -7262,36 +7263,36 @@ fn r5_01_classify_message_policy_link_mismatch_uses_signed_domain() {
     let mut m_legit = json!({
         "folder": "inbox",
         "subject": "Weekly digest",
-        "from": {"emailAddress": {"name": "Harbor", "address": "news@harbor.example.test"}},
+        "from": {"emailAddress": {"name": "Harbor", "address": "news@harbor-example.test"}},
         "receivedDateTime": "2026-06-10T10:00:00Z",
-        "html": r#"<p><a href="https://clicks.tracker.example.test/abc">https://harbor.example.test/news</a></p>"#,
-        "body": {"content": "https://harbor.example.test/news"},
-        "internetMessageId": "<m-r5-legit@harbor.example.test>"
+        "html": r#"<p><a href="https://clicks.tracker-example.test/abc">https://harbor-example.test/news</a></p>"#,
+        "body": {"content": "https://harbor-example.test/news"},
+        "internetMessageId": "<m-r5-legit@harbor-example.test>"
     });
     crate::pictures::apply_policy_headers(
         &mut m_legit,
         [(
             "Authentication-Results",
-            "spf=pass smtp.mailfrom=harbor.example.test; dkim=pass header.d=harbor.example.test; dmarc=pass header.from=harbor.example.test",
+            "spf=pass smtp.mailfrom=harbor-example.test; dkim=pass header.d=harbor-example.test; dmarc=pass header.from=harbor-example.test",
         )],
     );
     store.ingest(acct, "m-r5-legit", m_legit, &[]).unwrap();
 
-    // 2. Spoofed / deceptive link claiming bank.example.test while opening evil.example.test.
+    // 2. Spoofed / deceptive link claiming bank-example.test while opening evil-example.test.
     let mut m_phish = json!({
         "folder": "inbox",
         "subject": "Verify account",
-        "from": {"emailAddress": {"name": "Alerts", "address": "alerts@harbor.example.test"}},
+        "from": {"emailAddress": {"name": "Alerts", "address": "alerts@harbor-example.test"}},
         "receivedDateTime": "2026-06-10T10:05:00Z",
-        "html": r#"<p><a href="https://evil.example.test/login">https://bank.example.test/login</a></p>"#,
-        "body": {"content": "https://bank.example.test/login"},
-        "internetMessageId": "<m-r5-phish@harbor.example.test>"
+        "html": r#"<p><a href="https://evil-example.test/login">https://bank-example.test/login</a></p>"#,
+        "body": {"content": "https://bank-example.test/login"},
+        "internetMessageId": "<m-r5-phish@harbor-example.test>"
     });
     crate::pictures::apply_policy_headers(
         &mut m_phish,
         [(
             "Authentication-Results",
-            "spf=pass smtp.mailfrom=harbor.example.test; dkim=pass header.d=harbor.example.test; dmarc=pass header.from=harbor.example.test",
+            "spf=pass smtp.mailfrom=harbor-example.test; dkim=pass header.d=harbor-example.test; dmarc=pass header.from=harbor-example.test",
         )],
     );
     store.ingest(acct, "m-r5-phish", m_phish, &[]).unwrap();
@@ -7788,7 +7789,7 @@ fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_block
     let inbox_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     w.present(inbox_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
     let rec_path = store.record(acct, "Mail", "m-r5-chip-path").unwrap();
-    w.show_detail(0, rec_path, &ui).unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_path, &ui).unwrap();
     let _ = w.command("Reply", &ui).unwrap();
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
@@ -7816,7 +7817,7 @@ fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_block
     let junk_entries = store.mail(acct, "junkemail", "", 0, false, false, &|| false).unwrap();
     w.present(junk_entries, accounts, vec![], (0, 0), &ui).unwrap();
     let rec_junk = store.record(acct, "Mail", "m-r5-chip-junk").unwrap();
-    w.show_detail(0, rec_junk, &ui).unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_junk, &ui).unwrap();
     let _ = w.command("Reply", &ui).unwrap();
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
@@ -7890,7 +7891,7 @@ fn r5_09_carddav_report_404_rediscover_absent_persists_cooldown() {
                 "smtpPort": 465,
                 "carddavUrl": wk_url,
                 "carddavDiscoveredUrl": format!("{}/dav/stale-book/", server.url),
-                "carddavDiscoveredFor": format!("{wk_url}\0me@example.test")
+                "carddavDiscoveredFor": format!("{wk_url}|me@example.test")
             }),
         )
         .unwrap();
@@ -7918,7 +7919,7 @@ fn r5_09_carddav_report_404_rediscover_absent_persists_cooldown() {
     );
     assert_eq!(
         cfg["carddavDiscoveredFor"].as_str(),
-        Some(format!("{wk_url}\0me@example.test").as_str()),
+        Some(format!("{wk_url}|me@example.test").as_str()),
         "R5-9: REPORT 404 -> rediscover Absent must keep carddavDiscoveredFor bound to cooldown"
     );
 
@@ -8158,11 +8159,14 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         let rec = store.record(acct, "Mail", "m-r5-geom").unwrap();
         w.show_detail(0, rec, &ui).unwrap();
 
-        // 1. Geometry BEFORE photo arrives (initials in reading pane).
+        // 1. Geometry BEFORE photo arrives (40x40 reading-pane avatar vs 36x36 list-row avatar).
+        let find_reading_avatar = |label: &str| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .find(|e| (e.size().width - 40.0).abs() < 1.0 && (e.size().height - 40.0).abs() < 1.0)
+                .unwrap_or_else(|| panic!("R5-13b ({lang:?}): 40x40 reading-pane avatar not found for {label:?}"))
+        };
         let label_before = ui.get_reading_avatar_label().to_string();
-        let av_before = ElementHandle::find_by_accessible_label(&ui, &label_before)
-            .next()
-            .expect("R5-13b: reading avatar before photo");
+        let av_before = find_reading_avatar(&label_before);
         let pos_before = av_before.absolute_position();
         let size_before = av_before.size();
         assert_eq!((size_before.width, size_before.height), (40.0, 40.0));
@@ -8186,9 +8190,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         );
         assert!(ui.get_reading_has_avatar_photo());
         let label_after = ui.get_reading_avatar_label().to_string();
-        let av_after = ElementHandle::find_by_accessible_label(&ui, &label_after)
-            .next()
-            .expect("R5-13b: reading avatar after photo");
+        let av_after = find_reading_avatar(&label_after);
         assert_eq!(
             av_after.absolute_position(),
             pos_before,
@@ -8211,9 +8213,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         );
         assert!(!ui.get_reading_has_avatar_photo());
         let label_withdrawn = ui.get_reading_avatar_label().to_string();
-        let av_withdrawn = ElementHandle::find_by_accessible_label(&ui, &label_withdrawn)
-            .next()
-            .expect("R5-13b: reading avatar after withdrawal");
+        let av_withdrawn = find_reading_avatar(&label_withdrawn);
         assert_eq!(
             av_withdrawn.absolute_position(),
             pos_before,

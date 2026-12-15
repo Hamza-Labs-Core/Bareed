@@ -92,7 +92,7 @@ impl AuthorshipVerdict {
     /// Converts a computed [`crate::pictures::Authorship`] using `signed_domain()` as
     /// the sole positive trust gate.
     pub fn from_authorship(a: &pictures::Authorship) -> Self {
-        if a.signed_domain().is_some() {
+        if a.signed_domain().is_some_and(|d| !d.is_empty()) {
             return Self::Signed;
         }
         match a {
@@ -1729,8 +1729,10 @@ impl AvatarLoader {
                             );
                             if cur_junk && !new_junk {
                                 req.policy.clone()
-                            } else {
+                            } else if !cur_junk && new_junk {
                                 cur.clone()
+                            } else {
+                                cur.merge_conservative(&req.policy)
                             }
                         }
                     };
