@@ -3001,63 +3001,94 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn person_action(&mut self,ui:&Desktop,action:&str,index:usize,address:&str,card:&crate::people::Card)->Result<Option<Value>> {
-        if address.is_empty(){return Ok(None)}
+    pub(crate) fn person_action(
+        &mut self,
+        ui: &Desktop,
+        action: &str,
+        index: usize,
+        address: &str,
+        card: &crate::people::Card,
+    ) -> Result<Option<Value>> {
+        if address.is_empty() {
+            return Ok(None);
+        }
         // Never replace an unsaved editor with a different form.
-        if !ui.get_form().is_empty() && matches!(action,"email"|"contact"|"rule"|"message"|"search") {
+        if !ui.get_form().is_empty() && matches!(action, "email" | "contact" | "rule" | "message" | "search") {
             return Err(ui.get_close_editor_hint().to_string().into());
         }
-        let name=crate::bidi::strip_bidi_controls(&ui.get_person_name());
+        let name = crate::bidi::strip_bidi_controls(&ui.get_person_name());
         match action {
-            "email"=>{
-                self.command("Compose",ui)?;
-                self.fields[0].value=address.into();
+            "email" => {
+                self.command("Compose", ui)?;
+                self.fields[0].value = address.into();
                 ui.set_fields(model(self.fields.clone()));
             }
-            "search"|"message"=>{
-                let mut target=String::new();
-                if action=="message" {
-                    let Some(msg)=card.messages.get(index) else{return Ok(None)};
-                    let Some(i)=self.accounts.iter().position(|a|a.id==msg["account"]) else{return Ok(None)};
-                    self.account=i;
-                    self.folder=val(msg,"/folder");
-                    target=val(msg,"/id");
+            "search" | "message" => {
+                let mut target = String::new();
+                if action == "message" {
+                    let Some(msg) = card.messages.get(index) else {
+                        return Ok(None);
+                    };
+                    let Some(i) = self.accounts.iter().position(|a| a.id == msg["account"]) else {
+                        return Ok(None);
+                    };
+                    self.account = i;
+                    self.folder = val(msg, "/folder");
+                    target = val(msg, "/id");
                 }
-                self.navigate("Mail",ui)?;
+                self.navigate("Mail", ui)?;
                 ui.set_search_scope("All folders".into());
                 ui.set_search(format!("with:\"{address}\"").into());
                 self.search(ui)?;
-                self.row_id=target;
+                self.row_id = target;
             }
-            "contact"=>{
-                self.navigate("People",ui)?;
-                self.command("New",ui)?;
-                self.editing=val(&card.contact,"/id");
-                self.fields[0].value=name.into();
-                self.fields[1].value=if card.contact.is_object(){val(&card.contact,"/emailAddresses/0/address").into()}else{address.into()};
-                self.fields[2].value=val(&card.contact,"/companyName").into();
+            "contact" => {
+                self.navigate("People", ui)?;
+                self.command("New", ui)?;
+                self.editing = val(&card.contact, "/id");
+                self.fields[0].value = name.into();
+                self.fields[1].value = if card.contact.is_object() {
+                    val(&card.contact, "/emailAddresses/0/address").into()
+                } else {
+                    address.into()
+                };
+                self.fields[2].value = val(&card.contact, "/companyName").into();
                 ui.set_fields(model(self.fields.clone()));
             }
-            "rule"=>{
-                self.navigate("Rules",ui)?;
-                self.command("New",ui)?;
-                for (i,v) in [address,"sender","equals",address].into_iter().enumerate() {
-                    if i==1 || i==2 {
-                        self.fields[i].value_key=v.into();
-                        self.fields[i].value=crate::i18n::tr_str(v).into();
-                    } else {self.fields[i].value=v.into();}
+            "rule" => {
+                self.navigate("Rules", ui)?;
+                self.command("New", ui)?;
+                for (i, v) in [address, "sender", "equals", address].into_iter().enumerate() {
+                    if i == 1 || i == 2 {
+                        self.fields[i].value_key = v.into();
+                        self.fields[i].value = crate::i18n::tr_str(v).into();
+                    } else {
+                        self.fields[i].value = v.into();
+                    }
                 }
                 ui.set_fields(model(self.fields.clone()));
             }
-            "block"=>return Ok(Some(json!({"op":"sender","body":{"address":address,"list":if card.blocked{"unblock"}else{"blocked"},"messages":[]}}))),
-            "pictures"=>self.reader.picture_permission(self.current().id.clone(),address.into(),!card.trusted)?,
-            "file"=>if let Some(file)=card.files.get(index){
-                return Ok(Some(json!({"op":"open-attachment","kind":"Mail","account":file["account"],"id":file["id"],"file":file["file"]})));
-            },
-            _=>{}
+            "block" => {
+                return Ok(Some(
+                    json!({"op":"sender","body":{"address":address,"list":if card.blocked{"unblock"}else{"blocked"},"messages":[]}}),
+                ))
+            }
+            "pictures" => {
+                self.reader
+                    .picture_permission(self.current().id.clone(), address.into(), !card.trusted)?
+            }
+            "file" => {
+                if let Some(file) = card.files.get(index) {
+                    return Ok(Some(
+                        json!({"op":"open-attachment","kind":"Mail","account":file["account"],"id":file["id"],"file":file["file"]}),
+                    ));
+                }
+            }
+            _ => {}
         }
         Ok(None)
     }
+
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if let Some(index) = action.strip_prefix("Quick step ") {
             if let Some(wait) = self.loading.wait("Reply") {
@@ -6955,66 +6986,94 @@ mod view_tests {
 
     #[test]
     fn header_capture() {
-        let Some(dir)=std::env::var_os("BAREED_CAPTURE_HEADER") else {return};
-        use slint::platform::{software_renderer::PremultipliedRgbaColor,Platform,WindowAdapter};
+        let Some(dir) = std::env::var_os("BAREED_CAPTURE_HEADER") else {
+            return;
+        };
+        use slint::platform::{software_renderer::PremultipliedRgbaColor, Platform, WindowAdapter};
         use slint::ComponentHandle;
         struct Capture(Rc<MinimalSoftwareWindow>);
         impl Platform for Capture {
-            fn create_window_adapter(&self)->std::result::Result<Rc<dyn WindowAdapter>,slint::PlatformError>{ Ok(self.0.clone()) }
+            fn create_window_adapter(&self) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
         }
-        let win=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Capture(win.clone()))).unwrap();
-        let tmp=tempfile::tempdir_in(dir).unwrap();
-        let store=Store::open(tmp.path()).unwrap();
+        let tmp = tempfile::tempdir_in(dir).unwrap();
+        let store = Store::open(tmp.path()).unwrap();
         store.save_config("a",&json!({"id":"a","email":"alex@studio.example","provider":"imap","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"},{"id":"Archive","name":"Archive","role":"archive"}]})).unwrap();
-        for (i,subject) in ["Project brief","Material samples","Studio visit","Design review"].iter().enumerate() {
-            let mut mail=message(subject,"Mira Hassan",&format!("2026-12-{:02}T14:30:00Z",i+8),&format!("<review{i}@studio.example>"),"");
-            mail["from"]["emailAddress"]["address"]=json!("mira@atelier.example");
-            mail["toRecipients"]=json!([{"emailAddress":{"name":"Alex Kim","address":"alex@studio.example"}},{"emailAddress":{"name":"Sam Lee","address":"sam@studio.example"}},{"emailAddress":{"name":"Zoe Patel","address":"zoe@studio.example"}},{"emailAddress":{"name":"Eli","address":"eli@studio.example"}}]);
-            mail["ccRecipients"]=json!([{"emailAddress":{"address":"design@studio.example"},"isGroup":true}]);
+        for (i, subject) in ["Project brief", "Material samples", "Studio visit", "Design review"]
+            .iter()
+            .enumerate()
+        {
+            let mut mail = message(
+                subject,
+                "Mira Hassan",
+                &format!("2026-12-{:02}T14:30:00Z", i + 8),
+                &format!("<review{i}@studio.example>"),
+                "",
+            );
+            mail["from"]["emailAddress"]["address"] = json!("mira@atelier.example");
+            mail["toRecipients"] = json!([{"emailAddress":{"name":"Alex Kim","address":"alex@studio.example"}},{"emailAddress":{"name":"Sam Lee","address":"sam@studio.example"}},{"emailAddress":{"name":"Zoe Patel","address":"zoe@studio.example"}},{"emailAddress":{"name":"Eli","address":"eli@studio.example"}}]);
+            mail["ccRecipients"] = json!([{"emailAddress":{"address":"design@studio.example"},"isGroup":true}]);
             mail["body"]["content"]=json!("Hi Alex,\n\nCould we meet on Thursday to review the new material samples? I’ve set aside the morning so we can look at them in daylight.\n\nBest,\nMira");
-            if i==3 {mail["attachments"]=json!([{"id":"brief","name":"Studio brief.pdf","contentBytes":"YWJj"}]);}
-            store.ingest("a",&format!("m{i}"),mail,&[]).unwrap();
+            if i == 3 {
+                mail["attachments"] = json!([{"id":"brief","name":"Studio brief.pdf","contentBytes":"YWJj"}]);
+            }
+            store.ingest("a", &format!("m{i}"), mail, &[]).unwrap();
         }
-        let ui=Desktop::new().unwrap();
+        let ui = Desktop::new().unwrap();
         crate::people::wire(&ui);
-        let mut workspace=Workspace::new(Reader::manual(),store.accounts().unwrap()).unwrap();
-        workspace.conversations=false;
+        let mut workspace = Workspace::new(Reader::manual(), store.accounts().unwrap()).unwrap();
+        workspace.conversations = false;
         workspace.refresh(&ui).unwrap();
-        let mut v=View{store,ui,w:workspace,picture_job:None,_tmp:tmp};
-        assert!(v.run(Lane::List));assert!(v.run(Lane::Detail));
-        let ui=&v.ui;
-        let (width,height)=(1280u32,840u32);
-        win.set_size(slint::PhysicalSize::new(width,height));
+        let mut v = View {
+            store,
+            ui,
+            w: workspace,
+            picture_job: None,
+            _tmp: tmp,
+        };
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+        let ui = &v.ui;
+        let (width, height) = (1280u32, 840u32);
+        win.set_size(slint::PhysicalSize::new(width, height));
         ui.show().unwrap();
-        let out=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/reading-header");
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/reading-header");
         std::fs::create_dir_all(&out).unwrap();
-        let capture=|filename:&str,dark:bool,rtl:bool|{
-            slint::select_bundled_translation(if rtl{"ar"}else{""}).unwrap();
+        let capture = |filename: &str, dark: bool, rtl: bool| {
+            slint::select_bundled_translation(if rtl { "ar" } else { "" }).unwrap();
             ui.set_dark(dark);
             ui.set_rtl(rtl);
             ui.global::<crate::Dir>().set_rtl(rtl);
             slint::platform::update_timers_and_animations();
-            let mut pixels=vec![PremultipliedRgbaColor::default();(width*height) as usize];
-            win.draw_if_needed(|r|{r.render(&mut pixels,width as usize);});
-            let rgba:Vec<_>=pixels.iter().flat_map(|p|[p.red,p.green,p.blue,p.alpha]).collect();
-            image::save_buffer(out.join(filename),&rgba,width,height,image::ColorType::Rgba8).unwrap();
+            let mut pixels = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+            win.draw_if_needed(|r| {
+                r.render(&mut pixels, width as usize);
+            });
+            let rgba: Vec<_> = pixels.iter().flat_map(|p| [p.red, p.green, p.blue, p.alpha]).collect();
+            image::save_buffer(out.join(filename), &rgba, width, height, image::ColorType::Rgba8).unwrap();
         };
-        capture("header-light.png",false,false);
-        capture("header-dark.png",true,false);
-        let addr="mira@atelier.example";
-        ui.invoke_open_person("Mira Hassan".into(),addr.into());
-        let card=crate::people::lookup(&v.store,"a",addr).unwrap();
-        assert_eq!(card.count,4);
-        crate::people::install(ui,&card);
-        capture("card-light.png",false,false);
-        capture("card-dark.png",true,false);
-        capture("card-ar.png",false,true);
+        capture("header-light.png", false, false);
+        capture("header-dark.png", true, false);
+        let addr = "mira@atelier.example";
+        ui.invoke_open_person("Mira Hassan".into(), addr.into());
+        let card = crate::people::lookup(&v.store, "a", addr).unwrap();
+        assert_eq!(card.count, 4);
+        crate::people::install(ui, &card);
+        capture("card-light.png", false, false);
+        capture("card-dark.png", true, false);
+        capture("card-ar.png", false, true);
     }
 
     fn header_mail() -> Value {
         let mut m = message("Launch", "Ann", "2026-01-01T00:00:00Z", "<launch>", "");
-        for (key, name, address) in [("toRecipients","Me","me@x.test"),("ccRecipients","","team@x.test"),("bccRecipients","Sam","sam@x.test")] {
+        for (key, name, address) in [
+            ("toRecipients", "Me", "me@x.test"),
+            ("ccRecipients", "", "team@x.test"),
+            ("bccRecipients", "Sam", "sam@x.test"),
+        ] {
             m[key] = json!([{"emailAddress":{"name":name,"address":address}}]);
         }
         m
@@ -7027,14 +7086,19 @@ mod view_tests {
         let rows = v.ui.get_recipients();
         assert_eq!(rows.row_count(), 3);
         assert_eq!(rows.row_data(0).unwrap().people.row_data(0).unwrap().name, "Me");
-        assert_eq!(rows.row_data(1).unwrap().people.row_data(0).unwrap().address, "\u{2066}team@x.test\u{2069}");
+        assert_eq!(
+            rows.row_data(1).unwrap().people.row_data(0).unwrap().address,
+            "\u{2066}team@x.test\u{2069}"
+        );
         assert_eq!(rows.row_data(2).unwrap().people.row_data(0).unwrap().name, "Sam");
     }
 
     #[test]
     fn header_collapses_large_lists() {
         let mut m = header_mail();
-        m["toRecipients"] = json!((0..200).map(|i| json!({"emailAddress":{"address":format!("p{i}@x.test")}})).collect::<Vec<_>>());
+        m["toRecipients"] = json!((0..200)
+            .map(|i| json!({"emailAddress":{"address":format!("p{i}@x.test")}}))
+            .collect::<Vec<_>>());
         let v = View::new(false, &[("one", m)]);
         let row = v.ui.get_recipients().row_data(0).unwrap();
         assert_eq!(row.people.row_count(), 200);
@@ -7054,17 +7118,33 @@ mod view_tests {
     #[test]
     fn header_trusted_delivery_only() {
         use crate::pictures::ReceivingProvider::*;
-        for (provider, host, field) in [(Gmail,"mx.google.com","Delivered-To"),(Microsoft,"mx.protection.outlook.com","X-MS-Exchange-Organization-OriginalEnvelopeRecipients")] {
+        for (provider, host, field) in [
+            (Gmail, "mx.google.com", "Delivered-To"),
+            (
+                Microsoft,
+                "mx.protection.outlook.com",
+                "X-MS-Exchange-Organization-OriginalEnvelopeRecipients",
+            ),
+        ] {
             let mut m = header_mail();
             let trace = format!("from outside.test (outside.test [8.8.8.8]) by {host} with ESMTP");
-            for (above, addr, count) in [(true,"alias@x.test",4),(false,"forged@x.test",3),(true,"ME@x.test",3)] {
-                let mut headers = [(field,addr),("Received",trace.as_str())];
-                if !above { headers.reverse(); }
+            for (above, addr, count) in [
+                (true, "alias@x.test", 4),
+                (false, "forged@x.test", 3),
+                (true, "ME@x.test", 3),
+            ] {
+                let mut headers = [(field, addr), ("Received", trace.as_str())];
+                if !above {
+                    headers.reverse();
+                }
                 crate::pictures::apply_policy_headers(&mut m, headers);
                 let rows = crate::people::recipients(&m, provider, "");
                 assert_eq!(rows.row_count(), count);
                 if count == 4 {
-                    assert_eq!(rows.row_data(3).unwrap().people.row_data(0).unwrap().address, "\u{2066}alias@x.test\u{2069}");
+                    assert_eq!(
+                        rows.row_data(3).unwrap().people.row_data(0).unwrap().address,
+                        "\u{2066}alias@x.test\u{2069}"
+                    );
                 }
             }
         }
@@ -7073,7 +7153,7 @@ mod view_tests {
     #[test]
     fn header_card_history_and_empty_state() {
         let v = View::new(false, &[("one", header_mail())]);
-        for (addr, count) in [("ann@x.test",1),("team@x.test",1),("none@x.test",0)] {
+        for (addr, count) in [("ann@x.test", 1), ("team@x.test", 1), ("none@x.test", 0)] {
             let card = crate::people::lookup(&v.store, "a", addr).unwrap();
             assert_eq!(card.count, count);
             assert_eq!(card.messages.len(), count);
@@ -7083,22 +7163,22 @@ mod view_tests {
 
     #[test]
     fn header_postings_track_updates_removals_and_bound_history() {
-        let v=View::new(false,&[]);
+        let v = View::new(false, &[]);
         for n in 1..=8 {
-            let mut m=header_mail();
-            m["receivedDateTime"]=json!(format!("2026-02-{n:02}T12:00:00Z"));
-            m["attachments"]=json!([{"name":"report.pdf","contentBytes":"YQ=="}]);
-            m["internetMessageId"]=json!(format!("<report{n}@x.test>"));
-            let remote=format!("report{n}");
-            v.store.merge_remote("a",&remote,&m,&[]).unwrap();
-            v.store.merge_remote("a",&remote,&m,&[]).unwrap();
+            let mut m = header_mail();
+            m["receivedDateTime"] = json!(format!("2026-02-{n:02}T12:00:00Z"));
+            m["attachments"] = json!([{"name":"report.pdf","contentBytes":"YQ=="}]);
+            m["internetMessageId"] = json!(format!("<report{n}@x.test>"));
+            let remote = format!("report{n}");
+            v.store.merge_remote("a", &remote, &m, &[]).unwrap();
+            v.store.merge_remote("a", &remote, &m, &[]).unwrap();
         }
-        let card=crate::people::lookup(&v.store,"a","Ann@x.test").unwrap();
-        assert_eq!((card.count,card.messages.len(),card.files.len()),(8,5,5));
+        let card = crate::people::lookup(&v.store, "a", "Ann@x.test").unwrap();
+        assert_eq!((card.count, card.messages.len(), card.files.len()), (8, 5, 5));
         assert!(card.first.starts_with("2026-02-01"));
         assert!(card.last.starts_with("2026-02-08"));
-        v.store.remove_remote("a","Inbox","report8").unwrap();
-        assert_eq!(crate::people::lookup(&v.store,"a","ann@x.test").unwrap().count,7);
+        v.store.remove_remote("a", "Inbox", "report8").unwrap();
+        assert_eq!(crate::people::lookup(&v.store, "a", "ann@x.test").unwrap().count, 7);
     }
 
     #[test]
@@ -7107,47 +7187,58 @@ mod view_tests {
         let mut v = View::new(false, &[("one", header_mail())]);
         v.ui.set_rtl(true);
         slint::platform::update_timers_and_animations();
-        let links=v.ui.global::<crate::PersonLinks>();
-        let compose=links.invoke_parse("Ann <ann@x.test>".into());
-        let mut people=vec![v.ui.get_author(),v.ui.get_row_people().row_data(0).unwrap(),compose.row_data(0).unwrap()];
-        people.extend(v.ui.get_recipients().iter().map(|r|r.people.row_data(0).unwrap()));
-        let mut m=header_mail();
-        m["thread"]=json!([{"id":"one"},{"id":"other","sender":"Mia","address":"mia@x.test","toRecipients":m["toRecipients"]}]);
-        m["id"]=json!("one");
-        v.w.show_detail(0,m,&v.ui).unwrap();
-        let thread=v.ui.get_thread_after().row_data(0).unwrap();
+        let links = v.ui.global::<crate::PersonLinks>();
+        let compose = links.invoke_parse("Ann <ann@x.test>".into());
+        let mut people = vec![
+            v.ui.get_author(),
+            v.ui.get_row_people().row_data(0).unwrap(),
+            compose.row_data(0).unwrap(),
+        ];
+        people.extend(v.ui.get_recipients().iter().map(|r| r.people.row_data(0).unwrap()));
+        let mut m = header_mail();
+        m["thread"] = json!([{"id":"one"},{"id":"other","sender":"Mia","address":"mia@x.test","toRecipients":m["toRecipients"]}]);
+        m["id"] = json!("one");
+        v.w.show_detail(0, m, &v.ui).unwrap();
+        let thread = v.ui.get_thread_after().row_data(0).unwrap();
         people.push(thread.author);
         people.push(thread.recipients.row_data(0).unwrap().people.row_data(0).unwrap());
         for p in people {
             links.invoke_open(p.clone());
             assert!(v.ui.get_person_open());
-            assert_eq!(v.ui.get_person_address(),p.address);
+            assert_eq!(v.ui.get_person_address(), p.address);
             v.ui.set_person_open(false);
         }
-        let addr="ann@x.test";
-        let mut card=crate::people::lookup(&v.store,"a",addr).unwrap();
+        let addr = "ann@x.test";
+        let mut card = crate::people::lookup(&v.store, "a", addr).unwrap();
         card.files.push(json!({"account":"a","id":"one","file":"report"}));
-        let block=v.w.person_action(&v.ui,"block",0,addr,&card).unwrap().unwrap();
-        assert_eq!(block["body"]["address"],addr);
-        assert_eq!(block["body"]["list"],"blocked");
-        card.blocked=true;
-        assert_eq!(v.w.person_action(&v.ui,"block",0,addr,&card).unwrap().unwrap()["body"]["list"],"unblock");
-        let file=v.w.person_action(&v.ui,"file",0,addr,&card).unwrap().unwrap();
-        assert_eq!(file["op"],"open-attachment");
-        assert_eq!(file["file"],"report");
-        v.w.person_action(&v.ui,"pictures",0,addr,&card).unwrap();
-        for action in ["search","message"] {
-            v.w.person_action(&v.ui,action,0,addr,&card).unwrap();
-            assert_eq!(v.ui.get_search(),"with:\"ann@x.test\"");
-            assert_eq!(v.ui.get_search_scope(),"All folders");
+        let block = v.w.person_action(&v.ui, "block", 0, addr, &card).unwrap().unwrap();
+        assert_eq!(block["body"]["address"], addr);
+        assert_eq!(block["body"]["list"], "blocked");
+        card.blocked = true;
+        assert_eq!(
+            v.w.person_action(&v.ui, "block", 0, addr, &card).unwrap().unwrap()["body"]["list"],
+            "unblock"
+        );
+        let file = v.w.person_action(&v.ui, "file", 0, addr, &card).unwrap().unwrap();
+        assert_eq!(file["op"], "open-attachment");
+        assert_eq!(file["file"], "report");
+        v.w.person_action(&v.ui, "pictures", 0, addr, &card).unwrap();
+        for action in ["search", "message"] {
+            v.w.person_action(&v.ui, action, 0, addr, &card).unwrap();
+            assert_eq!(v.ui.get_search(), "with:\"ann@x.test\"");
+            assert_eq!(v.ui.get_search_scope(), "All folders");
             assert!(v.run(Lane::List));
             assert!(v.run(Lane::Detail));
-            assert_eq!(v.w.selected_id(),"one");
+            assert_eq!(v.w.selected_id(), "one");
         }
-        for (action,form,field) in [("email","New message",0),("contact","Contact",1),("rule","New rule",3)] {
-            v.w.person_action(&v.ui,action,0,addr,&card).unwrap();
-            assert_eq!(v.ui.get_form(),form);
-            assert_eq!(v.w.fields[field].value,addr);
+        for (action, form, field) in [
+            ("email", "New message", 0),
+            ("contact", "Contact", 1),
+            ("rule", "New rule", 3),
+        ] {
+            v.w.person_action(&v.ui, action, 0, addr, &card).unwrap();
+            assert_eq!(v.ui.get_form(), form);
+            assert_eq!(v.w.fields[field].value, addr);
             v.w.close_form(&v.ui);
         }
     }

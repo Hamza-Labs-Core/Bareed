@@ -16,7 +16,11 @@ pub fn person(name: &str, address: &str) -> Person {
         name: if safe_address(&name) == address {
             "".into()
         } else {
-            name.into()
+            if name.contains('@') {
+                safe_address(&name).into()
+            } else {
+                name.into()
+            }
         },
         address: address.into(),
         group: false,
@@ -248,7 +252,11 @@ pub fn lookup(store: &Store, account: &str, addr: &str) -> Result<Card> {
     Ok(card)
 }
 fn day(v: &str) -> String {
-    v.chars().take(10).collect()
+    chrono::DateTime::parse_from_rfc3339(v)
+        .map(|d| {
+            crate::i18n::format_short_month_day_year(d.with_timezone(&chrono::Local).date_naive())
+        })
+        .unwrap_or_default()
 }
 
 pub fn install(ui: &Desktop, card: &Card) {
@@ -344,22 +352,25 @@ pub(super) fn connect(ui: &Desktop, send: crate::WorkQueues) {
         atomic::{AtomicU64, Ordering},
         Arc,
     };
+    // A single consumer coalesces clicks while the store is busy. Never
+    // install the result of a previous click over a newer card.
     let serial = Arc::new(AtomicU64::new(0));
+    let (wake, requests) = std::sync::mpsc::sync_channel::<()>(1);
+    type Request = (u64, Arc<Store>, String, String);
+    let latest = Arc::new(std::sync::Mutex::new(None::<Request>));
+    let pending = latest.clone();
+    let worker_serial = serial.clone();
     let weak = ui.as_weak();
-    ui.on_lookup_person(move |addr| {
-        let Some(db) = crate::DB.with(|d| d.borrow().clone()) else {
-            return;
-        };
-        let mut account = String::new();
-        crate::with_state(|w| account = w.current().id.clone());
-        let serial = serial.clone();
-        let token = serial.fetch_add(1, Ordering::Relaxed) + 1;
-        let weak = weak.clone();
-        CURRENT.with(|c| *c.borrow_mut() = Card::default());
-        std::thread::spawn(move || {
-            let result = lookup(&db, &account, &addr).map_err(|e| e.to_string());
+    std::thread::spawn(move || {
+        while requests.recv().is_ok() {
+            let next = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some((token, db, account, address)) = next else {
+                continue;
+            };
+            let result = lookup(&db, &account, &address).map_err(|e| e.to_string());
+            let serial = worker_serial.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                if !ui.get_person_open() || serial.load(Ordering::Relaxed) != token {
+                if !ui.get_person_open() || serial.load(Ordering::Acquire) != token {
                     return;
                 }
                 match result {
@@ -373,7 +384,19 @@ pub(super) fn connect(ui: &Desktop, send: crate::WorkQueues) {
                     }
                 }
             });
-        });
+        }
+    });
+    ui.on_lookup_person(move |addr| {
+        let Some(db) = crate::DB.with(|d| d.borrow().clone()) else {
+            return;
+        };
+        let mut account = String::new();
+        crate::with_state(|w| account = w.current().id.clone());
+        CURRENT.with(|c| *c.borrow_mut() = Card::default());
+        let token = serial.fetch_add(1, Ordering::AcqRel) + 1;
+        *latest.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((token, db, account, addr.to_string()));
+        let _ = wake.try_send(());
     });
     let weak = ui.as_weak();
     ui.on_person_action(move |action, index| {

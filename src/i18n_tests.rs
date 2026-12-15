@@ -2442,7 +2442,11 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
     });
     w.show_detail(0, detail, &ui).unwrap();
     assert_clean_isolated(ui.get_sender().as_str(), "Reading pane sender (EN)");
-    assert_clean_isolated(ui.get_info().as_str(), "Reading pane info address (EN)");
+    // The sender link owns the address now. The info line holds only the date and status.
+    let author = ui.get_author();
+    assert_clean_isolated(author.address.as_str(), "Reading pane sender address (EN)");
+    assert_eq!(author.address.as_str(), crate::bidi::safe_address(evil_addr));
+    assert!(!author.name.contains('\u{202E}'));
     let card0 = ui.get_thread_before().row_data(0).unwrap();
     assert_clean_isolated(card0.sender.as_str(), "Conversation thread card sender");
 
