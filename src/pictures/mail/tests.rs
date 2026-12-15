@@ -1457,8 +1457,9 @@ fn ninth_15_what_is_selected_stays_on_the_same_words_when_the_page_changes() {
 
 #[test]
 fn ninth_16_a_long_selection_is_painted_where_it_is_in_view() {
-    let lines: String = (0..4500).map(|n| format!("L{n}<br>")).collect();
-    let (_, map) = pointed(&format!(r#"<div style="font-size:14px;line-height:20px">{lines}end</div>"#));
+    // Preformatted, so that 4,500 lines are one run and not 4,500 breaks.
+    let lines: String = (0..4500).map(|n| format!("L{n}\n")).collect();
+    let (_, map) = pointed(&format!(r#"<pre style="font-size:14px;line-height:20px;margin:0">{lines}end</pre>"#));
     let (first, last) = map.all().unwrap();
     // Far down the message, past where a list of every line used to stop.
     let (top, bottom) = (86_000., 87_000.);

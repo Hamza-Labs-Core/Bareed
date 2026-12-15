@@ -1716,7 +1716,7 @@ mod shown {
         let labels = vec!["a".repeat(50); 6].join(".");
         let (host, address) = shown(&format!("https://{labels}.evil.test/login?session={}", "9".repeat(80)));
         assert!(host.starts_with('\u{2026}') && host.ends_with(".evil.test") && units(&host) <= TIP_HOST, "{host}");
-        assert!(address.starts_with("https://") && address.contains('\u{2026}') && units(&address) <= TIP_LEAST, "{address}");
+        assert!(address.starts_with("https://") && address.contains('\u{2026}') && units(&address) <= TIP - units(&host), "{address}");
         // Letters that only look like others are shown as a browser resolves them.
         assert_eq!(shown("https://\u{ff45}\u{ff56}\u{ff49}\u{ff4c}.test/pay").0, "evil.test");
         let (host, _) = shown("https://\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test/");
@@ -1763,7 +1763,8 @@ mod shown {
         // Blocked, it will not come: the size learned earlier is no reason for a hole.
         expect_pictures(false);
         let blocked = rows(layout(&remote).unwrap());
-        assert!(gap(&blocked[0]) < 30., "{} px for a blocked picture", gap(&blocked[0]));
+        // What is left is the margins of the paragraphs and the empty line the picture was on.
+        assert!(gap(&blocked[0]) < 60., "{} px for a blocked picture", gap(&blocked[0]));
         // A picture carried in the message is not blocked with the remote
         // ones. It keeps its likely room, and nothing moves when it is decoded.
         let carried = rows(layout(&page("cid:hero@parts.example.test")).unwrap());
@@ -1808,7 +1809,8 @@ mod shown {
         // Blocked: the picture will not come, and keeps no room.
         expect_pictures(false);
         let blocked = rows(layout(html).unwrap());
-        assert!(gap(&blocked[0]) < 30., "{} px between the paragraphs", gap(&blocked[0]));
+        // What is left is the margins of the paragraphs and the empty line the picture was on.
+        assert!(gap(&blocked[0]) < 60., "{} px between the paragraphs", gap(&blocked[0]));
         assert!(items(&blocked[0]).iter().all(|i| i.kind != 3 || i.h == 0.));
         // Allowed and on its way: a likely room, so that little moves when it arrives.
         expect_pictures(true);

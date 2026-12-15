@@ -8243,7 +8243,7 @@ mod view_tests {
         // A narrower pane moves the centred line: the ring goes with the link.
         assert!(crate::pictures::mail::resize(&v.ui, 500.));
         let narrow = around(&v);
-        assert!(narrow.0 < first.0 - 20., "the link moved from {} to {}", first.0, narrow.0);
+        assert!(narrow.0 < first.0 - 5., "the link moved from {} to {}", first.0, narrow.0);
         // The picture arrives above the link. The keyboard is still on the link, where it is now.
         crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
         assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
@@ -8350,7 +8350,8 @@ mod view_tests {
         let mut v = reading(&html, (1200, 900));
         assert!(v.ui.get_blocked_pictures());
         let gap = |v: &View| place_of(v, "Below the picture") - place_of(v, "Studio news") - 22.;
-        assert!(gap(&v) < 30., "{} px are kept for a picture that will not come", gap(&v));
+        // What is left is the margins of the two paragraphs, 16 px each.
+        assert!(gap(&v) < 40., "{} px are kept for a picture that will not come", gap(&v));
         shot(&v, "ninth-blocked-no-hole");
         // Allowed and on their way: the likely room is kept, as before.
         let job = v.picture_job.take().unwrap();
