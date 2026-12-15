@@ -139,7 +139,7 @@ export component Action inherits Rectangle {
     in property <bool> enabled: true;
     accessible-enabled: enabled;
     opacity: enabled ? 1 : 0.5;
-    accessible-action-default => { if (root.enabled) { Tips.dismiss(); root.trigger(); } }
+    accessible-action-default => { root.activate(true); }
     preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
@@ -211,15 +211,20 @@ export component Action inherits Rectangle {
             Modal.opener = "";
         }
     }
+    function activate(focus-self: bool) {
+        if (!root.enabled) { return; }
+        Tips.dismiss();
+        if (focus-self && !root.preserve-focus) { keys.focus(); }
+        if (!root.modal && root.focus-id != "") { Modal.opener = root.focus-id; }
+        root.trigger();
+    }
     keys := FocusScope {
         enabled: root.enabled && (root.modal || !Modal.open);
         changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (e.text == Key.Escape) { Tips.dismiss(); }
             if (e.text == Key.Return || e.text == " ") {
-                Tips.dismiss();
-                if (!root.modal && root.focus-id != "") { Modal.opener = root.focus-id; }
-                root.trigger();
+                root.activate(false);
                 return accept;
             }
             return reject;
@@ -231,11 +236,7 @@ export component Action inherits Rectangle {
         mouse-cursor: pointer;
         changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
-        clicked => {
-            if (!root.preserve-focus) { keys.focus(); }
-            if (!root.modal && root.focus-id != "") { Modal.opener = root.focus-id; }
-            root.trigger();
-        }
+        clicked => { root.activate(true); }
     }
 }
 export component IconAction inherits Action {

@@ -406,11 +406,28 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
 }
 pub(super) fn append_rule(existing: &str, addition: &str, caps: &str) -> Result<String> {
     let sep = if existing.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = existing.trim_end_matches(['\r', '\n']).to_owned();
-    if !out.is_empty() {
+    let added = addition.trim_matches(['\r', '\n']);
+    if let Ok(ast) = Script::parse(existing) {
+        if let Some(&stop_idx) = ast.roots.iter().rev().find(|&&i| ast.nodes[i].key == "stop") {
+            let at = ast.nodes[stop_idx].span.start;
+            let mut out = existing.to_owned();
+            let prefix = if at > 0 && !existing[..at].ends_with('\n') {
+                sep
+            } else {
+                ""
+            };
+            out.insert_str(at, &format!("{prefix}{added}{sep}"));
+            return requirements(out, caps);
+        }
+    }
+    let mut out = existing.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
         out.push_str(sep);
     }
-    out.push_str(addition.trim_start_matches(['\r', '\n']));
+    out.push_str(added);
+    if existing.ends_with('\n') {
+        out.push_str(sep);
+    }
     requirements(out, caps)
 }
 pub(super) fn remove_test(source: &str, index: usize) -> Result<String> {
@@ -944,6 +961,34 @@ mod repro_insert {
             ),
             Ok(true),
             "{result}"
+        );
+    }
+    #[test]
+    fn r7_append_rule_inserts_before_last_top_level_stop() {
+        let base = "if header :is \"Subject\" \"first\" { keep; stop; }\nstop;\n";
+        let added = r#"if header :contains "Subject" "second" { keep; }"#;
+        let out = append_rule(base, added, "").unwrap();
+        let ast = Script::parse(&out).unwrap();
+        let added_pos = out.find("\"second\"").expect("added rule missing");
+        let last_stop = ast
+            .roots
+            .iter()
+            .rev()
+            .find(|&&i| ast.nodes[i].key == "stop")
+            .map(|&i| ast.nodes[i].span.start)
+            .expect("top-level stop missing");
+        assert!(
+            added_pos < last_stop,
+            "appended rule must come before top-level stop:\n{out}"
+        );
+        // Verify the appended rule actually executes (not dead code after stop;).
+        assert_eq!(
+            outcome(
+                &json!({"script": out}),
+                &json!({"ruleHeaders": [["Subject", "second"]]})
+            ),
+            Ok(true),
+            "appended rule before stop must match:\n{out}"
         );
     }
 }

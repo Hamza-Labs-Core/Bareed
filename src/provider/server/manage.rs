@@ -438,4 +438,11 @@ impl ServerRules for Session {
         ))?;
         Ok(())
     }
+    fn active_id(&mut self) -> Result<Option<String>> {
+        Ok(self
+            .names()?
+            .into_iter()
+            .find(|(_, active)| *active)
+            .map(|(name, _)| name))
+    }
 }

@@ -4413,3 +4413,63 @@ msgstr "يتجاوز البرنامج النصي حد الحجم المسموح 
 
 msgid "Invalid rule syntax"
 msgstr "صياغة القاعدة غير صالحة"
+
+msgid "Turn back on"
+msgstr "إعادة التفعيل"
+
+msgid "Filtering is now off"
+msgstr "التصفية متوقفة الآن"
+
+msgid "\"{}\" was turned off, but deleting it failed. No server rules are currently running. Turn \"{}\" back on?"
+msgstr "تم إيقاف \"{}\"، لكن فشل حذفها. لا تعمل أي قواعد خادم حاليًا. هل تريد إعادة تفعيل \"{}\"؟"
+
+msgid "This rule changed on the server. Review both versions before saving."
+msgstr "تغيّرت هذه القاعدة على الخادم. راجع النسختين قبل الحفظ."
+
+msgid "This script is inactive and won't run until you activate it."
+msgstr "هذا البرنامج النصي غير نشط ولن يعمل حتى تقوم بتفعيله."
+
+msgid "No recent messages to check"
+msgstr "لا توجد رسائل حديثة للفحص"
+
+msgid "Matched {} of {}"
+msgstr "تطابقت {} رسالة من أصل {}"
+
+msgid "Checked the {} most recent messages."
+msgstr "تم فحص أحدث {} رسالة."
+
+msgid "Can't tell here for {} (depends on server-only data)."
+msgstr "لا يمكن التحقق هنا لـ {} رسالة (تعتمد على بيانات لا تتوفر إلا على الخادم)."
+
+msgid "No recent messages in this inbox to check."
+msgstr "لا توجد رسائل حديثة في صندوق الوارد هذا للفحص."
+
+msgid "Can't tell here for any of the checked messages."
+msgstr "لا يمكن التحقق محليًا من أيٍّ من الرسائل التي تم فحصها."
+
+msgid "None of the messages that could be checked here matched."
+msgstr "لم تطابق أيٌّ من الرسائل التي أمكن فحصها هنا."
+
+msgid "None of the checked recent messages matched."
+msgstr "لم تطابق أيٌّ من الرسائل الحديثة التي تم فحصها."
+
+msgid "Raw"
+msgstr "خام"
+
+msgid "Content"
+msgstr "المحتوى"
+
+msgid "Flags"
+msgstr "الوسوم"
+
+msgid "Quote wildcards"
+msgstr "تضمين أحرف البدل كنص"
+
+msgid "Encode URL"
+msgstr "ترميز الرابط"
+
+msgid "Reply-To"
+msgstr "الرد إلى"
+
+msgid "Sender"
+msgstr "المرسِل"

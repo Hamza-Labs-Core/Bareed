@@ -1556,30 +1556,79 @@ fn start() -> Result<()> {
             }
         }
     });
+    fn schedule_rule_check(
+        timer: std::rc::Rc<Timer>,
+        weak: slint::Weak<Desktop>,
+        queue: WorkQueues,
+        revision: u64,
+        form: u64,
+        delay: Duration,
+    ) {
+        let timer_next = timer.clone();
+        timer.start(TimerMode::SingleShot, delay, move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut retry_delay = None;
+                with_state(|w| {
+                    if form != w.form_version || ui.get_busy() {
+                        return;
+                    }
+                    match w.rule_check_step(revision, &ui) {
+                        workspace::LiveCheck::Request(request) => {
+                            let account = store::val(&request, "/account");
+                            queue.submit(
+                                Work {
+                                    account,
+                                    request,
+                                    view: w.view_version,
+                                    form,
+                                    sign_in: None,
+                                    category_toggle: None,
+                                    _files: vec![],
+                                },
+                                "imap",
+                            );
+                        }
+                        workspace::LiveCheck::RetryAfter(wait) => {
+                            retry_delay = Some(wait);
+                        }
+                        workspace::LiveCheck::Skip => {}
+                    }
+                });
+                if let Some(wait) = retry_delay {
+                    schedule_rule_check(
+                        timer_next.clone(),
+                        weak.clone(),
+                        queue.clone(),
+                        revision,
+                        form,
+                        wait,
+                    );
+                }
+            }
+        });
+    }
     let fields_ui = ui.as_weak();
-    let rule_timer = Timer::default();
+    let rule_timer = std::rc::Rc::new(Timer::default());
     let check_queue = send.clone();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
+            let mut next = None;
             with_state(|w| {
                 w.edit_field(i as usize, v, &ui);
-                let Some(revision) = w.rule_edited(i, &ui) else { return };
-                let weak = ui.as_weak();
-                let queue = check_queue.clone();
-                let form = w.form_version;
-                rule_timer.start(TimerMode::SingleShot, Duration::from_millis(3500), move || {
-                    if let Some(ui) = weak.upgrade() {
-                        with_state(|w| {
-                            if form != w.form_version || ui.get_busy() { return }
-                            if let Some(request) = w.rule_check(revision, &ui) {
-                                let account = store::val(&request,"/account");
-                                queue.submit(Work { account, request, view:w.view_version, form, sign_in:None,
-                                    category_toggle:None, _files:vec![] }, "imap");
-                            }
-                        });
-                    }
-                });
+                if let Some(revision) = w.rule_edited(i, &ui) {
+                    next = Some((revision, w.form_version));
+                }
             });
+            if let Some((revision, form)) = next {
+                schedule_rule_check(
+                    rule_timer.clone(),
+                    ui.as_weak(),
+                    check_queue.clone(),
+                    revision,
+                    form,
+                    Duration::from_millis(3500),
+                );
+            }
         }
     });
     ui.on_highlight_sieve(|s|server_rules::highlight(&s));

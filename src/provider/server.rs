@@ -17,6 +17,9 @@ pub(super) trait ServerRules {
     fn delete(&mut self, id: &str) -> Result<()>;
     fn reorder(&mut self, id: &str, position: u64) -> Result<()>;
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()>;
+    fn active_id(&mut self) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn check(&mut self, _script: &str) -> Result<()> {
         Ok(())
     }
@@ -35,6 +38,29 @@ impl std::fmt::Display for Changed {
     }
 }
 impl std::error::Error for Changed {}
+fn is_conflict_err(e: &(dyn std::error::Error + 'static), kind: &str) -> bool {
+    e.is::<Changed>()
+        || e.is::<super::proton::FilterConflict>()
+        || matches!(graph::status_of(e), Some(409 | 412))
+        || (kind != "list" && graph::status_of(e) == Some(404))
+}
+fn verify_current(p: &mut dyn ServerRules, old: &Value, id: &str) -> Result<Value> {
+    let current = p.get(id)?;
+    if current["isReadOnly"] == true || current["hasError"] == true {
+        return Err("This rule is read-only. Edit in Outlook on the web.".into());
+    }
+    let mut comparable = current.clone();
+    if !old["structured"].is_boolean() {
+        comparable
+            .as_object_mut()
+            .ok_or("Invalid rule")?
+            .remove("structured");
+    }
+    if comparable != *old {
+        return Err(Changed.into());
+    }
+    Ok(current)
+}
 pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
     let kind = val(c, "/kind");
     let patch = &c["patch"];
@@ -46,6 +72,28 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
                 .ok_or("Missing script")?,
         )?;
         return Ok(json!({"checked":true}));
+    }
+    if kind == "deactivate-and-delete" {
+        let old = &c["before"];
+        let id = identity(old);
+        if id.is_empty() {
+            return Err("Missing rule ID".into());
+        }
+        match verify_current(p, old, id) {
+            Ok(_) => {
+                p.set_enabled(id, false)?;
+                if let Err(err) = p.delete(id) {
+                    let mut out = reload(p, false)?;
+                    out["deactivatedButDeleteFailed"] = json!(true);
+                    out["deactivatedId"] = json!(id);
+                    out["deleteError"] = json!(err.to_string());
+                    return Ok(out);
+                }
+                return reload(p, false);
+            }
+            Err(e) if is_conflict_err(e.as_ref(), &kind) => return reload(p, true),
+            Err(e) => return Err(e),
+        }
     }
     let conflict = mutate(p, c)?;
     reload(p, conflict)
@@ -66,20 +114,7 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
         if id.is_empty() {
             return Err("Missing rule ID".into());
         }
-        let current = p.get(id)?;
-        if current["isReadOnly"] == true || current["hasError"] == true {
-            return Err("This rule is read-only. Edit in Outlook on the web.".into());
-        }
-        let mut comparable = current.clone();
-        if !old["structured"].is_boolean() {
-            comparable
-                .as_object_mut()
-                .ok_or("Invalid rule")?
-                .remove("structured");
-        }
-        if comparable != *old {
-            return Err(Changed.into());
-        }
+        let current = verify_current(p, old, id)?;
         match kind.as_str() {
             "update" => p.update(&current, patch),
             "delete" => p.delete(id),
@@ -87,7 +122,18 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
                 p.set_enabled(id, false)?;
                 p.delete(id)
             }
-            "toggle" => p.set_enabled(id, c["enabled"].as_bool().ok_or("Missing state")?),
+            "toggle" => {
+                let on = c["enabled"].as_bool().ok_or("Missing state")?;
+                if on {
+                    if let Some(expected_active) = c["expectedActive"].as_str() {
+                        let actual = p.active_id()?.unwrap_or_default();
+                        if actual != expected_active && actual != id {
+                            return Err(Changed.into());
+                        }
+                    }
+                }
+                p.set_enabled(id, on)
+            }
             "reorder" => p.reorder(
                 id,
                 c["sequence"]
@@ -100,11 +146,7 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
     })();
     let mut conflict = false;
     if let Err(e) = mutation {
-        if e.is::<Changed>()
-            || e.is::<super::proton::FilterConflict>()
-            || matches!(graph::status_of(e.as_ref()), Some(409 | 412))
-            || (kind != "list" && graph::status_of(e.as_ref()) == Some(404))
-        {
+        if is_conflict_err(e.as_ref(), &kind) {
             conflict = true
         } else {
             return Err(e);
@@ -204,5 +246,100 @@ impl ServerRules for Microsoft<'_> {
     }
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
         self.write(id, json!({"isEnabled":on}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct FakeSingleActive {
+        scripts: Vec<(String, bool, String)>,
+        set_active_calls: Vec<(String, bool)>,
+        fail_delete: bool,
+    }
+    impl ServerRules for FakeSingleActive {
+        fn capabilities(&self) -> Value {
+            json!({"sieve":"fileinto","singleActive":true})
+        }
+        fn list(&mut self) -> Result<Vec<Value>> {
+            Ok(self
+                .scripts
+                .iter()
+                .map(|(id, on, s)| json!({"id":id,"enabled":on,"script":s}))
+                .collect())
+        }
+        fn create(&mut self, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        fn update(&mut self, _: &Value, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&mut self, id: &str) -> Result<()> {
+            if self.fail_delete {
+                return Err(r#"NO "Delete denied by server""#.into());
+            }
+            self.scripts.retain(|(n, _, _)| n != id);
+            Ok(())
+        }
+        fn reorder(&mut self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
+            self.set_active_calls.push((id.to_owned(), on));
+            for (n, active, _) in &mut self.scripts {
+                *active = on && n == id;
+            }
+            Ok(())
+        }
+        fn active_id(&mut self) -> Result<Option<String>> {
+            Ok(self
+                .scripts
+                .iter()
+                .find(|(_, on, _)| *on)
+                .map(|(n, _, _)| n.clone()))
+        }
+    }
+    #[test]
+    fn r7_expected_active_mismatch_blocks_setactive_and_returns_conflict() {
+        let mut fake = FakeSingleActive {
+            scripts: vec![
+                ("x".into(), false, "keep;".into()),
+                ("y".into(), false, "keep;".into()),
+                ("z".into(), true, "stop;".into()),
+            ],
+            set_active_calls: vec![],
+            fail_delete: false,
+        };
+        let change = json!({
+            "kind": "toggle",
+            "enabled": true,
+            "expectedActive": "y",
+            "before": {"id":"x","enabled":false,"script":"keep;"}
+        });
+        let res = execute(&mut fake, &change).unwrap();
+        assert_eq!(res["conflict"], true, "expectedActive mismatch must conflict");
+        assert!(
+            fake.set_active_calls.is_empty(),
+            "SETACTIVE must not be sent when active script changed from y to z"
+        );
+        assert_eq!(fake.active_id().unwrap().as_deref(), Some("z"));
+    }
+    #[test]
+    fn r7_deactivate_and_delete_partial_failure_reloads_and_flags_filtering_off() {
+        let mut fake = FakeSingleActive {
+            scripts: vec![("main".into(), true, "keep;".into())],
+            set_active_calls: vec![],
+            fail_delete: true,
+        };
+        let change = json!({
+            "kind": "deactivate-and-delete",
+            "before": {"id":"main","enabled":true,"script":"keep;"}
+        });
+        let res = execute(&mut fake, &change).unwrap();
+        assert_eq!(res["deactivatedButDeleteFailed"], true);
+        assert_eq!(res["deactivatedId"], "main");
+        assert!(res["deleteError"].as_str().unwrap().contains("Delete denied"));
+        assert_eq!(res["rules"][0]["enabled"], false, "reloaded rules must show script is now off");
+        assert_eq!(fake.active_id().unwrap(), None);
     }
 }

@@ -449,6 +449,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
+pub(crate) use server::LiveCheck;
 #[derive(Clone, Debug)]
 enum SyncNote {
     Synced(String),
@@ -2889,7 +2890,9 @@ impl Workspace {
         self.form_version += 1;
         self.server.seed=None;
         self.server.editor=None;
+        ui.set_form_message("".into());
         ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
         ui.set_rule_conflict_server("".into());
         ui.set_rule_conflict_mine_lines(model(vec![]));
@@ -2900,6 +2903,7 @@ impl Workspace {
         ui.set_rule_preview_open(false);
         ui.set_rule_preview_summary("".into());
         ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_empty("".into());
         ui.set_rule_preview_items(model(vec![]));
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
@@ -2939,7 +2943,9 @@ impl Workspace {
         ui.set_rule_error_index(-1);
         self.server.editor = None;
         self.server.seed=None;
+        ui.set_form_message("".into());
         ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
         ui.set_rule_conflict_server("".into());
         ui.set_rule_conflict_mine_lines(model(vec![]));
@@ -2950,6 +2956,7 @@ impl Workspace {
         ui.set_rule_preview_open(false);
         ui.set_rule_preview_summary("".into());
         ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_empty("".into());
         ui.set_rule_preview_items(model(vec![]));
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
@@ -8423,14 +8430,15 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
             let st = v.ui.get_status().to_string();
             assert!(!st.contains("requires server data"), "old alarming copy remained: {st}");
-            assert!(st.to_lowercase().contains("checked on the server"), "unexpected EN copy: {st}");
+            assert!(st.to_lowercase().contains("can't tell here"), "unexpected EN copy: {st}");
+            assert!(!st.to_lowercase().contains("will be checked on the server"), "false server promise remained: {st}");
         }
         {
             let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
             let mut v = View::new(false, &[]);
             v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
             let st = v.ui.get_status().to_string();
-            assert!(!st.contains("requires server data") && !st.contains("checked on the server"), "untranslated AR copy: {st}");
+            assert!(!st.contains("requires server data") && !st.contains("Can't tell here"), "untranslated AR copy: {st}");
             assert!(st.contains("الخادم"), "missing natural Arabic copy: {st}");
         }
     }
@@ -8462,6 +8470,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "Activate",
             "Turn off",
             "Turn off and delete",
+            "Turn back on",
         ] {
             assert!(
                 tr_action_body.contains(&format!("if (id == \"{action}\")")),
@@ -8527,6 +8536,12 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let hdr_idx = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
         v.w.pick(hdr_idx, &v.ui).unwrap();
         v.command("New").unwrap();
+        v.w.fields
+            .iter_mut()
+            .rev()
+            .find(|f| f.value.is_empty() && f.label.trim() == "Value")
+            .unwrap()
+            .value = "alerts".into();
         let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
         assert_eq!(req["change"]["kind"], "update", "New on singleActive with active script should append to active script");
         assert_eq!(req["change"]["before"]["id"], "roundcube");
@@ -8540,7 +8555,10 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(immediate.is_none(), "Toggle on inactive singleActive script must confirm first, not send SETACTIVE immediately");
         assert!(!v.ui.get_form().is_empty(), "confirmation modal must open");
         assert!(
-            v.ui.get_status().contains("roundcube") || v.ui.get_form_title().contains("roundcube") || v.ui.get_rule_conflict().contains("roundcube"),
+            v.ui.get_form_message().contains("roundcube")
+                || v.ui.get_status().contains("roundcube")
+                || v.ui.get_form_title().contains("roundcube")
+                || v.ui.get_rule_conflict().contains("roundcube"),
             "confirmation must name the script that will be turned off (roundcube)"
         );
         if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
@@ -8717,8 +8735,9 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         );
         assert!(v.ui.get_rule_preview_open(), "scrollable results card must open");
         assert_eq!(v.ui.get_rule_preview_items().row_count(), 15, "all 15 matched emails must be listed");
-        assert!(v.ui.get_rule_preview_summary().contains("15 / 20"));
-        assert!(v.ui.get_rule_preview_note().contains("checked on the server"));
+        assert!(v.ui.get_rule_preview_summary().contains("Matched 15 of 20"));
+        assert!(v.ui.get_rule_preview_note().contains("Checked the 20 most recent messages"));
+        assert!(v.ui.get_rule_preview_note().contains("Can't tell here"));
         if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
             use slint::ComponentHandle;
             for rtl in [false, true] {
@@ -9038,6 +9057,497 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "Load server version notice must not be duplicated in footer status: {}",
             v.ui.get_status()
         );
+    }
+    #[test]
+    fn r7_activation_sends_expected_active_and_reconfirms_on_conflict() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "roundcube", "enabled": true, "script": "keep;", "structured": true},
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let extra_idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(extra_idx, &v.ui).unwrap();
+        assert!(v.command("Toggle").unwrap().is_none());
+        assert!(v.ui.get_form_message().contains("roundcube"));
+        let req = v.w.submit_server("Activate", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "toggle");
+        assert_eq!(req["change"]["enabled"], true);
+        assert_eq!(
+            req["change"]["expectedActive"], "roundcube",
+            "Activate request must include expectedActive"
+        );
+        // Simulate another client activating "z_filters" before SETACTIVE ran -> server returns conflict + fresh rules.
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "conflict": true,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "roundcube", "enabled": false, "script": "keep;", "structured": true},
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true},
+                    {"id": "z_filters", "enabled": true, "script": "keep;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "conflict must re-prompt confirmation");
+        assert!(
+            v.ui.get_form_message().contains("z_filters"),
+            "re-confirmation must name the new active script z_filters: {}",
+            v.ui.get_form_message()
+        );
+        let req2 = v.w.submit_server("Activate", &v.ui).unwrap().unwrap();
+        assert_eq!(req2["change"]["expectedActive"], "z_filters");
+    }
+    #[test]
+    fn r7_failed_turn_off_and_delete_reloads_warns_off_and_offers_turn_back_on() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "partial failure must open warning dialog");
+        assert!(
+            v.ui.get_form_message().to_lowercase().contains("turned off")
+                && v.ui.get_form_message().to_lowercase().contains("no server rules"),
+            "dialog must plainly state filtering is now off: {}",
+            v.ui.get_form_message()
+        );
+        assert!(
+            v.ui.get_status_details().contains("Delete denied"),
+            "raw delete error must be in Details"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            actions.iter().any(|a| a == "Turn back on"),
+            "dialog must offer Turn back on, got {actions:?}"
+        );
+        let req = v.w.submit_server("Turn back on", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "toggle");
+        assert_eq!(req["change"]["enabled"], true);
+        assert_eq!(req["change"]["before"]["id"], "main");
+    }
+    #[test]
+    fn r7_untouched_new_sieve_rule_refuses_save_with_enter_a_value() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "roundcube", "enabled": true, "script": r#"if header :is "Subject" "rc" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let hdr_idx = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let err = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect_err("untouched New rule with empty match value must refuse to save");
+        assert!(
+            err.to_string().contains("Enter a value"),
+            "expected 'Enter a value', got: {err}"
+        );
+        assert!(v.ui.get_rule_error_index() >= 0, "empty Value field should be highlighted inline");
+        v.w.fields
+            .iter_mut()
+            .rev()
+            .find(|f| f.value.is_empty() && f.label.trim() == "Value")
+            .unwrap()
+            .value = "invoices".into();
+        let ok = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert!(ok["change"]["patch"]["script"].as_str().unwrap().contains("invoices"));
+    }
+    #[test]
+    fn r7_conflict_mode_locks_deleted_and_locked_rules_without_duplicate_banners() {
+        let slint = include_str!("ui/desktop.slint");
+        assert!(
+            slint.contains("conflict-locked: root.rule-conflict-active"),
+            "conflict-locked must use explicit rule-conflict-active state"
+        );
+        // 1. Deleted rule on server: conflict-active must be true and banner not duplicated in status.
+        let mut v = completion_editor(r#"keep; if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict": true, "capabilities": {"sieve": "fileinto"}, "rules": []})),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_conflict_active(), "deleted rule conflict must lock structural controls");
+        assert!(!v.ui.get_rule_conflict().is_empty());
+        assert!(
+            v.ui.get_status().is_empty(),
+            "deleted banner must not repeat in footer: {}",
+            v.ui.get_status()
+        );
+        assert!(v.w.submit_server("Remove 0", &v.ui).is_err());
+
+        // 2. Locked rule on server: conflict-active must be true and banner not duplicated in status.
+        let mut v2 = completion_editor(r#"keep; if header :is "Subject" "old" { keep; }"#);
+        v2.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v2.w.submit_server("Save", &v2.ui).unwrap().unwrap();
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "conflict": true,
+                "capabilities": {"sieve": "fileinto"},
+                "rules": [{"id": "main", "enabled": true, "isReadOnly": true, "script": "keep;"}]
+            })),
+            &v2.ui,
+        );
+        assert!(v2.ui.get_rule_conflict_active(), "locked rule conflict must lock structural controls");
+        assert!(v2.ui.get_status().is_empty(), "locked banner must not repeat in footer");
+        assert!(v2.w.submit_server("Up 0", &v2.ui).is_err());
+
+        // 3. Create conflict: banner not duplicated in status.
+        let mut v3 = View::new(false, &[]);
+        v3.command("Rules").unwrap();
+        v3.run(Lane::List);
+        v3.w.server_result(
+            "a",
+            Ok(json!({"capabilities": {"sieve": "fileinto"}, "rules": [{"id": "main", "enabled": true, "script": "keep;"}]})),
+            &v3.ui,
+        );
+        v3.run(Lane::List);
+        let i = v3.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
+        v3.w.pick(i, &v3.ui).unwrap();
+        v3.command("New").unwrap();
+        v3.w.fields[0].value = "main".into();
+        v3.w.fields.iter_mut().find(|f| f.label.trim() == "Value").unwrap().value = "x".into();
+        let _ = v3.w.submit_server("Save", &v3.ui).unwrap().unwrap();
+        v3.w.server_result(
+            "a",
+            Ok(json!({"conflict": true, "capabilities": {"sieve": "fileinto"}, "rules": [{"id": "main", "enabled": true, "script": "keep;"}]})),
+            &v3.ui,
+        );
+        assert!(!v3.ui.get_rule_conflict().is_empty());
+        assert!(v3.ui.get_status().is_empty(), "create conflict must not repeat in footer");
+    }
+    #[test]
+    fn r7_test_results_clear_on_edit_and_ignore_stale_revisions() {
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let req1 = v.w.submit_server("Test rule", &v.ui).unwrap().unwrap();
+        let rev1 = req1["revision"].as_u64().expect("Test rule must carry revision");
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": ["Match 1"], "total": 10, "revision": rev1})),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_preview_open(), "matching revision preview should display");
+        // Edit a field -> preview must clear immediately and bump revision.
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "new".into(), &v.ui);
+        let rev2 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        assert!(rev2 > rev1);
+        assert!(!v.ui.get_rule_preview_open(), "editing must clear stale preview results");
+        // Late response for rev1 must be ignored.
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": ["Stale match"], "total": 10, "revision": rev1})),
+            &v.ui,
+        );
+        assert!(!v.ui.get_rule_preview_open(), "stale preview revision must be ignored");
+        // Response for rev2 displays normally.
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": ["Fresh match"], "total": 10, "revision": rev2})),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_preview_open());
+        assert_eq!(v.ui.get_rule_preview_items().row_count(), 1);
+    }
+    #[test]
+    fn r7_arabic_match_count_uses_localized_phrase_not_reversed_slash() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+        let titles: Vec<String> = (1..=15).map(|i| format!("رسالة #{i}")).collect();
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": titles, "total": 20, "serverOnly": 0})),
+            &v.ui,
+        );
+        let summary = v.ui.get_rule_preview_summary().to_string();
+        assert_eq!(summary, "تطابقت 15 رسالة من أصل 20");
+        assert!(!summary.contains('/'), "Arabic match count must not use reversible slash: {summary}");
+    }
+    #[test]
+    fn r7_inline_errors_target_exact_operand_or_heading_and_reset_local_index() {
+        // 1. Ambiguous multi-operand error on line 1 must highlight the command heading, not blindly the first operand.
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        let hdr_heading = (0..=hdr_idx).rev().find(|&k| v.w.fields[k].heading).unwrap();
+        v.w.server_result("a", Err(r#"NO "line 1: Invalid test""#.into()), &v.ui);
+        assert_eq!(
+            v.ui.get_rule_error_index() as usize,
+            hdr_heading,
+            "ambiguous line error must highlight command heading ({hdr_heading}), not arbitrary operand"
+        );
+        // 2. Error naming a specific operand ("old") or column targets that exact operand.
+        v.w.server_result("a", Err(r#"NO "line 1: Invalid pattern \"old\"""#.into()), &v.ui);
+        assert_eq!(
+            v.ui.get_rule_error_index() as usize,
+            val_idx,
+            "error quoting 'old' must target Value operand ({val_idx})"
+        );
+        // 3. Local validation error on field B must NOT inherit the index of a previously edited valid field A.
+        let mut v2 = View::new(false, &[]);
+        v2.command("Rules").unwrap();
+        v2.run(Lane::List);
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "vacation", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": r#"require "vacation"; vacation :days 7 "Away";"#, "structured": true}]
+            })),
+            &v2.ui,
+        );
+        v2.run(Lane::List);
+        let row = v2.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v2.w.pick(row, &v2.ui).unwrap();
+        v2.command("Edit").unwrap();
+        let num_idx = v2.w.fields.iter().position(|f| f.value == "7").unwrap();
+        let msg_idx = v2.w.fields.iter().position(|f| f.value == "Away").unwrap();
+        v2.w.edit_field(num_idx, "notanumber".into(), &v2.ui);
+        // Now edit the valid Message field last so msg_idx is the last-edited field.
+        v2.w.edit_field(msg_idx, "Still away".into(), &v2.ui);
+        let rev = v2.w.rule_edited(msg_idx as i32, &v2.ui).unwrap();
+        assert_eq!(v2.ui.get_rule_error_index(), -1, "valid edit must not leave stale error index");
+        let _ = v2.w.rule_check(rev, &v2.ui);
+        assert_eq!(
+            v2.ui.get_rule_error_index() as usize,
+            num_idx,
+            "local validation error must point at invalid number field ({num_idx}), not last edited ({msg_idx})"
+        );
+    }
+    #[test]
+    fn r7_preview_describes_sample_and_separates_no_match_from_undecidable() {
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            // Case A: 50 recent messages checked, all 50 undecidable (can't tell here).
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 50, "needsBody": 0})),
+                &v.ui,
+            );
+            let note_u = v.ui.get_rule_preview_note().to_string();
+            let empty_u = v.ui.get_rule_preview_empty().to_string();
+            assert!(note_u.contains("50"), "rtl={rtl} note must describe 50-message sample: {note_u}");
+            assert!(!note_u.to_lowercase().contains("will be checked on the server"));
+            // Case B: 50 recent messages checked, 0 undecidable, 0 matched (definite non-match).
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 0, "needsBody": 0})),
+                &v.ui,
+            );
+            let empty_m = v.ui.get_rule_preview_empty().to_string();
+            assert_ne!(
+                empty_u, empty_m,
+                "rtl={rtl} undecidable empty state and definite non-match must be distinct"
+            );
+            assert!(!empty_m.contains("in this inbox"), "must not claim entire inbox was checked: {empty_m}");
+        }
+    }
+    #[test]
+    fn r7_screen_reader_default_action_uses_unified_activate_handler() {
+        let widgets = include_str!("ui/widgets.slint");
+        assert!(
+            widgets.contains("accessible-action-default => { root.activate(true); }"),
+            "screen-reader default action must call unified activate()"
+        );
+        assert!(
+            widgets.contains("clicked => { root.activate(true); }"),
+            "pointer click must call unified activate()"
+        );
+        assert!(
+            widgets.contains("root.activate(false);"),
+            "keyboard activation must call unified activate()"
+        );
+    }
+    #[test]
+    fn r7_confirmation_dialog_uses_wrapping_form_message_without_54px_clip() {
+        let slint = include_str!("ui/desktop.slint");
+        let msg_line = slint
+            .lines()
+            .find(|l| l.contains("if root.form-message!=\"\":"))
+            .expect("form-message element missing in desktop.slint");
+        assert!(msg_line.contains("wrap:word-wrap"), "form-message must wrap: {msg_line}");
+        assert!(
+            !msg_line.contains("max-height: 54px") && !msg_line.contains("overflow: elide"),
+            "form-message must not be capped at 54px with ellipsis: {msg_line}"
+        );
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let long_a = "very_long_roundcube_production_filter_script_name_2026";
+        let long_b = "another_very_long_custom_department_rule_script_name_2026";
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": long_a, "enabled": true, "script": "keep;", "structured": true},
+                    {"id": long_b, "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == long_b).unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        assert!(
+            v.ui.get_form_message().contains(long_a) && v.ui.get_form_message().contains(long_b),
+            "confirmation message must show both script names in form-message: {}",
+            v.ui.get_form_message()
+        );
+        assert!(
+            v.ui.get_status().is_empty(),
+            "confirmation message must not live in the 54px footer status: {}",
+            v.ui.get_status()
+        );
+        assert!(
+            v.ui.get_form_height() >= 170.0 && v.ui.get_form_height() <= 420.0,
+            "confirmation dialog height should size cleanly to content: {}",
+            v.ui.get_form_height()
+        );
+    }
+    #[test]
+    fn r7_arabic_rule_summary_translates_operators_and_headers_keeps_user_values() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "extra", "enabled": false, "script": r#"if header :is "Subject" "extra" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let body = v.ui.get_body().to_string();
+        assert!(!body.contains(":is"), "raw Sieve operator leaked in Arabic summary: {body}");
+        assert!(!body.contains("Subject"), "untranslated header name leaked in Arabic summary: {body}");
+        assert!(body.contains("يساوي") && body.contains("الموضوع"), "missing Arabic operator/header: {body}");
+        assert!(body.contains("extra"), "user match value must be preserved verbatim: {body}");
+    }
+    #[test]
+    fn r7_new_with_unparseable_active_script_explains_inactive() {
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": "broken", "enabled": true, "script": "if {{{ broken syntax", "structured": false}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules") || r.title.starts_with("قواعد الخادم")).unwrap();
+            v.w.pick(hdr, &v.ui).unwrap();
+            v.command("New").unwrap();
+            let msg = v.ui.get_form_message().to_string();
+            if rtl {
+                assert!(msg.contains("غير نشط"), "missing Arabic inactive notice: {msg}");
+            } else {
+                assert!(
+                    msg.contains("This script is inactive and won't run until you activate it."),
+                    "missing EN inactive notice: {msg}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r7_rate_limited_live_check_returns_retry_delay_and_main_rearms_timer() {
+        let main_rs = include_str!("main.rs");
+        assert!(
+            main_rs.contains("LiveCheck::RetryAfter") && main_rs.contains("schedule_rule_check"),
+            "main.rs must re-arm rule_timer on LiveCheck::RetryAfter"
+        );
+        let src = r#"if header :is "Subject" "old" { keep; }"#;
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "first".into(), &v.ui);
+        let rev1 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        assert!(matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::Request(_)));
+        v.w.edit_field(val_idx, "second".into(), &v.ui);
+        let rev2 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        match v.w.rule_check_step(rev2, &v.ui) {
+            LiveCheck::RetryAfter(wait) => {
+                assert!(wait.as_millis() >= 250, "retry delay should reflect remaining cooldown: {wait:?}");
+            }
+            _ => panic!("rate-limited live check must return LiveCheck::RetryAfter"),
+        }
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,_rtl:bool)->View {

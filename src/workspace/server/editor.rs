@@ -18,7 +18,10 @@ pub(in crate::workspace) struct Editor {
     remote: Option<Value>,
     conflict_draft_text: Option<String>,
     last_checked: Option<CheckedSnapshot>,
+    last_error_field: Option<usize>,
     deactivate_name: Option<String>,
+    inactive_notice: Option<String>,
+    delete_error: Option<String>,
 }
 #[derive(Clone)]
 enum Binding {
@@ -256,6 +259,105 @@ fn graph_value(k: &str, s: &str, a: &Account) -> Result<Value> {
     }
     Ok(Value::Array(xs))
 }
+fn sieve_tag_label(tag: &str, ui: &Desktop) -> String {
+    let lower = tag.to_ascii_lowercase();
+    let key = match lower.as_str() {
+        ":is" => "Equals",
+        ":contains" => "Contains",
+        ":matches" => "Wildcard",
+        ":regex" => "Regular expression",
+        ":list" => "In list",
+        ":over" => "Over",
+        ":under" => "Under",
+        ":all" => "Full address",
+        ":domain" => "Domain",
+        ":localpart" => "Local part",
+        ":user" => "User",
+        ":detail" => "Detail",
+        ":personal" => "Personal",
+        ":global" => "Global",
+        ":copy" => "Copy a message",
+        ":create" => "Create missing folder",
+        ":days" => "Days",
+        ":seconds" => "Seconds",
+        ":subject" => "Subject",
+        ":from" => "From",
+        ":addresses" => "Addresses",
+        ":handle" => "Handle",
+        ":mime" => "MIME",
+        ":zone" => "Zone",
+        ":originalzone" => "Original zone",
+        ":comparator" => "Comparator",
+        ":count" => "count",
+        ":value" => "value",
+        ":last" => "Last",
+        ":index" => "Index",
+        ":raw" => "Raw",
+        ":text" => "Text",
+        ":content" => "Content",
+        ":once" => "Once",
+        ":optional" => "Optional",
+        ":flags" => "Flags",
+        ":importance" => "Importance",
+        ":message" => "Message",
+        ":lower" => "Lowercase",
+        ":upper" => "Uppercase",
+        ":length" => "Length",
+        ":quotewildcard" => "Quote wildcards",
+        ":encodeurl" => "Encode URL",
+        ":lowerfirst" => "Lowercase first",
+        ":upperfirst" => "Uppercase first",
+        _ => return tag.to_owned(),
+    };
+    tr(ui, key)
+}
+fn friendly_header_name(name: &str, ui: &Desktop) -> Option<String> {
+    let key = match name.to_ascii_lowercase().as_str() {
+        "subject" => "Subject",
+        "from" => "From",
+        "to" => "To",
+        "cc" => "Cc",
+        "reply-to" => "Reply-To",
+        "date" => "Date",
+        "sender" => "Sender",
+        _ => return None,
+    };
+    Some(tr(ui, key))
+}
+fn summarize_sieve_args(ast: &Script, n: &Node, ui: &Desktop) -> String {
+    let mut parts = Vec::with_capacity(n.args.len());
+    let op_len = n.operands.len();
+    for (j, span) in n.args.iter().enumerate() {
+        let raw = &ast.source[span.clone()];
+        if raw.starts_with(':') {
+            parts.push(sieve_tag_label(raw, ui));
+            continue;
+        }
+        let val = decode(raw);
+        let op_idx = n.operands.iter().position(|r| r.contains(&j));
+        let key_operand = n.operands.last().is_some_and(|r| r.contains(&j));
+        let is_header = (n.key == "date" && op_len >= 3 && op_idx == Some(op_len - 3))
+            || n.key == "exists"
+            || (n.key == "addheader" && op_len >= 2 && op_idx == Some(op_len - 2))
+            || (n.key == "deleteheader" && op_idx == Some(0))
+            || (!key_operand && matches!(n.key.as_str(), "address" | "header" | "envelope"));
+        let is_date_part = matches!(n.key.as_str(), "date" | "currentdate")
+            && op_len >= 2
+            && op_idx == Some(op_len - 2);
+        if is_header {
+            if let Some(translated) = friendly_header_name(&val, ui) {
+                parts.push(translated);
+            } else {
+                parts.push(val);
+            }
+        } else if is_date_part {
+            parts.push(rule_choice(ui, &val));
+        } else {
+            parts.push(val);
+        }
+    }
+    parts.join(" ")
+}
 pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
     let mut lines = vec![];
     if a.provider == "outlook" {
@@ -283,18 +385,32 @@ pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
             }
         }
     } else if let Ok(ast) = Script::parse(source(r)) {
-        for n in &ast.nodes {
-            if n.key != "require" {
-                lines.push(format!(
-                    "{}{}  {}",
-                    "  ".repeat(n.depth),
-                    if n.advanced {
-                        tr(ui, "Advanced")
-                    } else {
-                        tr(ui, &friendly(&n.key))
-                    },
-                    ast.args(n).join(" ")
-                ))
+        let hidden = if ast
+            .required()
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("variables"))
+        {
+            sieve::helper(&ast).map(|(i, _)| i)
+        } else {
+            None
+        };
+        for (idx, n) in ast.nodes.iter().enumerate() {
+            if n.key != "require" && Some(idx) != hidden {
+                let args_text = if n.advanced {
+                    n.key.clone()
+                } else {
+                    summarize_sieve_args(&ast, n, ui)
+                };
+                let head = if n.advanced {
+                    tr(ui, "Unsupported command")
+                } else {
+                    tr(ui, &friendly(&n.key))
+                };
+                if args_text.is_empty() {
+                    lines.push(format!("{}{}", "  ".repeat(n.depth), head));
+                } else {
+                    lines.push(format!("{}{}  {}", "  ".repeat(n.depth), head, args_text));
+                }
             }
         }
     }
@@ -471,11 +587,19 @@ impl Editor {
                 s.to_owned()
             }
         };
+        self.last_error_field = None;
         let mut controls = fields.to_vec();
-        for (i, (b, f)) in self.bindings.iter().zip(fields).enumerate() {
-            if let Binding::Option(opt) = b {
-                self.convert_unit(&mut controls, i)?;
-                if f.value != opt.initial.as_str() {
+        for i in 0..self.bindings.len().min(fields.len()) {
+            let initial = match &self.bindings[i] {
+                Binding::Option(opt) => Some(opt.initial.clone()),
+                _ => None,
+            };
+            if let Some(initial) = initial {
+                if let Err(err) = self.convert_unit(&mut controls, i) {
+                    self.last_error_field = Some(i);
+                    return Err(err);
+                }
+                if fields[i].value != initial.as_str() {
                     self.clear_conflicts(&mut controls, i, None)
                 }
             }
@@ -527,13 +651,27 @@ impl Editor {
                             }
                         }
                     } else if s != graph_text(k, old, a) {
-                        self.draft[g][k] = graph_value(k, s, a)?
+                        match graph_value(k, s, a) {
+                            Ok(val) => self.draft[g][k] = val,
+                            Err(err) => {
+                                self.last_error_field = Some(i);
+                                return Err(err);
+                            }
+                        }
                     }
                 }
                 Binding::Condition(index) if remove => remove_condition = Some(*index),
                 Binding::Option(opt) if opt.span.start >= removed_end => {
-                    if let Some(text) = opt.change(f, mode_changed)? {
-                        edits.push((opt.span.clone(), literal(&text, expression, switched_to_literal)))
+                    match opt.change(f, mode_changed) {
+                        Ok(Some(text)) => edits.push((
+                            opt.span.clone(),
+                            literal(&text, expression, switched_to_literal),
+                        )),
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.last_error_field = Some(i);
+                            return Err(err);
+                        }
                     }
                 }
                 Binding::Token(span, kind) => {
@@ -564,7 +702,10 @@ impl Editor {
                     }
                     let new = match kind {
                         Token::Number => {
-                            number(s).ok_or("Invalid number")?;
+                            if number(s).is_none() {
+                                self.last_error_field = Some(i);
+                                return Err("Invalid number".into());
+                            }
                             s.to_string()
                         }
                         Token::Quoted => quote(&literal(s, expression, switched_to_literal)),
@@ -727,12 +868,58 @@ fn single_hunk_spans(
 }
 fn line_ranges(s: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
+    let bytes = s.as_bytes();
     let mut pos = 0;
-    for line in s.split_inclusive('\n') {
-        out.push(pos..pos + line.len());
-        pos += line.len();
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        if pos > start {
+            out.push(start..pos);
+        }
+        if pos < bytes.len() {
+            let eol_start = pos;
+            if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+            out.push(eol_start..pos);
+        }
     }
     out
+}
+// When `base` has no trailing newline and `next` appends a newline separator
+// (and optional trailing rules) after an edited final line, split the separator
+// and appended tail into a separate insertion at `base.len()..base.len()`.
+fn push_gap_hunks(
+    base: &str,
+    next: &str,
+    gap_b: usize,
+    b_end: usize,
+    gap_n: usize,
+    n_end: usize,
+    hunks: &mut Vec<(Range<usize>, Range<usize>)>,
+) {
+    let b_slice = &base[gap_b..b_end];
+    let n_slice = &next[gap_n..n_end];
+    if b_end == base.len()
+        && !b_slice.is_empty()
+        && !b_slice.contains('\n')
+        && !b_slice.contains('\r')
+    {
+        if let Some(nl_rel) = n_slice.find(['\r', '\n']) {
+            if let Some(h) = single_hunk_spans(b_slice, &n_slice[..nl_rel], gap_b, gap_n) {
+                hunks.push(h);
+            }
+            hunks.push((b_end..b_end, gap_n + nl_rel..n_end));
+            return;
+        }
+    }
+    if let Some(h) = single_hunk_spans(b_slice, n_slice, gap_b, gap_n) {
+        hunks.push(h);
+    }
 }
 // Compute multiple minimal non-overlapping UTF-8 byte replacement spans `(base_span, next_span)`.
 fn differences_spans(base: &str, next: &str) -> Vec<(Range<usize>, Range<usize>)> {
@@ -768,9 +955,9 @@ fn differences_spans(base: &str, next: &str) -> Vec<(Range<usize>, Range<usize>)
         .unwrap_or_else(|| nl.get(p).map_or(next.len(), |r| r.start));
     let n_end = nm.last().map_or(n_start, |r| r.end);
     if bm.is_empty() || nm.is_empty() || bm.len().saturating_mul(nm.len()) > 250_000 {
-        return single_hunk_spans(&base[b_start..b_end], &next[n_start..n_end], b_start, n_start)
-            .into_iter()
-            .collect();
+        let mut hunks = Vec::new();
+        push_gap_hunks(base, next, b_start, b_end, n_start, n_end, &mut hunks);
+        return hunks;
     }
     let rows = bm.len() + 1;
     let cols = nm.len() + 1;
@@ -808,9 +995,7 @@ fn differences_spans(base: &str, next: &str) -> Vec<(Range<usize>, Range<usize>)
             j += 1;
         }
     }
-    if let Some(h) = single_hunk_spans(&base[gap_b..b_end], &next[gap_n..n_end], gap_b, gap_n) {
-        hunks.push(h);
-    }
+    push_gap_hunks(base, next, gap_b, b_end, gap_n, n_end, &mut hunks);
     hunks
 }
 fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
@@ -907,8 +1092,17 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                         // Two whole-rule/command insertions at the same token boundary: keep both.
                         let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
                         out.push_str(seg);
-                        out.push_str(rt);
-                        out.push_str(lt);
+                        if rt.trim().is_empty() && lt.starts_with(['\r', '\n']) {
+                            out.push_str(lt);
+                        } else if lt.trim().is_empty() && rt.starts_with(['\r', '\n']) {
+                            out.push_str(rt);
+                        } else {
+                            out.push_str(rt);
+                            if !rt.ends_with('\n') && !lt.starts_with(['\r', '\n']) {
+                                out.push('\n');
+                            }
+                            out.push_str(lt);
+                        }
                         pos = ls.end;
                     } else {
                         return conflict();
@@ -1029,6 +1223,136 @@ fn extract_error_line(error: &str) -> Option<usize> {
         .next()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
+}
+fn extract_error_col(error: &str) -> Option<usize> {
+    let stripped = strip_sieve_response(error);
+    let lower = stripped.to_ascii_lowercase();
+    for needle in ["column ", "col ", "col:", "char "] {
+        if let Some(idx) = lower.find(needle) {
+            if let Some(n) = stripped[idx + needle.len()..]
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+            {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(idx) = lower.find("line ") {
+        let after = &stripped[idx + 5..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && after.as_bytes().get(digits) == Some(&b':') {
+            let rest = &after[digits + 1..];
+            if let Some(n) = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+fn extract_error_hints(error: &str) -> Vec<String> {
+    let stripped = strip_sieve_response(error);
+    let mut hints = Vec::new();
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < bytes.len() && i > start {
+                hints.push(stripped[start..i].to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if b == b':'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(')
+            && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            hints.push(stripped[start..i].to_owned());
+            continue;
+        }
+        i += 1;
+    }
+    hints
+}
+fn empty_sieve_match_value(ast: &Script) -> Option<(Range<usize>, &str)> {
+    for n in &ast.nodes {
+        if !matches!(
+            n.key.as_str(),
+            "header"
+                | "address"
+                | "envelope"
+                | "body"
+                | "string"
+                | "exists"
+                | "date"
+                | "currentdate"
+                | "mailboxexists"
+                | "hasflag"
+                | "environment"
+                | "spamtest"
+                | "virustest"
+                | "valid_notify_method"
+                | "notify_method_capability"
+                | "valid_ext_list"
+        ) {
+            continue;
+        }
+        let args_lower: Vec<String> = n
+            .args
+            .iter()
+            .map(|r| decode(&ast.source[r.clone()]).to_ascii_lowercase())
+            .collect();
+        let has_explicit_match = args_lower
+            .iter()
+            .any(|a| matches!(a.as_str(), ":is" | ":contains" | ":matches" | ":regex"));
+        let is_null_envelope = n.key == "envelope"
+            && (!has_explicit_match || args_lower.iter().any(|a| a == ":is"))
+            && args_lower.iter().any(|a| a == "from");
+        for op_range in &n.operands {
+            for j in op_range.clone() {
+                let Some(span) = n.args.get(j) else { continue };
+                let raw = &ast.source[span.clone()];
+                if raw.starts_with(':') {
+                    continue;
+                }
+                if decode(raw).is_empty() {
+                    let is_key = n.operands.last().is_some_and(|r| r.contains(&j));
+                    if is_null_envelope && is_key {
+                        continue;
+                    }
+                    return Some((span.clone(), n.key.as_str()));
+                }
+            }
+        }
+    }
+    None
+}
+fn confirm_dialog_height(message: &str, has_details: bool) -> f32 {
+    let lines = (message.chars().count() as f32 / 54.0).ceil().max(1.0);
+    let extra = if has_details { 48.0 } else { 0.0 };
+    (138.0 + lines * 22.0 + extra).clamp(170.0, 420.0)
 }
 fn strip_sieve_response(raw: &str) -> String {
     let s = raw.trim();
@@ -1275,9 +1599,26 @@ impl Workspace {
             }
         }
         self.server.revision += 1;
-        ui.set_rule_error_index(index);
-        ui.set_rule_error_rule_index(-1);
-        ui.set_rule_error(edit_error.unwrap_or_default().into());
+        // Editing the rule invalidates any displayed preview results.
+        ui.set_rule_preview_open(false);
+        ui.set_rule_preview_summary("".into());
+        ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_empty("".into());
+        ui.set_rule_preview_items(model(vec![]));
+        if let Some(err_msg) = edit_error {
+            let rule_idx = (0..=i)
+                .rev()
+                .find(|&k| self.fields.get(k).is_some_and(|f| f.heading))
+                .unwrap_or(i);
+            ui.set_rule_error_index(index);
+            ui.set_rule_error_rule_index(rule_idx as i32);
+            ui.set_rule_error(err_msg.into());
+            ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+        } else {
+            ui.set_rule_error_index(-1);
+            ui.set_rule_error_rule_index(-1);
+            ui.set_rule_error("".into());
+        }
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
         Some(self.server.revision)
@@ -1304,8 +1645,20 @@ impl Workspace {
             let clamped = at.min(script.len());
             script[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
         };
-        let mut best_field = None;
-        let mut best_heading = None;
+        let line_start = if line <= 1 {
+            0
+        } else {
+            script
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\n')
+                .nth(line - 2)
+                .map_or(script.len(), |(pos, _)| pos + 1)
+        };
+        let col = extract_error_col(error);
+        let hints = extract_error_hints(error);
+        let mut line_fields: Vec<(usize, Range<usize>)> = Vec::new();
+        let mut line_headings: Vec<(usize, Range<usize>)> = Vec::new();
         let mut best_covering = None;
         let mut nearest_before = None;
         for (i, b) in e.bindings.iter().enumerate() {
@@ -1321,10 +1674,10 @@ impl Workspace {
             let end_line = line_of(span.end.saturating_sub(1).max(span.start));
             let is_heading = self.fields.get(i).is_some_and(|f| f.heading);
             if start_line == line {
-                if !is_heading && best_field.is_none() {
-                    best_field = Some(i);
-                } else if is_heading && best_heading.is_none() {
-                    best_heading = Some(i);
+                if is_heading {
+                    line_headings.push((i, span.clone()));
+                } else if span.start < span.end {
+                    line_fields.push((i, span.clone()));
                 }
             } else if start_line <= line && line <= end_line && best_covering.is_none() {
                 best_covering = Some(i);
@@ -1333,8 +1686,63 @@ impl Workspace {
                 nearest_before = Some(i);
             }
         }
-        let Some(field_idx) = best_field
-            .or(best_heading)
+        let exact_by_col = col.and_then(|c| {
+            let target = line_start.saturating_add(c.saturating_sub(1)).min(script.len());
+            line_fields
+                .iter()
+                .filter(|(_, r)| r.start <= target && target < r.end)
+                .min_by_key(|(_, r)| r.end - r.start)
+                .map(|(i, _)| *i)
+                .or_else(|| {
+                    line_fields
+                        .iter()
+                        .min_by_key(|(_, r)| {
+                            if target < r.start {
+                                r.start - target
+                            } else {
+                                target.saturating_sub(r.end)
+                            }
+                        })
+                        .map(|(i, _)| *i)
+                })
+        });
+        let exact_by_hint = if exact_by_col.is_none() && !hints.is_empty() {
+            let mut matched = Vec::new();
+            for (i, r) in &line_fields {
+                let raw = script.get(r.clone()).unwrap_or_default();
+                let decoded = decode(raw);
+                let val = self.fields.get(*i).map(|f| f.value.as_str()).unwrap_or("");
+                if hints.iter().any(|h| {
+                    h.eq_ignore_ascii_case(raw)
+                        || h.eq_ignore_ascii_case(&decoded)
+                        || h.eq_ignore_ascii_case(val)
+                }) {
+                    matched.push(*i);
+                }
+            }
+            if matched.len() == 1 {
+                Some(matched[0])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let chosen_from_line = exact_by_col
+            .or(exact_by_hint)
+            .or_else(|| (line_fields.len() == 1).then(|| line_fields[0].0))
+            .or_else(|| {
+                // Ambiguous line with multiple operands: highlight the owning command heading.
+                line_fields
+                    .first()
+                    .and_then(|(fi, _)| {
+                        (0..=*fi)
+                            .rev()
+                            .find(|&k| self.fields.get(k).is_some_and(|f| f.heading))
+                    })
+                    .or_else(|| line_headings.first().map(|(i, _)| *i))
+            });
+        let Some(field_idx) = chosen_from_line
             .or(best_covering)
             .or(nearest_before)
             .or_else(|| (!self.fields.is_empty()).then_some(0))
@@ -1352,36 +1760,67 @@ impl Workspace {
         ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
         true
     }
+    #[cfg(test)]
     pub(crate) fn rule_check(&mut self, revision: u64, ui: &Desktop) -> Option<Value> {
+        match self.rule_check_step(revision, ui) {
+            LiveCheck::Request(req) => Some(req),
+            LiveCheck::RetryAfter(_) | LiveCheck::Skip => None,
+        }
+    }
+    pub(crate) fn rule_check_step(&mut self, revision: u64, ui: &Desktop) -> LiveCheck {
         const LIVE_CHECK_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
         const LIVE_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
         const LIVE_CHECK_MAX_PER_WINDOW: usize = 4;
         if self.server.revision != revision {
-            return None;
+            return LiveCheck::Skip;
         }
-        let mut e = self.server.editor.clone()?;
+        let Some(mut e) = self.server.editor.clone() else {
+            return LiveCheck::Skip;
+        };
         if e.remote.is_some() {
-            return None;
+            return LiveCheck::Skip;
         }
-        let a = self.accounts.iter().find(|a| a.id == e.account)?.clone();
+        let Some(a) = self.accounts.iter().find(|a| a.id == e.account).cloned() else {
+            return LiveCheck::Skip;
+        };
         let snapshot = match e.collect_with_snapshot(&self.fields, &a, "Check") {
             Ok(s) => s,
             Err(err) => {
+                if let Some(fi) = e.last_error_field {
+                    let rule_idx = (0..=fi)
+                        .rev()
+                        .find(|&k| self.fields.get(k).is_some_and(|f| f.heading))
+                        .unwrap_or(fi);
+                    ui.set_rule_error_index(fi as i32);
+                    ui.set_rule_error_rule_index(rule_idx as i32);
+                    ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                } else {
+                    ui.set_rule_error_index(-1);
+                    ui.set_rule_error_rule_index(-1);
+                }
                 ui.set_rule_error(tr(ui, &err.to_string()).into());
-                return None;
+                return LiveCheck::Skip;
             }
         };
         if !e.can_check() {
-            return None;
+            return LiveCheck::Skip;
         }
         let script = source(&e.draft).to_owned();
         // Local parse gate avoids network traffic for locally invalid scripts.
         if let Err(err) = Script::parse(&script) {
-            ui.set_rule_error(tr(ui, &err.to_string()).into());
-            return None;
+            if let Some(ed) = self.server.editor.as_mut() {
+                ed.last_checked = snapshot;
+            }
+            let msg = err.to_string();
+            if !self.show_rule_line_error(&msg, ui) {
+                ui.set_rule_error_index(-1);
+                ui.set_rule_error_rule_index(-1);
+                ui.set_rule_error(tr(ui, &msg).into());
+            }
+            return LiveCheck::Skip;
         }
         if self.server.last_live_checked.as_deref() == Some(script.as_str()) {
-            return None;
+            return LiveCheck::Skip;
         }
         let now = std::time::Instant::now();
         while self
@@ -1392,21 +1831,31 @@ impl Workspace {
         {
             self.server.live_check_times.pop_front();
         }
-        if self
-            .server
-            .live_check_times
-            .back()
-            .is_some_and(|t| now.duration_since(*t) < LIVE_CHECK_MIN_GAP)
-            || self.server.live_check_times.len() >= LIVE_CHECK_MAX_PER_WINDOW
-        {
-            return None;
+        let mut wait: Option<std::time::Duration> = None;
+        if let Some(last) = self.server.live_check_times.back() {
+            let elapsed = now.duration_since(*last);
+            if elapsed < LIVE_CHECK_MIN_GAP {
+                wait = Some(LIVE_CHECK_MIN_GAP - elapsed);
+            }
+        }
+        if self.server.live_check_times.len() >= LIVE_CHECK_MAX_PER_WINDOW {
+            if let Some(oldest) = self.server.live_check_times.front() {
+                let elapsed = now.duration_since(*oldest);
+                if elapsed < LIVE_CHECK_WINDOW {
+                    let rem = LIVE_CHECK_WINDOW - elapsed;
+                    wait = Some(wait.map_or(rem, |w| w.max(rem)));
+                }
+            }
+        }
+        if let Some(delay) = wait {
+            return LiveCheck::RetryAfter(delay.max(std::time::Duration::from_millis(250)));
         }
         self.server.live_check_times.push_back(now);
         self.server.last_live_checked = Some(script);
         if let Some(ed) = self.server.editor.as_mut() {
             ed.last_checked = snapshot;
         }
-        Some(
+        LiveCheck::Request(
             json!({"op":"rule-check","account":e.account,"revision":revision,
             "change":{"kind":"check","patch":e.draft}}),
         )
@@ -1462,9 +1911,10 @@ impl Workspace {
         }
         let mut draft = before.clone();
         let mut create = matches!(action, "New" | "Duplicate");
+        let single_active = data["capabilities"]["singleActive"] == true;
+        let mut inactive_notice = None;
         if create {
             if action == "New" {
-                let single_active = data["capabilities"]["singleActive"] == true;
                 let active_sieve = if single_active && a.provider != "outlook" && a.provider != "proton-native" {
                     rules
                         .iter()
@@ -1502,6 +1952,12 @@ impl Workspace {
                 draft[key] = json!(format!("{} ({})", label(&before), tr(ui, "Copy")));
                 before = Value::Null;
             }
+            if create && single_active && a.provider != "outlook" && a.provider != "proton-native" {
+                inactive_notice = Some(tr(
+                    ui,
+                    "This script is inactive and won't run until you activate it.",
+                ));
+            }
             if create && a.provider == "outlook" {
                 draft.as_object_mut().unwrap().retain(|k, _| {
                     matches!(
@@ -1526,7 +1982,10 @@ impl Workspace {
             remote: None,
             conflict_draft_text: None,
             last_checked: None,
+            last_error_field: None,
             deactivate_name: None,
+            inactive_notice,
+            delete_error: None,
             draft,
             before,
             kind: if create {
@@ -1567,7 +2026,10 @@ impl Workspace {
             remote: None,
             conflict_draft_text: None,
             last_checked: None,
+            last_error_field: None,
             deactivate_name: other_active,
+            inactive_notice: None,
+            delete_error: None,
             draft: before.clone(),
             before,
             kind: if turning_on { "activate" } else { "deactivate" }.into(),
@@ -1577,7 +2039,63 @@ impl Workspace {
         };
         self.show_server_editor(e, ui)
     }
+    pub(in crate::workspace::server) fn confirm_server_reenable(
+        &mut self,
+        id: &str,
+        rule: Value,
+        delete_err: String,
+        ui: &Desktop,
+    ) -> Result<()> {
+        let caps = self
+            .server
+            .cache
+            .get(id)
+            .map(|(_, d)| d["capabilities"].clone())
+            .unwrap_or(Value::Null);
+        let e = Editor {
+            account: id.into(),
+            remote: None,
+            conflict_draft_text: None,
+            last_checked: None,
+            last_error_field: None,
+            deactivate_name: None,
+            inactive_notice: None,
+            delete_error: Some(delete_err),
+            draft: rule.clone(),
+            before: rule,
+            kind: "re-enable".into(),
+            caps,
+            bindings: vec![],
+            contacts: vec![],
+        };
+        self.show_server_editor(e, ui)
+    }
     pub(super) fn show_rule_conflict(&mut self, account: &str, data: &Value, ui: &Desktop) -> bool {
+        if let Some(act) = self
+            .server
+            .editor
+            .clone()
+            .filter(|e| e.account == account && e.kind == "activate")
+        {
+            let target_id = rid(&act.before).to_owned();
+            let rules = data["rules"].as_array();
+            let target = rules
+                .and_then(|rs| rs.iter().find(|r| rid(r) == target_id))
+                .cloned();
+            let other_active = rules.and_then(|rs| {
+                rs.iter()
+                    .find(|r| enabled(r) && rid(r) != target_id)
+                    .map(label)
+            });
+            if let (Some(target), Some(other)) = (target, other_active) {
+                if !enabled(&target) {
+                    return self
+                        .confirm_server_toggle(account, target, true, Some(other), ui)
+                        .is_ok();
+                }
+            }
+            return false;
+        }
         let Some(mut preview) = self
             .server
             .editor
@@ -1596,14 +2114,15 @@ impl Workspace {
                 ui,
                 "A rule with this name already exists. Choose another name.",
             );
-            ui.set_rule_conflict(msg.clone().into());
+            ui.set_rule_conflict(msg.into());
+            ui.set_rule_conflict_active(false);
             ui.set_rule_conflict_mine("".into());
             ui.set_rule_conflict_server("".into());
             ui.set_rule_conflict_mine_lines(model(vec![]));
             ui.set_rule_conflict_server_lines(model(vec![]));
             ui.set_rule_error_index(0);
             ui.set_rule_error_rule_index(-1);
-            ui.set_status(msg.into());
+            ui.set_status("".into());
             return true;
         }
         let fresh = data["rules"]
@@ -1683,18 +2202,28 @@ impl Workspace {
         let bounded_change: String = summary_change.lines().take(2).collect::<Vec<_>>().join("\n");
         let banner_msg = if fresh.is_null() {
             tr(ui, "The rule was deleted on the server.")
+        } else if locked(&fresh) {
+            tr(
+                ui,
+                if fresh["hasError"] == true {
+                    "Outlook reported a rule error. Edit in Outlook on the web."
+                } else {
+                    "This rule is read-only. Edit in Outlook on the web."
+                },
+            )
         } else if overlap {
             tr(
                 ui,
                 "The same part changed on the server. Review both versions before saving.",
             )
         } else {
-            format!("{}\n{}", tr(ui, "Server changes"), bounded_change)
+            tr(
+                ui,
+                "This rule changed on the server. Review both versions before saving.",
+            )
         };
-        let footer_msg = if fresh.is_null() {
-            tr(ui, "The rule was deleted on the server.")
-        } else if bounded_change.is_empty() {
-            banner_msg.clone()
+        let footer_msg = if fresh.is_null() || locked(&fresh) || bounded_change.is_empty() {
+            String::new()
         } else {
             format!("{}\n{}", tr(ui, "Server changes"), bounded_change)
         };
@@ -1720,6 +2249,7 @@ impl Workspace {
         }
         e.remote = Some(fresh);
         ui.set_rule_conflict(banner_msg.into());
+        ui.set_rule_conflict_active(true);
         ui.set_status(footer_msg.into());
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
@@ -1733,7 +2263,9 @@ impl Workspace {
             .ok_or("Account missing")?;
         e.bindings.clear();
         let mut fields = vec![];
-        let mut initial_status = String::new();
+        let mut form_message = String::new();
+        let mut details_text = String::new();
+        let mut custom_height: Option<f32> = None;
         if e.kind == "delete" {
             let active_single = e.caps["singleActive"] == true && enabled(&e.before);
             let name = crate::bidi::strip_bidi_controls(&label(&e.before));
@@ -1745,10 +2277,11 @@ impl Workspace {
                     None,
                     &["Cancel", "Turn off and delete"],
                 );
-                initial_status = crate::i18n::tr_fmt(
+                form_message = crate::i18n::tr_fmt(
                     "\"{}\" is currently active. Turn it off before deleting it, or choose \"Turn off and delete\" to turn off all server rules and delete it.",
                     &[&name],
                 );
+                custom_height = Some(confirm_dialog_height(&form_message, false));
             } else {
                 self.dialog(
                     ui,
@@ -1757,6 +2290,7 @@ impl Workspace {
                     None,
                     &["Cancel", "Delete"],
                 );
+                custom_height = Some(160.0);
             }
         } else if e.kind == "activate" {
             let name = crate::bidi::strip_bidi_controls(&label(&e.before));
@@ -1770,10 +2304,11 @@ impl Workspace {
                 None,
                 &["Cancel", "Activate"],
             );
-            initial_status = crate::i18n::tr_fmt(
+            form_message = crate::i18n::tr_fmt(
                 "Only one Sieve script can be active on this server. Activating \"{}\" will turn off \"{}\".",
                 &[&name, &other],
             );
+            custom_height = Some(confirm_dialog_height(&form_message, false));
         } else if e.kind == "deactivate" {
             let name = crate::bidi::strip_bidi_controls(&label(&e.before));
             self.dialog(
@@ -1783,10 +2318,26 @@ impl Workspace {
                 None,
                 &["Cancel", "Turn off"],
             );
-            initial_status = crate::i18n::tr_fmt(
+            form_message = crate::i18n::tr_fmt(
                 "Turning off \"{}\" leaves no active Sieve script on this server. No server rules will run until you activate one.",
                 &[&name],
             );
+            custom_height = Some(confirm_dialog_height(&form_message, false));
+        } else if e.kind == "re-enable" {
+            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
+            self.dialog(
+                ui,
+                &tr(ui, "Filtering is now off"),
+                fields,
+                None,
+                &["Cancel", "Turn back on"],
+            );
+            form_message = crate::i18n::tr_fmt(
+                "\"{}\" was turned off, but deleting it failed. No server rules are currently running. Turn \"{}\" back on?",
+                &[&name, &name],
+            );
+            details_text = e.delete_error.clone().unwrap_or_default();
+            custom_height = Some(confirm_dialog_height(&form_message, !details_text.is_empty()));
         } else {
             if e.kind == "create" || matches!(a.provider.as_str(), "outlook" | "proton-native") {
                 e.push(
@@ -1818,9 +2369,17 @@ impl Workspace {
                 fields,
                 None,
                 buttons,
-            )
+            );
+            if let Some(note) = e.inactive_notice.clone() {
+                form_message = note;
+            }
         }
+        if let Some(h) = custom_height {
+            ui.set_form_height(h);
+        }
+        ui.set_form_message(form_message.into());
         ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
         ui.set_rule_conflict_server("".into());
         ui.set_rule_conflict_mine_lines(model(vec![]));
@@ -1832,12 +2391,10 @@ impl Workspace {
         ui.set_rule_preview_open(false);
         ui.set_rule_preview_summary("".into());
         ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_empty("".into());
         ui.set_rule_preview_items(model(vec![]));
-        ui.set_status_details("".into());
+        ui.set_status_details(details_text.into());
         ui.set_status_details_open(false);
-        if !initial_status.is_empty() {
-            ui.set_status(initial_status.into());
-        }
         self.server.last_live_checked = None;
         self.server.editor = Some(e);
         Ok(())
@@ -1858,9 +2415,19 @@ impl Workspace {
             if action != "Activate" {
                 return Ok(None);
             }
+            let expected = e.deactivate_name.clone().unwrap_or_default();
             return Ok(Some(job(
                 &e.account,
-                json!({"kind":"toggle","enabled":true,"before":e.before}),
+                json!({"kind":"toggle","enabled":true,"before":e.before,"expectedActive":expected}),
+            )));
+        }
+        if e.kind == "re-enable" {
+            if action != "Turn back on" {
+                return Ok(None);
+            }
+            return Ok(Some(job(
+                &e.account,
+                json!({"kind":"toggle","enabled":true,"before":e.before,"expectedActive":""}),
             )));
         }
         if e.kind == "deactivate" {
@@ -1916,6 +2483,7 @@ impl Workspace {
                     "Loaded server version. Your previous draft is shown below to copy.",
                 );
                 ui.set_rule_conflict(note.into());
+                ui.set_rule_conflict_active(false);
                 ui.set_rule_conflict_mine(draft_copy.into());
                 ui.set_rule_conflict_server("".into());
                 ui.set_rule_conflict_mine_lines(model(vec![]));
@@ -1958,6 +2526,7 @@ impl Workspace {
                         "Load server version",
                         "Reapply my changes",
                     ]));
+                    ui.set_rule_conflict_active(true);
                     ui.set_rule_conflict_mine(draft_copy.into());
                     ui.set_rule_conflict_server(server_copy.into());
                     ui.set_rule_conflict_mine_lines(model(mine_lines));
@@ -1966,20 +2535,41 @@ impl Workspace {
                 }
             }
         }
-        let snapshot = e.collect_with_snapshot(&self.fields, &a, action)?;
+        let snapshot = match e.collect_with_snapshot(&self.fields, &a, action) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(fi) = e.last_error_field {
+                    let rule_idx = (0..=fi)
+                        .rev()
+                        .find(|&k| self.fields.get(k).is_some_and(|f| f.heading))
+                        .unwrap_or(fi);
+                    let msg = tr(ui, &err.to_string());
+                    ui.set_rule_error_index(fi as i32);
+                    ui.set_rule_error_rule_index(rule_idx as i32);
+                    ui.set_rule_error(msg.clone().into());
+                    ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    return Err(msg.into());
+                }
+                return Err(err);
+            }
+        };
         if action == "Add"
             || action.starts_with("Remove ")
             || action.starts_with("Up ")
             || action.starts_with("Down ")
         {
+            self.server.revision += 1;
             e.last_checked = None;
             self.show_server_editor(e, ui)?;
             return Ok(None);
         }
         if action == "Test rule" {
-            return Ok(Some(
-                json!({"op":"rule-preview","account":e.account,"body":e.draft}),
-            ));
+            return Ok(Some(json!({
+                "op": "rule-preview",
+                "account": e.account,
+                "revision": self.server.revision,
+                "body": e.draft
+            })));
         }
         if action == "Check" && e.can_check() {
             if let Some(ed) = self.server.editor.as_mut() {
@@ -2015,6 +2605,30 @@ impl Workspace {
                         .into());
                     }
                 }
+            }
+        } else if let Ok(ast) = Script::parse(source(&e.draft)) {
+            if let Some((span, key)) = empty_sieve_match_value(&ast) {
+                let msg = format!("{} · {}", tr(ui, "Enter a value"), tr(ui, &friendly(key)));
+                if let Some(fi) = snapshot.as_ref().and_then(|snap| {
+                    snap.spans
+                        .iter()
+                        .enumerate()
+                        .find(|(i, sp)| {
+                            !self.fields.get(*i).is_some_and(|f| f.heading)
+                                && sp.as_ref().is_some_and(|r| r == &span)
+                        })
+                        .map(|(i, _)| i)
+                }) {
+                    let rule_idx = (0..=fi)
+                        .rev()
+                        .find(|&k| self.fields.get(k).is_some_and(|f| f.heading))
+                        .unwrap_or(fi);
+                    ui.set_rule_error_index(fi as i32);
+                    ui.set_rule_error_rule_index(rule_idx as i32);
+                    ui.set_rule_error(msg.clone().into());
+                    ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                }
+                return Err(msg.into());
             }
         }
         if let Some(ed) = self.server.editor.as_mut() {
@@ -2149,5 +2763,41 @@ mod r4_editor {
             let s = mutate_one(&mut next_u64);
             let _ = reapply(&json!({"script": b}), &json!({"script": m}), &json!({"script": s}));
         }
+    }
+    #[test]
+    fn r7_script_without_final_newline_merges_without_false_conflict() {
+        // 1. Two-line script with NO final newline: local edits line 2, server edits line 1 + appends rule.
+        let base = "if header :is \"Subject\" \"a\" { keep; }\nif header :is \"Subject\" \"b\" { keep; }";
+        let mine = "if header :is \"Subject\" \"a\" { keep; }\nif header :is \"Subject\" \"mine\" { keep; }";
+        let server = "if header :is \"Subject\" \"remote\" { keep; }\nif header :is \"Subject\" \"b\" { keep; }\nstop;";
+        let merged = reapply(
+            &json!({"script": base}),
+            &json!({"script": mine}),
+            &json!({"script": server}),
+        )
+        .expect("script without final newline must not cause a false conflict");
+        let out = merged["script"].as_str().unwrap();
+        assert!(
+            out.contains("\"remote\"") && out.contains("\"mine\"") && out.contains("stop;"),
+            "unexpected merged script: {out:?}"
+        );
+        Script::parse(out).expect("merged script must parse");
+
+        // 2. Single-line script with NO final newline: local edits Subject and appends a rule, server edits action.
+        let base1 = r#"if header :is "Subject" "a" { keep; }"#;
+        let mine1 = "if header :is \"Subject\" \"b\" { keep; }\nstop;";
+        let server1 = r#"if header :is "Subject" "a" { discard; }"#;
+        let merged1 = reapply(
+            &json!({"script": base1}),
+            &json!({"script": mine1}),
+            &json!({"script": server1}),
+        )
+        .expect("single-line script without trailing newline must separate appended separator");
+        let out1 = merged1["script"].as_str().unwrap();
+        assert!(
+            out1.contains("\"b\"") && out1.contains("discard;") && out1.contains("stop;"),
+            "unexpected single-line merged script: {out1:?}"
+        );
+        Script::parse(out1).expect("single-line merged script must parse");
     }
 }

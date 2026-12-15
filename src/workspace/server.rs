@@ -3,12 +3,18 @@ use crate::server_rules::*;
 use std::collections::{HashMap, VecDeque};
 mod editor;
 use editor::Editor;
+pub(crate) enum LiveCheck {
+    Request(Value),
+    RetryAfter(std::time::Duration),
+    Skip,
+}
 #[derive(Default)]
 pub(super) struct State {
     revision: u64,
     cache: HashMap<String, (std::time::Instant, Value)>,
     live_check_times: VecDeque<std::time::Instant>,
     last_live_checked: Option<String>,
+    pending_activate: Option<(String, String)>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
 }
@@ -314,6 +320,12 @@ impl Workspace {
                         self.confirm_server_toggle(account, before, true, other_active, ui)?;
                         return Ok(None);
                     }
+                    self.server.pending_activate =
+                        Some((account.to_owned(), rid(&before).to_owned()));
+                    return Ok(Some(job(
+                        account,
+                        json!({"kind":"toggle","enabled":true,"before":before,"expectedActive":""}),
+                    )));
                 }
                 json!({"kind":"toggle","enabled":turning_on,"before":before})
             }
@@ -379,6 +391,14 @@ impl Workspace {
                 {
                     self.server.seed = None
                 }
+                if self
+                    .server
+                    .pending_activate
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == account)
+                {
+                    self.server.pending_activate = None;
+                }
                 if e == CONSENT && ui.get_form().is_empty() {
                     if let Some(a) = self
                         .accounts
@@ -413,25 +433,54 @@ impl Workspace {
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
         if let Some(list) = data["preview"].as_array() {
+            if !ui.get_form().is_empty() {
+                if let Some(rev) = data["revision"].as_u64() {
+                    if rev != self.server.revision {
+                        return;
+                    }
+                }
+            }
             let items: Vec<slint::SharedString> = list
                 .iter()
                 .filter_map(Value::as_str)
                 .map(|s| crate::bidi::strip_bidi_controls(s).into())
                 .collect();
-            let summary_line = format!("{} / {}", items.len(), data["total"]);
+            let total = data["total"].as_u64().unwrap_or(items.len() as u64);
+            let needs_body = data["needsBody"].as_u64().unwrap_or(0);
+            let server_only = data["serverOnly"].as_u64().unwrap_or(0);
+            let matched_str = items.len().to_string();
+            let total_str = total.to_string();
+            let summary_line = if total == 0 {
+                tr(ui, "No recent messages to check")
+            } else {
+                crate::i18n::tr_fmt("Matched {} of {}", &[&matched_str, &total_str])
+            };
             let mut notes = Vec::new();
-            if let Some(n) = data["needsBody"].as_u64().filter(|n| *n > 0) {
-                notes.push(format!("{n} {}", tr(ui, "needs message body")));
-            }
-            if let Some(n) = data["serverOnly"].as_u64().filter(|n| *n > 0) {
-                notes.push(format!(
-                    "{n} \u{2014} {}",
-                    tr(
-                        ui,
-                        "Can't tell here; this rule will be checked on the server"
-                    )
+            if total > 0 {
+                notes.push(crate::i18n::tr_fmt(
+                    "Checked the {} most recent messages.",
+                    &[&total_str],
                 ));
             }
+            if needs_body > 0 {
+                notes.push(format!("{needs_body} {}", tr(ui, "needs message body")));
+            }
+            if server_only > 0 {
+                let s_str = server_only.to_string();
+                notes.push(crate::i18n::tr_fmt(
+                    "Can't tell here for {} (depends on server-only data).",
+                    &[&s_str],
+                ));
+            }
+            let empty_line = if total == 0 {
+                tr(ui, "No recent messages in this inbox to check.")
+            } else if server_only.saturating_add(needs_body) >= total {
+                tr(ui, "Can't tell here for any of the checked messages.")
+            } else if server_only.saturating_add(needs_body) > 0 {
+                tr(ui, "None of the messages that could be checked here matched.")
+            } else {
+                tr(ui, "None of the checked recent messages matched.")
+            };
             let note_line = notes.join("  \u{b7}  ");
             let header_line = if note_line.is_empty() {
                 summary_line.clone()
@@ -439,17 +488,22 @@ impl Workspace {
                 format!("{summary_line}  \u{b7}  {note_line}")
             };
             if ui.get_form().is_empty() {
-                let titles = items
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let titles = if items.is_empty() {
+                    empty_line
+                } else {
+                    items
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
                 let full = format!("{header_line}\n{titles}");
                 ui.set_status(header_line.into());
                 ui.set_body(full.into());
             } else {
                 ui.set_rule_preview_summary(summary_line.into());
                 ui.set_rule_preview_note(note_line.into());
+                ui.set_rule_preview_empty(empty_line.into());
                 ui.set_rule_preview_items(model(items));
                 ui.set_rule_preview_open(true);
                 ui.set_status("".into());
@@ -463,12 +517,70 @@ impl Workspace {
             ui.set_status(tr(ui, "Script is valid").into());
             return;
         }
+        let pending_act = if self
+            .server
+            .pending_activate
+            .as_ref()
+            .is_some_and(|(id, _)| id == account)
+        {
+            self.server.pending_activate.take().map(|(_, s)| s)
+        } else {
+            None
+        };
+        if data["deactivatedButDeleteFailed"] == true {
+            let deact_id = val(&data, "/deactivatedId");
+            let delete_err = val(&data, "/deleteError");
+            let rule = data["rules"]
+                .as_array()
+                .and_then(|rs| rs.iter().find(|r| rid(r) == deact_id))
+                .cloned()
+                .unwrap_or_else(|| json!({"id": deact_id, "enabled": false}));
+            if self.server.editor.is_some() {
+                self.close_form(ui);
+            }
+            self.server
+                .cache
+                .insert(account.into(), (std::time::Instant::now(), data));
+            let _ = self.refresh(ui);
+            if let Err(e) = self.confirm_server_reenable(account, rule, delete_err, ui) {
+                ui.set_status(e.to_string().into());
+            }
+            return;
+        }
         let conflict = data["conflict"] == true;
         if conflict && self.show_rule_conflict(account, &data, ui) {
             self.server
                 .cache
                 .insert(account.into(), (std::time::Instant::now(), data));
             return;
+        }
+        if conflict {
+            if let Some(target_id) = pending_act {
+                let target = data["rules"]
+                    .as_array()
+                    .and_then(|rs| rs.iter().find(|r| rid(r) == target_id))
+                    .cloned();
+                let other_active = data["rules"].as_array().and_then(|rs| {
+                    rs.iter()
+                        .find(|r| enabled(r) && rid(r) != target_id)
+                        .map(label)
+                });
+                self.server
+                    .cache
+                    .insert(account.into(), (std::time::Instant::now(), data));
+                let _ = self.refresh(ui);
+                if let (Some(target), Some(other)) = (target, other_active) {
+                    if !enabled(&target)
+                        && self
+                            .confirm_server_toggle(account, target, true, Some(other), ui)
+                            .is_ok()
+                    {
+                        return;
+                    }
+                }
+                ui.set_status(tr(ui, "Changed elsewhere, reloaded").into());
+                return;
+            }
         }
         if self.server.editor.is_some() {
             self.close_form(ui)

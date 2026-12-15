@@ -3901,7 +3901,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 Err(_) => server_only = total,
             }
-            return Ok(json!({"preview":matches,"needsBody":needs_body,"serverOnly":server_only,"total":total}));
+            let mut out = json!({
+                "preview": matches,
+                "needsBody": needs_body,
+                "serverOnly": server_only,
+                "total": total,
+                "sampleLimit": 50
+            });
+            if req["revision"].is_u64() {
+                out["revision"] = req["revision"].clone();
+            }
+            return Ok(out);
         }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;

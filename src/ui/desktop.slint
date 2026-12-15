@@ -489,8 +489,10 @@ export component Desktop inherits Window {
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
     pure callback highlight-sieve(string) -> styled-text;
     pure callback rule-suggestions([string],string) -> [string];
+    in property <string> form-message;
     in property <string> rule-error;
     in property <string> rule-conflict;
+    in property <bool> rule-conflict-active: false;
     in property <string> rule-conflict-mine;
     in property <string> rule-conflict-server;
     in property <[ConflictLine]> rule-conflict-mine-lines;
@@ -503,6 +505,7 @@ export component Desktop inherits Window {
     in-out property <bool> rule-preview-open: false;
     in property <string> rule-preview-summary;
     in property <string> rule-preview-note;
+    in property <string> rule-preview-empty;
     in property <[string]> rule-preview-items;
     in property <string> status-details;
     in-out property <bool> status-details-open: false;
@@ -712,6 +715,7 @@ export component Desktop inherits Window {
         if (id == "Activate") { return @tr("Activate"); }
         if (id == "Turn off") { return @tr("Turn off"); }
         if (id == "Turn off and delete") { return @tr("Turn off and delete"); }
+        if (id == "Turn back on") { return @tr("Turn back on"); }
         return id;
     }
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
@@ -2173,7 +2177,7 @@ export component Desktop inherits Window {
     // that uses it first.
     if root.form!="": form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         property <string> conflict-banner: root.rule-conflict;
-        property <bool> conflict-locked: root.rule-conflict-server != "";
+        property <bool> conflict-locked: root.rule-conflict-active;
         init => { self.focus(); }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
         capture-key-pressed(e) => {
@@ -2202,6 +2206,7 @@ export component Desktop inherits Window {
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
+                        if root.form-message!="": Text {text:root.form-message;color:Colors.body;font-size:13.5px;wrap:word-wrap;horizontal-alignment:Dir.start;}
                         if root.rule-conflict!="": Label {text:root.rule-conflict;color:Colors.accent;wrap:word-wrap;horizontal-alignment:Dir.start;}
                         if root.rule-conflict-server!="": FlexboxLayout {
                             flex-direction: Dir.row;
@@ -2403,7 +2408,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.rule-preview-open: Rectangle {
-                    height: 158px;
+                    height: 172px;
                     background: Colors.list;
                     border-width: 1px;
                     border-color: Colors.edge;
@@ -2438,7 +2443,7 @@ export component Desktop inherits Window {
                             color: Colors.accent;
                             font-size: 11.5px;
                             wrap: word-wrap;
-                            max-height: 34px;
+                            horizontal-alignment: Dir.start;
                         }
                         ScrollView {
                             vertical-stretch: 1;
@@ -2448,9 +2453,11 @@ export component Desktop inherits Window {
                                 spacing: 2px;
                                 padding-right: 12px;
                                 if root.rule-preview-items.length == 0: Label {
-                                    text: @tr("No matching messages in this inbox.");
+                                    text: root.rule-preview-empty != "" ? root.rule-preview-empty : @tr("None of the checked recent messages matched.");
                                     color: Colors.muted;
                                     font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Dir.start;
                                 }
                                 for item in root.rule-preview-items: Label {
                                     text: item;
@@ -2462,9 +2469,9 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.sign-in-status!="" || root.status!="": VerticalLayout {
+                if root.sign-in-status!="" || root.status!="" || root.status-details!="": VerticalLayout {
                     spacing: 4px;
-                    Label {
+                    if root.sign-in-status!="" || root.status!="": Label {
                         text: root.sign-in-status!="" ? root.sign-in-status : root.status;
                         color: Colors.muted;
                         wrap: word-wrap;
