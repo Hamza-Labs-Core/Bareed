@@ -1457,19 +1457,23 @@ fn ninth_15_what_is_selected_stays_on_the_same_words_when_the_page_changes() {
 
 #[test]
 fn ninth_16_a_long_selection_is_painted_where_it_is_in_view() {
-    // Preformatted, so that 4,500 lines are one run and not 4,500 breaks.
-    let lines: String = (0..4500).map(|n| format!("L{n}\n")).collect();
-    let (_, map) = pointed(&format!(r#"<pre style="font-size:14px;line-height:20px;margin:0">{lines}end</pre>"#));
+    // A message holds at most 2,000 lines as written, so the lines here
+    // are wrapped ones: large words, two to a line, in one paragraph.
+    let words = "abcd ".repeat(12_000);
+    let (laid, map) = pointed(&format!(r#"<div style="font-size:100px;line-height:100px">{words}</div>"#));
+    let lines = (laid.page.height / 100.).round() as usize;
+    assert!(lines > 4500, "the paragraph has {lines} lines");
     let (first, last) = map.all().unwrap();
-    // Far down the message, past where a list of every line used to stop.
-    let (top, bottom) = (86_000., 87_000.);
+    // Near the end of the message, past where a list of every line used to stop.
+    let bottom = laid.page.height - 2000.;
+    let top = bottom - 1000.;
     let marks = map.marks(first, last, top, bottom);
-    assert!(marks.len() >= 45 && marks.len() <= 60, "{} lines are painted", marks.len());
+    assert!(marks.len() >= 9 && marks.len() <= 13, "{} lines are painted", marks.len());
     assert!(marks.iter().all(|m| m[1] + m[3] >= top && m[1] <= bottom && m[2] > 0.));
     // Out of view nothing is painted, and what is copied is all of it.
-    assert!(map.marks(first, last, 200_000., 201_000.).is_empty());
+    assert!(map.marks(first, last, laid.page.height + 5000., laid.page.height + 6000.).is_empty());
     let text = map.text(first, last);
-    assert!(text.starts_with("L0\nL1\n") && text.ends_with("L4499\nend"), "{} characters", text.len());
+    assert!(text.starts_with("abcd abcd ") && text.trim_end().len() == words.trim_end().len(), "{} characters", text.len());
     assert!(!map.empty(first, last) && map.empty(first, first));
 }
 
