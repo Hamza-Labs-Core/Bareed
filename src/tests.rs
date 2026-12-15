@@ -2489,6 +2489,22 @@ fn automatic_replies_need_consent_or_a_microsoft_account_and_failures_change_not
 }
 
 #[test]
+fn trusted_auth_host_rejects_ip_literals_in_any_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = |email: &str, host: &str| {
+        s.connect_account(json!({"email":email,"provider":"imap","imapHost":host,"smtpHost":"127.0.0.1",
+            "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":email,"password":"x","folders":[]})).unwrap()
+    };
+    for (i, host) in ["[::1]", "[2001:db8::1]", " [::1]. ", "127.0.0.1", "::1", "LOCALHOST.", "[127.0.0.1]"].iter().enumerate() {
+        let id = account(&format!("ip{i}@x.test"), host);
+        assert_eq!(s.trusted_auth_host(&id).unwrap(), None, "{host:?} must never be a trusted authserv-id");
+    }
+    let named = account("named@x.test", " Mail.Example.TEST. ");
+    assert_eq!(s.trusted_auth_host(&named).unwrap().as_deref(), Some("mail.example.test"));
+}
+
+#[test]
 fn signatures_are_kept_encrypted_per_account_and_go_with_the_account() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();

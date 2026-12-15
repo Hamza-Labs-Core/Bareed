@@ -6168,17 +6168,7 @@ impl Store {
             return Ok(None);
         };
         let cfg = self.unpack(&raw)?;
-        let host = val(&cfg, "/imapHost")
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if host.is_empty()
-            || host == "localhost"
-            || host.parse::<std::net::IpAddr>().is_ok()
-        {
-            return Ok(None);
-        }
-        Ok(Some(host))
+        Ok(crate::pictures::trusted_host_name(&val(&cfg, "/imapHost")))
     }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
     fn provider_of(&self, account: &str) -> Option<String> {
