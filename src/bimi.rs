@@ -541,8 +541,7 @@ impl SystemDnsResolver {
             }
         }
 
-        let query = encode_dns_query(name, 16)
-            .ok_or_else(|| DnsError::Transient("invalid DNS name".into()))?;
+        let query = encode_dns_query(name, 16).map_err(DnsError::Transient)?;
         let mut state_buf = Box::new([0u64; 128]);
         if unsafe { os_res_ninit(state_buf.as_mut_ptr().cast::<c_void>()) } != 0 {
             return Err(DnsError::Transient("res_ninit failed".into()));
@@ -5358,7 +5357,7 @@ mod tests {
         );
         let dns = Arc::new(dns);
 
-        let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let delivered: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let delivered_bg = delivered.clone();
         let worker = Worker::with_backends_and_anchors(
             store,
@@ -5368,7 +5367,9 @@ mod tests {
             Arc::new(move |updates, _| {
                 let mut g = delivered_bg.lock().unwrap();
                 for u in updates {
-                    g.push(u.message_id);
+                    if u.rgba_png.is_some() {
+                        g.insert(u.message_id);
+                    }
                 }
             }),
         );
@@ -8438,6 +8439,7 @@ mod tests {
             id: acct.into(),
             email: "me@gmail.com".into(),
             provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
             folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
             ..Default::default()
         };
@@ -8751,6 +8753,7 @@ mod tests {
             id: acct.into(),
             email: "me@gmail.com".into(),
             provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
             folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
             ..Default::default()
         };
@@ -9033,6 +9036,7 @@ mod tests {
             id: acct.into(),
             email: "me@gmail.com".into(),
             provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
             folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
             ..Default::default()
         };
@@ -9960,17 +9964,22 @@ mod tests {
         store.ingest_many(acct, batch).unwrap();
 
         let rows = store.conversations(acct, "INBOX", 0, "", &|| false).unwrap();
-        let by_conv = |tag: &str| rows.iter().find(|r| r.conversation == tag).cloned().unwrap();
+        let by_subj = |needle: &str| {
+            rows.iter()
+                .find(|r| r.title.contains(needle))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing conversation containing {needle:?}; rows={:?}", rows.iter().map(|r| (&r.title, &r.conversation, r.count)).collect::<Vec<_>>()))
+        };
         assert!(
-            by_conv("conv-same-name").mixed_senders,
+            by_subj("Ticket 1").mixed_senders,
             "same display name with different email addresses MUST set mixed_senders=true"
         );
         assert!(
-            !by_conv("conv-same-addr").mixed_senders,
+            !by_subj("Receipt").mixed_senders,
             "same normalized address with different casing/display name must remain mixed_senders=false"
         );
         assert!(
-            by_conv("conv-101").mixed_senders,
+            by_subj("Long thread").mixed_senders,
             "101-member conversation cannot establish full sender set and MUST set mixed_senders=true"
         );
     }
@@ -10102,7 +10111,10 @@ mod tests {
         // Block parent domain `@example.com` while `hi@news.example.com` is in flight!
         let stamp_before = store.bimi_effective_stamp(acct, "m-sub", "hi@news.example.com");
         store
-            .change_junk_senders(acct, |s| s.block("@example.com"))
+            .change_junk_senders(acct, |s| {
+                s.blocked.push("@example.com".into());
+                Ok(())
+            })
             .unwrap();
         let stamp_after_block = store.bimi_effective_stamp(acct, "m-sub", "hi@news.example.com");
         assert_ne!(
@@ -10255,6 +10267,7 @@ mod tests {
             id: acct.into(),
             email: "me@gmail.com".into(),
             provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
             folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
             ..Default::default()
         };
@@ -10677,7 +10690,10 @@ mod tests {
 
         // Blocking the parent domain immediately revokes verified_logo_for!
         store
-            .change_junk_senders(acct, |s| s.block("@acme.example"))
+            .change_junk_senders(acct, |s| {
+                s.blocked.push("@acme.example".into());
+                Ok(())
+            })
             .unwrap();
         assert!(
             worker.verified_logo_for(acct, "m-ok", "hi@acme.example").is_none(),
