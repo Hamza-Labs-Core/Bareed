@@ -933,6 +933,28 @@ fn reader_waits_for_lifecycle_and_cancels_before_io() {
 }
 
 #[test]
+fn inspection_proton_details_no_files_or_unlock() {
+    let (base, log) = fixtures::http(|r| {
+        let mut reply = match r.path.as_str() {
+            "/mail/v4/messages/m" => json!({"Message":{"Header":"From: sender@example.test\r\nMessage-ID: <outer@example.test>",
+                "Attachments":[{"ID":"must-not-download"}]}}),
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    store.merge_remote("a", "m", &json!({"folder":"0","size":54321}), &[]).unwrap();
+    let id = store.remote_id("a", "m").unwrap().unwrap();
+    let details = jobs::execute(&store, "a", json!({"op":"message-details","id":id}));
+    let calls = log.lock().unwrap();
+    assert_eq!(calls.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/mail/v4/messages/m"]);
+    assert_eq!(details.unwrap()["size"], 54321);
+}
+
+#[test]
 fn fetch_encrypted_attachments_and_signed_mime() {
     use pgp::{
         composed::{DetachedSignature, MessageBuilder},
@@ -984,9 +1006,9 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         .to_armored_string(Default::default())
         .unwrap();
     let mime = format!("Content-Type: multipart/signed; boundary=b; protocol=\"application/pgp-signature\"\r\n\r\n--b\r\n{part}\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n  {signature}\r\n--b--\r\n");
-    let body = |text: &str| {
+    let encrypt_bytes = |text: &[u8]| {
         let mut rng = UnwrapErr(SysRng);
-        let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec())
+        let mut builder = MessageBuilder::from_bytes("", text.to_vec())
             .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         builder
             .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
@@ -995,17 +1017,32 @@ fn fetch_encrypted_attachments_and_signed_mime() {
             .to_armored_string(&mut rng, Default::default())
             .unwrap()
     };
+    let latin = encrypt_bytes(b"caf\xe9");
+    let body = |text: &str| encrypt_bytes(text.as_bytes());
     let valid = body(&mime);
     let invalid = body(&mime.replace("verified text", "changed text"));
     let unsigned = body("<b>hello</b>");
+    let inner = body(&format!("From: other@example.test\r\nDate: Wed, 9 Dec 2026 13:00:00 +0000\r\nMessage-ID: <inner@example.test>\r\nReceived: from inner.example.test by relay.example.test; Wed, 9 Dec 2026 13:00:00 +0000\r\n{mime}"));
+    let user_response = users.clone();
     let (base, _) = fixtures::http_bytes(move |r| {
         let mut result = match r.path.as_str() {
+            "/core/v4/users" => user_response.clone(),
             "/core/v4/addresses" => {
                 json!({"Addresses":[{"ID":"a","Email":"test@example.test","Status":1,"Send":1,"Keys":[private]}]})
             }
             "/mail/v4/attachments/file" => return (200, vec![], data.clone()),
+            "/mail/v4/messages/cp" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Header":"From: sender@example.test\r\nContent-Type : text/plain; charset=windows-1256\r\nContent-Transfer-Encoding : base64"}}),
+            "/mail/v4/messages/huge" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Attachments":[{"ID":"huge","Size":34000000}]}}),
+            "/mail/v4/messages/latin" => json!({"Message":{"MIMEType":"text/plain","Body":latin,"Header":"From: sender@example.test"}}),
+            "/mail/v4/messages/nested" => json!({"Message":{"MIMEType":"message/rfc822","Body":inner,
+                "Header":"Authentication-Results: mail.proton.me; dkim=none; dkim=pass; compauth=fail\r\nReceived: from outer.example.test by mail.proton.me; Wed, 9 Dec 2026 09:00:00 +0000\r\nFrom: sender@example.test"}}),
+            "/mail/v4/messages/inner" => json!({"Message":{"MIMEType":"multipart/signed","Body":inner,
+                "Header":"From: sender@example.test\r\nDate: Wed, 9 Dec 2026 09:00:00 +0000\r\nMessage-ID: <outer@example.test>"}}),
+            "/mail/v4/messages/auth" => json!({"Message":{"MIMEType":"text/html","Body":unsigned,
+                "Header":"Authentication-Results: mail.proton.me; dkim=pass\r\nFrom: sender@example.test"}}),
             "/mail/v4/messages/files" => {
-                json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file]}})
+                json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file],
+                    "Body":unsigned,"MIMEType":"text/html","Header":"From: test@example.test\r\nSubject: Test\r\nContent-Type: application/pgp-encrypted"}})
             }
             "/mail/v4/messages/good" | "/mail/v4/messages/bad" | "/mail/v4/messages/unsigned" => {
                 let (content, kind) = if r.path.ends_with("good") {
@@ -1026,6 +1063,54 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         (200, vec![], serde_json::to_vec(&result).unwrap())
     });
     let client = api(&config(&base));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    let inspect = |remote: &str| {
+        store.merge_remote("a", remote, &json!({"folder":"0","policyEvidenceVersion":1}), &[]).unwrap();
+        let id = store.remote_id("a", remote).unwrap().unwrap();
+        jobs::execute(&store, "a", json!({"op":"message-details","id":id})).unwrap()
+    };
+    let cp = client.source(&users,"cp",false).unwrap().unwrap();
+    let hdr = String::from_utf8_lossy(&cp);
+    let huge = client.source(&users,"huge",false);
+    assert!(hdr.contains("windows-1256") && !hdr.contains("Encoding :") && matches!(huge,Ok(None)),"{hdr} {huge:?}");
+    let latin = client.source(&users, "latin", true);
+    store.merge_remote("a","nested",&json!({"folder":"0","policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION}), &[]).unwrap();
+    let nested = jobs::execute(&store, "a",json!({"op":"message-details","id":store.remote_id("a","nested").unwrap().unwrap()})).unwrap();
+    assert!(latin.is_ok() && nested["hops"].to_string().contains("outer.example.test") && nested["auth"]["dkim"] == "pass" && nested["auth"]["compauth"].is_null(),
+        "Latin-1 error={:?}, nested={nested}",latin.as_ref().err());
+    let attached = client.source(&users, "nested", true).unwrap().unwrap();
+    let outer = mail_parser::MessageParser::default().parse(&attached).unwrap();
+    assert_eq!(outer.received_all().count(),1);
+    assert_eq!(outer.from().unwrap().first().unwrap().address(),Some("sender@example.test"));
+    let latin = latin.unwrap().unwrap();
+    let decoded = mail_parser::MessageParser::default().parse(&latin).unwrap();
+    assert!(decoded.body_text(0).unwrap().contains("café"));
+    let identity = inspect("inner");
+    let auth = inspect("auth");
+    let exported = client.source(&users, "inner", true).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&exported).unwrap();
+    let from_count = parsed.headers_raw().filter(|(name, _)| name.eq_ignore_ascii_case("From")).count();
+    assert!(identity["fields"][0] == "sender@example.test" && identity["fields"][7] == "<outer@example.test>"
+        && identity["fields"][5].as_str().unwrap().contains("09:00")
+        && !identity["hops"].to_string().contains("inner.example.test") && from_count == 1 && auth["auth"]["dkim"] == "pass",
+        "identity={identity}, top-level From count={from_count}, stale evidence chips={}", auth["auth"]);
+    let cached = store.remote_id("a","auth").unwrap().unwrap();
+    assert_eq!(store.record("a","Mail",&cached).unwrap()["policyEvidenceVersion"], crate::pictures::POLICY_EVIDENCE_VERSION);
+    let (events, result) = crate::provider::tests::run_with(
+        json!({"config":config(&base), "op":"message-source", "remote":"good"}), &[]);
+    result.unwrap();
+    let nested = B64.decode(events[0]["source"].as_str().unwrap()).unwrap();
+    assert!(nested.windows(mime.len()).any(|w| w == mime.as_bytes()));
+    use mail_parser::MimeHeaders;
+    let parsed = mail_parser::MessageParser::default().parse(&nested).unwrap();
+    assert_eq!(parsed.parts[1].content_type().unwrap().subtype(), Some("signed"));
+    let decrypted = client.source(&users, "files", true).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&decrypted).unwrap();
+    assert_eq!(parsed.subject(), Some("Test"));
+    assert!(parsed.body_html(0).unwrap().contains("hello"));
+    assert_eq!(parsed.attachment(0).unwrap().contents(), bytes);
     let files = client.fetch(&users, "files", true).unwrap();
     assert_eq!(
         files["attachments"][0]["protonSignature"],
