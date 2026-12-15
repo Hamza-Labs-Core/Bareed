@@ -201,6 +201,7 @@ component Action inherits Rectangle {
     horizontal-stretch: 0;
     clip: true;
     forward-focus: keys;
+    out property <bool> focused: keys.has-focus;
     in property <bool> ribbon;
     in property <bool> joined;
     in property <bool> chevron;
@@ -487,10 +488,10 @@ export component InfoBar inherits Rectangle {
     }
 }
 export global PersonLinks {
-    pure function impersonates(p: Person) -> bool {
+    public pure function impersonates(p: Person) -> bool {
         return p.name != p.address && p.name.replace-all("@", "") != p.name;
     }
-    pure function display-name(p: Person) -> string {
+    public pure function display-name(p: Person) -> string {
         return p.name == "" || impersonates(p) ? p.address : p.name;
     }
     callback open(Person);
@@ -504,7 +505,29 @@ component PersonLink inherits Rectangle {
     in property <bool> address-only;
     in property <length> size:12px;
     private property <bool> rtl:Dir.rtl;
+    forward-focus: link-key;
+    out property <bool> name-focused: link-key.has-focus;
     private property <bool> copied;
+    private property <bool> hovering: hit.has-hover || copy-hit.has-hover;
+    private property <int> request: -1;
+    function show-tip(message:string) {
+        Tips.center=root.absolute-position.x + root.width / 2;
+        Tips.top=root.absolute-position.y; Tips.bottom=Tips.top + root.height;
+        Tips.message=message;
+    }
+    changed hovering => {
+        if (!copied) {
+            if (hovering) { Tips.dismiss(); request=Tips.generation; }
+            else if (request == Tips.generation) { Tips.dismiss(); }
+        }
+    }
+    Timer {
+        interval:500ms;
+        running:root.hovering && root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.hovering && root.request == Tips.generation) { root.show-tip(root.who.address); }
+        }
+    }
     private property <bool> active: copy-hit.has-hover || hit.has-hover || copy-key.has-focus || link-key.has-focus || copied;
     preferred-width: caption.preferred-width + 24px + (who.group ? 16px : 0px);
     min-width:0px; preferred-height:22px;
@@ -517,9 +540,14 @@ component PersonLink inherits Rectangle {
         Tips.dismiss();
         PersonLinks.copy(root.who,both);
         copied = true;
+        request=Tips.generation;
+        show-tip(@tr("Copied"));
         reset.running=false; reset.running=true;
     }
-    reset := Timer { interval:1500ms; running:false; triggered => { root.copied=false; reset.running=false; } }
+    reset := Timer { interval:1500ms; running:false; triggered => {
+        if (root.request == Tips.generation) { Tips.dismiss(); }
+        root.copied=false; reset.running=false;
+    } }
     if who.group: Image { width:14px; height:14px; x:root.rtl ? parent.width - 14px : 0px; source:@image-url("icons/group.svg"); colorize:Colors.muted; }
     caption := Label {
         x:root.rtl ? 22px : root.who.group ? 16px : 0px;
@@ -537,14 +565,6 @@ component PersonLink inherits Rectangle {
     }
     hit := TouchArea {
         mouse-cursor:pointer;
-        changed has-hover => {
-            Tips.dismiss();
-            if (self.has-hover) {
-                Tips.center=root.absolute-position.x + root.width / 2;
-                Tips.top=root.absolute-position.y; Tips.bottom=Tips.top + root.height;
-                Tips.message=root.who.address;
-            }
-        }
         clicked => { Tips.dismiss(); PersonLinks.open(root.who); }
         ContextMenuArea {
             Menu {
@@ -607,6 +627,13 @@ component PersonResult inherits Rectangle {
     in property <PersonEntry> item;
     callback trigger;
     height:48px; border-radius:6px;
+    border-width:keys.has-focus ? 2px : 0px; border-color:Colors.accent;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.trigger(); return accept; }
+            return reject;
+        }
+    }
     background:hit.has-hover ? Colors.hover : Colors.list;
     accessible-role:button; accessible-label:item.title + " " + item.detail;
     accessible-action-default => { root.trigger(); }
@@ -615,6 +642,12 @@ component PersonResult inherits Rectangle {
         Label {text:root.item.detail;font-size:11px;color:Colors.muted;horizontal-alignment:Dir.rtl ? right : left;}
     }
     hit := TouchArea { mouse-cursor:pointer; clicked=>{root.trigger();} }
+}
+component PersonBadge inherits Rectangle {
+    in property <string> text;
+    width:badge.preferred-width + 16px; height:23px;
+    border-radius:11px; background:Colors.chip;
+    badge := Label {text:root.text; color:Colors.chip-ink; font-size:11px; horizontal-alignment:center;}
 }
 component PersonAvatar inherits Rectangle {
     in property <string> initials;
@@ -1996,7 +2029,7 @@ export component Desktop inherits Window {
                                     if root.author.address != "": HorizontalLayout { alignment:root.rtl ? end : start; spacing:6px;
                                         PersonLink {who:root.author; strong:true; size:14px;}
                                     }
-                                    if root.author.address != "" && root.author.name != "": HorizontalLayout { alignment:root.rtl ? end : start;
+                                    if root.author.address != "" && root.author.name != "" && !PersonLinks.impersonates(root.author): HorizontalLayout { alignment:root.rtl ? end : start;
                                         PersonLink {who:root.author; address-only:true;}
                                     }
                                     if root.recipients.length > 0: Recipients {rows:root.recipients;limit:root.recipient-limit;}
@@ -2649,51 +2682,66 @@ export component Desktop inherits Window {
         }
     }
 
+    function close-person() {
+        Tips.dismiss();
+        root.person-open=false;
+        shortcuts.focus();
+    }
     if root.person-open: FocusScope {
-        init => { self.focus(); }
+        init => { card-address.focus(); }
         capture-key-pressed(e) => {
-            if (e.text == Key.Escape) { root.person-open=false; shortcuts.focus(); return accept; }
+            if (e.text == Key.Escape) { root.close-person(); return accept; }
+            if ((e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) && card-address.name-focused) {
+                card-close.focus(); return accept;
+            }
+            if (e.text == Key.Tab && !e.modifiers.shift && card-close.focused) {
+                card-address.focus(); return accept;
+            }
             return reject;
         }
-        Rectangle { background:#0003; TouchArea { clicked => { root.person-open=false; } } }
+        Rectangle { background:#0003; TouchArea { clicked => { root.close-person(); } } }
         Rectangle {
             width:420px; x:root.rtl ? 0px : parent.width - self.width;
             background:Colors.paper; border-width:1px; border-color:Colors.edge;
             TouchArea {}
             VerticalLayout {
-                padding:18px; spacing:12px;
-                HorizontalLayout { spacing:10px; height:60px;
-                    if !root.rtl: PersonAvatar { initials:root.person-initials; }
-                    if root.rtl: Action { text:@tr("Close"); trigger=>{root.person-open=false;} }
+                padding:18px; spacing:12px; alignment:start;
+                FlexboxLayout { flex-direction:Dir.row; flex-wrap:no-wrap; alignment:stretch; cross-axis-alignment:center; spacing:10px; height:60px;
+                    PersonAvatar { initials:root.person-initials; }
                     VerticalLayout {
                         Label { text:root.person-name; font-size:19px; font-weight:600; horizontal-alignment:root.rtl ? right : left; }
-                        PersonLink { who:{name:root.person-name,address:root.person-address,group:false}; address-only:true; }
+                        card-address := PersonLink { who:{name:root.person-name,address:root.person-address,group:false}; address-only:true; }
                     }
-                    if root.rtl: PersonAvatar { initials:root.person-initials; }
-                    if !root.rtl: Action { text:@tr("Close"); trigger=>{root.person-open=false;} }
+                    Rectangle { width:card-close.width; }
                 }
-                HorizontalLayout { spacing:6px;
-                    if !root.rtl: Action { text:@tr("New email"); primary:true; trigger=>{root.person-action("email",0);} }
+                FlexboxLayout { flex-direction:Dir.row; flex-wrap:no-wrap; alignment:stretch; spacing:6px; height:32px;
+                    Action { text:@tr("New email"); primary:true; trigger=>{root.person-action("email",0);} }
                     Action { text:@tr("Search mail"); trigger=>{root.person-action("search",0);} }
                     Action { text:root.person-contact ? @tr("Edit contact") : @tr("Add to contacts"); enabled:root.person-ready; trigger=>{root.person-action("contact",0);} }
-                    if root.rtl: Action { text:@tr("New email"); primary:true; trigger=>{root.person-action("email",0);} }
                 }
-                if !root.person-ready: Label { text:@tr("Loading…"); color:Colors.muted; }
+                if !root.person-ready: Label { text:@tr("Loading…"); horizontal-alignment:Dir.start; color:Colors.muted; }
                 if root.person-ready: ScrollView {
                     content-width:self.width; vertical-stretch:1;
                     VerticalLayout { spacing:9px; alignment:start;
-                        if root.person-count > 0: Label { text:@tr("{} messages · {} – {}",root.person-count,root.person-first,root.person-last); color:Colors.muted; horizontal-alignment:root.rtl ? right : left; }
-                        HorizontalLayout { spacing:5px; alignment:root.rtl ? end : start; height:23px;
-                            for status in [root.person-blocked ? @tr("Blocked") : "",root.person-contact ? @tr("In contacts") : "",root.person-trusted ? @tr("Pictures allowed") : ""]: Rectangle {
-                                width:status == "" ? 0px : badge.preferred-width + 16px; border-radius:11px; background:Colors.chip;
-                                badge := Label {text:status;color:Colors.chip-ink;font-size:11px;horizontal-alignment:center;}
-                            }
+                        if root.person-count > 0: Label { text:@tr("{n} message" | "{n} messages" % root.person-count) + " · " + root.person-first + " – " + root.person-last; color:Colors.muted; horizontal-alignment:root.rtl ? right : left; }
+                        if root.person-blocked || root.person-contact || root.person-trusted: FlexboxLayout {
+                            flex-direction:Dir.row; flex-wrap:no-wrap; alignment:start; spacing:5px; height:23px;
+                            if root.person-blocked: PersonBadge { text:@tr("Blocked"); }
+                            if root.person-contact: PersonBadge { text:@tr("In contacts"); }
+                            if root.person-trusted: PersonBadge { text:@tr("Pictures allowed"); }
                         }
                         Label { text:root.person-auth > 0 ? @tr("Sender check passed") : root.person-auth < 0 ? @tr("Sender check failed") : @tr("Sender check unknown"); horizontal-alignment:root.rtl ? right : left; }
-                        HorizontalLayout { spacing:6px;
+                        FlexboxLayout { flex-direction:Dir.row; flex-wrap:no-wrap; spacing:6px; height:32px; alignment:stretch;
                             Action {text:root.person-blocked ? @tr("Unblock sender") : @tr("Block sender"); trigger=>{root.person-action("block",0);} }
                             Action {text:@tr("Create rule"); trigger=>{root.person-action("rule",0);} }
-                            Action {text:@tr("Copy address"); trigger=>{root.copy-person(root.person-name,root.person-address,false);} }
+                            Action {
+                                text:feedback.running ? @tr("Copied") : @tr("Copy address");
+                                trigger=>{
+                                    root.copy-person(root.person-name,root.person-address,false);
+                                    feedback.running=false; feedback.running=true;
+                                }
+                                feedback := Timer { interval:1500ms; running:false; triggered=>{ feedback.running=false; } }
+                            }
                         }
                         Action {text:root.person-trusted ? @tr("Stop loading pictures") : @tr("Always load pictures"); trigger=>{root.person-action("pictures",0);} }
                         Rectangle { height:1px;background:Colors.edge; }
@@ -2710,6 +2758,12 @@ export component Desktop inherits Window {
                         for file[i] in root.person-files: PersonResult { item:file; trigger=>{root.person-action("file",i);} }
                     }
                 }
+            }
+            // Last in tab order, visually aligned with the address.
+            card-close := Action {
+                text:@tr("Close"); height:32px; width:68px;
+                x:root.rtl ? 18px : parent.width - self.width - 18px; y:32px;
+                trigger=>{root.close-person();}
             }
         }
     }
