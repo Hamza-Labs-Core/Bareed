@@ -121,24 +121,61 @@ fn inspection_imap_streamed_export_preserves_octets() {
 
 #[test]
 fn inspection_literal_imap_host_cannot_authenticate() {
-    for host in ["127.0.0.1","[::1]","[2001:db8::1234]"] {
-        let cert = cert();
-        let raw = format!("Authentication-Results: {host}; dkim=pass\r\nFrom: a@b.test\r\n\r\n");
-        let state = Arc::new(Mutex::new(ImapState { extra:vec![("INBOX".into(),8,raw.into_bytes(),INVOICE_DATE.into())], ..Default::default() }));
-        let cfg = proton(&cert, imap(cert.server.clone(),state),1);
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::store::Store::open(dir.path()).unwrap();
-        let account = db.connect_account(cfg).unwrap();
-        let remote = imap::remote_key("INBOX",42,8);
-        db.merge_remote(&account,&remote,&json!({"folder":"INBOX"}),&[]).unwrap();
-        let id = db.remote_id(&account,&remote).unwrap().unwrap();
-        let details = crate::jobs::execute(&db,&account,json!({"op":"message-details","id":id})).unwrap();
-        assert!(details["auth"]["dkim"].is_null(),"{host} got a pass");
-        let mut cfg = db.config(&account).unwrap();
-        cfg["imapHost"] = json!(host);
-        db.save_config(&account,&cfg).unwrap();
-        assert_eq!(db.trusted_auth_host(&account).unwrap(),None);
+    // The wire fixture listens on IPv4 loopback. Exercise the real generic
+    // IMAP path with its test certificate, including Store::trusted_auth_host.
+    let cert = cert();
+    let raw = b"Authentication-Results: 127.0.0.1; dkim=pass header.d=b.test\r\nFrom: a@b.test\r\n\r\n";
+    let state = Arc::new(Mutex::new(ImapState {
+        extra: vec![("INBOX".into(), 8, raw.to_vec(), INVOICE_DATE.into())],
+        ..Default::default()
+    }));
+    let mut cfg = proton(&cert, imap(cert.server.clone(), state), 1);
+    cfg["provider"] = json!("imap");
+    cfg["testPinnedTls"] = json!(true);
+    cfg["imapHost"] = json!("127.0.0.1");
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let account = db.connect_account(cfg).unwrap();
+    assert_eq!(db.trusted_auth_host(&account).unwrap(), None);
+    let remote = imap::remote_key("INBOX", 42, 8);
+    db.merge_remote(&account, &remote, &json!({"folder":"INBOX"}), &[]).unwrap();
+    let id = db.remote_id(&account, &remote).unwrap().unwrap();
+    let details = crate::jobs::execute(&db, &account, json!({"op":"message-details","id":id})).unwrap();
+    assert!(details["auth"]["dkim"].is_null() && details["auth"]["signedDomain"].is_null());
+}
+
+fn inspection_imap_host(host: &str) -> Value {
+    let raw = format!("Authentication-Results: {host}; dkim=pass header.d=b.test\r\nFrom: a@b.test\r\n\r\n");
+    let config = json!({"provider":"imap", "imapHost":host});
+    crate::message_view::details(raw.as_bytes(), &json!({}), &config).unwrap()["auth"].clone()
+}
+
+#[test]
+fn inspection_imap_ipv4_is_untrusted() {
+    for host in ["127.0.0.1", "127.1"] {
+        assert_eq!(inspection_imap_host(host), json!({}), "{host}");
     }
+}
+
+#[test]
+fn inspection_imap_ipv6_is_untrusted() {
+    for host in ["::1", "[::1]", "[2001:db8::1234]"] {
+        assert_eq!(inspection_imap_host(host), json!({}), "{host}");
+    }
+}
+
+#[test]
+fn inspection_imap_scoped_ipv6_is_untrusted() {
+    for host in ["fe80::1%eth0", "[fe80::1%eth0]"] {
+        assert_eq!(inspection_imap_host(host), json!({}), "{host}");
+    }
+}
+
+#[test]
+fn inspection_imap_dns_host_can_authenticate() {
+    let auth = inspection_imap_host("imap.receiver.test");
+    assert_eq!(auth["dkim"], "pass");
+    assert_eq!(auth["signedDomain"], "b.test");
 }
 
 #[test]

@@ -206,13 +206,14 @@ fn auth_chip(auth: &Value, method: &str) -> crate::AuthChip {
     let other = method == "dkim" && pass && auth["otherSigner"] == true;
     crate::AuthChip {
         outcome: if other { "other" } else { outcome }.into(),
-        green: pass && method != "spf" && auth["signedDomain"].is_string() && auth["dkim"] == "pass",
+        green: pass && method != "spf" && auth["signedDomain"].is_string(),
     }
 }
 
 pub fn show_details(ui: &Desktop, result: &Value) {
     ui.set_status(Default::default());
     ui.set_multiple_from(result["multipleFrom"] == true);
+    ui.set_proton_source(false);
     ui.set_reconstructed(result["reconstructed"] == true);
     let fields = result["fields"]
         .as_array()
@@ -246,15 +247,20 @@ pub fn show_details(ui: &Desktop, result: &Value) {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|hop| crate::MailHop {
-            origin: crate::bidi::safe_address(&val(hop, "/from")).into(),
-            receiver: crate::bidi::safe_address(&val(hop, "/by")).into(),
-            at: val(hop, "/at").into(),
-            delay: hop["delay"]
-                .as_i64()
-                .map(|s| s.to_string())
-                .unwrap_or_default()
-                .into(),
+        .map(|hop| {
+            let origin = crate::bidi::safe_address(&val(hop, "/from"));
+            let receiver = crate::bidi::safe_address(&val(hop, "/by"));
+            let route = match (origin.is_empty(), receiver.is_empty()) {
+                (true, _) => receiver,
+                (_, true) => origin,
+                _ if ui.get_rtl() => format!("{receiver} ← {origin}"),
+                _ => format!("{origin} → {receiver}"),
+            };
+            let delay = hop["delay"].as_i64().map(|seconds| {
+                let value = seconds.to_string();
+                if ui.get_rtl() { crate::bidi::isolate_ltr(&value) } else { value }
+            }).unwrap_or_default();
+            crate::MailHop { route: route.into(), at: val(hop, "/at").into(), delay: delay.into() }
         })
         .collect();
     ui.set_message_hops(model(hops));
@@ -332,8 +338,15 @@ impl Export {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Reconstruction {
+    Original,
+    Local,
+    Proton,
+}
+
 pub struct Source {
-    reconstructed: bool,
+    reconstruction: Reconstruction,
     export: Export,
     text: SharedString,
     offsets: Vec<usize>,
@@ -342,7 +355,7 @@ pub struct Source {
 impl Source {
     fn large(export: Export) -> Self {
         Self {
-            reconstructed: false,
+            reconstruction: Reconstruction::Original,
             export,
             text: Default::default(),
             offsets: vec![0],
@@ -360,8 +373,16 @@ impl Source {
 
     pub fn reconstructed(record: &Value) -> Result<Self> {
         let mut source = Self::new(local(record, true)?);
-        source.reconstructed = true;
+        source.reconstruction = Reconstruction::Local;
         Ok(source)
+    }
+
+    // Native Proton reassembles decrypted parts. Bridge returns IMAP wire bytes.
+    pub(crate) fn for_provider(mut self, provider: &str) -> Self {
+        if provider == "proton-native" {
+            self.reconstruction = Reconstruction::Proton;
+        }
+        self
     }
 
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -405,7 +426,7 @@ impl Source {
             start = end;
         }
         Self {
-            reconstructed: false,
+            reconstruction: Reconstruction::Original,
             export,
             text,
             offsets,
@@ -413,9 +434,10 @@ impl Source {
     }
 
     pub fn show(self, ui: &Desktop) {
-        ui.set_reconstructed(self.reconstructed);
+        ui.set_reconstructed(self.reconstruction != Reconstruction::Original);
+        ui.set_proton_source(self.reconstruction == Reconstruction::Proton);
         let Self {
-            reconstructed: _,
+            reconstruction: _,
             export,
             text,
             offsets,
@@ -522,6 +544,7 @@ pub fn clear(ui: &Desktop) {
     ui.set_status(Default::default());
     ui.set_multiple_from(false);
     ui.set_reconstructed(false);
+    ui.set_proton_source(false);
     ui.set_source_pages(0);
     ui.set_source_too_large(false);
     ui.on_copy_source(|| {});
@@ -649,6 +672,20 @@ pub(crate) mod auth_tests {
     }
 
     #[test]
+    fn signed_chips_ignore_an_unrelated_failing_signature() {
+        for clauses in [
+            "dkim=pass header.d=example.test; dkim=fail header.d=other.test",
+            "dkim=fail header.d=other.test; dkim=pass header.d=example.test",
+        ] {
+            let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
+                .replace("dkim=pass (signature was verified)\r\n header.d=relay.other.test", clauses);
+            check_chips(raw.as_bytes(), pictures::Authorship::Signed("example.test".into()));
+            let d = details(raw.as_bytes(), &json!({}), &json!({"provider":"outlook"})).unwrap();
+            assert_eq!(d["auth"]["dkim"], "pass");
+        }
+    }
+
+    #[test]
     fn signed_chips_accept_the_shared_header_i_verdict() {
         let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
             .replace("header.d=relay.other.test", "header.i=@mail.example.test");
@@ -738,7 +775,7 @@ pub(crate) mod auth_tests {
     }
 
     #[test]
-    fn repro_scoped_ipv6_host_not_rejected() {
+    fn scoped_ipv6_and_numeric_hosts_are_rejected() {
         for host in ["[::1]", "::1", "[fe80::1%eth0]", "fe80::1%eth0", "127.1", "[127.1]", "1234"] {
             assert_eq!(crate::pictures::trusted_host_name(host), None, "{host}");
         }

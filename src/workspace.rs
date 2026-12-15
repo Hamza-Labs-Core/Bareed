@@ -3395,7 +3395,11 @@ impl Workspace {
                     return Err(crate::i18n::tr("This message isn't waiting to be found on the server.").into());
                 }
                 let discard = action == "Discard waiting changes";
-                return Ok(Some(json!({"op":"placement","body":{"message":self.selected_id,"discard":discard}})));
+                let job = json!({"op":"placement","body":{"message":self.selected_id,"discard":discard}});
+                if !discard { return Ok(Some(job)); }
+                self.dialog(ui, action, vec![], None, &["Cancel", "Discard"]);
+                self.draft_base = job;
+                ui.set_status(crate::i18n::tr("Discard the waiting changes to this message? The next sync will show the server’s copy.").into());
             }
             "Edit time" | "Snooze" => self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]),
             "Send now" | "Cancel send" | "Cancel & edit" => {
@@ -4009,8 +4013,9 @@ impl Workspace {
             "Remove account" => {
                 return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
-            "Ignore conversation" | "Empty folder" | "Delete permanently" => {
-                let expected = if form == "Ignore conversation" { "Ignore" }
+            "Discard waiting changes" | "Ignore conversation" | "Empty folder" | "Delete permanently" => {
+                let expected = if form == "Discard waiting changes" { "Discard" }
+                    else if form == "Ignore conversation" { "Ignore" }
                     else if self.draft_base["body"]["purge"] == true { "Permanently delete" } else { "Move to Trash" };
                 if action != expected { return Err(crate::i18n::tr("Confirm the action first.").into()); }
                 return Ok(Some(self.draft_base.clone()));
@@ -5259,6 +5264,9 @@ pub fn install_ribbon_menus(ui: &Desktop) {
     let weak = ui.as_weak();
     let search_ui = ui.as_weak();
     let mut_search = std::cell::RefCell::new((String::new(), String::new(), std::time::Instant::now()));
+    ui.on_menu_character(|text| {
+        !text.is_empty() && text.chars().all(|c| !c.is_control() && !('\u{f700}'..='\u{f7ff}').contains(&c))
+    });
     ui.on_menu_search(move |typed, current, categories| {
         let Some(ui) = search_ui.upgrade() else { return current };
         let name = if categories { "Categorize".to_owned() } else { ui.get_menu_name().to_string() };
@@ -5302,7 +5310,7 @@ pub fn install_ribbon_menus(ui: &Desktop) {
                 model(items)
             }
             "Junk" | "Not junk" => {
-                let mut items = vec![if name == "Junk" { "Junk" } else { "Not junk" }];
+                let mut items = vec![if ui.get_ribbon_junk() { "Not junk" } else { "Junk" }];
                 sender_actions(&mut items, ui.get_ribbon_virtual());
                 strings(&items)
             }
@@ -5335,7 +5343,14 @@ fn delete_actions(items: &mut Vec<&'static str>, ui: &Desktop) {
 fn refresh_open_menu(ui: &Desktop) {
     let old = ui.get_flyout();
     let name = ui.get_menu_name();
-    if old.row_count() == 0 || matches!(name.as_str(), "Compose" | "Snooze" | "Toggle star") { return; }
+    if old.row_count() == 0 || matches!(name.as_str(), "Compose" | "Toggle star") { return; }
+    if name == "Snooze" {
+        if ui.get_ribbon_snooze() != "Snooze" {
+            ui.set_flyout(ModelRc::default());
+            ui.set_menu_index(-1);
+        }
+        return;
+    }
     let next = ui.invoke_menu_items(name.clone());
     // Move and Quick steps snapshot labels and IDs together. Close if either
     // changes so an in-flight click cannot select a different destination.
@@ -8015,6 +8030,123 @@ mod view_tests {
     }
 
     #[test]
+    fn discard_waiting_changes_requires_explicit_confirmation() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.w.selected["unplaced"] = json!({"attempts":1});
+        assert_eq!(v.command("Retry placing").unwrap().unwrap()["body"]["discard"], false);
+        assert!(v.command("Discard waiting changes").unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Discard waiting changes");
+        assert_eq!(v.ui.get_form_actions().iter().collect::<Vec<_>>(), ["Cancel", "Discard"]);
+        assert!(v.w.submit("Confirm", &v.ui).is_err());
+        v.w.selected_id = "b".into();
+        assert_eq!(v.w.submit("Discard", &v.ui).unwrap().unwrap(),
+            json!({"op":"placement","body":{"message":"a","discard":true}}));
+    }
+
+    #[test]
+    fn sync_updates_junk_and_closes_stale_snooze() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.invoke_open_menu("Junk".into(), 100.);
+        ui.set_ribbon_junk(true);
+        refresh_open_menu(ui);
+        assert_eq!(ui.get_flyout().row_data(0).unwrap(), "Not junk");
+        ui.set_ribbon_junk(false);
+        refresh_open_menu(ui);
+        assert_eq!(ui.get_flyout().row_data(0).unwrap(), "Junk");
+        for next in ["Unsnooze", ""] {
+            ui.set_ribbon_snooze("Snooze".into());
+            ui.invoke_open_menu("Snooze".into(), 100.);
+            refresh_open_menu(ui);
+            assert!(ui.get_flyout().row_count() > 0);
+            ui.set_ribbon_snooze(next.into());
+            refresh_open_menu(ui);
+            assert_eq!(ui.get_flyout().row_count(), 0);
+        }
+    }
+
+    #[test]
+    fn menu_rows_expose_position_and_keyboard_selection() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        for categories in [false, true] {
+            if categories {
+                ui.set_cat_options(model(vec![CategoryOption { name: "Trip".into(), ..Default::default() }]));
+                ui.set_cat_menu_open(true);
+            } else {
+                ui.invoke_open_menu("Reply".into(), 100.);
+            }
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Home.into() });
+            update_timers_and_animations();
+            let rows: Vec<_> = ElementHandle::find_by_element_type_name(ui, "MenuRow").collect();
+            let count = if categories { 3 } else { ui.get_flyout().row_count() };
+            assert_eq!(rows.len(), count);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.accessible_item_selectable(), Some(true));
+                assert_eq!(row.accessible_item_index(), Some(i));
+                assert_eq!(row.accessible_item_count(), Some(count));
+                assert_eq!(row.accessible_item_selected(), Some(i == 0));
+            }
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+            update_timers_and_animations();
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn menu_typeahead_accepts_only_printable_keys() {
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let typed = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = typed.clone();
+        ui.on_menu_search(move |text, index, _| { log.borrow_mut().push(text.to_string()); index });
+        ui.show().unwrap();
+        ui.invoke_open_menu("Reply".into(), 100.);
+        update_timers_and_animations();
+        for text in [Key::LeftArrow.into(), Key::RightArrow.into(), Key::Backspace.into(),
+            Key::PageUp.into(), Key::F1.into(), "\u{f7ff}".into(), "\u{1}".into(), "r".into(), "ر".into()] {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        assert_eq!(*typed.borrow(), ["r", "ر"]);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn categorize_preserves_reader_anchor_and_resets_for_ribbon() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1900, 900));
+        let weak = ui.as_weak();
+        ui.on_cmd(move |cmd| if cmd == "Categorize" { weak.unwrap().set_cat_menu_open(true); });
+        ui.set_cat_options(model(vec![CategoryOption { name:"Home".into(), ..Default::default() }]));
+        update_timers_and_animations();
+        let button = |label: &str| ElementHandle::find_by_accessible_label(ui, label).next().unwrap();
+        let reader = button("Message actions");
+        let expected = reader.absolute_position().y + reader.size().height;
+        reader.invoke_accessible_default_action();
+        update_timers_and_animations();
+        ui.invoke_activate_menu_item("Categorize".into());
+        update_timers_and_animations();
+        let top = || ElementHandle::find_by_element_type_name(ui, "MenuRow").next().unwrap().absolute_position().y - 6.;
+        assert!((top() - expected).abs() < 2.);
+        ui.set_cat_menu_open(false);
+        update_timers_and_animations();
+        button("Categorize").invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert!((top() - 80.).abs() < 2.);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn ribbon_sync_refreshes_open_menus_without_selection_change() {
         let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         let ui = &v.ui;
@@ -8042,6 +8174,111 @@ mod view_tests {
     }
 
     #[test]
+    fn details_pills_wrap_and_expose_only_visible_verification() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let v = View::new(false, &[]);
+        let ui = &v.ui;
+        crate::i18n::apply_ui_lang(ui);
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 810));
+        ui.set_form("Message details".into());
+        let info = json!({"fields":["","","","","","","",""], "microsoft":true,
+            "auth":{"signedDomain":"example.test","spf":"pass","dkim":"pass",
+                    "dmarc":"pass","compauth":"permerror"}});
+        crate::message_view::show_details(ui, &info);
+        update_timers_and_animations();
+        let one = |label: &str| {
+            let mut items = ElementHandle::find_by_accessible_label(ui, label);
+            let item = items.next().unwrap_or_else(|| panic!("missing chip {label}"));
+            assert!(items.next().is_none(), "duplicate announcement of {label}");
+            item
+        };
+        let spf = one("SPF · Pass");
+        let dkim = one("DKIM · Pass · Verified");
+        assert_eq!(spf.size().height, 26.);
+        assert!(spf.size().width < dkim.size().width);
+        assert!(one("compauth · Permanent error").size().width > spf.size().width);
+        crate::pictures::set_picture_reason(ui, Some(crate::pictures::BlockReason::AwaitingEvidence), None);
+        update_timers_and_animations();
+        assert!(ElementHandle::find_by_accessible_label(ui, "DKIM · Pass · Verified").next().is_none());
+        assert!(one("DKIM · Pass").is_valid());
+        ui.set_message_auth(model((0..4).map(|_| crate::AuthChip {
+            outcome: "permerror".into(), green: false,
+        }).collect()));
+        update_timers_and_animations();
+        let first = one("SPF · Permanent error");
+        let last = one("compauth · Permanent error");
+        assert!(last.absolute_position().y > first.absolute_position().y);
+        assert!(last.size().width > first.size().width);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn arabic_details_use_header_date_and_method_first_pills() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let v = View::new(false, &[]);
+        let ui = &v.ui;
+        crate::i18n::apply_ui_lang(ui);
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 810));
+        ui.set_form("Message details".into());
+        let info = crate::message_view::details(crate::message_view::auth_tests::SOFTSEAL,
+            &json!({}), &json!({"provider":"outlook"})).unwrap();
+        crate::message_view::show_details(ui, &info);
+        update_timers_and_animations();
+        assert!(ElementHandle::find_by_accessible_label(ui, "تاريخ الإرسال").next().is_some());
+        let positions = |id: &str| ElementHandle::find_by_element_id(ui, id)
+            .map(|item| item.absolute_position().x).collect::<Vec<_>>();
+        let methods = positions("AuthPill::methodtext");
+        let outcomes = positions("AuthPill::outcometext");
+        assert_eq!((methods.len(), outcomes.len()), (4, 4));
+        assert!(methods.iter().zip(&outcomes).all(|(method, outcome)| method > outcome));
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn details_partial_hops_and_negative_rtl_delays() {
+        let v = View::new(false, &[]);
+        for rtl in [false, true] {
+            v.ui.set_rtl(rtl);
+            crate::message_view::show_details(&v.ui, &json!({"hops":[
+                {"from":"a.test"}, {"by":"b.test"}, {}, {"from":"a.test","by":"b.test","delay":-4}
+            ]}));
+            let hops = v.ui.get_message_hops();
+            for (i, expected) in ["a.test", "b.test", ""].iter().enumerate() {
+                assert_eq!(crate::bidi::strip_bidi_controls(&hops.row_data(i).unwrap().route), *expected);
+            }
+            let full = hops.row_data(3).unwrap();
+            assert_eq!(crate::bidi::strip_bidi_controls(&full.route),
+                if rtl { "b.test ← a.test" } else { "a.test → b.test" });
+            assert_eq!(full.delay.as_str(), if rtl { "\u{2066}-4\u{2069}" } else { "-4" });
+        }
+    }
+
+    #[test]
+    fn proton_native_source_marks_reconstruction_including_large_messages() {
+        use crate::message_view::Source;
+        let v = View::new(false, &[]);
+        Source::new(b"From: sender@example.test\r\n\r\n".to_vec())
+            .for_provider("proton-native").show(&v.ui);
+        assert!(v.ui.get_reconstructed() && v.ui.get_proton_source());
+        Source::new(vec![]).for_provider("proton").show(&v.ui);
+        assert!(!v.ui.get_reconstructed() && !v.ui.get_proton_source());
+        Source::reconstructed(&json!({})).unwrap().show(&v.ui);
+        assert!(v.ui.get_reconstructed() && !v.ui.get_proton_source());
+        v.store.save_config("a", &json!({"provider":"proton-native","email":"me@example.test"})).unwrap();
+        v.store.merge_remote("a", "large", &json!({"folder":"0","size":crate::provider::SOURCE_LIMIT + 1}), &[]).unwrap();
+        let id = v.store.remote_id("a","large").unwrap().unwrap();
+        let store = std::sync::Arc::new(v.store);
+        crate::jobs::message_source(&store, "a", &id).unwrap().show(&v.ui);
+        assert!(v.ui.get_source_too_large() && v.ui.get_reconstructed() && v.ui.get_proton_source());
+    }
+
+    #[test]
     fn message_details_m365_chip_snapshots() {
         use crate::i18n::{Lang, apply_ui_lang, test_support::ScopedLang};
         use slint::{ComponentHandle, platform::update_timers_and_animations};
@@ -8057,14 +8294,23 @@ mod view_tests {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 ui.set_dark(dark);
                 let signed = fixture.replace("header.d=relay.other.test", "header.d=relay.example.test");
+                let long = fixture.replace("compauth=pass", "compauth=permerror");
                 for (identity, raw) in [
                     ("aligned", signed.as_bytes()),
+                    ("long", long.as_bytes()),
                     ("held", signed.as_bytes()),
                     ("unaligned", fixture.as_bytes()),
                     ("softseal", crate::message_view::auth_tests::SOFTSEAL),
                 ] {
                     let info = crate::message_view::details(raw, &json!({}), &json!({"provider":"outlook"})).unwrap();
                     crate::message_view::show_details(ui, &info);
+                    let chips = ui.get_message_auth();
+                    let spf = chips.row_data(0).unwrap();
+                    assert_eq!(spf.outcome, "pass");
+                    assert!(!spf.green, "SPF is a route check");
+                    if identity == "long" {
+                        assert_eq!(chips.row_data(3).unwrap().outcome, "permerror");
+                    }
                     // The reading pane can start waiting while details are already open.
                     let reason = (identity == "held").then_some(crate::pictures::BlockReason::AwaitingEvidence);
                     crate::pictures::set_picture_reason(ui, reason, None);

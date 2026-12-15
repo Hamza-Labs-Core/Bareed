@@ -3,7 +3,7 @@ import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, I
 export { Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
-export struct MailHop { origin: string, receiver: string, at: string, delay: string }
+export struct MailHop { route: string, at: string, delay: string }
 export struct CategoryChip { name: string, swatch: color, has-color: bool }
 export struct CategoryOption { id: string, name: string, color-code: string, swatch: color, has-color: bool, checked: bool }
 export struct ColorPreset { code: string, label: string, swatch: color }
@@ -62,6 +62,12 @@ component RibbonMeasure inherits Label {
 // Slint 1.19 has no menu-item role. Expose an actionable list item with
 // its own name and default action, without announcing its decorative icon.
 component MenuRow inherits Rectangle {
+    in property <int> item-index;
+    in property <int> item-count;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-item-index: root.item-index;
+    accessible-item-count: root.item-count;
     in property <string> text;
     in property <image> icon;
     in property <bool> rtl;
@@ -103,6 +109,7 @@ component RibbonMenu inherits FocusScope {
     in-out property <int> current: -1;
     callback activate(int);
     callback search(string, int) -> int;
+    callback printable(string) -> bool;
     callback close();
     init => { self.focus(); }
     changed menu-id => { current = -1; scroll.content-y = 0px; self.focus(); }
@@ -136,7 +143,7 @@ component RibbonMenu inherits FocusScope {
             if (current >= 0 && current < count) { root.activate(current); }
             return accept;
         }
-        if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta && e.text != "") {
+        if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta && root.printable(e.text)) {
             current = root.search(e.text, current);
             return accept;
         }
@@ -148,12 +155,73 @@ component RibbonMenu inherits FocusScope {
         width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
         background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
         drop-shadow-blur: 12px; drop-shadow-color: #0003;
-        accessible-role: list; accessible-label: root.title;
+        accessible-role: list; accessible-label: root.title; accessible-item-count: root.count;
         TouchArea {}
         scroll := ScrollView {
             x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
             content-width: self.visible-width; content-height: root.count * 32px;
             VerticalLayout { alignment: start; @children }
+        }
+    }
+}
+
+component AuthPill inherits Rectangle {
+    in property <string> method;
+    in property <string> outcome;
+    in property <string> hint;
+    in property <bool> verified;
+    in property <bool> failed;
+    property <string> marker: @tr("Verified");
+    property <color> ink: Colors.dark ? Colors.ink : verified ? #1e4d33 : failed ? #b8323c : #252529;
+    accessible-role: text;
+    accessible-label: method + " · " + outcome + (verified ? " · " + marker : "");
+    accessible-description: hint;
+    height: 26px; border-radius: 13px; border-width: 1px;
+    // The fixed icon, three gaps and side padding take 50px. Never shrink text
+    // to fit a row: the enclosing layout moves the whole pill to the next line.
+    width: 52px + methodtext.preferred-width + dot.preferred-width + outcometext.preferred-width
+        + (verified ? marker-size.preferred-width + 18px : 0px);
+    background: verified ? (Colors.dark ? #16442e : #d6f4df)
+        : failed ? (Colors.dark ? #702326 : #ffe0e1) : Colors.toolbar;
+    border-color: Colors.dark ? Colors.edge : verified ? #b0e2c1 : failed ? #ffb9bc : #d4d1d8;
+    marker-size := Text { visible: false; text: root.marker; font-size: 11px; accessible-role: none; }
+    FlexboxLayout {
+        flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center;
+        padding-left: Dir.rtl ? 10px : 8px; padding-right: Dir.rtl ? 8px : 10px; spacing: 6px;
+        Image {
+            width: 14px; height: 14px; accessible-role: none;
+            source: root.verified ? @image-url("icons/accept.svg")
+                : root.failed ? @image-url("icons/cancel.svg") : @image-url("icons/info.svg");
+            colorize: root.verified || root.failed ? root.ink : Colors.muted;
+        }
+        methodtext := Label {
+            text: root.method; width: self.preferred-width; font-size: 12px; color: root.ink; accessible-role: none;
+        }
+        dot := Label {
+            text: "·"; width: self.preferred-width; font-size: 12px; color: root.ink; opacity: 0.55; accessible-role: none;
+        }
+        outcometext := Label {
+            text: root.outcome; width: self.preferred-width; font-size: 12px;
+            color: root.verified || root.failed ? root.ink : Colors.muted; accessible-role: none;
+        }
+        if root.verified: Rectangle {
+            width: marker-size.preferred-width + 12px; height: 18px; border-radius: 9px;
+            background: Colors.dark ? #ffffff20 : #ffffffa6;
+            Label {
+                text: root.marker; font-size: 11px; color: root.ink;
+                horizontal-alignment: center; accessible-role: none;
+            }
+        }
+    }
+    TouchArea {
+        changed has-hover => {
+            Tips.dismiss();
+            if (self.has-hover) {
+                Tips.center = self.absolute-position.x + self.width / 2;
+                Tips.top = self.absolute-position.y;
+                Tips.bottom = Tips.top + self.height;
+                Tips.message = root.hint;
+            }
         }
     }
 }
@@ -248,6 +316,7 @@ export component Desktop inherits Window {
     property <length> menu-top: 80px;
     out property <int> overflow-count: menu-name == "More" ? max(0, ribbon-commands.length - ribbon-count) : 0;
     callback menu-search(string, int, bool) -> int;
+    callback menu-character(string) -> bool;
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
@@ -456,6 +525,7 @@ export component Desktop inherits Window {
     in property <[MailHop]> message-hops;
     in property <bool> multiple-from;
     in property <bool> reconstructed;
+    in property <bool> proton-source;
     in property <bool> source-saving;
     callback cancel-export();
     callback write-clipboard(string);
@@ -657,6 +727,7 @@ export component Desktop inherits Window {
         if (id == "Send now") { return @tr("Send now"); }
         if (id == "Cancel send") { return @tr("Cancel send"); }
         if (id == "Cancel") { return @tr("Cancel"); }
+        if (id == "Discard") { return @tr("Discard"); }
         if (id == "Save") { return @tr("Save"); }
         if (id == "Save draft") { return @tr("Save draft"); }
         if (id == "Send later") { return @tr("Send later"); }
@@ -799,7 +870,7 @@ export component Desktop inherits Window {
                                     trigger => {
                                         if (main.menu-indicator && name != "Categorize") { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                         else {
-                                            if (name == "Categorize") { root.anchor = root.menu-start(unit.absolute-position.x, unit.width); }
+                                            if (name == "Categorize") { root.menu-top = 80px; root.anchor = root.menu-start(unit.absolute-position.x, unit.width); }
                                             root.cmd(name);
                                         }
                                     }
@@ -1970,12 +2041,15 @@ export component Desktop inherits Window {
     } }
     if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
-        title: root.caption(root.menu-name); count: root.flyout.length;
+        title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
+        count: root.flyout.length;
+        printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
         close => { root.flyout = []; shortcuts.focus(); }
         activate(i) => { root.activate-menu-item(root.flyout[i]); }
         for item[j] in root.flyout: MenuRow {
+            item-index: j; item-count: menu.count;
             rtl: root.rtl; active: menu.current == j; hover => { menu.current = j; }
             text: root.menu-label(item, j); icon: root.menu-icon(item);
             divider: root.menu-divider(item, j);
@@ -1983,7 +2057,9 @@ export component Desktop inherits Window {
         }
     }
     if root.cat-menu-open && root.form == "" && !root.cat-manage-open: cats := RibbonMenu {
+        printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,true); }
+        top: root.mode == "Calendar" ? 80px : root.menu-top;
         menu-width: 264px; title: @tr("Categorize"); count: root.cat-options.length + 2;
         anchor: root.mode == "Calendar" ? (root.rtl ? 6px : parent.width - self.menu-width)
             : root.anchor + (root.rtl ? root.menu-width - self.menu-width : 0px);
@@ -1994,6 +2070,7 @@ export component Desktop inherits Window {
             } else { root.open-category-dialog(i == root.cat-options.length); }
         }
         for opt[i] in root.cat-options: MenuRow {
+            item-index: i; item-count: cats.count;
             hover => { cats.current = i; }
             rtl: root.rtl; text: opt.name; checkable: true; checked: opt.checked;
             icon: opt.checked ? @image-url("icons/accept.svg") : @image-url("icons/categorize.svg");
@@ -2001,12 +2078,14 @@ export component Desktop inherits Window {
             trigger => { root.toggle-category(opt.name, !opt.checked); }
         }
         MenuRow {
+            item-index: root.cat-options.length; item-count: cats.count;
             hover => { cats.current = root.cat-options.length; }
             rtl: root.rtl; text: @tr("New category…"); icon: @image-url("icons/new.svg");
             divider: root.cat-options.length > 0; active: cats.current == root.cat-options.length;
             trigger => { root.open-category-dialog(true); }
         }
         MenuRow {
+            item-index: root.cat-options.length + 1; item-count: cats.count;
             hover => { cats.current = root.cat-options.length + 1; }
             rtl: root.rtl; text: @tr("Manage categories…"); icon: @image-url("icons/settings.svg");
             active: cats.current == root.cat-options.length + 1;
@@ -2090,7 +2169,7 @@ export component Desktop inherits Window {
         property <bool> source: root.form == "View message source";
         property <int> page: 0;
         property <[string]> names: [@tr("From"), @tr("Sender"), @tr("Reply-To"), @tr("To"), @tr("Cc"),
-            @tr("Sent"), @tr("Received"), @tr("Message-ID"), @tr("Size")];
+            @tr("header" => "Sent"), @tr("Received"), @tr("Message-ID"), @tr("Size")];
         property <[string]> methods: ["SPF", "DKIM", "DMARC", "compauth"];
         init => { self.focus(); }
         capture-key-pressed(e) => {
@@ -2115,7 +2194,8 @@ export component Desktop inherits Window {
                 if inspect.source && (root.source-pages > 0 || root.source-too-large): VerticalLayout {
                     vertical-stretch: 1; spacing: 8px;
                     if root.reconstructed: Label {
-                        text: @tr("Reconstructed from the local copy"); horizontal-alignment: Dir.start;
+                        text: root.proton-source ? @tr("Reconstructed from decrypted Proton Mail content") : @tr("Reconstructed from the local copy");
+                        horizontal-alignment: Dir.start;
                         wrap: word-wrap; color: Colors.muted;
                     }
                     if root.source-too-large: Label {
@@ -2160,6 +2240,7 @@ export component Desktop inherits Window {
                             Label {
                                 x: root.rtl ? parent.width - 108px : 0px; width: 108px;
                                 horizontal-alignment: root.rtl ? right : left; text: name; color: Colors.muted;
+                                accessible-role: text; accessible-label: name;
                             }
                             value := Label {
                                 x: root.rtl ? 0px : 116px; width: parent.width - 116px;
@@ -2168,42 +2249,24 @@ export component Desktop inherits Window {
                             }
                         }
                         Label { height: 28px; font-weight: 600; text: @tr("Authentication"); horizontal-alignment: root.rtl ? right : left; }
-                        HorizontalLayout { height: 26px; spacing: 6px;
-                            for item[i] in root.message-auth: Rectangle {
-                                property <int> index: root.rtl ? root.message-auth.length - 1 - i : i;
-                                property <AuthChip> chip: root.message-auth[self.index];
-                                property <string> hint: self.index == 0 ? @tr("SPF checks the sending server.")
-                                    : self.index == 1 ? @tr("Green means a valid DKIM signature matches the From domain.")
-                                    : self.index == 2 ? @tr("DMARC can pass through SPF alone.")
+                        FlexboxLayout {
+                            flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 7px;
+                            for chip[i] in root.message-auth: AuthPill {
+                                method: inspect.methods[i];
+                                outcome: root.auth-label(chip.outcome);
+                                verified: chip.green && root.picture-block-reason != "pending";
+                                failed: chip.outcome == "fail";
+                                hint: i == 0 ? @tr("SPF checks the sending server.")
+                                    : i == 1 ? @tr("Green means a valid DKIM signature matches the From domain.")
+                                    : i == 2 ? @tr("DMARC can pass through SPF alone.")
                                     : @tr("Microsoft combines several checks for this result.");
-                                accessible-role: text;
-                                accessible-description: self.hint;
-                                horizontal-stretch: self.index == 1 ? 3 : 2;
-                                border-radius: 12px;
-                                background: self.chip.green && root.picture-block-reason != "pending" ? (Colors.dark ? #16442e : #d6f4df)
-                                    : self.chip.outcome == "fail" ? (Colors.dark ? #702326 : #ffe0e1) : Colors.toolbar;
-                                Label {
-                                    horizontal-alignment: center; font-size: 12px;
-                                    text: inspect.methods[parent.index] + " · " + root.auth-label(parent.chip.outcome);
-                                }
-                                TouchArea {
-                                    changed has-hover => {
-                                        Tips.dismiss();
-                                        if (self.has-hover) {
-                                            Tips.center = self.absolute-position.x + self.width / 2;
-                                            Tips.top = self.absolute-position.y;
-                                            Tips.bottom = Tips.top + self.height;
-                                            Tips.message = parent.hint;
-                                        }
-                                    }
-                                }
                             }
                         }
                         Label { height: 28px; font-weight: 600; text: @tr("Received hops"); horizontal-alignment: root.rtl ? right : left; }
                         if root.message-hops.length == 0: Label { text: @tr("No Received headers."); horizontal-alignment: root.rtl ? right : left; }
                         for hop in root.message-hops: VerticalLayout { spacing: 3px;
-                            Label {
-                                text: root.rtl ? hop.receiver + " ← " + hop.origin : hop.origin + " → " + hop.receiver;
+                            if hop.route != "": Label {
+                                text: hop.route;
                                 horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
                             }
                             Label {

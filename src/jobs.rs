@@ -709,11 +709,13 @@ pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Res
         return Source::reconstructed(&message);
     }
     let mut bytes = Vec::new();
-    if message["size"].as_u64().is_some_and(|n| n > crate::provider::SOURCE_LIMIT as u64)
+    let source = if message["size"].as_u64().is_some_and(|n| n > crate::provider::SOURCE_LIMIT as u64)
         || !read_source(s, &config, &remote, None, &mut bytes)? {
-        return Ok(Source::remote(s.clone(), account, id, remote));
-    }
-    Ok(Source::new(bytes))
+        Source::remote(s.clone(), account, id, remote)
+    } else {
+        Source::new(bytes)
+    };
+    Ok(source.for_provider(&val(&config, "/provider")))
 }
 
 pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, path: &std::path::Path,

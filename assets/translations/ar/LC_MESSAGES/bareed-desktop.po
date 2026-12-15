@@ -1892,6 +1892,12 @@ msgstr "عدم حظر المرسِل أبدًا"
 msgid "Retry placing"
 msgstr "إعادة محاولة تحديد الموقع"
 
+msgid "Discard"
+msgstr "تجاهل"
+
+msgid "Discard the waiting changes to this message? The next sync will show the server’s copy."
+msgstr "هل تريد تجاهل التغييرات المنتظرة على هذه الرسالة؟ ستظهر نسخة الخادم عند المزامنة التالية."
+
 msgid "Discard waiting changes"
 msgstr "تجاهل التغييرات المنتظرة"
 
@@ -3433,6 +3439,16 @@ msgstr "{} محظور عبر إدخال النطاق {}. أزِله من الح�
 
 msgid "{} is still blocked. Remove it in Accounts → Junk email or More → Junk email options…"
 msgstr "{} لا يزال محظورًا. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"
+
+msgctxt "header"
+msgid "Sent"
+msgstr "تاريخ الإرسال"
+
+msgid "Verified"
+msgstr "تم التحقق"
+
+msgid "Reconstructed from decrypted Proton Mail content"
+msgstr "أُعيد إنشاء الرسالة من محتوى Proton Mail بعد فك تشفيره"
 
 msgid "Message details"
 msgstr "تفاصيل الرسالة"

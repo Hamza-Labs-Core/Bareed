@@ -2680,7 +2680,10 @@ pub(crate) fn authentication_results(input: &PolicyInput) -> Value {
     let verdict = authorship(input);
     let mut results = serde_json::json!({});
     if let Some(domain) = verdict.signed_domain() {
+        // A signed verdict means the aligned DKIM clause passed. An unrelated
+        // signature's failure must not replace that result in the details.
         results["signedDomain"] = Value::from(domain);
+        results["dkim"] = Value::from("pass");
     }
     let host = Some(input.trusted_auth_host.as_str());
     let rank = |s: &str| match s {
@@ -2694,12 +2697,13 @@ pub(crate) fn authentication_results(input: &PolicyInput) -> Value {
         for clause in auth_clauses(&header.value) {
             let method = clause.method.as_str();
             match method {
+                "dkim" if verdict.signed_domain().is_some() => continue,
                 "spf" | "dkim" | "dmarc" => {}
                 "compauth" if input.provider == ReceivingProvider::Microsoft => {}
                 _ => continue,
             }
             // This label only explains an unrelated signature. It cannot grant trust.
-            if method == "dkim" && clause.result == "pass" && verdict.signed_domain().is_none()
+            if method == "dkim" && clause.result == "pass"
                 && clause.domain(&["header.d", "header.i"]).zip(address_domain(&input.sender))
                     .is_some_and(|(signer, sender)| signer != sender)
             {
