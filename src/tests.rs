@@ -15083,7 +15083,7 @@ mod toolbar {
     use std::time::Duration;
     slint::slint! {
         #[edition = "1.19"]
-        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/desktop.slint";
+        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/widgets.slint";
         export component Probe inherits Window {
             in property <bool> active;
             in property <string> action;
@@ -15100,6 +15100,7 @@ mod toolbar {
         }
         export component InfoBarProbe inherits Window {
             in property <bool> rtl;
+            in property <string> warning: @tr("Pictures were blocked to protect your privacy");
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
@@ -15121,7 +15122,7 @@ mod toolbar {
                 y: 0px;
                 width: root.bar-w;
                 rtl: root.rtl;
-                message: @tr("Pictures were blocked to protect your privacy");
+                message: root.warning;
                 action1-text: @tr("Download pictures");
                 action1-hint: @tr("Download pictures for this message");
                 action2-text: root.a2-text;
@@ -15211,6 +15212,78 @@ mod toolbar {
         assert_eq!(ui.get_tip(), "Focused");
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
         assert_eq!(ui.get_tip(), "");
+    }
+
+    fn link_warning() -> InfoBarProbe {
+        use crate::pictures::{self, BlockReason, Decision, PolicyInput};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = InfoBarProbe::new().unwrap();
+        let desktop = crate::Desktop::new().unwrap();
+        let policy = PolicyInput {
+            sender: "x@rj.com".into(),
+            html: r#"<a href="https://click.esp-tracker.test/abc">rj.com</a>
+                <a href="https://click.esp-tracker.test/def">paypal.com</a>"#.into(),
+            ..Default::default()
+        };
+        let (decision, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
+        let Decision::Block(reason) = decision else { panic!("expected link warning") };
+        assert_eq!(reason, BlockReason::LinkDomainMismatch);
+        pictures::set_picture_reason(&desktop, Some(reason), link);
+        assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+        ui.set_warning(desktop.get_suspicious_picture_message());
+        ui.set_a2_text("".into());
+        ui
+    }
+
+    #[test]
+    fn suspicious_reasons_wrap() {
+        let ui = link_warning();
+        ui.set_bar_w(260.);
+        for rtl in [false, true] {
+            ui.set_rtl(rtl);
+            let h = ui.get_bar_h();
+            assert!(h > 30., "expected wrapped warning, got {h}px");
+            if rtl {
+                assert!(ui.get_a1_x() + ui.get_a1_w() <= ui.get_msg_x());
+            } else {
+                assert!(ui.get_msg_x() + ui.get_msg_w() <= ui.get_a1_x());
+            }
+        }
+    }
+
+    #[test]
+    fn suspicious_reasons_hosts() {
+        let ui = link_warning();
+        let label = ui.get_bar_label();
+        assert!(label.contains("paypal.com") && label.contains("click.esp-tracker.test"), "{label}");
+        assert!(label.contains(&crate::bidi::safe_address("paypal.com")));
+        assert!(label.contains(&crate::bidi::safe_address("click.esp-tracker.test")));
+        assert!(!label.contains('…') && !label.contains("..."));
+    }
+
+    #[test]
+    fn suspicious_reasons_clear_previous_hosts() {
+        use crate::pictures::{self, BlockReason, PolicyInput};
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        let policy = PolicyInput {
+            html: r#"<a href="https://evil.test">bank.com</a>"#.into(),
+            ..Default::default()
+        };
+        let (_, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
+        pictures::set_picture_reason(&desktop, Some(BlockReason::LinkDomainMismatch), link);
+        assert!(desktop.get_suspicious_picture_message().contains("bank.com"));
+        for (reason, text) in [
+            (BlockReason::AuthFailure, "failed authentication"),
+            (BlockReason::DisplayNameImpersonation, "different email address"),
+            (BlockReason::ProviderSpamFlag, "marked this message as spam"),
+        ] {
+            pictures::set_picture_reason(&desktop, Some(reason), None);
+            assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+            assert!(desktop.get_suspicious_picture_message().contains(text));
+            assert!(desktop.get_picture_warning().shown.is_empty());
+            assert!(desktop.get_picture_warning().target.is_empty());
+        }
     }
 
     #[test]

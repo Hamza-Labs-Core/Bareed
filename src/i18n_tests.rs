@@ -1132,8 +1132,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     }
 
     // 1a. Verify every Slint @tr(...) call is present and translated.
-    let slint_src =
-        std::fs::read_to_string(root.join("src/ui/desktop.slint")).expect("read desktop.slint");
+    let slint_src = ["desktop.slint", "widgets.slint"]
+        .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
+        .join("\n");
     let slint_keys = extract_slint_tr_keys(&slint_src);
     assert!(
         slint_keys.len() >= 100,
@@ -1567,8 +1568,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
 #[test]
 fn no_untranslated_user_visible_literals_in_slint() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let slint_src =
-        std::fs::read_to_string(root.join("src/ui/desktop.slint")).expect("read desktop.slint");
+    let slint_src = ["desktop.slint", "widgets.slint"]
+        .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
+        .join("\n");
 
     // Non-translatable symbols, brand name, formatting marks, and technical placeholders.
     let allowlist: BTreeSet<&str> = [

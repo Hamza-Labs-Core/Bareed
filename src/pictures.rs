@@ -2563,19 +2563,34 @@ fn effective_href_host(href: &str) -> Option<String> {
     u.host_str().and_then(idna_normalize_host)
 }
 
-fn link_text_mismatches_host(href_host: &str, link_text: &str) -> bool {
-    let href_dom = registrable_domain(href_host);
-    for shown_host in extract_hosts_from_link_text(link_text) {
-        if registrable_domain(&shown_host) != href_dom {
-            return true;
-        }
-    }
-    false
+#[derive(Debug)]
+pub(crate) struct LinkMismatch {
+    shown: String,
+    target: String,
 }
 
-/// True if any HTML `<a>` tag's visible text displays a URL or domain whose
-/// registrable domain does not match the `href` target domain.
-pub fn link_domain_mismatch(html: &str) -> bool {
+fn link_text_mismatch(
+    target: String,
+    link_text: &str,
+    sender_domain: Option<&str>,
+) -> Option<LinkMismatch> {
+    let target_domain = registrable_domain(&target);
+    for shown in extract_hosts_from_link_text(link_text) {
+        let domain = registrable_domain(&shown);
+        if domain != target_domain && Some(domain.as_str()) != sender_domain {
+            return Some(LinkMismatch { shown, target });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn link_domain_mismatch(html: &str) -> bool {
+    first_link_mismatch(html, None).is_some()
+}
+
+/// Keep the first deceptive pair so the warning describes exactly what blocked pictures.
+fn first_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
     let bounded = if html.len() > HTML_LIMIT {
         let mut cut = HTML_LIMIT;
         while cut > 0 && !html.is_char_boundary(cut) {
@@ -2590,14 +2605,14 @@ pub fn link_domain_mismatch(html: &str) -> bool {
         .windows(2)
         .any(|w| w[0] == b'<' && matches!(w[1], b'a' | b'A'))
     {
-        return false;
+        return None;
     }
     let mut current_href_host: Option<String> = None;
     let mut link_text = String::new();
     let mut links_checked = 0usize;
-    let mut mismatch = false;
+    let mut mismatch = None;
     tokens(bounded, |token| {
-        if mismatch || links_checked >= MAX_LINKS_TO_CHECK {
+        if mismatch.is_some() || links_checked >= MAX_LINKS_TO_CHECK {
             return;
         }
         match token {
@@ -2606,8 +2621,8 @@ pub fn link_domain_mismatch(html: &str) -> bool {
                     // Flush any unclosed prior `<a>` before starting the next.
                     if let Some(prev_host) = current_href_host.take() {
                         links_checked += 1;
-                        if link_text_mismatches_host(&prev_host, &link_text) {
-                            mismatch = true;
+                        mismatch = link_text_mismatch(prev_host, &link_text, sender_domain);
+                        if mismatch.is_some() {
                             return;
                         }
                         if links_checked >= MAX_LINKS_TO_CHECK {
@@ -2624,9 +2639,7 @@ pub fn link_domain_mismatch(html: &str) -> bool {
                 } else {
                     if let Some(href_host) = current_href_host.take() {
                         links_checked += 1;
-                        if link_text_mismatches_host(&href_host, &link_text) {
-                            mismatch = true;
-                        }
+                        mismatch = link_text_mismatch(href_host, &link_text, sender_domain);
                     }
                     link_text.clear();
                 }
@@ -2643,11 +2656,9 @@ pub fn link_domain_mismatch(html: &str) -> bool {
             _ => {}
         }
     });
-    if !mismatch && links_checked < MAX_LINKS_TO_CHECK {
+    if mismatch.is_none() && links_checked < MAX_LINKS_TO_CHECK {
         if let Some(href_host) = current_href_host.take() {
-            if link_text_mismatches_host(&href_host, &link_text) {
-                mismatch = true;
-            }
+            mismatch = link_text_mismatch(href_host, &link_text, sender_domain);
         }
     }
     mismatch
@@ -2679,10 +2690,10 @@ pub fn has_provider_spam_flag(
 /// display-name or link-domain impersonation, provider spam flag (unless cleared
 /// by a local Not-junk override outside Junk), or global "Ask before downloading"
 /// for untrusted senders. Anything missing, unresolved, or ambiguous allows.
-pub fn decide_pictures(
+pub(crate) fn decide_pictures_with_link(
     input: &PolicyInput,
     trusted_sender: impl FnOnce(&str, &str) -> bool,
-) -> Decision {
+) -> (Decision, Option<LinkMismatch>) {
     // Hard blocks cannot be bypassed by one-time consent.
     let in_junk_folder = is_junk_folder(&input.folder, &input.folder_role, input.provider);
     let hard_junk = in_junk_folder
@@ -2695,16 +2706,16 @@ pub fn decide_pictures(
                 &input.labels,
             ));
     if hard_junk {
-        return Decision::Block(BlockReason::Junk);
+        return (Decision::Block(BlockReason::Junk), None);
     }
     if input.sender_blocked {
-        return Decision::Block(BlockReason::BlockedSender);
+        return (Decision::Block(BlockReason::BlockedSender), None);
     }
     if input.once {
-        return Decision::Allow;
+        return (Decision::Allow, None);
     }
     if input.picture_blocked {
-        return Decision::Block(BlockReason::PictureBlocked);
+        return (Decision::Block(BlockReason::PictureBlocked), None);
     }
     let auth = evaluate_auth_with_host(
         &input.auth_headers,
@@ -2712,13 +2723,18 @@ pub fn decide_pictures(
         (!input.trusted_auth_host.is_empty()).then_some(input.trusted_auth_host.as_str()),
     );
     if auth == AuthOutcome::Fail {
-        return Decision::Block(BlockReason::AuthFailure);
+        return (Decision::Block(BlockReason::AuthFailure), None);
     }
     if display_name_impersonates(&input.from_name, &input.sender) {
-        return Decision::Block(BlockReason::DisplayNameImpersonation);
+        return (Decision::Block(BlockReason::DisplayNameImpersonation), None);
     }
-    if link_domain_mismatch(&input.html) {
-        return Decision::Block(BlockReason::LinkDomainMismatch);
+    // A brand may route its own links through a tracker. Missing authentication
+    // is inconclusive, while an explicit failure already blocked above.
+    let sender_domain = input.sender.rsplit_once('@')
+        .and_then(|(_, host)| idna_normalize_host(host))
+        .map(|host| registrable_domain(&host));
+    if let Some(link) = first_link_mismatch(&input.html, sender_domain.as_deref()) {
+        return (Decision::Block(BlockReason::LinkDomainMismatch), Some(link));
     }
     if !input.not_junk_override
         && has_provider_spam_flag(
@@ -2727,7 +2743,7 @@ pub fn decide_pictures(
             &input.labels,
         )
     {
-        return Decision::Block(BlockReason::ProviderSpamFlag);
+        return (Decision::Block(BlockReason::ProviderSpamFlag), None);
     }
     // Global "Ask before downloading pictures" toggle:
     // - Sent, Drafts, and Outbox stay trusted.
@@ -2736,15 +2752,23 @@ pub fn decide_pictures(
     //   are allowed.
     if input.ask_before_downloading {
         if is_own_mail_folder(&input.folder, &input.folder_role) {
-            return Decision::Allow;
+            return (Decision::Allow, None);
         }
         if trusted_sender(&input.account, &input.sender) {
-            return Decision::Allow;
+            return (Decision::Allow, None);
         }
-        return Decision::Block(BlockReason::AskBeforeDownloading);
+        return (Decision::Block(BlockReason::AskBeforeDownloading), None);
     }
     // Block only on positive evidence: missing, unresolved, or ambiguous evidence -> ALLOW.
-    Decision::Allow
+    (Decision::Allow, None)
+}
+
+#[cfg(test)]
+pub fn decide_pictures(
+    input: &PolicyInput,
+    trusted_sender: impl FnOnce(&str, &str) -> bool,
+) -> Decision {
+    decide_pictures_with_link(input, trusted_sender).0
 }
 
 pub(crate) struct BannerState {
@@ -2752,7 +2776,8 @@ pub(crate) struct BannerState {
     pub trusted: bool,
     pub known_sender: bool,
     pub sender: String,
-    pub block_reason: &'static str,
+    pub block_reason: Option<BlockReason>,
+    pub link: Option<LinkMismatch>,
     pub is_junk: bool,
     pub failed_pictures: bool,
     pub enriched_policy: Option<Value>,
@@ -2795,6 +2820,27 @@ fn install(
     w.picture_version = Some(version);
 }
 
+pub(crate) fn set_picture_reason(
+    ui: &Desktop,
+    reason: Option<BlockReason>,
+    link: Option<LinkMismatch>,
+) {
+    ui.set_picture_block_reason(reason.map(BlockReason::ui_code).unwrap_or_default().into());
+    let mut detail = crate::PictureWarning::default();
+    detail.kind = match reason {
+        Some(BlockReason::AuthFailure) => "auth",
+        Some(BlockReason::DisplayNameImpersonation) => "display-name",
+        Some(BlockReason::ProviderSpamFlag) => "spam",
+        Some(BlockReason::LinkDomainMismatch) if link.is_some() => "link",
+        _ => "",
+    }.into();
+    if let (Some(BlockReason::LinkDomainMismatch), Some(link)) = (reason, link) {
+        detail.shown = crate::bidi::safe_address(&link.shown).into();
+        detail.target = crate::bidi::safe_address(&link.target).into();
+    }
+    ui.set_picture_warning(detail);
+}
+
 /// Applies the picture InfoBar/banner state *before* `install()`'s steady-body
 /// `picture_version` early return, so a policy-only change updates the banner
 /// without reinstalling unchanged body blocks. Also reconciles bounded Graph
@@ -2822,7 +2868,7 @@ pub(crate) fn install_with_banner(
     ui.set_trusted_pictures(banner.trusted);
     ui.set_known_sender(banner.known_sender);
     ui.set_picture_sender(crate::bidi::safe_address(&banner.sender).into());
-    ui.set_picture_block_reason(banner.block_reason.into());
+    set_picture_reason(ui, banner.block_reason, banner.link);
     ui.set_failed_pictures(banner.failed_pictures);
     if banner.is_junk {
         ui.set_junk_message(true);
@@ -2860,7 +2906,8 @@ pub(crate) fn render_local(w: &mut crate::workspace::Workspace, ui: &Desktop, ht
             trusted: false,
             known_sender: false,
             sender: String::new(),
-            block_reason: if has_remote { "privacy" } else { "" },
+            block_reason: has_remote.then_some(BlockReason::AskBeforeDownloading),
+            link: None,
             is_junk: false,
             failed_pictures: blocks.iter().any(|b| b.failed),
             enriched_policy: None,
@@ -3071,7 +3118,8 @@ fn spawn_policy_headers_fetch(
                                 trusted: false,
                                 known_sender: !sender.is_empty(),
                                 sender,
-                                block_reason: reason.ui_code(),
+                                block_reason: Some(reason),
+                                link: None,
                                 is_junk: false,
                                 failed_pictures: false,
                                 enriched_policy: Some(Value::Object(reconciled)),
@@ -3257,7 +3305,7 @@ impl Worker {
                     let mut policy_once = false;
                     let mut explicitly_allowed_sender = false;
                     let mut own_mail_folder = false;
-                    let (allowed, blocked, trusted, block_reason, is_junk_decision) = if !has_remote
+                    let (allowed, blocked, trusted, block_reason, link) = if !has_remote
                     {
                         // Short-circuit before any policy or DB lookups when the message has no
                         // remote HTTPS images (only inline cid:/data: images may still decode).
@@ -3286,8 +3334,8 @@ impl Worker {
                             false,
                             false,
                             false,
-                            if junk { BlockReason::Junk.ui_code() } else { "" },
-                            junk,
+                            junk.then_some(BlockReason::Junk),
+                            None,
                         )
                     } else {
                         let mut read_error = None::<String>;
@@ -3356,7 +3404,7 @@ impl Worker {
                             ));
                         own_mail_folder = is_own_mail_folder(&policy.folder, &policy.folder_role);
 
-                        let base_decision = decide_pictures(&policy, |acct, addr| {
+                        let (base_decision, link) = decide_pictures_with_link(&policy, |acct, addr| {
                             let k = (acct.to_owned(), addr.to_owned());
                             if denied.contains(&k) || denied_blocked_senders.contains(&k) {
                                 return false;
@@ -3446,13 +3494,11 @@ impl Worker {
                         let allowed = matches!(decision, Decision::Allow);
                         let blocked = !allowed;
                         let block_reason = match decision {
-                            Decision::Block(r) if blocked || r == BlockReason::Junk => r.ui_code(),
-                            _ => "",
+                            Decision::Block(r) => Some(r),
+                            Decision::Allow => None,
                         };
-                        let is_junk_decision =
-                            matches!(decision, Decision::Block(BlockReason::Junk));
                         let trusted = explicitly_allowed && allowed;
-                        (allowed, blocked, trusted, block_reason, is_junk_decision)
+                        (allowed, blocked, trusted, block_reason, link)
                     };
                     // Old Outlook attachment caches may predate Content-ID.
                     if blocks.iter().any(|b| {
@@ -3619,7 +3665,8 @@ impl Worker {
                                     known_sender: !job.sender.is_empty(),
                                     sender: job.sender,
                                     block_reason,
-                                    is_junk: is_junk_decision,
+                                    link,
+                                    is_junk: block_reason == Some(BlockReason::Junk),
                                     failed_pictures,
                                     enriched_policy: None,
                                 },
@@ -4233,6 +4280,50 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, false));
         drop(worker);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn suspicious_reasons_brand_tracking() {
+        for (sender, shown) in [
+            ("x@rj.com", "rj.com"),
+            ("x@rj.com", "www.rj.com/offers"),
+            ("x@news.rj.com", "rj.com"),
+        ] {
+            let mut input = PolicyInput {
+                sender: sender.into(),
+                trusted_auth_host: "mx.test".into(),
+                auth_headers: vec![AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.test; dmarc=pass header.from=rj.com".into(),
+                    above_boundary: true,
+                }],
+                html: format!(r#"<a href="https://click.esp-tracker.test/abc">{shown}</a>"#),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_auth_with_host(&input.auth_headers, input.provider, Some("mx.test")),
+                AuthOutcome::Pass
+            );
+            assert_eq!(decide_pictures(&input, |_, _| false), Decision::Allow, "{sender} {shown}");
+            let mut other = input.clone();
+            other.html = r#"<a href="https://click.esp-tracker.test/abc">paypal.com</a>"#.into();
+            assert_eq!(
+                decide_pictures(&other, |_, _| false),
+                Decision::Block(BlockReason::LinkDomainMismatch)
+            );
+            input.auth_headers[0].value = "mx.test; dmarc=fail header.from=rj.com".into();
+            assert_eq!(
+                decide_pictures(&input, |_, _| false),
+                Decision::Block(BlockReason::AuthFailure)
+            );
+            input.auth_headers.clear();
+            assert_eq!(decide_pictures(&input, |_, _| false), Decision::Allow);
+            input.html.push_str(r#"<a href="https://click.esp-tracker.test/abc">paypal.com</a>"#);
+            assert_eq!(
+                decide_pictures(&input, |_, _| false),
+                Decision::Block(BlockReason::LinkDomainMismatch)
+            );
+        }
     }
 
     #[test]
