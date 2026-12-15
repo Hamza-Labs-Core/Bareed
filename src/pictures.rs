@@ -671,7 +671,7 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
 /// default until positive block evidence is fetched.
 /// v2 requires explicit `aboveBoundary` metadata on every `authHeaders` entry
 /// and full header-only (`BODY.PEEK[HEADER]`) trace-block extraction.
-pub const POLICY_EVIDENCE_VERSION: u64 = 2;
+pub const POLICY_EVIDENCE_VERSION: u64 = 3;
 
 const MAX_AUTH_HEADERS: usize = 16;
 const MAX_HEADER_VALUE_CHARS: usize = 2048;
@@ -998,6 +998,10 @@ pub fn apply_policy_headers<'a>(
     let mut auth_headers = Vec::new();
     let mut spam_flag: Option<String> = None;
     let mut exchange_scl: Option<i64> = None;
+    // Only retain bounded envelope fields before the first external hop.
+    // Bind them to the receiving host, checked against the account on read.
+    let mut envelope = Vec::new();
+    let mut receiver = String::new();
     let mut seen_external_received = false;
     for (name, raw_val) in headers {
         let val = raw_val.trim();
@@ -1008,6 +1012,17 @@ pub fn apply_policy_headers<'a>(
             if seen_external_received {
                 break;
             }
+            let words: Vec<_> = val.split_whitespace().take(256).collect();
+            if let Some(by) = words.iter().rposition(|s| s.eq_ignore_ascii_case("by")) {
+                if let Some(host) = words.get(by + 1) {
+                    receiver = host.trim_end_matches('.').chars().take(255).collect();
+                    if let Some(pair) = words[by..].windows(2).find(|p| p[0].eq_ignore_ascii_case("for")) {
+                        if envelope.len() < 16 && pair[1].len() <= 324 {
+                            envelope.push(serde_json::json!({"field":"for","value":pair[1],"host":receiver}));
+                        }
+                    }
+                }
+            }
             if is_external_received(val) {
                 seen_external_received = true;
             }
@@ -1017,6 +1032,12 @@ pub fn apply_policy_headers<'a>(
             break;
         }
         let above_boundary = !seen_external_received;
+        if above_boundary && envelope.len() < 16 && val.len() <= 1024
+            && ["Delivered-To", "X-Original-To", "Envelope-To", "X-Forwarded-To", "X-Forwarded-For",
+                "X-MS-Exchange-Organization-OriginalEnvelopeRecipients"].iter().any(|f| name.eq_ignore_ascii_case(f))
+        {
+            envelope.push(serde_json::json!({"field":name.to_ascii_lowercase(),"value":val}));
+        }
         if name.eq_ignore_ascii_case("Authentication-Results") {
             if auth_headers.len() < MAX_AUTH_HEADERS {
                 let bounded: String = val.chars().take(MAX_HEADER_VALUE_CHARS).collect();
@@ -1047,6 +1068,11 @@ pub fn apply_policy_headers<'a>(
             exchange_scl = val.parse::<i64>().ok();
         }
     }
+    target["deliveryTrace"] = if receiver.is_empty() || envelope.is_empty() {
+        Value::Null
+    } else {
+        serde_json::json!({"receiver":receiver,"fields":envelope})
+    };
     target["authHeaders"] = Value::Array(auth_headers);
     target["spamFlag"] = spam_flag.map(Value::String).unwrap_or(Value::Null);
     target["exchangeScl"] = exchange_scl
@@ -1657,7 +1683,7 @@ fn auth_headers_failed(headers: &[&AuthHeader], provider: ReceivingProvider) -> 
     dmarc_actionable_fail
 }
 
-fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
+pub(crate) fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
     let id = id.trim().trim_end_matches('.').to_ascii_lowercase();
     let host = trusted_host.trim().trim_end_matches('.').to_ascii_lowercase();
     if id.is_empty() || host.is_empty() {
@@ -2327,11 +2353,14 @@ pub(crate) fn install_with_banner(
         banner.enriched_policy.as_ref().and_then(Value::as_object),
         w.selected.as_object_mut(),
     ) {
-        for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
+        for field in ["bccRecipients","deliveryTrace","authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
             if let Some(val) = enriched.get(field) {
                 selected.insert(field.to_owned(), val.clone());
             }
         }
+    }
+    if banner.enriched_policy.is_some() {
+        w.refresh_recipients(ui);
     }
     ui.set_blocked_pictures(banner.blocked);
     ui.set_trusted_pictures(banner.trusted);
@@ -2519,6 +2548,7 @@ fn spawn_policy_headers_fetch(
         );
         let mut reconciled = serde_json::Map::new();
         for field in [
+            "bccRecipients", "deliveryTrace",
             "authHeaders",
             "spamFlag",
             "exchangeScl",
@@ -6140,7 +6170,7 @@ Subject: Spoofed flags\r\n\r\nHello";
 
     #[test]
     fn legacy_auth_records_without_above_boundary_are_ignored() {
-        assert_eq!(POLICY_EVIDENCE_VERSION, 2);
+        assert_eq!(POLICY_EVIDENCE_VERSION, 3);
         // Legacy `authHeaders` without `aboveBoundary` boolean metadata are ignored.
         let legacy_no_flag = json!({
             "folder": "INBOX",

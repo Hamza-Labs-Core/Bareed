@@ -133,6 +133,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "auto-replies",
     "backfill",
     "picture-sync",
+    "person",
     "brief",
     "cal-dirty",
     "cal-pending",
@@ -651,6 +652,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
 mod ribbon;
+mod people;
 
 pub struct Store {
     db: TransactionDB,
@@ -952,6 +954,8 @@ impl AccountMeta {
 }
 #[derive(Default)]
 struct WriteBatchCtx {
+    // Address postings are flushed in key order with the correspondent indexes.
+    person_posts: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     accounts: std::collections::HashMap<String, AccountMeta>,
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
     correspondents: BTreeSet<Vec<u8>>,
@@ -1273,7 +1277,7 @@ impl Store {
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
         }
-        let search = key(&["settings", "search-index"]);
+        let search = key(&["settings", "search-index-people-v1"]);
         if store.db.get(&search)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(search, b"1")?;
         }
@@ -2496,6 +2500,9 @@ impl Store {
             .collect()
     }
     fn has_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
+        if let Some(k) = self.person_keys(account,id,msg).first() {
+            if tx.get(k)?.is_none() { return Ok(false); }
+        }
         let (title, sender, address) = Self::search_fields(msg);
         let prefix: String = format!("{title} {sender} {address}").to_lowercase().chars().take(3).collect();
         let Some(token) = self.tokens(&prefix).into_iter().next() else {
@@ -2693,7 +2700,10 @@ impl Store {
     /// Takes a message out of the lists, search and conversation index, and
     /// off its conversation's counters if it was counted there.
     fn unlist(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
-        if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg)? {
+        let mut ctx = WriteBatchCtx::default();
+        let removed = self.unlist_inner(tx, account, id, msg, &mut ctx)?;
+        self.flush_people(tx,&mut ctx)?;
+        if let Some((folder, tab, unread)) = removed {
             self.adjust_tabstat(tx, account, &[(folder, tab, -1, if unread { -1 } else { 0 })])?;
         }
         Ok(())
@@ -2701,10 +2711,13 @@ impl Store {
     /// Like `unlist`, but returns the removed `(folder, tab, unread)` counter
     /// delta so `write_mail` can merge and apply old+new tabstat updates in
     /// sorted key order.
-    fn unlist_inner(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<(String, &'static str, bool)>> {
+    fn unlist_inner(&self, tx: &Tx, account: &str, id: &str, msg: &Value, ctx:&mut WriteBatchCtx) -> Result<Option<(String, &'static str, bool)>> {
         let group = self.group(tx, account, id, msg)?;
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
         let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
+        for k in self.person_keys(account,id,msg) {
+            ctx.person_posts.insert(k,None);
+        }
         for k in self.listing(account, id, msg, &group).0 {
             tx.delete(k)?;
         }
@@ -3151,7 +3164,7 @@ impl Store {
         self.index_search_in(INDEX_BATCH, cancelled)
     }
     pub fn index_search_in(&self, size: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
-        self.index_mail_in("search-index", size, usize::MAX, cancelled)
+        self.index_mail_in("search-index-people-v1", size, usize::MAX, cancelled)
     }
     fn index_mail_in(&self, marker: &str, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let mut indexed = self.index_set_aside(cancelled)?;
@@ -3924,6 +3937,8 @@ impl Store {
             let text: String = val(&msg, "/body/content").chars().take(4000).collect();
             out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
                 "address":val(&msg, "/from/emailAddress/address"),"date":msg["receivedDateTime"],
+                "from":msg["from"],"toRecipients":msg["toRecipients"],"ccRecipients":msg["ccRecipients"],
+                "bccRecipients":msg["bccRecipients"],"deliveryTrace":msg["deliveryTrace"],
                 "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"text":text,
                 "categories":crate::categories::names_of(&msg)}));
         }
@@ -4183,6 +4198,7 @@ impl Store {
             }
         }
         ctx.correspondents.clear();
+        self.flush_people(tx,ctx)?;
         if !ctx.tab_deltas.is_empty() {
             let mut by_account: std::collections::BTreeMap<&str, Vec<(String, &'static str, i64, i64)>> =
                 Default::default();
@@ -4305,7 +4321,7 @@ impl Store {
             None => msg,
         };
         if let Some(old) = old {
-            if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
+            if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old, ctx)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
                 entry.0 -= 1;
                 if unread {
@@ -4319,6 +4335,9 @@ impl Store {
         let (keys, brief) = self.listing(account, id, msg, &group);
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
+        for k in self.person_keys(account,id,msg) {
+            ctx.person_posts.insert(k,Some(summary_key.clone()));
+        }
         tx.put(&summary_key, encoded)?;
         for k in keys {
             tx.put(k, &summary_key)?;
@@ -4564,6 +4583,11 @@ impl Store {
         match scope {
             Scope::Label(label) => prefixes.push(key(&["label", account, label])),
             Scope::Folder(f) if f == "@star" => prefixes.push(key(&["list", account, "@star"])),
+            Scope::All if !filter.participant.is_empty()
+                && self.db.get(key(&["settings","search-index-people-v1"]))?.is_some() => {
+                let tag=self.keyed_tag(b"person",&filter.participant[0].to_lowercase());
+                prefixes.push(key(&["person",account,&tag,"all"]));
+            }
             Scope::All if filter.flagged => prefixes.push(key(&["list", account, "@star"])),
             Scope::Folder(f) => prefixes.extend(self.candidates(account, f, &tokens, cancelled)),
             Scope::All => {
@@ -4823,8 +4847,16 @@ impl Store {
             && f.words.iter().all(|w| title.contains(w) || sender.contains(w) || address.contains(w))
             && f.from.iter().all(|w| sender.contains(w) || address.contains(w))
             && f.subject.iter().all(|w| title.contains(w));
-        if !ok || (f.to.is_empty() && !f.attachment) {
+        if !ok || (f.participant.is_empty() && f.to.is_empty() && !f.attachment) {
             return Ok(ok);
+        }
+        if !f.participant.is_empty() {
+            let Some(msg) = whole(&val(v,"/id"))? else {return Ok(false)};
+            for addr in &f.participant {
+                if address != *addr && !["toRecipients","ccRecipients","bccRecipients"].iter()
+                    .flat_map(|k|msg[*k].as_array().into_iter().flatten())
+                    .any(|r|val(r,"/emailAddress/address").eq_ignore_ascii_case(addr)) {return Ok(false)}
+            }
         }
         let stored_before = v.get("to").is_none() || v.get("attach").is_none();
         let whole = if stored_before {
@@ -7229,7 +7261,7 @@ impl Store {
                 "protonSignature",
                 "attachments",
                 "hasAttachments",
-                "authHeaders",
+                "deliveryTrace", "authHeaders",
                 "authResults",
                 "spamFlag",
                 "exchangeScl",
@@ -7266,7 +7298,7 @@ impl Store {
                 return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
-            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
+            for field in ["bccRecipients", "deliveryTrace", "authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -7434,7 +7466,7 @@ impl Store {
         for row in self.rows(key(&["search"])) {
             self.db.delete(row?.0)?;
         }
-        self.db.delete(key(&["settings", "search-index"]))?;
+        self.db.delete(key(&["settings", "search-index-people-v1"]))?;
         Ok(())
     }
     /// Makes the profile look as Bareed 0.6.1 left it: no conversation index,
@@ -7718,13 +7750,13 @@ impl Store {
         self.commit(tx)
     }
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
-        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"3"))
+        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"4"))
     }
     pub fn pictures_synced(&self, account: &str) -> Result<()> {
         for row in self.rows(key(&["picture-sync", account])) {
             self.db.delete(row?.0)?;
         }
-        self.db.put(key(&["picture-sync", account]), b"3")?;
+        self.db.put(key(&["picture-sync", account]), b"4")?;
         Ok(())
     }
     pub fn picture_sync_retries(&self, account: &str) -> Result<u8> {
@@ -9113,7 +9145,7 @@ impl Store {
                 tx.delete(rk)?;
             }
         }
-        if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg)? {
+        if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg, ctx)? {
             let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
             entry.0 -= 1;
             if unread {
@@ -9543,7 +9575,7 @@ impl Store {
             "attachments",
             "attachmentsSkipped",
             "protonSignature",
-            "authHeaders",
+            "deliveryTrace", "authHeaders",
             "authResults",
             "spamFlag",
             "exchangeScl",
@@ -11870,7 +11902,7 @@ impl Store {
                 tx.delete(rk)?;
             }
         }
-        if let Some((folder, tab, unread)) = self.unlist_inner(tx, a, id, msg)? {
+        if let Some((folder, tab, unread)) = self.unlist_inner(tx, a, id, msg, ctx)? {
             let d = ctx.tab_deltas.entry((a.into(), folder, tab)).or_default();
             d.0 -= 1;
             d.1 -= i64::from(unread);

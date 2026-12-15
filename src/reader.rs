@@ -191,6 +191,28 @@ impl Reader {
                     if !current.current(lane, generation) {
                         continue;
                     }
+                    // Graph also needs envelope evidence for plain text, drafts
+                    // and sent mail, where the picture worker skips retrieval.
+                    if let Ok(Data::Detail(_,m,_))=&result {
+                        if m["graphTracePending"]==true {
+                            let (store,ui,epoch)=(store.clone(),ui.clone(),current.detail_epoch());
+                            let id=crate::store::val(m,"/id");
+                            let account=crate::store::val(m,"/graphTraceAccount");
+                            std::thread::spawn(move || {
+                                let Ok(updated)=crate::jobs::policy_headers(&store,&account,&id,(&epoch,generation)) else {return};
+                                let _=ui.upgrade_in_event_loop(move |ui| {
+                                    if epoch.load(Ordering::Acquire)!=generation {return}
+                                    crate::with_state(|w| {
+                                        if w.selected_id()!=id || w.current().id!=account {return}
+                                        for field in ["bccRecipients","deliveryTrace","authHeaders","spamFlag","exchangeScl","policyEvidenceVersion"] {
+                                            if let Some(value)=updated.get(field){w.selected[field]=value.clone();}
+                                        }
+                                        w.refresh_recipients(&ui);
+                                    });
+                                });
+                            });
+                        }
+                    }
                     let ok = result.is_ok();
                     let current = current.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -387,6 +409,14 @@ fn read_selected(
                     }
                 }
                 record["thread"] = Value::Array(cards);
+            }
+            if kind == "Mail" {
+                record["traceHost"] = Value::String(store.trusted_auth_host(&account)?.unwrap_or_default());
+                if record["remote"].is_string() && record["policyEvidenceVersion"] != crate::pictures::POLICY_EVIDENCE_VERSION
+                    && store.receiving_provider(&account)? == crate::pictures::ReceivingProvider::Microsoft {
+                    record["graphTracePending"]=Value::Bool(true);
+                    record["graphTraceAccount"]=Value::String(account.clone());
+                }
             }
             // A message the change queue couldn't place on the server yet.
             if kind == "Mail" {

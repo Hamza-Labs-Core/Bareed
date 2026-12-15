@@ -1,0 +1,114 @@
+msgid ""
+msgstr ""
+"Language: ar\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=6; plural=(n==0?0:n==1?1:n==2?2:n%100>=3&&n%100<=10?3:n%100>=11&&n%100<=99?4:5);\n"
+
+msgid "To"
+msgstr "إلى"
+
+msgid "Cc"
+msgstr "نسخة"
+
+msgid "Bcc"
+msgstr "نسخة مخفية"
+
+msgid "Delivered to:"
+msgstr "تم التسليم إلى:"
+
+msgid "Copy address"
+msgstr "نسخ العنوان"
+
+msgid "Copy name and address"
+msgstr "نسخ الاسم والعنوان"
+
+msgid "+{} more"
+msgstr "و{} آخرين"
+
+msgid "Show less"
+msgstr "عرض أقل"
+
+msgid "Close"
+msgstr "إغلاق"
+
+msgid "New email"
+msgstr "رسالة جديدة"
+
+msgid "Search mail"
+msgstr "البحث في البريد"
+
+msgid "Add to contacts"
+msgstr "إضافة إلى جهات الاتصال"
+
+msgid "Edit contact"
+msgstr "تعديل جهة الاتصال"
+
+msgid "Block sender"
+msgstr "حظر المرسل"
+
+msgid "Unblock sender"
+msgstr "إلغاء حظر المرسل"
+
+msgid "Always load pictures"
+msgstr "تحميل الصور دائمًا"
+
+msgid "Stop loading pictures"
+msgstr "إيقاف تحميل الصور"
+
+msgid "Create rule"
+msgstr "إنشاء قاعدة"
+
+msgid "Contact information"
+msgstr "معلومات الاتصال"
+
+msgid "Recent messages"
+msgstr "أحدث الرسائل"
+
+msgid "Show more messages"
+msgstr "عرض المزيد من الرسائل"
+
+msgid "Files"
+msgstr "الملفات"
+
+msgid "No recent files"
+msgstr "لا توجد ملفات حديثة"
+
+msgid "No messages"
+msgstr "لا توجد رسائل"
+
+msgid "Blocked"
+msgstr "محظور"
+
+msgid "In contacts"
+msgstr "ضمن جهات الاتصال"
+
+msgid "Pictures allowed"
+msgstr "الصور مسموح بها"
+
+msgid "Sender check passed"
+msgstr "نجح التحقق من المرسل"
+
+msgid "Sender check failed"
+msgstr "فشل التحقق من المرسل"
+
+msgid "Sender check unknown"
+msgstr "نتيجة التحقق من المرسل غير معروفة"
+
+msgid "{} messages · {} – {}"
+msgstr "عدد الرسائل: {} · {} – {}"
+
+msgid "Loading…"
+msgstr "جارٍ التحميل…"
+
+msgid "No subject"
+msgstr "بلا موضوع"
+
+msgid "Close the editor first"
+msgstr "أغلق المحرر أولًا"
+
+msgid "ltr"
+msgstr "rtl"
+
+msgid "Copied"
+msgstr "تم النسخ"
+

@@ -1,6 +1,13 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    let translations = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/translations");
+    println!("cargo:rerun-if-changed=assets/translations");
+    let config = slint_build::CompilerConfiguration::new()
+        .with_edition((1, 19))
+        .with_bundled_translations(&translations)
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None);
+    slint_build::compile_with_config("src/ui/application.slint", config).unwrap();
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }

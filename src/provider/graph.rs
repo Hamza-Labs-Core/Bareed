@@ -11,9 +11,11 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// so policy headers (`String 0x007D`, `Integer 0x4076`, `internetMessageHeaders`)
 /// are fetched asynchronously on demand via [`Graph::policy_headers`] to enrich
 /// messages after open without blocking initial picture display.
-const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
+const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
-/// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
+/// Cursor compatibility version. Bcc is also fetched by policy_headers for
+/// existing cursors, so it does not require invalidating every delta link.
+/// Bump for fields without a targeted backfill
 /// so saved Graph delta URLs (which encode the old `$select` server-side) are
 /// dropped and the next sync re-selects the new fields.
 pub const SYNC_SCHEMA_VERSION: u32 = 2;
@@ -873,7 +875,7 @@ impl Graph {
     pub fn policy_headers(&self, remote: &str) -> Result<Value> {
         let path = format!("/me/messages/{}", quote(remote));
         let query = [
-            ("$select", "id,internetMessageHeaders"),
+            ("$select", "id,internetMessageHeaders,bccRecipients"),
             (
                 "$expand",
                 "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x4076')",
@@ -882,11 +884,14 @@ impl Graph {
         let msg = match self.req("GET", &path, &query, None) {
             Ok(v) => v,
             Err(e) if status_of(e.as_ref()) == Some(400) => {
-                self.req("GET", &path, &[("$select", "id,internetMessageHeaders")], None)?
+                self.req("GET", &path, &[("$select", "id,internetMessageHeaders,bccRecipients")], None)?
             }
             Err(e) => return Err(e),
         };
         let mut patch = json!({});
+        if msg["bccRecipients"].is_array() {
+            patch["bccRecipients"] = msg["bccRecipients"].clone();
+        }
         if !extract_policy_headers(&msg, &mut patch) {
             // Graph returned HTTP 200 with no policy headers (e.g. intra-tenant/draft);
             // cache the negative result so opening this message does not re-fetch every time.
@@ -1673,6 +1678,7 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                 m["folder"] = json!(fid);
                 if let Some(obj) = m.as_object_mut() {
                     // Local-only Bareed fields must never be accepted from remote Graph JSON.
+                    obj.remove("deliveryTrace");
                     obj.remove("notJunkOverride");
                     obj.remove("localCategories");
                     obj.remove("localEdit");

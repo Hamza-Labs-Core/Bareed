@@ -271,7 +271,7 @@ impl Client {
                         "attachments",
                         "attachmentsSkipped",
                         "protonSignature",
-                        "authHeaders",
+                        "deliveryTrace", "authHeaders",
                         "authResults",
                         "spamFlag",
                         "exchangeScl",

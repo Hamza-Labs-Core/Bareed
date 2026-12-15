@@ -16,6 +16,7 @@ pub struct Filter {
     pub from: Vec<String>,
     /// Each must appear in a To recipient's name or address.
     pub to: Vec<String>,
+    pub participant: Vec<String>,
     /// Each must appear in the subject.
     pub subject: Vec<String>,
     /// Each category must match an assigned name, ignoring case.
@@ -45,7 +46,7 @@ struct Term {
     key: String,
     value: String,
 }
-const KEYS: &[&str] = &["from", "to", "subject", "category", "has", "is", "before", "after"];
+const KEYS: &[&str] = &["from", "to", "with", "subject", "category", "has", "is", "before", "after"];
 
 /// Splits a query into terms. Double quotes group words, also after `key:`;
 /// an unclosed quote runs to the end, so a query being typed still parses.
@@ -105,6 +106,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             "" => f.words.push(t.value),
             "from" => f.from.push(t.value),
             "to" => f.to.push(t.value),
+            "with" => f.participant.push(t.value),
             "subject" => f.subject.push(t.value),
             "category" => f.categories.push(t.value),
             "has" => match t.value.as_str() {
