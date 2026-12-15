@@ -200,8 +200,11 @@ impl Graph {
     }
 
     /// Resolves a same-tenant SMTP email address (which may differ from UPN) to its Graph
-    /// directory user ID via `mail` or `proxyAddresses` using `ConsistencyLevel: eventual`.
+    /// directory user ID via `mail` or `proxyAddresses` using `ConsistencyLevel: eventual`,
+    /// `$top=1`, and a strict 64 KiB JSON response cap.
     pub fn resolve_directory_user_id(&self, email: &str) -> Result<Option<String>> {
+        use std::io::Read;
+        const DIRECTORY_LOOKUP_LIMIT: u64 = 64 * 1024;
         let clean = crate::avatar::normalize_email(email);
         if clean.is_empty() || clean.chars().any(char::is_control) {
             return Ok(None);
@@ -212,16 +215,29 @@ impl Graph {
         );
         let url = self.url("/users")?;
         let auth = format!("Bearer {}", self.token);
-        let r = self
+        let mut r = self
             .agent
             .get(&url)
             .header("Authorization", &auth)
             .header("ConsistencyLevel", "eventual")
             .query("$filter", &filter)
             .query("$select", "id")
+            .query("$top", "1")
             .query("$count", "true")
             .call()?;
-        let value = Self::read(r)?;
+        let status = r.status().as_u16();
+        let mut bytes = Vec::new();
+        r.body_mut()
+            .as_reader()
+            .take(DIRECTORY_LOOKUP_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > DIRECTORY_LOOKUP_LIMIT {
+            if !(200..300).contains(&status) {
+                return Err(Box::new(Status(status, String::new())));
+            }
+            return Err("Microsoft directory lookup exceeded response size limit.".into());
+        }
+        let value = Self::parse(status, bytes)?;
         let id = value["value"]
             .as_array()
             .and_then(|arr| arr.first())

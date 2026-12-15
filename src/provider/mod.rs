@@ -895,32 +895,53 @@ fn fetch_graph_contact_photo(
         if config["directoryConsentMissing"] == true {
             return io.emit(&json!({"needsConsent":true}));
         }
-        let lookup_and_fetch = |client: &graph::Graph| -> Result<graph::PhotoResponse> {
-            match client.resolve_directory_user_id(&upn) {
-                Ok(Some(user_id)) => {
-                    let path = format!("/users/{}/photos/96x96/$value", graph::quote(&user_id));
-                    client.photo_bytes(&path, max_bytes)
+        let lookup_user_and_photo =
+            |client: &graph::Graph| -> Result<(bool, graph::PhotoResponse)> {
+                // Stage A: resolve user ID by mail / proxyAddresses.
+                match client.resolve_directory_user_id(&upn) {
+                    Ok(Some(user_id)) => {
+                        // Stage B: fetch 96x96 photo for that specific user.
+                        let path =
+                            format!("/users/{}/photos/96x96/$value", graph::quote(&user_id));
+                        client.photo_bytes(&path, max_bytes).map(|r| (true, r))
+                    }
+                    Ok(None) => Ok((true, graph::PhotoResponse::NotFound)),
+                    Err(e) if graph::status_of(e.as_ref()) == Some(404) => {
+                        let path = format!("/users/{}/photos/96x96/$value", graph::quote(&upn));
+                        client.photo_bytes(&path, max_bytes).map(|r| (true, r))
+                    }
+                    Err(e) => Err(e),
                 }
-                Ok(None) => Ok(graph::PhotoResponse::NotFound),
-                Err(e) if graph::status_of(e.as_ref()) == Some(404) => {
-                    // Fallback if /users?$filter isn't exposed (e.g. direct UPN endpoint).
-                    let path = format!("/users/{}/photos/96x96/$value", graph::quote(&upn));
-                    client.photo_bytes(&path, max_bytes)
-                }
-                Err(e) => Err(e),
-            }
-        };
+            };
 
-        let result = match lookup_and_fetch(&photo_g) {
-            Ok(resp) => Ok(resp),
+        let mut token_has_dir_scope = oauth::has_directory_scope(config);
+        let result = match lookup_user_and_photo(&photo_g) {
+            Ok((resolved, resp)) => Ok((resolved, resp)),
+            Err(e)
+                if graph::status_of(e.as_ref()) == Some(403) && token_has_dir_scope =>
+            {
+                // Token already grants User.ReadBasic.All: a per-user 403 means that
+                // individual user's photo is restricted, NOT account-wide missing consent.
+                Ok((true, graph::PhotoResponse::NotFound))
+            }
             Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
-                // Incrementally request `User.ReadBasic.All` on first 401/403.
+                // Token lacked User.ReadBasic.All (or expired): attempt directory token refresh once.
                 match io.refresh(config, true, |c| oauth::directory_access(c, env)) {
                     Ok(()) => {
+                        token_has_dir_scope = oauth::has_directory_scope(config);
                         let tok = val(config, "/oauth/accessToken");
                         *g = graph::Graph::new(&tok, env);
                         photo_g = graph::Graph::with_timeout(&tok, env, 10);
-                        lookup_and_fetch(&photo_g)
+                        match lookup_user_and_photo(&photo_g) {
+                            Ok(pair) => Ok(pair),
+                            Err(e2)
+                                if graph::status_of(e2.as_ref()) == Some(403)
+                                    && token_has_dir_scope =>
+                            {
+                                Ok((true, graph::PhotoResponse::NotFound))
+                            }
+                            Err(e2) => Err(e2),
+                        }
                     }
                     Err(refresh_err)
                         if refresh_err.to_string() == oauth::DIRECTORY_NEEDS_CONSENT
@@ -937,7 +958,7 @@ fn fetch_graph_contact_photo(
         };
 
         match result {
-            Ok(graph::PhotoResponse::Bytes(bytes)) => {
+            Ok((_, graph::PhotoResponse::Bytes(bytes))) => {
                 if config["directoryConsentMissing"] == true {
                     config["directoryConsentMissing"] = json!(false);
                     let _ = io.emit(&json!({"credentials":{"directoryConsentMissing":false}}));
@@ -945,16 +966,19 @@ fn fetch_graph_contact_photo(
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 return io.emit(&json!({"source":"directory","bytes":encoded}));
             }
-            Ok(graph::PhotoResponse::Oversized) => {
-                return io.emit(&json!({"noPhoto":true,"rejected":true}));
+            Ok((_, graph::PhotoResponse::Oversized)) => {
+                return io.emit(&json!({"malformed":true,"rejected":true}));
             }
-            Ok(graph::PhotoResponse::NotFound) => {
+            Ok((_, graph::PhotoResponse::NotFound)) => {
                 return io.emit(&json!({"noPhoto":true}));
             }
             Err(e) if graph::status_of(e.as_ref()) == Some(403) => {
-                config["directoryConsentMissing"] = json!(true);
-                let _ = io.emit(&json!({"credentials":{"directoryConsentMissing":true}}));
-                return io.emit(&json!({"needsConsent":true}));
+                if !token_has_dir_scope {
+                    config["directoryConsentMissing"] = json!(true);
+                    let _ = io.emit(&json!({"credentials":{"directoryConsentMissing":true}}));
+                    return io.emit(&json!({"needsConsent":true}));
+                }
+                return io.emit(&json!({"noPhoto":true}));
             }
             Err(e) => return Err(e),
         }
@@ -963,52 +987,289 @@ fn fetch_graph_contact_photo(
     io.emit(&json!({"noPhoto":true}))
 }
 
-/// Discovers a CardDAV address book URL via RFC 6764 `/.well-known/carddav` on `host`.
-pub fn discover_carddav(host: &str, username: &str, password: &str, env: &Env) -> Option<String> {
-    use base64::Engine;
-    let host = host.trim().trim_end_matches('/');
-    if host.is_empty() {
-        return None;
+/// Exact origin equality check (scheme, host, and effective port).
+/// Basic credentials are NEVER sent across origins, subdomains, or port changes.
+pub fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().map(str::to_ascii_lowercase)
+            == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Outcome of RFC 6764 / RFC 6352 CardDAV address-book discovery.
+enum CardDavDiscovery {
+    AddressBook(String),
+    Absent,
+    AuthError,
+    OriginMismatch,
+}
+
+/// Outcome of a CardDAV contact-photo query.
+enum CardDavOutcome {
+    Found(Vec<u8>),
+    Absent,
+    AuthError,
+    Malformed,
+}
+
+static CARDDAV_BOOK_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+> = std::sync::OnceLock::new();
+
+fn carddav_book_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), String>> {
+    CARDDAV_BOOK_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn carddav_agent(env: &Env) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(env.https_only)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .allow_non_standard_methods(true)
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+fn dav_propfind(
+    agent: &ureq::Agent,
+    allowed_origin: &url::Url,
+    target_url: &url::Url,
+    basic: &str,
+    depth: &str,
+    body_xml: &str,
+) -> Result<std::result::Result<String, u16>> {
+    if !same_origin(allowed_origin, target_url) {
+        return Err("Refused cross-origin CardDAV PROPFIND.".into());
     }
-    let start_url = if host.starts_with("http://") || host.starts_with("https://") {
-        format!("{host}/.well-known/carddav")
-    } else if env.https_only {
-        format!("https://{host}/.well-known/carddav")
-    } else {
-        format!("http://{host}/.well-known/carddav")
-    };
-    let parsed_start = url::Url::parse(&start_url).ok()?;
-    if env.https_only && parsed_start.scheme() != "https" {
-        return None;
-    }
-    let start_host = parsed_start.host_str()?.to_ascii_lowercase();
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
-    let agent = net::http(8, env.https_only);
-    let resp = agent
-        .get(&start_url)
-        .header("Authorization", &format!("Basic {basic}"))
-        .call()
-        .ok()?;
+    let req = ureq::http::Request::builder()
+        .method("PROPFIND")
+        .uri(target_url.as_str())
+        .header("Authorization", format!("Basic {basic}"))
+        .header("Depth", depth)
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .body(body_xml.as_bytes().to_vec())?;
+    let mut resp = agent.run(req)?;
     let status = resp.status().as_u16();
-    if matches!(status, 301 | 302 | 303 | 307 | 308) {
-        let loc = resp.headers().get("location")?.to_str().ok()?.trim();
-        let resolved = parsed_start.join(loc).ok()?;
-        if env.https_only && resolved.scheme() != "https" {
-            return None;
-        }
-        let target_host = resolved.host_str()?.to_ascii_lowercase();
-        let same_org = target_host == start_host
-            || target_host.ends_with(&format!(".{start_host}"))
-            || start_host.ends_with(&format!(".{target_host}"));
-        if !same_org {
-            return None;
-        }
-        return Some(resolved.to_string());
+    if !(200..300).contains(&status) {
+        return Ok(Err(status));
     }
-    if (200..300).contains(&status) {
-        return Some(start_url);
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(512 * 1024)
+        .read_to_vec()?;
+    Ok(Ok(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn xml_href_inside(doc: &roxmltree::Document<'_>, parent_local: &str) -> Option<String> {
+    for node in doc.descendants() {
+        if node.tag_name().name().eq_ignore_ascii_case(parent_local) {
+            for child in node.descendants() {
+                if child.tag_name().name().eq_ignore_ascii_case("href") {
+                    if let Some(t) = child.text().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(t.to_owned());
+                    }
+                }
+            }
+        }
     }
     None
+}
+
+fn xml_has_addressbook_resourcetype(node: roxmltree::Node<'_, '_>) -> bool {
+    node.descendants().any(|n| {
+        n.tag_name().name().eq_ignore_ascii_case("resourcetype")
+            && n.descendants()
+                .any(|c| c.tag_name().name().eq_ignore_ascii_case("addressbook"))
+    })
+}
+
+fn xml_find_addressbook_href(doc: &roxmltree::Document<'_>) -> Option<String> {
+    for resp in doc.descendants() {
+        if !resp.tag_name().name().eq_ignore_ascii_case("response") {
+            continue;
+        }
+        if xml_has_addressbook_resourcetype(resp) {
+            if let Some(href) = resp
+                .children()
+                .find(|c| c.tag_name().name().eq_ignore_ascii_case("href"))
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(href.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Full RFC 6764 / RFC 6352 CardDAV discovery:
+/// `/.well-known/carddav` -> same-origin context path -> PROPFIND `current-user-principal`
+/// -> PROPFIND `addressbook-home-set` -> PROPFIND Depth:1 `<addressbook/>`.
+/// Strictly enforces exact same origin (scheme, host, port) at every step.
+fn discover_carddav_addressbook(
+    host_or_url: &str,
+    username: &str,
+    password: &str,
+    env: &Env,
+) -> Result<CardDavDiscovery> {
+    use base64::Engine;
+    let raw = host_or_url.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Ok(CardDavDiscovery::Absent);
+    }
+    let start_str = if raw.starts_with("http://") || raw.starts_with("https://") {
+        if raw.ends_with("/.well-known/carddav") {
+            raw.to_owned()
+        } else {
+            format!("{raw}/.well-known/carddav")
+        }
+    } else if env.https_only {
+        format!("https://{raw}/.well-known/carddav")
+    } else {
+        format!("http://{raw}/.well-known/carddav")
+    };
+    let start_url = match url::Url::parse(&start_str) {
+        Ok(u) => u,
+        Err(_) => return Ok(CardDavDiscovery::Absent),
+    };
+    if env.https_only && start_url.scheme() != "https" {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    }
+    let allowed_origin = start_url.clone();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    let agent = carddav_agent(env);
+
+    // Step 1: Resolve /.well-known/carddav (max_redirects=0; enforce exact same origin).
+    let resp = agent
+        .get(start_url.as_str())
+        .header("Authorization", &format!("Basic {basic}"))
+        .call()?;
+    let status = resp.status().as_u16();
+    let context_url = if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        let Some(loc) = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(CardDavDiscovery::Absent);
+        };
+        let Ok(resolved) = start_url.join(loc) else {
+            return Ok(CardDavDiscovery::OriginMismatch);
+        };
+        if (env.https_only && resolved.scheme() != "https")
+            || !same_origin(&allowed_origin, &resolved)
+        {
+            return Ok(CardDavDiscovery::OriginMismatch);
+        }
+        resolved
+    } else if matches!(status, 401 | 403) {
+        return Ok(CardDavDiscovery::AuthError);
+    } else if matches!(status, 404 | 410) {
+        return Ok(CardDavDiscovery::Absent);
+    } else if (200..300).contains(&status) {
+        start_url.clone()
+    } else {
+        return Err(format!("CardDAV well-known discovery returned HTTP {status}.").into());
+    };
+
+    // Step 2: PROPFIND Depth:0 at context path for current-user-principal (or direct addressbook).
+    let step2_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop>
+    <D:current-user-principal/>
+    <D:resourcetype/>
+  </D:prop>
+</D:propfind>"#;
+    let principal_body = match dav_propfind(&agent, &allowed_origin, &context_url, &basic, "0", step2_xml)? {
+        Ok(b) => b,
+        Err(401 | 403) => return Ok(CardDavDiscovery::AuthError),
+        Err(404 | 410) => return Ok(CardDavDiscovery::Absent),
+        Err(st) => return Err(format!("CardDAV principal PROPFIND returned HTTP {st}.").into()),
+    };
+    let Ok(doc2) = roxmltree::Document::parse(&principal_body) else {
+        return Err("CardDAV principal PROPFIND returned invalid XML.".into());
+    };
+    if xml_has_addressbook_resourcetype(doc2.root()) {
+        return Ok(CardDavDiscovery::AddressBook(context_url.to_string()));
+    }
+    let Some(principal_href) = xml_href_inside(&doc2, "current-user-principal") else {
+        return Ok(CardDavDiscovery::Absent);
+    };
+    let Ok(principal_url) = context_url.join(&principal_href) else {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    };
+    if !same_origin(&allowed_origin, &principal_url) {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    }
+
+    // Step 3: PROPFIND Depth:0 at principal URL for addressbook-home-set.
+    let step3_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:prop>
+    <C:addressbook-home-set/>
+  </D:prop>
+</D:propfind>"#;
+    let home_body = match dav_propfind(&agent, &allowed_origin, &principal_url, &basic, "0", step3_xml)? {
+        Ok(b) => b,
+        Err(401 | 403) => return Ok(CardDavDiscovery::AuthError),
+        Err(404 | 410) => return Ok(CardDavDiscovery::Absent),
+        Err(st) => return Err(format!("CardDAV home-set PROPFIND returned HTTP {st}.").into()),
+    };
+    let Ok(doc3) = roxmltree::Document::parse(&home_body) else {
+        return Err("CardDAV home-set PROPFIND returned invalid XML.".into());
+    };
+    let Some(home_href) = xml_href_inside(&doc3, "addressbook-home-set") else {
+        return Ok(CardDavDiscovery::Absent);
+    };
+    let Ok(home_url) = principal_url.join(&home_href) else {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    };
+    if !same_origin(&allowed_origin, &home_url) {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    }
+
+    // Step 4: PROPFIND Depth:1 at home-set URL to locate an <addressbook/> collection.
+    let step4_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop>
+    <D:resourcetype/>
+  </D:prop>
+</D:propfind>"#;
+    let books_body = match dav_propfind(&agent, &allowed_origin, &home_url, &basic, "1", step4_xml)? {
+        Ok(b) => b,
+        Err(401 | 403) => return Ok(CardDavDiscovery::AuthError),
+        Err(404 | 410) => return Ok(CardDavDiscovery::Absent),
+        Err(st) => return Err(format!("CardDAV addressbook list PROPFIND returned HTTP {st}.").into()),
+    };
+    let Ok(doc4) = roxmltree::Document::parse(&books_body) else {
+        return Err("CardDAV addressbook list PROPFIND returned invalid XML.".into());
+    };
+    let Some(book_href) = xml_find_addressbook_href(&doc4) else {
+        return Ok(CardDavDiscovery::Absent);
+    };
+    let Ok(book_url) = home_url.join(&book_href) else {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    };
+    if !same_origin(&allowed_origin, &book_url) {
+        return Ok(CardDavDiscovery::OriginMismatch);
+    }
+    Ok(CardDavDiscovery::AddressBook(book_url.to_string()))
+}
+
+/// Discovers a CardDAV address book URL via RFC 6764/6352 on `host`.
+#[cfg(test)]
+pub fn discover_carddav(host: &str, username: &str, password: &str, env: &Env) -> Option<String> {
+    match discover_carddav_addressbook(host, username, password, env) {
+        Ok(CardDavDiscovery::AddressBook(url)) => Some(url),
+        _ => None,
+    }
 }
 
 fn fetch_imap_contact_photo(
@@ -1026,21 +1287,26 @@ fn fetch_imap_contact_photo(
         return io.emit(&json!({"noPhoto":true}));
     }
     if config["google"] == true {
-        if let Some(bytes) =
-            google::contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)?
-        {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-            return io.emit(&json!({"source":"contact","bytes":encoded}));
-        }
-        return io.emit(&json!({"noPhoto":true}));
+        return match google::contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)? {
+            google::PhotoLookup::Found(bytes) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                io.emit(&json!({"source":"contact","bytes":encoded}))
+            }
+            google::PhotoLookup::Absent => io.emit(&json!({"noPhoto":true})),
+            google::PhotoLookup::AuthError => io.emit(&json!({"authError":true})),
+            google::PhotoLookup::Malformed => io.emit(&json!({"malformed":true})),
+        };
     }
     if !val(config, "/carddavUrl").trim().is_empty() {
-        if let Some(bytes) =
-            carddav_contact_photo(config, env, &email, crate::avatar::MAX_PHOTO_BYTES)?
-        {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-            return io.emit(&json!({"source":"contact","bytes":encoded}));
-        }
+        return match carddav_contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)? {
+            CardDavOutcome::Found(bytes) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                io.emit(&json!({"source":"contact","bytes":encoded}))
+            }
+            CardDavOutcome::Absent => io.emit(&json!({"noPhoto":true})),
+            CardDavOutcome::AuthError => io.emit(&json!({"authError":true})),
+            CardDavOutcome::Malformed => io.emit(&json!({"malformed":true})),
+        };
     }
     io.emit(&json!({"noPhoto":true}))
 }
@@ -1054,32 +1320,89 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn carddav_contact_photo(
-    config: &Value,
+    io: &mut Io,
+    config: &mut Value,
     env: &Env,
     email: &str,
     max_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<CardDavOutcome> {
     use base64::Engine;
     let url_str = val(config, "/carddavUrl");
     let url_str = url_str.trim();
     if url_str.is_empty() {
-        return Ok(None);
+        return Ok(CardDavOutcome::Absent);
     }
     let target = crate::avatar::normalize_email(email);
     if target.is_empty() {
-        return Ok(None);
+        return Ok(CardDavOutcome::Absent);
     }
     let user = val(config, "/username");
     let pass = val(config, "/password");
-    let target_url = if !url_str.contains("://") || url_str.ends_with("/.well-known/carddav") {
-        let host = url_str.trim_end_matches("/.well-known/carddav");
-        match discover_carddav(host, &user, &pass, env) {
-            Some(found) => found,
-            None => return Ok(None),
+    let needs_discovery = !url_str.contains("://") || url_str.ends_with("/.well-known/carddav");
+    let configured_origin_str = if url_str.contains("://") {
+        url_str.to_owned()
+    } else if env.https_only {
+        format!("https://{url_str}")
+    } else {
+        format!("http://{url_str}")
+    };
+    let Ok(allowed_origin) = url::Url::parse(&configured_origin_str) else {
+        return Ok(CardDavOutcome::Malformed);
+    };
+    if env.https_only && allowed_origin.scheme() != "https" {
+        return Ok(CardDavOutcome::AuthError);
+    }
+    let cache_key = (url_str.to_owned(), user.clone());
+    let mut target_url = if needs_discovery {
+        let cached = val(config, "/carddavDiscoveredUrl");
+        let cached = if !cached.is_empty() {
+            Some(cached)
+        } else {
+            carddav_book_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key)
+                .cloned()
+        };
+        if let Some(c) = cached.filter(|u| {
+            url::Url::parse(u)
+                .map(|parsed| same_origin(&allowed_origin, &parsed))
+                .unwrap_or(false)
+        }) {
+            c
+        } else {
+            match discover_carddav_addressbook(url_str, &user, &pass, env)? {
+                CardDavDiscovery::AddressBook(found) => {
+                    {
+                        let mut map = carddav_book_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        if map.len() > 256 {
+                            map.clear();
+                        }
+                        map.insert(cache_key.clone(), found.clone());
+                    }
+                    config["carddavDiscoveredUrl"] = json!(found);
+                    let _ = io.emit(&json!({"credentials":{"carddavDiscoveredUrl":found}}));
+                    found
+                }
+                CardDavDiscovery::Absent => return Ok(CardDavOutcome::Absent),
+                CardDavDiscovery::AuthError | CardDavDiscovery::OriginMismatch => {
+                    return Ok(CardDavOutcome::AuthError);
+                }
+            }
         }
     } else {
         url_str.to_owned()
     };
+
+    // Enforce exact same origin before ever sending Basic credentials on REPORT.
+    let Ok(parsed_target) = url::Url::parse(&target_url) else {
+        return Ok(CardDavOutcome::Malformed);
+    };
+    if (env.https_only && parsed_target.scheme() != "https")
+        || !same_origin(&allowed_origin, &parsed_target)
+    {
+        return Ok(CardDavOutcome::AuthError);
+    }
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
     let query = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -1096,27 +1419,51 @@ fn carddav_contact_photo(
 </C:addressbook-query>"#,
         xml_escape(&target)
     );
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(env.https_only)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(std::time::Duration::from_secs(10)))
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-    let req = ureq::http::Request::builder()
-        .method("REPORT")
-        .uri(&target_url)
-        .header("Authorization", format!("Basic {basic}"))
-        .header("Depth", "1")
-        .header("Content-Type", "application/xml; charset=utf-8")
-        .body(query.into_bytes())?;
-    let mut resp = agent.run(req)?;
-    let status = resp.status().as_u16();
-    if matches!(status, 401 | 403 | 404) {
-        return Ok(None);
+    let agent = carddav_agent(env);
+    let send_report = |uri: &str| -> Result<ureq::http::Response<ureq::Body>> {
+        let req = ureq::http::Request::builder()
+            .method("REPORT")
+            .uri(uri)
+            .header("Authorization", format!("Basic {basic}"))
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(query.as_bytes().to_vec())?;
+        Ok(agent.run(req)?)
+    };
+    let mut resp = send_report(&target_url)?;
+    let mut status = resp.status().as_u16();
+    if matches!(status, 404 | 410) && needs_discovery {
+        // Cached discovered URL may have moved; invalidate and re-discover once.
+        carddav_book_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cache_key);
+        let _ = io.emit(&json!({"credentials":{"carddavDiscoveredUrl":null}}));
+        if let CardDavDiscovery::AddressBook(fresh) =
+            discover_carddav_addressbook(url_str, &user, &pass, env)?
+        {
+            if fresh != target_url
+                && url::Url::parse(&fresh)
+                    .map(|u| same_origin(&allowed_origin, &u))
+                    .unwrap_or(false)
+            {
+                target_url = fresh.clone();
+                carddav_book_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, fresh.clone());
+                config["carddavDiscoveredUrl"] = json!(fresh);
+                let _ = io.emit(&json!({"credentials":{"carddavDiscoveredUrl":fresh}}));
+                resp = send_report(&target_url)?;
+                status = resp.status().as_u16();
+            }
+        }
+    }
+    if matches!(status, 401 | 403) {
+        return Ok(CardDavOutcome::AuthError);
+    }
+    if status == 404 {
+        return Ok(CardDavOutcome::Absent);
     }
     if !(200..300).contains(&status) {
         return Err(format!("CardDAV server returned HTTP {status}.").into());
@@ -1129,7 +1476,7 @@ fn carddav_contact_photo(
     let text = String::from_utf8_lossy(&body);
     let doc = match roxmltree::Document::parse(&text) {
         Ok(d) => d,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(CardDavOutcome::Malformed),
     };
     for node in doc.descendants() {
         if node.tag_name().name().eq_ignore_ascii_case("address-data") {
@@ -1137,12 +1484,13 @@ fn carddav_contact_photo(
                 if crate::avatar::vcard_has_email(vcard, &target) {
                     if let Some(photo) = crate::avatar::parse_vcard_photo(vcard) {
                         if photo.len() <= max_bytes {
-                            return Ok(Some(photo));
+                            return Ok(CardDavOutcome::Found(photo));
                         }
+                        return Ok(CardDavOutcome::Malformed);
                     }
                 }
             }
         }
     }
-    Ok(None)
+    Ok(CardDavOutcome::Absent)
 }

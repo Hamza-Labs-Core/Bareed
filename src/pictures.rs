@@ -2344,6 +2344,7 @@ pub(crate) fn install_with_banner(
         ui.set_ribbon_junk(true);
     }
     install(w, ui, version, structured, blocks);
+    w.on_picture_verdict(ui);
 }
 
 #[cfg(test)]

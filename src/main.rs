@@ -1237,12 +1237,16 @@ fn start() -> Result<()> {
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 let avatar_ui = ui.as_weak();
-                let avatars = Arc::new(avatar::AvatarLoader::new(
+                let avatars = Arc::new(avatar::AvatarLoader::new_stamped(
                     store.clone(),
                     show_contact_photos,
-                    move |acct, addr, resolved, fetched_at| {
+                    move |acct, addr, resolved, fetched_at, gen, purge_ver| {
                         let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
-                            with_state(|w| w.apply_avatar_with_ts(&acct, &addr, resolved, fetched_at, &ui));
+                            with_state(|w| {
+                                w.apply_avatar_stamped(
+                                    &acct, &addr, resolved, fetched_at, gen, purge_ver, &ui,
+                                )
+                            });
                         });
                     },
                 ));

@@ -48,6 +48,22 @@ pub fn has_contacts_scope(config: &Value) -> bool {
         })
 }
 
+/// Distinct outcomes for Google People API photo lookups so only definite
+/// absences are cached long-term (never 403 auth failures or malformed replies).
+pub enum PhotoLookup {
+    Found(Vec<u8>),
+    Absent,
+    AuthError,
+    Malformed,
+}
+
+static PEOPLE_WARMED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn people_warmed() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    PEOPLE_WARMED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Fetches a contact's photo from the Google People API ONLY when the account's
 /// already-granted OAuth scopes include Contacts access.
 pub fn contact_photo(
@@ -56,13 +72,13 @@ pub fn contact_photo(
     env: &Env,
     email: &str,
     max_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<PhotoLookup> {
     if !has_contacts_scope(config) {
-        return Ok(None);
+        return Ok(PhotoLookup::AuthError);
     }
     let target = crate::avatar::normalize_email(email);
     if target.is_empty() {
-        return Ok(None);
+        return Ok(PhotoLookup::Absent);
     }
     let people_base = if cfg!(test) && !env.https_only {
         config["testEnv"]["people"]
@@ -73,11 +89,43 @@ pub fn contact_photo(
     } else {
         PEOPLE_API.to_owned()
     };
+    let warm_key = format!("{}|{}", people_base, val(config, "/email").to_lowercase());
     with_auth(io, config, env, |cfg| {
         use std::io::Read;
         let token = val(cfg, "/oauth/accessToken");
         let agent = net::http(10, env.https_only);
         let search_url = format!("{people_base}/v1/people:searchContacts");
+
+        // Google People API requires an initial warm-up call with `query=""` so
+        // the server populates its search cache; otherwise early lookups return `{}`.
+        let needs_warmup = {
+            let set = people_warmed().lock().unwrap_or_else(|e| e.into_inner());
+            !set.contains(&warm_key)
+        };
+        if needs_warmup {
+            let warm_resp = agent
+                .get(&search_url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .query("query", "")
+                .query("readMask", "emailAddresses")
+                .call()?;
+            let warm_status = warm_resp.status().as_u16();
+            if warm_status == 401 {
+                return Err(format!("Google People API returned HTTP {warm_status}.").into());
+            }
+            if warm_status == 403 {
+                return Ok(PhotoLookup::AuthError);
+            }
+            if !(200..300).contains(&warm_status) && warm_status != 404 {
+                return Err(format!("Google People warm-up returned HTTP {warm_status}.").into());
+            }
+            let mut set = people_warmed().lock().unwrap_or_else(|e| e.into_inner());
+            if set.len() > 256 {
+                set.clear();
+            }
+            set.insert(warm_key.clone());
+        }
+
         let mut resp = agent
             .get(&search_url)
             .header("Authorization", &format!("Bearer {token}"))
@@ -85,15 +133,21 @@ pub fn contact_photo(
             .query("readMask", "emailAddresses,photos")
             .call()?;
         let status = resp.status().as_u16();
-        if status == 403 || status == 404 {
-            return Ok(None);
+        if status == 403 {
+            return Ok(PhotoLookup::AuthError);
+        }
+        if status == 404 {
+            return Ok(PhotoLookup::Absent);
         }
         if !(200..300).contains(&status) {
             return Err(format!("Google People API returned HTTP {status}.").into());
         }
-        let body: Value = serde_json::from_slice(
-            &resp.body_mut().with_config().limit(1024 * 1024).read_to_vec()?,
-        )?;
+        let Ok(raw_body) = resp.body_mut().with_config().limit(1024 * 1024).read_to_vec() else {
+            return Ok(PhotoLookup::Malformed);
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(&raw_body) else {
+            return Ok(PhotoLookup::Malformed);
+        };
         let photo_url = body["results"]
             .as_array()
             .into_iter()
@@ -116,17 +170,20 @@ pub fn contact_photo(
                     .map(str::to_owned)
             });
         let Some(photo_url) = photo_url else {
-            return Ok(None);
+            return Ok(PhotoLookup::Absent);
         };
         if !is_allowed_photo_url(&photo_url, env.https_only, &people_base) {
-            return Ok(None);
+            return Ok(PhotoLookup::Malformed);
         }
         // Google People photo URLs on lh*.googleusercontent.com are signed and must NEVER
         // receive the user's Gmail OAuth Bearer token.
         let mut img_resp = agent.get(&photo_url).call()?;
         let img_status = img_resp.status().as_u16();
-        if img_status == 403 || img_status == 404 {
-            return Ok(None);
+        if img_status == 404 {
+            return Ok(PhotoLookup::Absent);
+        }
+        if img_status == 403 {
+            return Err("Google signed photo URL returned HTTP 403.".into());
         }
         if !(200..300).contains(&img_status) {
             return Err(format!("Google photo download returned HTTP {img_status}.").into());
@@ -138,7 +195,7 @@ pub fn contact_photo(
             .and_then(|s| s.trim().parse::<usize>().ok())
         {
             if len > max_bytes {
-                return Ok(None);
+                return Ok(PhotoLookup::Malformed);
             }
         }
         let mut bytes = Vec::new();
@@ -148,9 +205,9 @@ pub fn contact_photo(
             .take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
         if bytes.len() > max_bytes {
-            return Ok(None);
+            return Ok(PhotoLookup::Malformed);
         }
-        Ok(Some(bytes))
+        Ok(PhotoLookup::Found(bytes))
     })
 }
 

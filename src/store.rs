@@ -381,6 +381,12 @@ pub struct Entry {
     pub tab: String,
     /// The message's folder, in a search of all folders; empty otherwise.
     pub folder: String,
+    /// Whether the message (or any member in a conversation) carries hard-junk,
+    /// auth-failure, impersonation, or spam-flag evidence.
+    pub suspicious: bool,
+    /// Whether the message's picture-policy evidence is complete (so remote avatar
+    /// lookups are permitted when not suspicious/junk/blocked).
+    pub verdict_known: bool,
     /// Where the next page starts when this row ends one (ungrouped lists
     /// and searches); None otherwise.
     pub cursor: Option<Cursor>,
@@ -428,6 +434,8 @@ pub struct Account {
     pub junk_version: u64,
     /// Per-account Outlook-style master category list.
     pub categories: Vec<crate::categories::Category>,
+    /// Whether Microsoft org-directory photos need interactive `User.ReadBasic.All` consent.
+    pub directory_consent_missing: bool,
 }
 /// How long the queue waits to look again for a message it couldn't place,
 /// after `attempts` lookups that couldn't: the next sync after the first,
@@ -2042,6 +2050,7 @@ impl Store {
                 junk,
                 junk_version,
                 categories,
+                directory_consent_missing: v["directoryConsentMissing"] == true,
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 id,
                 email: val(&v, "/email"),
@@ -2097,10 +2106,17 @@ impl Store {
                 if name != "oauth"
                     && !((name == "categoryConsentMissing" || name == "directoryConsentMissing")
                         && value.is_boolean())
+                    && !(name == "carddavDiscoveredUrl" && (value.is_string() || value.is_null()))
                 {
                     return Err("Unexpected credential field".into());
                 }
-                config[name] = value.clone();
+                if value.is_null() {
+                    if let Some(obj) = config.as_object_mut() {
+                        obj.remove(name);
+                    }
+                } else {
+                    config[name] = value.clone();
+                }
             }
             tx.put(k, self.pack(&config))?;
             self.commit(tx)?;
@@ -2543,6 +2559,45 @@ impl Store {
             sender = address.clone();
         }
         (val(msg, "/subject"), sender, address)
+    }
+    fn message_is_suspicious(
+        account: &str,
+        msg: &Value,
+        folder_is_junk: bool,
+        provider: crate::pictures::ReceivingProvider,
+    ) -> bool {
+        let Some(map) = msg.as_object() else {
+            return false;
+        };
+        let folder_role = if folder_is_junk { Some("junk") } else { None };
+        let html = val(msg, "/html");
+        let pi = crate::pictures::policy_input_from_map(account, map, folder_role, provider, &html);
+        if folder_is_junk
+            || crate::pictures::record_is_hard_junk(msg, folder_role.unwrap_or(""), provider)
+        {
+            return true;
+        }
+        if crate::pictures::evaluate_auth(&pi.auth_headers, provider)
+            == crate::pictures::AuthOutcome::Fail
+        {
+            return true;
+        }
+        if crate::pictures::display_name_impersonates(&pi.from_name, &pi.sender) {
+            return true;
+        }
+        if !pi.not_junk_override
+            && crate::pictures::has_provider_spam_flag(
+                pi.spam_flag.as_deref(),
+                pi.exchange_scl,
+                &pi.labels,
+            )
+        {
+            return true;
+        }
+        if !html.is_empty() && crate::pictures::link_domain_mismatch(&html) {
+            return true;
+        }
+        false
     }
     fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
@@ -3830,6 +3885,8 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v),
                         tab: member_tab.to_owned(),
+                        suspicious: v["suspicious"] == true,
+                        verdict_known: v["verdictKnown"] == true,
                         ..Default::default()
                     };
                     match &mut row {
@@ -3838,6 +3895,8 @@ impl Store {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
                             r.pinned |= entry.pinned;
+                            r.suspicious |= entry.suspicious;
+                            r.verdict_known &= entry.verdict_known;
                             for c in &entry.categories {
                                 if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
                                     r.categories.push(c.clone());
@@ -3877,6 +3936,8 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v),
                         tab: member_tab.to_owned(),
+                        suspicious: v["suspicious"] == true,
+                        verdict_known: v["verdictKnown"] == true,
                         ..Default::default()
                     };
                     match &mut row {
@@ -3885,6 +3946,8 @@ impl Store {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
                             r.pinned |= entry.pinned;
+                            r.suspicious |= entry.suspicious;
+                            r.verdict_known &= entry.verdict_known;
                             for c in &entry.categories {
                                 if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
                                     r.categories.push(c.clone());
@@ -4348,7 +4411,25 @@ impl Store {
         let group = self.group(tx, account, id, msg)?;
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
         let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
-        let (keys, brief) = self.listing(account, id, msg, &group);
+        let (keys, mut brief) = self.listing(account, id, msg, &group);
+        let meta = self.account_meta(ctx, account);
+        let folder = val(msg, "/folder");
+        let suspicious = Self::message_is_suspicious(
+            account,
+            msg,
+            meta.is_junk_folder(&folder),
+            meta.receiving_provider,
+        );
+        if suspicious {
+            brief["suspicious"] = json!(true);
+        }
+        let verdict_known = msg["policyEvidenceVersion"].as_u64()
+            == Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+            || meta.is_sent(&folder)
+            || crate::pictures::is_own_mail_folder(&folder, "");
+        if verdict_known {
+            brief["verdictKnown"] = json!(true);
+        }
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
@@ -4518,6 +4599,8 @@ impl Store {
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
             tab: crate::focused::normalize(&val(v, "/tab")).unwrap_or(crate::focused::FOCUSED).to_owned(),
+            suspicious: v["suspicious"] == true,
+            verdict_known: v["verdictKnown"] == true,
             ..Default::default()
         }
     }
@@ -5169,13 +5252,36 @@ impl Store {
                 }
             }
         }
-        // Supplement with recent senders from mail briefs so autocomplete also finds people you emailed with.
+        // Supplement with recent senders from clean (non-Junk, non-suspicious) mail briefs so
+        // autocomplete never triggers remote lookups for correspondents seen only in Junk/spam.
         if account != crate::calendar::LOCAL {
+            let cfg = self.try_config(account)?.unwrap_or(Value::Null);
+            let recv_provider = crate::pictures::ReceivingProvider::from_account_config(&cfg);
+            let mut junk_folders = std::collections::HashSet::<String>::new();
+            for f in cfg["folders"].as_array().into_iter().flatten() {
+                if val(f, "/role").eq_ignore_ascii_case("junk") {
+                    junk_folders.insert(val(f, "/id"));
+                }
+            }
             for hit in self.rows(key(&["brief", account])).take(400) {
                 let v = self.unpack(&hit?.1)?;
+                if v["suspicious"] == true {
+                    continue;
+                }
+                let folder = val(&v, "/folder");
+                if junk_folders.contains(&folder)
+                    || crate::pictures::is_junk_folder(&folder, "", recv_provider)
+                {
+                    continue;
+                }
                 let addr = val(&v, "/address").trim().to_owned();
                 let norm = crate::avatar::normalize_email(&addr);
                 if norm.is_empty() || seen.contains(&norm) {
+                    continue;
+                }
+                if self.is_blocked_sender(account, &norm).unwrap_or(false)
+                    || self.is_picture_blocked(account, &norm).unwrap_or(false)
+                {
                     continue;
                 }
                 let name = val(&v, "/sender");

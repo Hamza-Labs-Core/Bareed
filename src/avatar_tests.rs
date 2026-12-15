@@ -2276,6 +2276,10 @@ fn review_nit_carddav_well_known_discovery_and_indexed_contact_lookup() {
                 if target == "/.well-known/carddav" {
                     let resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/addressbook\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = s.write_all(resp.as_bytes());
+                } else if target == "/dav/addressbook" {
+                    let xml = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/dav/addressbook</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                    let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                    let _ = s.write_all(resp.as_bytes());
                 } else {
                     let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = s.write_all(resp.as_bytes());
@@ -2317,4 +2321,1510 @@ fn review_nit_carddav_well_known_discovery_and_indexed_contact_lookup() {
     assert!(own);
     assert_eq!(found["id"], "c-idx");
     assert!(store.contact_for_email("a1", "missing@x.test").unwrap().is_none());
+}
+
+// =========================================================================
+// Round 2 re-review TDD tests (Astra + Claude on f75d635): P1–P3, O1–O2,
+// C1–C3, Q1–Q8. Written first against production code paths.
+// =========================================================================
+
+fn ensure_headless_slint() {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+}
+
+fn r2_work_outlook_cfg(id: &str, url: &str) -> Value {
+    json!({
+        "id": id,
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111",
+        "email": "me@contoso.test",
+        "homeId": "u1.tenant-contoso-1234",
+        "folders": [
+            {"id": "inbox", "name": "Inbox", "role": "inbox"},
+            {"id": "junkemail", "name": "Junk Email", "role": "junk"}
+        ],
+        "oauth": {
+            "accessToken": "fixture-token",
+            "refreshToken": "fixture-refresh",
+            "expiresAt": chrono::Utc::now().timestamp() + 3600,
+            "scope": crate::provider::oauth::DIRECTORY_SCOPES
+        },
+        "testEnv": {
+            "graph": format!("{url}/v1.0"),
+            "authority": url
+        }
+    })
+}
+
+fn r2_pump_reader(w: &mut crate::workspace::Workspace, store: &Store, ui: &crate::Desktop) {
+    for lane in [crate::reader::Lane::List, crate::reader::Lane::Detail] {
+        if let Some((gen, q)) = w.reader.take(lane) {
+            let mut pics = None;
+            let res = crate::reader::read(store, q, gen, &mut pics, || false).map_err(|e| e.to_string());
+            crate::reader::answer(w, ui, lane, gen, res);
+        }
+    }
+}
+
+#[test]
+fn r2_p1_reading_pane_holds_remote_lookup_until_picture_verdict() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [40, 120, 230]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-susp"}]})),
+        ("GET", "/v1.0/users/u-susp/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-p1-work";
+    store.save_config(acct, &r2_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, move |_, addr, av, _| {
+        del_ref.lock().unwrap().push((addr, av.source));
+    }));
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.conversations = false;
+    let entry_susp = crate::store::Entry {
+        id: "m-susp".into(),
+        title: "Urgent wire".into(),
+        subtitle: "Colleague".into(),
+        address: "spoofed@contoso.test".into(),
+        sender_name: "Colleague".into(),
+        folder: "inbox".into(),
+        ..Default::default()
+    };
+    w.present(vec![entry_susp], accounts.clone(), vec![], (0, 0), &ui).unwrap();
+
+    // Open an Inbox message with an HTML pictureKey whose auth verdict arrives later via install_with_banner.
+    let detail = json!({
+        "id": "m-susp",
+        "folder": "inbox",
+        "subject": "Urgent wire",
+        "pictureKey": "sha256-pending-verdict",
+        "from": {"emailAddress": {"name": "Colleague", "address": "spoofed@contoso.test"}},
+        "receivedDateTime": "2026-06-01T10:00:00Z",
+        "body": {"content": "Click here"}
+    });
+    w.show_detail(0, detail, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "P1: reading pane must hold remote /users lookup until picture verdict arrives"
+    );
+
+    // Now install_with_banner delivers a suspicious verdict: STILL must make 0 remote lookups.
+    crate::pictures::install_with_banner(
+        &mut w,
+        &ui,
+        crate::pictures::BannerState {
+            blocked: true,
+            trusted: false,
+            known_sender: true,
+            sender: "spoofed@contoso.test".into(),
+            block_reason: "suspicious",
+            is_junk: false,
+            failed_pictures: false,
+            enriched_policy: None,
+        },
+        [1u8; 32],
+        false,
+        vec![],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "P1: suspicious banner verdict must keep remote /users lookups at 0"
+    );
+
+    // Open a clean message with a pictureKey, hold until clean verdict, then allow fetch.
+    let entry_clean = crate::store::Entry {
+        id: "m-clean".into(),
+        title: "Weekly update".into(),
+        subtitle: "Clean Colleague".into(),
+        address: "clean@contoso.test".into(),
+        sender_name: "Clean Colleague".into(),
+        folder: "inbox".into(),
+        ..Default::default()
+    };
+    w.present(vec![entry_clean], accounts, vec![], (0, 0), &ui).unwrap();
+    let clean_detail = json!({
+        "id": "m-clean",
+        "folder": "inbox",
+        "subject": "Weekly update",
+        "pictureKey": "sha256-clean-verdict",
+        "from": {"emailAddress": {"name": "Clean Colleague", "address": "clean@contoso.test"}},
+        "receivedDateTime": "2026-06-01T11:00:00Z",
+        "body": {"content": "Hello"}
+    });
+    w.show_detail(0, clean_detail, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(server.count(), 0, "P1: clean message also holds remote lookup until verdict arrives");
+
+    crate::pictures::install_with_banner(
+        &mut w,
+        &ui,
+        crate::pictures::BannerState {
+            blocked: false,
+            trusted: true,
+            known_sender: true,
+            sender: "clean@contoso.test".into(),
+            block_reason: "",
+            is_junk: false,
+            failed_pictures: false,
+            enriched_policy: None,
+        },
+        [2u8; 32],
+        false,
+        vec![],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        server.count() > 0,
+        "P1: once clean verdict arrives, reading pane must recompute policy and fetch remote photo"
+    );
+}
+
+#[test]
+fn r2_p2_strict_policy_wins_on_duplicate_address_and_suspicious_list_row_never_fetches() {
+    let dir_png = solid_png(64, 64, [20, 140, 220]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-dup"}]})),
+        ("GET", "/v1.0/users/u-dup/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-p2-work";
+    store.save_config(acct, &r2_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let loader = AvatarLoader::new(store.clone(), true, |_, _, _, _| {});
+
+    // Exact reviewer repro: [reading{suspicious:true, pictures_allowed:false}, row{permissive}]
+    loader.set_visible(
+        acct,
+        &[
+            AvatarRequest {
+                account: acct.into(),
+                name: "Attacker".into(),
+                address: "same@contoso.test".into(),
+                policy: AvatarPolicy {
+                    folder: "inbox".into(),
+                    folder_role: "inbox".into(),
+                    suspicious: true,
+                    pictures_allowed: false,
+                },
+            },
+            AvatarRequest {
+                account: acct.into(),
+                name: "Attacker".into(),
+                address: "same@contoso.test".into(),
+                policy: AvatarPolicy {
+                    folder: "inbox".into(),
+                    folder_role: "inbox".into(),
+                    suspicious: false,
+                    pictures_allowed: true,
+                },
+            },
+        ],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "P2: strictest policy must win when duplicate address appears in set_visible"
+    );
+
+    // Part 2: A suspicious Inbox message stored in RocksDB must propagate its suspicious verdict
+    // into list Entry so list rows NEVER trigger remote lookups for suspicious mail.
+    store
+        .ingest(
+            acct,
+            "m-auth-fail",
+            json!({
+                "folder": "inbox",
+                "subject": "Spoofed payroll",
+                "from": {"emailAddress": {"name": "Payroll", "address": "payroll@contoso.test"}},
+                "receivedDateTime": "2026-06-01T09:00:00Z",
+                "policyEvidenceVersion": 2,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "mx.protection.outlook.com; spf=fail; dkim=fail; dmarc=fail"
+                }],
+                "body": {"content": "Open invoice"},
+                "internetMessageId": "<m-auth-fail@contoso.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    ensure_headless_slint();
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let loader2 = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    w.set_avatars(loader2.clone(), true, &ui);
+    w.conversations = false;
+    w.refresh(&ui).unwrap();
+    r2_pump_reader(&mut w, &store, &ui);
+    assert!(loader2.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "P2: list row for auth-failed suspicious message must not trigger remote /users lookup"
+    );
+}
+
+#[test]
+fn r2_p3_autocomplete_excludes_junk_only_and_suspicious_correspondents_from_remote() {
+    let dir_png = solid_png(64, 64, [200, 50, 50]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-junk"}]})),
+        ("GET", "/v1.0/users/u-junk/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-p3-work";
+    store.save_config(acct, &r2_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Correspondent seen ONLY in Junk folder, plus a suspicious Inbox sender.
+    store
+        .ingest(
+            acct,
+            "m-junk-only",
+            json!({
+                "folder": "junkemail",
+                "subject": "Prize",
+                "from": {"emailAddress": {"name": "Junk Only", "address": "junkonly@contoso.test"}},
+                "receivedDateTime": "2026-06-01T08:00:00Z",
+                "body": {"content": "Win now"},
+                "internetMessageId": "<m-junk-only@contoso.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    store
+        .ingest(
+            acct,
+            "m-susp-only",
+            json!({
+                "folder": "inbox",
+                "subject": "Fake",
+                "from": {"emailAddress": {"name": "Susp Only", "address": "susponly@contoso.test"}},
+                "receivedDateTime": "2026-06-01T08:30:00Z",
+                "exchangeScl": 9,
+                "body": {"content": "Phish"},
+                "internetMessageId": "<m-susp-only@contoso.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let hits = store.autocomplete_people(acct, "contoso", 10).unwrap();
+    ensure_headless_slint();
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    ui.set_form("New message".into());
+    w.set_autocomplete(0, hits, &ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "P3: autocomplete must never trigger remote lookups for Junk-only or suspicious correspondents"
+    );
+}
+
+#[test]
+fn r2_o1_sign_in_and_settings_access_do_not_request_directory_scope() {
+    assert!(
+        !crate::provider::oauth::SIGN_IN_SCOPES.contains("User.ReadBasic.All"),
+        "O1: SIGN_IN_SCOPES must NOT include User.ReadBasic.All"
+    );
+
+    let seen_scopes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let scopes_ref = seen_scopes.clone();
+    let auth_server = MockServer::start(move |method, path, body| match (method, path) {
+        ("POST", "/token") => {
+            let text = body.to_owned();
+            scopes_ref.lock().unwrap().push(text.clone());
+            if text.contains("User.ReadBasic.All") {
+                BinaryReply {
+                    status: 400,
+                    content_type: "application/json",
+                    body: json!({
+                        "error": "invalid_grant",
+                        "error_description": "AADSTS65001: User.ReadBasic.All not consented"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                }
+            } else {
+                BinaryReply::json_ok(json!({
+                    "access_token": "settings-ok-tok",
+                    "refresh_token": "ref-ok",
+                    "expires_in": 3600,
+                    "scope": "offline_access openid profile User.Read Mail.ReadWrite MailboxSettings.ReadWrite"
+                }))
+            }
+        }
+        _ => BinaryReply::not_found(),
+    });
+
+    let cfg = json!({
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111",
+        "oauth": {
+            "accessToken": "old-tok",
+            "refreshToken": "ref-existing",
+            "expiresAt": 1
+        }
+    });
+    let env = crate::provider::Env {
+        authority: auth_server.url.clone(),
+        graph: format!("{}/v1.0", auth_server.url),
+        https_only: false,
+        ..Default::default()
+    };
+    let creds = crate::provider::oauth::settings_access(
+        &cfg,
+        &env,
+        crate::autoreply::NEEDS_CONSENT,
+    );
+    assert!(
+        creds.is_ok(),
+        "O1: automatic replies settings_access must succeed when token endpoint rejects User.ReadBasic.All: {:?}",
+        creds.err()
+    );
+    assert_eq!(creds.unwrap()["accessToken"], "settings-ok-tok");
+}
+
+#[test]
+fn r2_o2_single_user_403_does_not_poison_account_and_consent_missing_surfaces_in_ui() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let p_stop = stop.clone();
+    let good_png2 = solid_png(64, 64, [30, 190, 90]);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if p_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let png = good_png2.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                if target.starts_with("/v1.0/users?") {
+                    let uid = if target.contains("denied") { "u-denied" } else { "u-good" };
+                    let body = json!({"value": [{"id": uid}]}).to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                } else if target == "/v1.0/users/u-denied/photos/96x96/$value" {
+                    let body = json!({"error": {"code": "ErrorAccessDenied"}}).to_string();
+                    let resp = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                } else if target == "/v1.0/users/u-good/photos/96x96/$value" {
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(&png);
+                } else if target == "/token" {
+                    let body = json!({
+                        "access_token": "tok-dir",
+                        "refresh_token": "fixture-refresh",
+                        "expires_in": 3600,
+                        "scope": crate::provider::oauth::DIRECTORY_SCOPES
+                    })
+                    .to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r2-o2-work";
+    let cfg = r2_work_outlook_cfg(acct, &base);
+    store.save_config(acct, &cfg).unwrap();
+
+    // Claude's exact repro: token grants User.ReadBasic.All; denied@ gets 403, then good@ gets 200.
+    let denied = fetch_avatar_at(&store, acct, "Denied User", "denied@contoso.test", 1_700_000_000).unwrap();
+    assert_eq!(denied.source, AvatarSource::Initials);
+    assert_ne!(
+        store.config(acct).unwrap()["directoryConsentMissing"],
+        json!(true),
+        "O2: per-user 403 when token already has User.ReadBasic.All must NOT set directoryConsentMissing"
+    );
+
+    let good = fetch_avatar_at(&store, acct, "Good User", "good@contoso.test", 1_700_000_001).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    assert_eq!(
+        good.source,
+        AvatarSource::DirectoryPhoto,
+        "O2: fetching denied@ then good@ must still return DirectoryPhoto for good@"
+    );
+
+    // Part 2: When directoryConsentMissing IS true, Accounts UI must surface it with a reconnect action.
+    let mut missing_cfg = cfg;
+    missing_cfg["directoryConsentMissing"] = json!(true);
+    store.save_config(acct, &missing_cfg).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    ensure_headless_slint();
+    use slint::Model;
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.section = "Accounts".into();
+    w.present(
+        vec![crate::store::Entry {
+            id: acct.into(),
+            title: "me@contoso.test".into(),
+            subtitle: "outlook".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.show_detail(0, Value::Null, &ui).unwrap();
+    let tools: Vec<String> = (0..ui.get_tools().row_count())
+        .filter_map(|i| ui.get_tools().row_data(i))
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        tools.iter().any(|t| t == "Enable directory photos"),
+        "O2: Accounts UI must expose 'Enable directory photos' reconnect action when directoryConsentMissing is true; got tools={tools:?}"
+    );
+    let job = w.command("Enable directory photos", &ui).unwrap().expect("must return reconnect job");
+    assert_eq!(job["op"], "account");
+    assert_eq!(job["body"]["directoryConsent"], true);
+}
+
+#[test]
+fn r2_c1_setup_form_saves_carddav_url_through_to_resolver() {
+    ensure_headless_slint();
+    let png = solid_png(64, 64, [15, 190, 175]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let dav_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/ab/setup.vcf</D:href>
+    <D:propstat><D:prop><C:address-data>BEGIN:VCARD
+VERSION:3.0
+FN:Setup Contact
+EMAIL:setup@dav.test
+PHOTO;ENCODING=b;TYPE=PNG:{b64}
+END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#
+    );
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("REPORT", "/dav/contacts") => BinaryReply {
+            status: 207,
+            content_type: "application/xml",
+            body: dav_xml.clone().into_bytes(),
+        },
+        _ => BinaryReply::not_found(),
+    });
+    let carddav_url = format!("{}/dav/contacts", server.url);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![]).unwrap();
+
+    // Walk through production Advanced setup -> IMAP / SMTP full setup form -> Connect.
+    w.command("Add account", &ui).unwrap();
+    w.submit("Advanced setup", &ui).unwrap();
+    crate::workspace::change_field(&mut w.fields, 0, "IMAP / SMTP".into(), ui.get_fields());
+    w.submit("Continue", &ui).unwrap();
+    assert_eq!(ui.get_form(), "IMAP / SMTP");
+
+    // Fill every field including CardDAV address book URL.
+    let field_count = w.fields.len();
+    for i in 0..field_count {
+        let label = w.fields[i].label.to_string();
+        let val = match label.as_str() {
+            "Email" => "me@dav.test",
+            "Username" => "me@dav.test",
+            "Password" => "secret-pass",
+            "Incoming (IMAP) server" => "127.0.0.1",
+            "Outgoing (SMTP) server" => "127.0.0.1",
+            "CardDAV address book URL (optional)" => carddav_url.as_str(),
+            _ => continue,
+        };
+        crate::workspace::change_field(&mut w.fields, i, val.into(), ui.get_fields());
+    }
+
+    let req = w.submit("Connect", &ui).unwrap().expect("Connect must emit account op");
+    assert_eq!(
+        req["body"]["carddavUrl"], carddav_url,
+        "C1: setup form Connect submission must preserve carddavUrl in account body"
+    );
+
+    // Save config as connect_account does and verify avatar resolver uses it.
+    let acct_id = store.connect_account(req["body"].clone()).unwrap();
+    let av = fetch_avatar_at(&store, &acct_id, "Setup Contact", "setup@dav.test", 1_700_000_000).unwrap();
+    assert_eq!(av.source, AvatarSource::ContactPhoto);
+    assert!(av.photo.is_some());
+}
+
+#[test]
+fn r2_c2_carddav_rfc6764_6352_discovery_and_caching() {
+    let png = solid_png(64, 64, [55, 165, 225]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let propfind_count = Arc::new(AtomicUsize::new(0));
+    let report_count = Arc::new(AtomicUsize::new(0));
+    let pf_ref = propfind_count.clone();
+    let rp_ref = report_count.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let p_stop = stop.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if p_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let b64 = b64.clone();
+            let pf = pf_ref.clone();
+            let rp = rp_ref.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let req_text = String::from_utf8_lossy(&body);
+                let mut s = stream;
+                match (method.as_str(), target.as_str()) {
+                    ("GET" | "PROPFIND", "/.well-known/carddav") => {
+                        let resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    ("PROPFIND", "/dav/") => {
+                        pf.fetch_add(1, Ordering::SeqCst);
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/</D:href>
+    <D:propstat><D:prop><D:current-user-principal><D:href>/dav/principals/me/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    ("PROPFIND", "/dav/principals/me/") => {
+                        pf.fetch_add(1, Ordering::SeqCst);
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/dav/principals/me/</D:href>
+    <D:propstat><D:prop><C:addressbook-home-set><D:href>/dav/books/me/</D:href></C:addressbook-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    ("PROPFIND", "/dav/books/me/") => {
+                        pf.fetch_add(1, Ordering::SeqCst);
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/dav/books/me/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/books/me/contacts/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    ("REPORT", "/dav/books/me/contacts/") => {
+                        rp.fetch_add(1, Ordering::SeqCst);
+                        let who = if req_text.contains("two@dav.test") { "two@dav.test" } else { "one@dav.test" };
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/dav/books/me/contacts/c.vcf</D:href>
+    <D:propstat><D:prop><C:address-data>BEGIN:VCARD
+VERSION:3.0
+FN:Card User
+EMAIL:{who}
+PHOTO;ENCODING=b;TYPE=PNG:{b64}
+END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#
+                        );
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    _ => {
+                        let _ = s.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "dav-rfc",
+            &json!({
+                "id": "dav-rfc",
+                "provider": "imap",
+                "email": "me@dav.test",
+                "username": "me@dav.test",
+                "password": "secret",
+                "imapHost": "127.0.0.1",
+                "imapPort": 993,
+                "smtpHost": "127.0.0.1",
+                "smtpPort": 465,
+                "carddavUrl": format!("{base}/.well-known/carddav")
+            }),
+        )
+        .unwrap();
+
+    let one = fetch_avatar_at(&store, "dav-rfc", "One", "one@dav.test", 1_700_000_000).unwrap();
+    assert_eq!(one.source, AvatarSource::ContactPhoto, "C2: full RFC 6764/6352 discovery must resolve address book");
+    let pf_after_first = propfind_count.load(Ordering::SeqCst);
+    assert_eq!(pf_after_first, 3, "C2: expected 3 PROPFIND steps (principal -> home-set -> addressbook)");
+
+    let two = fetch_avatar_at(&store, "dav-rfc", "Two", "two@dav.test", 1_700_000_001).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    assert_eq!(two.source, AvatarSource::ContactPhoto);
+    assert_eq!(
+        propfind_count.load(Ordering::SeqCst),
+        pf_after_first,
+        "C2: discovered address-book URL must be cached and NOT rediscovered on subsequent fetches"
+    );
+    assert_eq!(report_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn r2_c3_carddav_never_sends_credentials_across_origins() {
+    let evil_hits = Arc::new(AtomicUsize::new(0));
+    let evil_ref = evil_hits.clone();
+    let evil_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let evil_addr = evil_listener.local_addr().unwrap();
+    let evil_url = format!("http://{evil_addr}/dav/books/");
+    let evil_stop = Arc::new(AtomicBool::new(false));
+    let es = evil_stop.clone();
+    std::thread::spawn(move || {
+        for stream in evil_listener.incoming().flatten() {
+            if es.load(Ordering::SeqCst) {
+                break;
+            }
+            evil_ref.fetch_add(1, Ordering::SeqCst);
+            let mut s = stream;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+
+    let orig_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let orig_addr = orig_listener.local_addr().unwrap();
+    let orig_base = format!("http://{orig_addr}");
+    let orig_stop = Arc::new(AtomicBool::new(false));
+    let os = orig_stop.clone();
+    let redir_target = evil_url.clone();
+    std::thread::spawn(move || {
+        for stream in orig_listener.incoming().flatten() {
+            if os.load(Ordering::SeqCst) {
+                break;
+            }
+            let loc = redir_target.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                let resp = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "dav-xorigin",
+            &json!({
+                "id": "dav-xorigin",
+                "provider": "imap",
+                "email": "me@dav.test",
+                "username": "me@dav.test",
+                "password": "top-secret-password",
+                "imapHost": "127.0.0.1",
+                "imapPort": 993,
+                "smtpHost": "127.0.0.1",
+                "smtpPort": 465,
+                "carddavUrl": format!("{orig_base}/.well-known/carddav")
+            }),
+        )
+        .unwrap();
+
+    let res = fetch_avatar_at(&store, "dav-xorigin", "Target", "target@dav.test", 1_700_000_000).unwrap();
+    orig_stop.store(true, Ordering::SeqCst);
+    evil_stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(orig_addr);
+    let _ = std::net::TcpStream::connect(evil_addr);
+
+    assert_eq!(res.source, AvatarSource::Initials);
+    assert_eq!(
+        evil_hits.load(Ordering::SeqCst),
+        0,
+        "C3: CardDAV must NEVER send Basic credentials across origins (including port changes)"
+    );
+}
+
+#[test]
+fn r2_q1_reenable_and_purge_during_active_fetch_requeues_visible() {
+    let dir_png = solid_png(64, 64, [20, 180, 210]);
+    let first_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+    let fe = first_entered.clone();
+    let rf = release_first.clone();
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let cn = call_num.clone();
+
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => {
+            if cn.fetch_add(1, Ordering::SeqCst) == 0 {
+                {
+                    let mut entered = fe.0.lock().unwrap();
+                    *entered = true;
+                    fe.1.notify_all();
+                }
+                let mut go = rf.0.lock().unwrap();
+                while !*go {
+                    go = rf.1.wait(go).unwrap();
+                }
+            }
+            BinaryReply::json_ok(json!({"value": [{"id": "u-q1"}]}))
+        }
+        ("GET", "/v1.0/users/u-q1/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-q1-work";
+    store.save_config(acct, &r2_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::new(store.clone(), true, move |_, _, av, _| {
+        if av.source == AvatarSource::DirectoryPhoto {
+            del_ref.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let req = AvatarRequest {
+        account: acct.into(),
+        name: "Q1 User".into(),
+        address: "q1@contoso.test".into(),
+        policy: AvatarPolicy::default(),
+    };
+    loader.set_visible(acct, std::slice::from_ref(&req));
+
+    {
+        let mut entered = first_entered.0.lock().unwrap();
+        while !*entered {
+            entered = first_entered.1.wait(entered).unwrap();
+        }
+    }
+
+    // Astra's exact repro: disable -> re-enable -> re-queue visible WHILE old worker is still in-flight!
+    loader.set_enabled(false);
+    loader.set_enabled(true);
+    loader.set_visible(acct, std::slice::from_ref(&req));
+
+    {
+        let mut go = release_first.0.lock().unwrap();
+        *go = true;
+        release_first.1.notify_all();
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        1,
+        "Q1: re-enabling photos while an old fetch is in-flight must still re-queue and deliver the visible avatar"
+    );
+}
+
+#[test]
+fn r2_q2_compose_suggestions_and_chips_keep_each_other_in_queue() {
+    ensure_headless_slint();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let rel_ref = release.clone();
+    let server = MockServer::start(move |_, _, _| {
+        let mut go = rel_ref.0.lock().unwrap();
+        while !*go {
+            go = rel_ref.1.wait(go).unwrap();
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-q2-work";
+    store.save_config(acct, &r2_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    let blockers: Vec<AvatarRequest> = (0..MAX_CONCURRENCY)
+        .map(|i| AvatarRequest {
+            account: acct.into(),
+            name: format!("Block {i}"),
+            address: format!("block{i}@contoso.test"),
+            policy: AvatarPolicy::default(),
+        })
+        .collect();
+    loader.set_visible(acct, &blockers);
+    std::thread::sleep(Duration::from_millis(80));
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.command("Compose", &ui).unwrap();
+    crate::workspace::change_field(&mut w.fields, 0, "Chip Person <chip@contoso.test>, ".into(), ui.get_fields());
+    w.refresh_recipient_chips(&ui);
+    w.set_autocomplete(
+        0,
+        vec![("Sug Person".into(), "sug@contoso.test".into())],
+        &ui,
+    );
+    let pending = loader.pending_count();
+
+    {
+        let mut go = release.0.lock().unwrap();
+        *go = true;
+        release.1.notify_all();
+    }
+    let _ = loader.wait_idle(Duration::from_secs(5));
+
+    assert_eq!(
+        pending, 2,
+        "Q2: compose autocomplete suggestions must keep recipient chips in the pending queue"
+    );
+}
+
+#[test]
+fn r2_q3_stale_in_flight_result_after_purge_writes_neither_disk_nor_ui() {
+    let stale_png = solid_png(64, 64, [240, 20, 20]);
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let en = entered.clone();
+    let rl = release.clone();
+
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => {
+            {
+                let mut e = en.0.lock().unwrap();
+                *e = true;
+                en.1.notify_all();
+            }
+            let mut go = rl.0.lock().unwrap();
+            while !*go {
+                go = rl.1.wait(go).unwrap();
+            }
+            BinaryReply::json_ok(json!({"value": [{"id": "u-stale"}]}))
+        }
+        ("GET", "/v1.0/users/u-stale/photos/96x96/$value") => BinaryReply::ok("image/png", stale_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-q3-work";
+    store.save_config(acct, &r2_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let loader = AvatarLoader::new(store.clone(), true, |_, _, _, _| {});
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "Stale".into(),
+            address: "stale@contoso.test".into(),
+            policy: AvatarPolicy::default(),
+        }],
+    );
+
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+
+    loader.purge_account(acct);
+
+    {
+        let mut go = release.0.lock().unwrap();
+        *go = true;
+        release.1.notify_all();
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    assert!(
+        store.cached_avatar(acct, "stale@contoso.test").unwrap().is_none(),
+        "Q3: stale in-flight result after purge_account must NOT be written to disk cache"
+    );
+}
+
+#[test]
+fn r2_q4_carddav_and_google_auth_or_discovery_failures_not_cached_as_7day_no_photo() {
+    let dav_503 = MockServer::start(|_, _, _| BinaryReply {
+        status: 503,
+        content_type: "text/plain",
+        body: b"unavailable".to_vec(),
+    });
+    let dav_401 = MockServer::start(|_, _, _| BinaryReply {
+        status: 401,
+        content_type: "text/plain",
+        body: b"unauthorized".to_vec(),
+    });
+    let google_403 = MockServer::start(|_, _, _| BinaryReply {
+        status: 403,
+        content_type: "application/json",
+        body: json!({"error": {"code": 403}}).to_string().into_bytes(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+
+    store
+        .save_config(
+            "dav-503",
+            &json!({
+                "id": "dav-503", "provider": "imap", "email": "me@a.test",
+                "username": "me@a.test", "password": "pw", "imapHost": "127.0.0.1", "imapPort": 993,
+                "smtpHost": "127.0.0.1", "smtpPort": 465,
+                "carddavUrl": format!("{}/.well-known/carddav", dav_503.url)
+            }),
+        )
+        .unwrap();
+    let _ = fetch_avatar_at(&store, "dav-503", "A", "a@a.test", 1_700_000_000).unwrap();
+    assert!(
+        store.cached_avatar("dav-503", "a@a.test").unwrap().is_none(),
+        "Q4: CardDAV discovery 503 failure must NOT be cached as a 7-day no-photo"
+    );
+
+    store
+        .save_config(
+            "dav-401",
+            &json!({
+                "id": "dav-401", "provider": "imap", "email": "me@b.test",
+                "username": "me@b.test", "password": "pw", "imapHost": "127.0.0.1", "imapPort": 993,
+                "smtpHost": "127.0.0.1", "smtpPort": 465,
+                "carddavUrl": format!("{}/dav/contacts", dav_401.url)
+            }),
+        )
+        .unwrap();
+    let _ = fetch_avatar_at(&store, "dav-401", "B", "b@b.test", 1_700_000_000).unwrap();
+    assert!(
+        store.cached_avatar("dav-401", "b@b.test").unwrap().is_none(),
+        "Q4: CardDAV REPORT 401 auth failure must NOT be cached as a 7-day no-photo"
+    );
+
+    store
+        .save_config(
+            "goog-403",
+            &json!({
+                "id": "goog-403", "provider": "imap", "google": true, "email": "me@gmail.com",
+                "username": "me@gmail.com", "imapHost": "imap.gmail.com", "imapPort": 993,
+                "smtpHost": "smtp.gmail.com", "smtpPort": 465,
+                "oauth": {
+                    "accessToken": "tok", "refreshToken": "ref",
+                    "expiresAt": chrono::Utc::now().timestamp() + 3600,
+                    "scope": "https://mail.google.com/ https://www.googleapis.com/auth/contacts.readonly"
+                },
+                "testEnv": {"people": google_403.url}
+            }),
+        )
+        .unwrap();
+    let _ = fetch_avatar_at(&store, "goog-403", "C", "c@c.test", 1_700_000_000).unwrap();
+    assert!(
+        store.cached_avatar("goog-403", "c@c.test").unwrap().is_none(),
+        "Q4: Google People 403 must NOT be cached as a 7-day no-photo"
+    );
+}
+
+#[test]
+fn r2_q5_thread_card_participants_are_queued_and_patched() {
+    ensure_headless_slint();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r2-q5-acct";
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct,
+                "provider": "proton-native",
+                "email": "me@proton.me",
+                "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]
+            }),
+        )
+        .unwrap();
+    let bob_png = solid_png(64, 64, [210, 120, 30]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bob_png);
+    store
+        .save_item(
+            acct,
+            "people",
+            json!({
+                "id": "c-bob-thread",
+                "displayName": "Bob Thread",
+                "emailAddresses": [{"address": "bob@thread.test"}],
+                "photoPng": b64
+            }),
+        )
+        .unwrap();
+
+    let resolved_addrs: Arc<Mutex<Vec<(String, ResolvedAvatar)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ra_ref = resolved_addrs.clone();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, move |_, addr, av, _| {
+        ra_ref.lock().unwrap().push((addr, av));
+    }));
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.present(
+        vec![crate::store::Entry {
+            id: "m-focus".into(),
+            title: "Thread".into(),
+            subtitle: "Alice".into(),
+            address: "alice@thread.test".into(),
+            sender_name: "Alice".into(),
+            conversation: "conv-1".into(),
+            folder: "inbox".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    let detail = json!({
+        "id": "m-focus",
+        "folder": "inbox",
+        "subject": "Thread",
+        "from": {"emailAddress": {"name": "Alice", "address": "alice@thread.test"}},
+        "receivedDateTime": "2026-06-01T10:00:00Z",
+        "body": {"content": "Hi"},
+        "thread": [
+            {"id": "m-prev", "sender": "Bob Thread", "address": "bob@thread.test", "date": "2026-06-01T09:00:00Z", "folder": "inbox", "text": "Earlier", "read": true},
+            {"id": "m-focus", "sender": "Alice", "address": "alice@thread.test", "date": "2026-06-01T10:00:00Z", "folder": "inbox", "text": "Hi", "read": true}
+        ]
+    });
+    w.show_detail(0, detail, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    let hits = resolved_addrs.lock().unwrap().clone();
+    assert!(
+        hits.iter().any(|(addr, av)| addr == "bob@thread.test" && av.photo.is_some()),
+        "Q5: thread-card participant bob@thread.test must be queued and resolved with its local photo; got {:?}",
+        hits.iter().map(|(a, av)| (a, av.source)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn r2_q6_directory_users_lookup_uses_top_1_and_rejects_oversized_json() {
+    let seen_query: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let sq = seen_query.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}/v1.0");
+    let stop = Arc::new(AtomicBool::new(false));
+    let p_stop = stop.clone();
+    let big_mode = Arc::new(AtomicBool::new(false));
+    let bm = big_mode.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if p_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let sq = sq.clone();
+            let bm = bm.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                *sq.lock().unwrap() = target;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                let body = if bm.load(Ordering::SeqCst) {
+                    format!(r#"{{"value":[{{"id":"u1","pad":"{}"}}]}}"#, "A".repeat(128 * 1024))
+                } else {
+                    r#"{"value":[{"id":"u-small"}]}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let env = crate::provider::Env {
+        graph: base,
+        https_only: false,
+        ..Default::default()
+    };
+    let g = crate::provider::graph::Graph::with_timeout("tok", &env, 5);
+    let id = g.resolve_directory_user_id("alice@contoso.test").unwrap();
+    assert_eq!(id.as_deref(), Some("u-small"));
+    let q = seen_query.lock().unwrap().clone();
+    assert!(
+        q.contains("$top=1") || q.contains("%24top=1"),
+        "Q6: /users lookup must include $top=1; got query={q}"
+    );
+
+    big_mode.store(true, Ordering::SeqCst);
+    let oversized = g.resolve_directory_user_id("alice@contoso.test");
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    assert!(
+        oversized.is_err(),
+        "Q6: /users directory lookup must reject oversized JSON responses (>64 KiB)"
+    );
+}
+
+#[test]
+fn r2_q7_skipped_brand_logo_is_cached_in_memory_and_delivered() {
+    let bimi_img = decode_photo(&solid_png(64, 64, [245, 200, 30])).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, addr| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        (addr == "news@acme.test").then(|| bimi_img.clone())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store
+        .save_config("plain-q7", &json!({"id":"plain-q7","provider":"imap","email":"me@x.test"}))
+        .unwrap();
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, addr, av, _| {
+        del_ref.lock().unwrap().push((addr, av.source));
+    });
+
+    let req = AvatarRequest {
+        account: "plain-q7".into(),
+        name: "Acme".into(),
+        address: "news@acme.test".into(),
+        policy: AvatarPolicy::default(),
+    };
+    loader.set_visible("plain-q7", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[("news@acme.test".to_owned(), AvatarSource::BrandLogo)],
+        "Q7: Skipped outcome carrying a BrandLogo must be delivered to UI"
+    );
+    assert_eq!(
+        loader.get_cached("plain-q7", "Acme", "news@acme.test").map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "Q7: BrandLogo must be retained in loader memory cache"
+    );
+
+    loader.set_visible("plain-q7", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "Q7: BrandLogo must not be re-resolved on every viewport change"
+    );
+}
+
+#[test]
+fn r2_q8_loader_lru_eviction_google_warmup_and_odata_apostrophe_filter() {
+    let seen_target: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let st_ref = seen_target.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let p_stop = stop.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if p_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let st_ref = st_ref.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                *st_ref.lock().unwrap() = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let body = r#"{"value":[{"id":"u-oc"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let mut s = stream;
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+    let env = crate::provider::Env {
+        graph: format!("http://{addr}/v1.0"),
+        https_only: false,
+        ..Default::default()
+    };
+    let g = crate::provider::graph::Graph::with_timeout("tok", &env, 5);
+    assert_eq!(g.resolve_directory_user_id("o'connor@contoso.test").unwrap().as_deref(), Some("u-oc"));
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    let full_url = url::Url::parse(&format!("http://localhost{}", seen_target.lock().unwrap())).unwrap();
+    let decoded_filter = full_url
+        .query_pairs()
+        .find(|(k, _)| k == "$filter")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    assert_eq!(
+        decoded_filter,
+        "mail eq 'o''connor@contoso.test' or proxyAddresses/any(p:p eq 'smtp:o''connor@contoso.test')"
+    );
+
+    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let q_ref = queries.clone();
+    let g_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let g_addr = g_listener.local_addr().unwrap();
+    let g_base = format!("http://{g_addr}");
+    let g_stop = Arc::new(AtomicBool::new(false));
+    let gs = g_stop.clone();
+    let g_png = solid_png(64, 64, [150, 60, 210]);
+    let g_base_for_srv = g_base.clone();
+    std::thread::spawn(move || {
+        for stream in g_listener.incoming().flatten() {
+            if gs.load(Ordering::SeqCst) {
+                break;
+            }
+            let q_ref = q_ref.clone();
+            let png = g_png.clone();
+            let gb = g_base_for_srv.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                if target.starts_with("/v1/people:searchContacts") {
+                    let parsed = url::Url::parse(&format!("http://localhost{target}")).unwrap();
+                    let qval = parsed
+                        .query_pairs()
+                        .find(|(k, _)| k == "query")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_else(|| "<missing>".into());
+                    q_ref.lock().unwrap().push(qval.clone());
+                    let body = if qval.is_empty() {
+                        json!({"results": []}).to_string()
+                    } else {
+                        json!({"results": [{"person": {
+                            "emailAddresses": [{"value": "warm@example.test"}],
+                            "photos": [{"url": format!("{gb}/p/warm.png"), "default": false}]
+                        }}]}).to_string()
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                } else if target == "/p/warm.png" {
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(&png);
+                } else if target == "/token" {
+                    let body = json!({
+                        "access_token": "tok-dir",
+                        "refresh_token": "fixture-refresh",
+                        "expires_in": 3600,
+                        "scope": crate::provider::oauth::DIRECTORY_SCOPES
+                    })
+                    .to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            });
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "goog-warm",
+            &json!({
+                "id": "goog-warm", "provider": "imap", "google": true, "email": "warm-me@gmail.com",
+                "username": "warm-me@gmail.com", "imapHost": "imap.gmail.com", "imapPort": 993,
+                "smtpHost": "smtp.gmail.com", "smtpPort": 465,
+                "oauth": {
+                    "accessToken": "tok", "refreshToken": "ref",
+                    "expiresAt": chrono::Utc::now().timestamp() + 3600,
+                    "scope": "https://mail.google.com/ https://www.googleapis.com/auth/contacts.readonly"
+                },
+                "testEnv": {"people": g_base}
+            }),
+        )
+        .unwrap();
+    let warm_av = fetch_avatar_at(&store, "goog-warm", "Warm", "warm@example.test", 1_700_000_000).unwrap();
+    g_stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(g_addr);
+    assert_eq!(warm_av.source, AvatarSource::ContactPhoto);
+    let seen_q = queries.lock().unwrap().clone();
+    assert_eq!(
+        seen_q.first().map(String::as_str),
+        Some(""),
+        "Q8: Google searchContacts must send an initial empty-query warm-up request; got {seen_q:?}"
+    );
+
+    let loader = AvatarLoader::new(Arc::new(store), true, |_, _, _, _| {});
+    {
+        let mut st = loader.shared.0.lock().unwrap();
+        let future = chrono::Utc::now().timestamp() + 3600;
+        for i in 0..MAX_MEMORY_CACHE {
+            st.insert_mem(
+                ("a".into(), format!("u{i}@x.test")),
+                MemEntry {
+                    expires_at: future,
+                    source: AvatarSource::Initials,
+                    photo: None,
+                    transient_backoff: false,
+                },
+            );
+        }
+    }
+    assert!(loader.get_cached("a", "U0", "u0@x.test").is_some());
+    {
+        let mut st = loader.shared.0.lock().unwrap();
+        let future = chrono::Utc::now().timestamp() + 3600;
+        st.insert_mem(
+            ("a".into(), "u_new@x.test".into()),
+            MemEntry {
+                expires_at: future,
+                source: AvatarSource::Initials,
+                photo: None,
+                transient_backoff: false,
+            },
+        );
+        assert!(
+            st.mem_cache.contains_key(&("a".into(), "u0@x.test".into())),
+            "Q8: LRU cache must keep recently-accessed u0@x.test"
+        );
+        assert!(
+            !st.mem_cache.contains_key(&("a".into(), "u1@x.test".into())),
+            "Q8: LRU cache must evict least-recently-used u1@x.test"
+        );
+    }
 }

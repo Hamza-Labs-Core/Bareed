@@ -16,17 +16,51 @@ use std::{
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
-/// Incremental scope set requested only when first fetching an organisation
+/// Incremental scope set requested only when fetching an organisation
 /// directory photo on a Microsoft work/school account.
 pub const DIRECTORY_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
 Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
 pub const DIRECTORY_NEEDS_CONSENT: &str =
     "Reconnect this Microsoft account to show organisation directory photos.";
-/// What a new sign-in asks for: everything above, plus managing automatic
-/// replies and reading basic directory profiles. Everyday jobs keep asking for
-/// `SCOPES` only, so mailboxes signed in before keep working unchanged.
-pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
+/// What a normal new sign-in asks for: everything in `SCOPES`, plus managing
+/// automatic replies and Outlook categories. Deliberately omits
+/// `User.ReadBasic.All` so admin-consent tenants and existing accounts are never
+/// blocked; directory consent is requested via explicit interactive reconnect.
+pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read \
 Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+/// Dedicated scope set for automatic replies and category settings refreshes
+/// (explicitly excludes `User.ReadBasic.All` so existing accounts keep working).
+pub const SETTINGS_SCOPES: &str = "offline_access openid profile User.Read \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+/// Interactive directory-consent reconnect scopes (requested ONLY when the user
+/// explicitly opts in via "Enable directory photos" in Accounts settings).
+pub const DIRECTORY_SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+
+/// Whether the account's current OAuth token already grants `User.ReadBasic.All`.
+pub fn has_directory_scope(config: &Value) -> bool {
+    let in_scope_str = config["oauth"]["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .any(|s| s.eq_ignore_ascii_case("User.ReadBasic.All") || s.eq_ignore_ascii_case("User.Read.All"));
+    if in_scope_str {
+        return true;
+    }
+    let jwt = config["oauth"]["accessToken"].as_str().unwrap_or_default();
+    if let Some(payload) = jwt.split('.').nth(1) {
+        let c = claims(payload);
+        if c["scp"]
+            .as_str()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .any(|s| s.eq_ignore_ascii_case("User.ReadBasic.All") || s.eq_ignore_ascii_case("User.Read.All"))
+        {
+            return true;
+        }
+    }
+    false
+}
 /// How long Bareed waits for the person to finish signing in: long enough
 /// for two-step verification, a new password or an unverified-app notice.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
@@ -342,8 +376,18 @@ pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) ->
     if config["google"] == true {
         return super::google::authorize(env, &hint, cancelled);
     }
+    let scopes = if config["directoryConsent"] == true {
+        DIRECTORY_SIGN_IN_SCOPES
+    } else {
+        SIGN_IN_SCOPES
+    };
+    let options = if config["directoryConsent"] == true {
+        "response_mode=query&prompt=consent"
+    } else {
+        "response_mode=query&prompt=select_account"
+    };
     authorize(env, "Microsoft", &format!("{}/authorize", env.authority),
-        &client_id(config)?, SIGN_IN_SCOPES, "response_mode=query&prompt=select_account", &hint, cancelled)
+        &client_id(config)?, scopes, options, &hint, cancelled)
 }
 
 fn loopback(microsoft: bool, mut bind_v6: impl FnMut(u16) -> std::io::Result<TcpListener>) -> Result<Vec<TcpListener>> {
@@ -433,6 +477,11 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let client = client_id(config)?;
     let Grant { code, redirect, verifier } = grant;
+    let req_scopes = if config["directoryConsent"] == true {
+        DIRECTORY_SIGN_IN_SCOPES
+    } else {
+        SIGN_IN_SCOPES
+    };
     let token = token_request(
         env,
         &[
@@ -441,7 +490,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
             ("code", &code),
             ("redirect_uri", &redirect),
             ("code_verifier", &verifier),
-            ("scope", SIGN_IN_SCOPES),
+            ("scope", req_scopes),
             ("client_info", "1"),
         ],
     )?;
@@ -467,13 +516,20 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     if email.is_empty() {
         return Err("Microsoft did not share this account's address.".into());
     }
+    let requested_dir = config["directoryConsent"] == true;
+    let creds = credentials_with_scope(&token, None, None)?;
     let mut out = config.clone();
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;
     o.remove("loginHint");
-    o.remove("directoryConsentMissing");
+    o.remove("directoryConsent");
     o.insert("email".into(), json!(email));
     o.insert("homeId".into(), json!(home));
-    o.insert("oauth".into(), credentials_with_scope(&token, None, None)?);
+    o.insert("oauth".into(), creds);
+    if requested_dir || has_directory_scope(&out) {
+        if let Some(map) = out.as_object_mut() {
+            map.remove("directoryConsentMissing");
+        }
+    }
     Ok(out)
 }
 pub(super) fn usable(oauth: &Value) -> bool {
@@ -535,7 +591,7 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
             ("client_id", &client),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh),
-            ("scope", SIGN_IN_SCOPES),
+            ("scope", SETTINGS_SCOPES),
         ],
     )
     .map_err(|e| if e.to_string() == EXPIRED { needs_consent.into() } else { e })?;
