@@ -23,7 +23,7 @@ pub(crate) use css::{attribute, background, body, classes};
 use engine::{Item, Kind, Picture};
 use slint::{Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 pub(crate) use tree::{reader_tokens, Style};
@@ -96,6 +96,11 @@ struct Shown {
     seen: HashMap<usize, Seen>,
     /// What each link is called: its words. Made once for the message.
     names: HashMap<String, String>,
+    /// The links that have words of their own, apart from any picture.
+    worded: HashSet<String>,
+    /// How much room the words take that stand in for a linked picture
+    /// which is not shown, by leaf, for one window scale.
+    stood: RefCell<HashMap<usize, (f32, f32)>>,
     /// Its remote pictures are allowed or still being decided, so one that
     /// says only its width keeps a likely room. Not when they are blocked:
     /// a picture that will not come leaves no hole. A picture carried in
@@ -122,7 +127,53 @@ impl Shown {
         self.room.get() || !remote(&leaf.src)
     }
 
+    /// What a picture is called: what it says of itself. One that says
+    /// nothing and is a link is called by the words of the link, or else
+    /// by where it leads. Never by what another picture says.
+    fn pictured(&self, leaf: &tree::Leaf) -> String {
+        let own = leaf.label.trim();
+        if !own.is_empty() || leaf.link.is_empty() {
+            return leaf.label.clone();
+        }
+        if self.worded.contains(&leaf.link) {
+            return self.named(&leaf.link);
+        }
+        leaf.link.chars().take(160).collect()
+    }
+
+    /// Words stand in for this picture: it is a link, it is blocked and
+    /// will not come, and it kept no room of its own. A reader with the
+    /// keyboard can then reach the link, as one with a pointer can see
+    /// it. Not for a tracking pixel, and not when the picture says nothing
+    /// and the link has words beside it that already are the link.
+    fn stands(&self, leaf: &tree::Leaf) -> bool {
+        !leaf.link.is_empty()
+            && !leaf.src.is_empty()
+            && !leaf.style.is_backdrop
+            && !pixel(&leaf.style)
+            && !self.expected(leaf)
+            && (!leaf.label.trim().is_empty() || !self.worded.contains(&leaf.link))
+    }
+
+    /// The words that stand in for it: what the picture says, or else
+    /// where the link leads.
+    fn standing(&self, leaf: &tree::Leaf) -> String {
+        let own = leaf.label.trim();
+        let words = if own.is_empty() { leaf.link.as_str() } else { own };
+        words.chars().filter(|c| !c.is_control()).take(160).collect()
+    }
+
     fn picture(&self, leaf: &tree::Leaf) -> Picture {
+        match self.shown(leaf) {
+            Picture::Absent if self.stands(leaf) => match self.stood.borrow().get(&leaf.style.leaf) {
+                Some((w, h)) => Picture::Named(*w, *h),
+                None => Picture::Absent,
+            },
+            shown => shown,
+        }
+    }
+
+    fn shown(&self, leaf: &tree::Leaf) -> Picture {
         match self.seen.get(&leaf.style.leaf) {
             // A tracking pixel is never worth a place on the page.
             _ if pixel(&leaf.style) => Picture::Absent,
@@ -152,6 +203,16 @@ impl Shown {
     }
 }
 
+/// The words that stand in for a picture are written as the text around
+/// it is, and never too small to read.
+fn standing_style(leaf: &tree::Leaf) -> Style {
+    let mut style = leaf.style;
+    if style.size < 11. {
+        style.size = 14.;
+    }
+    style
+}
+
 /// A picture that is fetched, and so can be blocked. One carried in the
 /// message, as a part of it or as data, is not.
 fn remote(src: &str) -> bool {
@@ -174,8 +235,9 @@ pub(crate) fn roomy(style: &Style) -> bool {
     style.reserve() || provisional(style).is_some()
 }
 
-/// What each link of a message is called: the words of the link.
-fn names(leaves: &[tree::Leaf]) -> HashMap<String, String> {
+/// What each link of a message is called: the words of the link. And
+/// which links have words at all.
+fn names(leaves: &[tree::Leaf]) -> (HashMap<String, String>, HashSet<String>) {
     let mut names: HashMap<String, String> = HashMap::new();
     for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && leaf.src.is_empty()) {
         let label = leaf.label.trim();
@@ -190,6 +252,7 @@ fn names(leaves: &[tree::Leaf]) -> HashMap<String, String> {
             name.push_str(label);
         }
     }
+    let worded = names.keys().cloned().collect();
     // A link around a picture and no words is called what the picture is.
     for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && !leaf.src.is_empty()) {
         let label = leaf.label.trim();
@@ -197,7 +260,7 @@ fn names(leaves: &[tree::Leaf]) -> HashMap<String, String> {
             names.insert(leaf.link.clone(), label.to_owned());
         }
     }
-    names
+    (names, worded)
 }
 
 /// Declared as one pixel or less each way.
@@ -269,14 +332,36 @@ struct Screen {
     active: i32,
     /// The link the menu was opened on.
     menu_link: String,
-    /// The link the keyboard is on: the message, and which of its stops.
-    ring: Option<(i32, usize)>,
+    /// The link the keyboard is on.
+    ring: Option<Ring>,
     /// How tall the reading pane is.
     view: f32,
     /// Pictures of the message being shown are expected, not blocked.
     expect: bool,
     /// How many times a message was laid out.
     layouts: usize,
+}
+
+/// The link the keyboard is on: the message, which of its stops it is on
+/// the page as laid out now, and what of the message it is. A page laid
+/// out again, or a new copy of the message, has the same link where the
+/// same part of the message is, even when other links lead to the same
+/// address and even when stops came or went before it.
+#[derive(Clone)]
+struct Ring {
+    doc: i32,
+    at: usize,
+    source: (usize, usize),
+    link: String,
+}
+
+/// Where the keyboard's link is among the stops of a page.
+fn again(map: &select::Map, ring: &Ring) -> Option<usize> {
+    let same = |stop: &select::Stop| stop.source == ring.source && stop.link == ring.link;
+    if map.stops().get(ring.at).is_some_and(same) {
+        return Some(ring.at);
+    }
+    map.stops().iter().position(same)
 }
 
 /// What the reader has selected in a message, between two places. The
@@ -403,7 +488,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         for (_, shown) in screen.shown.iter().take(old) {
             *shown.shaped.borrow_mut() = (0., HashMap::new());
         }
-        let names = names(&doc.leaves);
+        let (names, worded) = names(&doc.leaves);
         let room = std::cell::Cell::new(screen.expect);
         screen.shown.push_back((
             id,
@@ -411,6 +496,8 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                 doc,
                 seen,
                 names,
+                worded,
+                stood: RefCell::new(HashMap::new()),
                 room,
                 told: RefCell::new(HashMap::new()),
                 shaped: RefCell::new((0., HashMap::new())),
@@ -448,6 +535,7 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
     if !changed {
         return false;
     }
+    let seen = in_view(ui);
     for rows in [ui.get_body_blocks(), ui.get_preview_blocks()] {
         for index in 0..rows.row_count() {
             if let Some(mut row) = rows.row_data(index).filter(|row| row.doc > 0) {
@@ -457,8 +545,11 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
         }
     }
     mark(ui);
-    // The link the keyboard is on has moved with its line.
-    ring(ui);
+    // The link the keyboard is on has moved with its line. It was in view
+    // and stays in view.
+    if let (Some(rect), true) = (ring(ui), seen) {
+        reveal(ui, rect);
+    }
     true
 }
 
@@ -595,9 +686,9 @@ pub(crate) fn wire(ui: &crate::Desktop) {
             // Without a place the menu is for the link the keyboard is on.
             let link = if x < 0. {
                 SCREEN
-                    .with(|screen| screen.borrow().ring)
-                    .filter(|ring| ring.0 == doc)
-                    .and_then(|ring| map.stops().get(ring.1))
+                    .with(|screen| screen.borrow().ring.clone())
+                    .filter(|ring| ring.doc == doc)
+                    .and_then(|ring| map.stops().get(ring.at))
                     .map_or(String::new(), |stop| stop.link.clone())
             } else {
                 unring(&ui);
@@ -649,11 +740,27 @@ const TIP: usize = 66;
 const TIP_HOST: usize = 36;
 /// The least that is shown of the address after a long host.
 const TIP_LEAST: usize = 26;
+/// How wide the host may be in the tip, in pixels as estimated by `heavy`.
+/// The tip gives the host up to 432, so an estimate that is a third too
+/// low still leaves the host whole.
+const TIP_HOST_PX: f32 = 300.;
+
+/// About how wide a letter of a host is in the tip, in pixels. A host of
+/// heavy letters is as long in letters as another and much wider.
+fn heavy(c: char) -> f32 {
+    match c {
+        'm' | 'w' | 'M' | 'W' | '@' | '%' => 11.,
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | '.' | ':' | '-' | '[' | ']' => 5.,
+        c if wide(c) == 2 => 13.,
+        _ => 7.5,
+    }
+}
 
 fn wide(c: char) -> usize {
     let wide = matches!(c as u32,
-        0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe4f
-        | 0xff00..=0xff60 | 0xffe0..=0xffe6 | 0x1f300..=0x1faff | 0x20000..=0x3fffd);
+        0x1100..=0x115f | 0x2600..=0x27bf | 0x2e80..=0xa4cf | 0xa960..=0xa97f | 0xac00..=0xd7a3
+        | 0xd7b0..=0xd7ff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xff60 | 0xffe0..=0xffe6
+        | 0x1f300..=0x1faff | 0x20000..=0x3fffd);
     if wide {
         2
     } else {
@@ -723,14 +830,19 @@ pub(crate) fn tip(link: &str) -> (String, String) {
         return Default::default();
     }
     let mut host = host(&link);
-    if units(&host) > TIP_HOST {
+    // The tip never cuts the host at its end. So the host is cut here, at
+    // its start, to what the tip has room for: by its letters, and by how
+    // wide they are. An IPv6 address has no part that can be left out.
+    let long = units(&host) > TIP_HOST || host.chars().map(heavy).sum::<f32>() > TIP_HOST_PX;
+    if long && !host.starts_with('[') {
         let mut end: Vec<char> = Vec::new();
-        let mut used = 1;
+        let (mut used, mut width) = (1, heavy('m'));
         for c in host.chars().rev() {
-            if used + wide(c) > TIP_HOST {
+            if used + wide(c) > TIP_HOST || width + heavy(c) > TIP_HOST_PX {
                 break;
             }
             used += wide(c);
+            width += heavy(c);
             end.push(c);
         }
         host = std::iter::once('\u{2026}').chain(end.into_iter().rev()).collect();
@@ -819,26 +931,39 @@ pub(crate) fn shift(ui: &crate::Desktop, by: f32) {
 fn unring(ui: &crate::Desktop) {
     let had = SCREEN.with(|screen| screen.borrow_mut().ring.take().is_some());
     if had || ui.get_mail_ring_doc() != 0 {
+        // The ring's tip is taken away while the ring still says which
+        // tip is its own: one the pointer put up since is left alone.
+        ui.invoke_mail_ring_hide();
         ui.set_mail_ring_doc(0);
         ui.set_mail_ring_link("".into());
         ui.set_mail_ring_host("".into());
         ui.set_mail_ring_tip("".into());
-        ui.invoke_mail_ring_hide();
     }
 }
 
 /// Put the keyboard's ring around its link where the link is now, and say
 /// beside it where the link leads, as is said under the pointer.
 fn ring(ui: &crate::Desktop) -> Option<[f32; 4]> {
-    let (doc, at) = SCREEN.with(|screen| screen.borrow().ring)?;
+    let ringed = SCREEN.with(|screen| screen.borrow().ring.clone())?;
+    let doc = ringed.doc;
+    // The page may have been laid out again: the link is found on it by
+    // what it is in the message, not by where it was among the stops.
     let found = mapped(doc).and_then(|(map, fit)| {
-        let stop = map.stops().get(at)?;
-        Some((stop.link.clone(), stop.rect.map(|n| n * fit)))
+        let at = again(&map, &ringed)?;
+        let stop = &map.stops()[at];
+        Some((at, stop.link.clone(), stop.rect.map(|n| n * fit)))
     });
-    let Some((link, rect)) = found else {
+    let Some((at, link, rect)) = found else {
         unring(ui);
         return None;
     };
+    if at != ringed.at {
+        SCREEN.with(|screen| {
+            if let Some(ring) = screen.borrow_mut().ring.as_mut() {
+                ring.at = at;
+            }
+        });
+    }
     let (host, address) = tip(&link);
     ui.set_mail_ring(crate::MailMark {
         x: rect[0],
@@ -854,45 +979,28 @@ fn ring(ui: &crate::Desktop) -> Option<[f32; 4]> {
     Some(rect)
 }
 
-/// Tab and Shift+Tab move through the links of the open message, and only
-/// through them. Tab comes in at the first link and Shift+Tab at the last.
-/// True: the keyboard is on a link now. False: there is no link that way,
-/// and the key goes on to the rest of the window.
-fn step(ui: &crate::Desktop, by: i32) -> bool {
-    let (active, ringed, offset, view) = SCREEN.with(|screen| {
-        let screen = screen.borrow();
-        (screen.active, screen.ring, screen.offset, screen.view)
-    });
-    let doc = match ringed {
-        Some((doc, _)) => doc,
-        None if active > 0 => active,
-        None => ui.get_body_blocks().iter().find(|row| row.doc > 0).map_or(0, |row| row.doc),
-    };
-    let Some((map, _)) = mapped(doc) else {
-        unring(ui);
-        return false;
-    };
-    let count = map.stops().len() as i32;
-    let next = match ringed {
-        Some((_, at)) => at as i32 + by,
-        None if by < 0 => count - 1,
-        None => 0,
-    };
-    if next < 0 || next >= count {
-        unring(ui);
+/// The link the keyboard is on is in the pane, at least in part.
+fn in_view(ui: &crate::Desktop) -> bool {
+    if ui.get_mail_ring_doc() == 0 {
         return false;
     }
-    SCREEN.with(|screen| {
-        let mut screen = screen.borrow_mut();
-        screen.ring = Some((doc, next as usize));
-        screen.active = doc;
-        screen.menu_link = map.stops()[next as usize].link.clone();
+    let (offset, view) = SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        (screen.offset, screen.view)
     });
-    let Some(rect) = ring(ui) else {
-        return false;
-    };
-    ui.set_mail_active(true);
-    // The link is brought into view.
+    let ring = ui.get_mail_ring();
+    view <= 0. || (ring.y + ring.h > offset && ring.y < offset + view)
+}
+
+/// Bring the link the keyboard is on into the pane, with a little room
+/// around it. The pane may already have been asked to scroll, as when it
+/// keeps the reader's place under a picture that arrived: the link is
+/// looked for where the pane will be.
+fn reveal(ui: &crate::Desktop, rect: [f32; 4]) {
+    let (offset, view) = SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        (screen.offset + ui.get_mail_shift(), screen.view)
+    });
     let (top, bottom) = (rect[1], rect[1] + rect[3]);
     let by = if top < offset + 8. {
         top - offset - 24.
@@ -902,6 +1010,54 @@ fn step(ui: &crate::Desktop, by: i32) -> bool {
         0.
     };
     shift(ui, by);
+}
+
+/// Tab and Shift+Tab move through the links of the open message, and only
+/// through them. Tab comes in at the first link and Shift+Tab at the last.
+/// True: the keyboard is on a link now. False: there is no link that way,
+/// and the key goes on to the rest of the window.
+fn step(ui: &crate::Desktop, by: i32) -> bool {
+    let (active, ringed) = SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        (screen.active, screen.ring.clone())
+    });
+    let doc = match &ringed {
+        Some(ring) => ring.doc,
+        None if active > 0 => active,
+        None => ui.get_body_blocks().iter().find(|row| row.doc > 0).map_or(0, |row| row.doc),
+    };
+    let Some((map, _)) = mapped(doc) else {
+        unring(ui);
+        return false;
+    };
+    let count = map.stops().len() as i32;
+    let next = match &ringed {
+        Some(ring) => again(&map, ring).unwrap_or(ring.at) as i32 + by,
+        None if by < 0 => count - 1,
+        None => 0,
+    };
+    if next < 0 || next >= count {
+        unring(ui);
+        return false;
+    }
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        let stop = &map.stops()[next as usize];
+        screen.ring = Some(Ring {
+            doc,
+            at: next as usize,
+            source: stop.source,
+            link: stop.link.clone(),
+        });
+        screen.active = doc;
+        screen.menu_link = stop.link.clone();
+    });
+    let Some(rect) = ring(ui) else {
+        return false;
+    };
+    ui.set_mail_active(true);
+    // The link is brought into view.
+    reveal(ui, rect);
     true
 }
 
@@ -1068,17 +1224,30 @@ pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
     let Some(now) = new.iter().find(|row| row.doc > 0).map(|row| row.doc) else {
         return forget(ui);
     };
-    // The keyboard stays on its link: the same link, counted among those
-    // that lead to the same place, in the new copy.
-    let ringed = SCREEN.with(|screen| screen.borrow().ring);
-    let kept = ringed.and_then(|(doc, at)| {
-        let (old, _) = mapped(doc)?;
-        let link = old.stops().get(at)?.link.clone();
-        let nth = old.stops()[..at].iter().filter(|stop| stop.link == link).count();
+    // The keyboard stays on its link: the same part of the message in the
+    // new copy. Two links may lead to the same address, and a picture
+    // that arrived may have become a stop between them, so the link is
+    // not found by counting. Only a link that has no part of its own to
+    // go by, a box around other things, is counted among its like.
+    let ringed = SCREEN.with(|screen| screen.borrow().ring.clone());
+    let seen = in_view(ui);
+    let kept = ringed.and_then(|ring| {
+        let nth = mapped(ring.doc)
+            .and_then(|(old, _)| Some(old.stops().get(..ring.at)?.iter().filter(|stop| stop.link == ring.link).count()));
         let (new, _) = mapped(now)?;
-        let at = new.stops().iter().enumerate().filter(|(_, stop)| stop.link == link).nth(nth)?.0;
-        Some((now, at))
+        let same = |stop: &select::Stop| stop.source == ring.source && stop.link == ring.link;
+        let at = match new.stops().iter().position(same) {
+            Some(at) => at,
+            None => new.stops().iter().enumerate().filter(|(_, stop)| stop.link == ring.link).nth(nth?)?.0,
+        };
+        Some(Ring {
+            doc: now,
+            at,
+            source: new.stops()[at].source,
+            link: ring.link,
+        })
     });
+    let keeping = kept.is_some();
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
         if screen.active > 0 {
@@ -1088,15 +1257,17 @@ pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
             c.doc = now;
         }
         screen.down = None;
-        if kept.is_some() {
+        if keeping {
             screen.ring = kept;
         }
     });
     mark(ui);
-    if kept.is_some() {
-        ring(ui);
-    } else {
+    if !keeping {
         unring(ui);
+    } else if let (Some(rect), true) = (ring(ui), seen) {
+        // A link that was in view is in view in the new copy, wherever
+        // what arrived above it has pushed it.
+        reveal(ui, rect);
     }
 }
 
@@ -1113,20 +1284,24 @@ pub(crate) fn keep_room(ui: &crate::Desktop, keep: bool) {
     expect_pictures(keep);
     let rows = ui.get_body_blocks();
     let mut moved = 0.;
+    let mut seen = None;
     for index in 0..rows.row_count() {
         let Some(mut row) = rows.row_data(index).filter(|row| row.doc > 0) else {
             continue;
         };
+        seen.get_or_insert_with(|| in_view(ui));
         let changed = SCREEN.with(|screen| {
             let screen = screen.borrow();
             screen.shown.iter().find(|(k, _)| *k == row.doc).is_some_and(|(_, shown)| {
                 // Only a remote picture is blocked, and only one whose room
-                // depends on it: a likely room, or a size learned earlier.
+                // depends on it: a likely room, a size learned earlier, or
+                // the words that stand in for a linked picture while it is
+                // blocked.
                 let roomy = shown.doc.leaves.iter().any(|leaf| {
                     !leaf.src.is_empty()
                         && remote(&leaf.src)
                         && !leaf.style.is_backdrop
-                        && (provisional(&leaf.style).is_some() || known(&leaf.src).is_some())
+                        && (provisional(&leaf.style).is_some() || known(&leaf.src).is_some() || !leaf.link.is_empty())
                 });
                 shown.room.replace(keep) != keep && roomy
             })
@@ -1140,7 +1315,9 @@ pub(crate) fn keep_room(ui: &crate::Desktop, keep: bool) {
     }
     shift(ui, moved);
     mark(ui);
-    ring(ui);
+    if let (Some(rect), Some(true)) = (ring(ui), seen) {
+        reveal(ui, rect);
+    }
 }
 
 fn color(rgb: u32) -> slint::Color {
@@ -1206,7 +1383,14 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                         stroke: color(stroke(0)),
                         backdrop: backdrop.unwrap_or_default(),
                         repeat: s.repeat,
-                        label: if item.link.is_empty() { Default::default() } else { shown.named(&item.link).into() },
+                        // The box of a picture that is not shown is told as that picture.
+                        label: if item.link.is_empty() {
+                            Default::default()
+                        } else if item.leaf > 0 {
+                            shown.pictured(&shown.doc.leaves[item.leaf - 1]).into()
+                        } else {
+                            shown.named(&item.link).into()
+                        },
                         link: item.link.as_str().into(),
                         ..base(item, 0)
                     });
@@ -1312,6 +1496,19 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
             Kind::Image => {
                 let leaf = &shown.doc.leaves[item.leaf - 1];
                 let seen = shown.seen.get(&item.leaf);
+                // Words stand in for a linked picture that is not shown:
+                // written in the colour of a link, and a link all over.
+                if matches!(shown.picture(leaf), Picture::Named(..)) {
+                    let style = standing_style(leaf);
+                    out.push(crate::MailItem {
+                        label: shown.standing(leaf).into(),
+                        link: item.link.as_str().into(),
+                        family: shaper.concrete(style.family()).into(),
+                        size: style.size,
+                        ..base(item, 7)
+                    });
+                    continue;
+                }
                 out.push(crate::MailItem {
                     picture: seen
                         .and_then(|seen| seen.pixels.as_ref())
@@ -1319,11 +1516,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                         .unwrap_or_default(),
                     failed: seen.is_some_and(|seen| seen.failed),
                     // A linked picture without a description says where it leads.
-                    label: if leaf.label.trim().is_empty() && !item.link.is_empty() {
-                        shown.named(&item.link).into()
-                    } else {
-                        leaf.label.as_str().into()
-                    },
+                    label: shown.pictured(leaf).into(),
                     link: item.link.as_str().into(),
                     radius: s.radius,
                     ..base(item, 3)
@@ -1346,6 +1539,18 @@ fn engine_page(screen: &mut Screen, shown: &Shown, width: f32, scale: f32) -> en
     if kept.0 != scale {
         *kept = (scale, HashMap::new());
         shown.told.borrow_mut().clear();
+        shown.stood.borrow_mut().clear();
+    }
+    // The words that stand in for a linked picture are measured once, so
+    // that the page keeps the room they need.
+    for leaf in shown.doc.leaves.iter().filter(|leaf| shown.stands(leaf)) {
+        if shown.stood.borrow().contains_key(&leaf.style.leaf) {
+            continue;
+        }
+        let style = standing_style(leaf);
+        let mut words = shaper.shape(&text::paragraphs(&shown.standing(leaf), false), &engine::font(&style));
+        let wide = words.wrap(None).width;
+        shown.stood.borrow_mut().insert(leaf.style.leaf, (wide.ceil() + 2., (style.size * 1.5).ceil()));
     }
     let page = engine::layout_again(&shown.doc.tree, &shown.doc.leaves, shaper, &natural, width, &mut kept.1);
     // Hostile markup must not stop the reader. What had to be repaired is
@@ -1410,6 +1615,12 @@ pub(crate) fn layouts() -> usize {
 #[cfg(test)]
 pub(crate) fn offset() -> f32 {
     SCREEN.with(|screen| screen.borrow().offset)
+}
+
+/// How tall the reading pane is, for tests.
+#[cfg(test)]
+pub(crate) fn view() -> f32 {
+    SCREEN.with(|screen| screen.borrow().view)
 }
 
 /// Items of a shown message, for tests.
@@ -1763,8 +1974,9 @@ mod shown {
         // Blocked, it will not come: the size learned earlier is no reason for a hole.
         expect_pictures(false);
         let blocked = rows(layout(&remote).unwrap());
-        // What is left is the margins of the paragraphs and the empty line the picture was on.
-        assert!(gap(&blocked[0]) < 60., "{} px for a blocked picture", gap(&blocked[0]));
+        // What is left is the margins of the paragraphs and the empty line
+        // the picture was on: 16 and 22 and 16.
+        assert!((gap(&blocked[0]) - 54.).abs() <= 4., "{} px for a blocked picture", gap(&blocked[0]));
         // A picture carried in the message is not blocked with the remote
         // ones. It keeps its likely room, and nothing moves when it is decoded.
         let carried = rows(layout(&page("cid:hero@parts.example.test")).unwrap());
@@ -1779,12 +1991,149 @@ mod shown {
         expect_pictures(false);
         let row = &rows(layout(r#"<div style="font-size:16px"><p>Hello</p><a href="https://x.test/go"><img src="https://x.test/a.png" alt="Spring sale"></a><a href="https://x.test/count"><img src="https://x.test/p.gif" width="1" height="1" alt=""></a></div>"#).unwrap())[0];
         expect_pictures(true);
-        let told: Vec<crate::MailItem> = items(row).into_iter().filter(|i| i.kind == 0 && !i.link.is_empty()).collect();
-        // The linked picture is told, named as the picture is. A tracking pixel is not.
-        let named: Vec<(&str, &str)> = told.iter().map(|i| (i.link.as_str(), i.label.as_str())).collect();
-        assert!(named.contains(&("https://x.test/go", "Spring sale")), "{named:?}");
-        assert!(named.iter().all(|n| n.0 == "https://x.test/go" && n.1 == "Spring sale"), "{named:?}");
+        // The words of the picture stand in for it and are the link. A
+        // tracking pixel is nothing to follow, and is not told.
+        let told: Vec<crate::MailItem> = items(row).into_iter().filter(|i| !i.link.is_empty() && i.kind != 1 && i.kind != 2).collect();
+        let named: Vec<(i32, &str, &str)> = told.iter().map(|i| (i.kind, i.link.as_str(), i.label.as_str())).collect();
+        assert_eq!(named, [(7, "https://x.test/go", "Spring sale")]);
         assert!(items(row).iter().all(|i| i.kind != 3), "no picture is shown");
+    }
+
+    // Eleventh review.
+
+    #[test]
+    fn eleventh_01_a_host_of_heavy_letters_is_cut_at_its_start_by_how_wide_it_is() {
+        for letter in ["m", "w"] {
+            let host = format!("paypal.com.{}.evil.tk", vec![letter.repeat(40); 3].join("."));
+            let (lead, address) = tip(&format!("https://{host}/login"));
+            // Its end is whose it is, and is there.
+            assert!(lead.starts_with('\u{2026}') && lead.ends_with(".evil.tk"), "{lead}");
+            let width: f32 = lead.chars().map(heavy).sum();
+            assert!(width <= TIP_HOST_PX && units(&lead) <= TIP_HOST, "{lead} is about {width} px wide");
+            // Fewer letters are kept of it than of a host of ordinary ones,
+            // because each is wider: what is kept fits the tip whole.
+            let kept = lead.chars().count();
+            assert!((24..=32).contains(&kept), "{kept} letters of {lead}");
+            assert!(address.starts_with("https://paypal.com.") && units(&address) <= TIP - units(&lead), "{address}");
+        }
+        // A host of ordinary letters keeps as many as before.
+        let (lead, _) = tip(&format!("https://{}.evil.test/", vec!["a".repeat(50); 6].join(".")));
+        assert_eq!(units(&lead), TIP_HOST, "{lead}");
+        // An IPv6 address has no part that can be left out: it is whole, however long.
+        let (lead, _) = tip("http://[2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff]:8080/x");
+        assert_eq!(lead, "[2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff]");
+    }
+
+    #[test]
+    fn eleventh_12_signs_and_the_later_hangul_letters_count_as_wide() {
+        // Miscellaneous symbols and dingbats, and the two extensions of the Hangul letters.
+        for c in ['\u{2600}', '\u{26a0}', '\u{2705}', '\u{27bf}', '\u{a960}', '\u{a97f}', '\u{d7b0}', '\u{d7ff}'] {
+            assert_eq!(wide(c), 2, "U+{:04X}", c as u32);
+        }
+        for c in ['\u{25ff}', '\u{27c0}', '\u{a95f}', '\u{a980}', 'a', '\u{e9}'] {
+            assert_eq!(wide(c), 1, "U+{:04X}", c as u32);
+        }
+        assert_eq!(units("a\u{2600}\u{d7b0}"), 5);
+        // A long address of signs is cut to what the tip shows.
+        let (host, address) = tip(&format!("https://evil.test/{}", "\u{2705}".repeat(60)));
+        assert!(units(&address) <= TIP - units(&host) && address.contains('\u{2026}'), "{address}");
+    }
+
+    #[test]
+    fn eleventh_08_the_link_of_the_keyboard_is_found_again_by_what_it_is_in_the_message() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        // Three links to one address: words, a picture and words.
+        let html = r#"<div style="font-size:16px;line-height:22px"><table><tr><td><a href="https://x.test/offer">First offer</a></td></tr></table><a href="https://x.test/offer"><img src="https://same.example.test/eleventh-mid.png" alt=""></a><table><tr><td><a href="https://x.test/offer">Second offer</a></td></tr></table></div>"#;
+        let blocks = layout(html).unwrap();
+        let before = rows(blocks.clone());
+        let (old, _) = mapped(before[0].doc).expect("the message is shown");
+        // The picture has not come and says no size: it is no stop yet.
+        let labels: Vec<&str> = old.stops().iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(labels, ["First offer", "Second offer"]);
+        assert_ne!(old.stops()[0].source, old.stops()[1].source);
+        let on = &old.stops()[1];
+        let ring = Ring {
+            doc: before[0].doc,
+            at: 1,
+            source: on.source,
+            link: on.link.clone(),
+        };
+        // The picture arrives, and is a stop between the two.
+        let mut loaded = blocks;
+        for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
+            block.pixels = Some(png(200, 100));
+        }
+        let after = rows(loaded);
+        let (new, _) = mapped(after[0].doc).expect("the new copy is shown");
+        let labels: Vec<&str> = new.stops().iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(labels, ["First offer", "", "Second offer"]);
+        assert!(new.stops().iter().all(|stop| stop.link == "https://x.test/offer"));
+        // Counted among the links to that address the keyboard would be on
+        // the picture now. Found by what it is, it is on the same words.
+        assert_eq!(again(&new, &ring), Some(2));
+        // The first link is where it was, and a link that is gone is not found.
+        let first = Ring { at: 0, source: old.stops()[0].source, ..ring.clone() };
+        assert_eq!(again(&new, &first), Some(0));
+        let gone = Ring { source: (9999, 1), ..ring };
+        assert_eq!(again(&new, &gone), None);
+    }
+
+    #[test]
+    fn eleventh_09_a_picture_that_is_not_shown_is_told_by_its_own_name() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        // Three pictures lead to one address. Two say what they are.
+        let html = r#"<div style="font-size:16px"><p>Hello</p><a href="https://x.test/go"><img src="https://x.test/eleventh-a.png" alt="Spring sale"></a> <a href="https://x.test/go"><img src="https://x.test/eleventh-b.png" alt="Winter sale"></a> <a href="https://x.test/go"><img src="https://x.test/eleventh-c.png" alt=""></a></div>"#;
+        // On their way, with no size said: each is a box of no size that is told.
+        let row = &rows(layout(html).unwrap())[0];
+        let told: Vec<String> = items(row).into_iter().filter(|i| i.kind == 0 && !i.link.is_empty()).map(|i| i.label.to_string()).collect();
+        assert_eq!(told, ["Spring sale", "Winter sale", "https://x.test/go"]);
+        // Blocked: each is told by the words that stand in for it.
+        expect_pictures(false);
+        let row = &rows(layout(html).unwrap())[0];
+        expect_pictures(true);
+        let told: Vec<String> = items(row).into_iter().filter(|i| i.kind == 7).map(|i| i.label.to_string()).collect();
+        assert_eq!(told, ["Spring sale", "Winter sale", "https://x.test/go"]);
+        // Shown: a picture that says nothing is told by where it leads,
+        // not by what another picture says.
+        let mut loaded = layout(html).unwrap();
+        for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
+            block.pixels = Some(png(40, 20));
+        }
+        let row = &rows(loaded)[0];
+        let told: Vec<String> = items(row).into_iter().filter(|i| i.kind == 3).map(|i| i.label.to_string()).collect();
+        assert_eq!(told, ["Spring sale", "Winter sale", "https://x.test/go"]);
+    }
+
+    #[test]
+    fn eleventh_10_words_stand_in_for_a_blocked_linked_picture_and_are_a_stop() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let html = r#"<div style="font-size:16px;line-height:22px"><p>Above it</p><a href="https://x.test/go"><img src="https://x.test/eleventh-sale.png" alt="Spring sale"></a><p>Below it</p></div>"#;
+        expect_pictures(false);
+        let row = &rows(layout(html).unwrap())[0];
+        let stand = items(row).into_iter().find(|i| i.kind == 7).expect("words stand in for the picture");
+        assert_eq!((stand.label.as_str(), stand.link.as_str()), ("Spring sale", "https://x.test/go"));
+        assert!(stand.size >= 11. && !stand.family.is_empty(), "written at {} px in {:?}", stand.size, stand.family);
+        // Room for the words on one line, and no more.
+        assert!(stand.w > 50. && stand.w < 160. && stand.h >= 16. && stand.h <= 30., "{} by {}", stand.w, stand.h);
+        let (map, _) = mapped(row.doc).expect("the message is shown");
+        // The keyboard stops at it, and the pointer finds the link all over it.
+        let stops: Vec<(&str, [f32; 4])> = map.stops().iter().map(|stop| (stop.link.as_str(), stop.rect)).collect();
+        assert_eq!(stops, [("https://x.test/go", [stand.x, stand.y, stand.w, stand.h])]);
+        assert_eq!(map.link_at(stand.x + stand.w / 2., stand.y + stand.h / 2.), "https://x.test/go");
+        // A tracking pixel gets no words, and neither does a picture that
+        // says nothing beside words that already are the link.
+        let quiet = r#"<div style="font-size:16px"><a href="https://x.test/count"><img src="https://x.test/eleventh-p.gif" width="1" height="1" alt="Open"></a><a href="https://x.test/shop"><img src="https://x.test/eleventh-logo.png" alt=""> Shop now</a></div>"#;
+        let row = &rows(layout(quiet).unwrap())[0];
+        assert!(items(row).iter().all(|i| i.kind != 7), "words stand in where none are needed");
+        let (map, _) = mapped(row.doc).expect("the message is shown");
+        assert_eq!(map.stops().len(), 1, "the words of the link are its only stop");
+        // Allowed and on its way, the picture is waited for: no words.
+        expect_pictures(true);
+        let row = &rows(layout(html).unwrap())[0];
+        assert!(items(row).iter().all(|i| i.kind != 7));
     }
 
     #[test]
@@ -1809,8 +2158,9 @@ mod shown {
         // Blocked: the picture will not come, and keeps no room.
         expect_pictures(false);
         let blocked = rows(layout(html).unwrap());
-        // What is left is the margins of the paragraphs and the empty line the picture was on.
-        assert!(gap(&blocked[0]) < 60., "{} px between the paragraphs", gap(&blocked[0]));
+        // What is left is the margins of the paragraphs and the empty line
+        // the picture was on: 16 and 22 and 16.
+        assert!((gap(&blocked[0]) - 54.).abs() <= 4., "{} px between the paragraphs", gap(&blocked[0]));
         assert!(items(&blocked[0]).iter().all(|i| i.kind != 3 || i.h == 0.));
         // Allowed and on its way: a likely room, so that little moves when it arrives.
         expect_pictures(true);

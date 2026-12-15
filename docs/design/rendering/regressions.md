@@ -6,6 +6,28 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Eleventh review of `6fef9c2`: a menu like the others, a host that keeps its end, and a link that stays the same link
+
+Two reviewers read `6fef9c2` and both said fix, with nothing that stops a reader from reading. Thirteen items came out of it. Like the two rounds before, this one was written without building or running anything on the author's machine, and Desktop CI is the only place its tests have run. Main at `c2f6a2a` (0.6.34) was merged in first, because the menu of a message is now built on the ribbon's menu that main brought.
+
+| # | Finding | Test | Now |
+| --- | --- | --- | --- |
+| 1 | A host of heavy letters was cut at its end by the tip, which hid whose it is | `eleventh_01_a_host_of_heavy_letters_is_cut_at_its_start_by_how_wide_it_is`, `eleventh_01_the_tip_shows_the_end_of_a_host_of_heavy_letters` | The host is cut at its start by how wide its letters are, to about 300 px, as well as by how many they are. The tip gives the host up to 432 of its 460 px before the address gets any, so the host is never cut at its end. An IPv6 address is whole |
+| 2 | Main had moved on | The whole suite | Main `c2f6a2a` is merged. The window is wired for the page, the ribbon menus and the clipboard together |
+| 3 | The tip of the link the keyboard is on lay over the menu of that link | `eleventh_03_the_tip_of_a_link_is_not_shown_over_the_menu_of_that_link` | No tip is shown while the menu is, wherever it is put meanwhile. It is back when the menu is gone |
+| 4 | The item of the menu the keys were on could not be seen and was not told | `eleventh_04_the_item_of_the_menu_the_keys_are_on_is_marked_and_told` | The menu is the ribbon's menu: it takes the focus, the item the keys are on is painted on another colour and told to a screen reader as the selected item of a list |
+| 5 | A menu that was not on screen still took keys | `eleventh_05_a_menu_that_is_not_on_screen_takes_no_key` | Keys are the menu's only while it is on screen: in the mail view, with no form over it. Another view or a form takes the menu away |
+| 6 | The tip of the keyboard and the tip of the pointer took each other away | `eleventh_06_the_tip_of_the_keyboard_and_the_tip_of_the_pointer_leave_each_other_alone` | Each takes away only the tip it put up. When the pointer leaves its link, the tip of the link the keyboard is on is shown again |
+| 7 | The link the keyboard was on could go out of view when the page was laid out again | `eleventh_07_the_link_the_keyboard_is_on_stays_in_view_when_the_page_is_laid_out_again` | A link that was in view is brought back into view after a new width, after pictures are allowed or blocked and after a picture arrives, counting what the pane was already asked to scroll |
+| 8 | With two links to one address, a picture arriving could move the keyboard from one to the other | `eleventh_08_the_link_of_the_keyboard_is_found_again_by_what_it_is_in_the_message`, `eleventh_08_the_keyboard_stays_on_its_link_when_a_picture_becomes_a_link_before_it` | A stop says what of the message it is: the leaf and where its words start, or the picture. The keyboard's link is found again by that, on every layout and in every new copy |
+| 9 | Pictures that lead to one address were all told by the name of the first | `eleventh_09_a_picture_that_is_not_shown_is_told_by_its_own_name` | A picture is told by what it says of itself. One that says nothing is told by the words of its link, or else by where it leads |
+| 10 | A blocked linked picture that says no size could not be reached with the keyboard | `eleventh_10_words_stand_in_for_a_blocked_linked_picture_and_are_a_stop`, `eleventh_10_a_blocked_linked_picture_that_says_no_size_is_reached_with_the_keyboard` | Its words stand in for it, in the colour of a link: what the picture says, or else where the link leads. They are a stop for Tab, a link for the pointer and a button for a screen reader. Not for a tracking pixel, and not for a picture that says nothing beside words that already are the link |
+| 11 | The tests of the room a blocked picture leaves allowed almost anything | `ninth_05_…`, `tenth_06_room_is_decided_for_each_picture` | They hold the gap to what CI measured, 54 px and 32 px, within 4 px |
+| 12 | Signs and the later Hangul letters counted as narrow | `eleventh_12_signs_and_the_later_hangul_letters_count_as_wide` | U+2600 to U+27BF, U+A960 to U+A97F and U+D7B0 to U+D7FF count as two |
+| 13 | Taking a word was not tested on Arabic with marks beside Latin words | `eleventh_13_a_second_press_takes_an_arabic_word_with_its_marks_beside_latin_ones` | Tested: every word is taken whole with its marks, and none across a change of direction |
+
+What this round does not show: the colour of the marked menu item is compared with the other items and not with a contrast figure, and no screen reader was run. The width of a host is estimated from its letters, not measured, when it is cut; the tip then measures it and gives it room up to 432 px.
+
 ## Tenth review of `0d1cf22`: the menu's keys, Tab that goes on, and the host a link leads to
 
 Two reviewers read `0d1cf22` and both said fix. Thirteen items came out of it. Like the ninth round, this one was written without building or running anything on the author's machine, and Desktop CI is the only place its tests have run. The test build of `0d1cf22` did not compile, so no ninth-round test had run before this round either.

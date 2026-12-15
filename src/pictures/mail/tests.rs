@@ -1498,3 +1498,32 @@ fn tenth_10_a_second_press_takes_a_word_as_unicode_tells_words_apart() {
     }
     assert!(!words.contains("kettle") && !words.contains("19") && !words.contains("na"), "{words:?}");
 }
+
+#[test]
+fn eleventh_13_a_second_press_takes_an_arabic_word_with_its_marks_beside_latin_ones() {
+    // Arabic words with marks written on their letters, Latin words and a
+    // number in one line that is read from right to left.
+    let line = "قال مُحَمَّدٌ hello إنَّ العَرَبِيَّةَ جميلة 19.00 naïve";
+    let (laid, map) = pointed(&format!(r#"<div dir="rtl" style="font-size:18px;line-height:28px">{line}</div>"#));
+    let run = laid.page.items.iter().find(|i| i.kind == Kind::Text).unwrap();
+    let y = run.y + 14.;
+    let mut words = std::collections::BTreeSet::new();
+    let mut x = run.x;
+    while x < run.x + run.w {
+        if let Some((a, b)) = map.word(x, y) {
+            words.insert(map.text(a, b));
+        }
+        x += 1.;
+    }
+    // Every word is taken whole, whichever way it is read, with every mark on it.
+    for word in ["قال", "مُحَمَّدٌ", "hello", "إنَّ", "العَرَبِيَّةَ", "جميلة", "19.00", "naïve"] {
+        assert!(words.contains(word), "{word:?} is not among {words:?}");
+    }
+    // Nothing is taken in part, and nothing across the turn from one direction to the other.
+    let mark = |c: char| ('\u{064b}'..='\u{0652}').contains(&c);
+    for word in &words {
+        let whole = line.split(' ').any(|w| w == word) || word.chars().all(char::is_whitespace);
+        assert!(whole, "{word:?} is not a word of the line");
+        assert!(!word.chars().next().is_some_and(mark), "{word:?} starts with a mark parted from its letter");
+    }
+}

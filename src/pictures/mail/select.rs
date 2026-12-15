@@ -98,6 +98,11 @@ pub(crate) struct Stop {
     /// The words of the link. Empty for a box or a picture.
     pub(crate) label: String,
     pub(crate) rect: [f32; 4],
+    /// What of the message it is, which no layout changes: the leaf and
+    /// one more than the character its words start at, a picture's leaf
+    /// and zero, or no leaf and which linked box of the page it is. Two
+    /// links to one address are told apart by it.
+    pub(crate) source: (usize, usize),
 }
 
 #[derive(Default)]
@@ -322,6 +327,7 @@ impl Map {
     /// The runs of a laid out page with the place of every character.
     pub(crate) fn new(page: &Page, leaves: &[Leaf], shaped: &mut HashMap<usize, Shaped>) -> Self {
         let mut map = Map::default();
+        let mut boxed = 0;
         for item in &page.items {
             match item.kind {
                 Kind::Text => {
@@ -333,6 +339,7 @@ impl Map {
                                 link: map.links.get(link).to_owned(),
                                 label: run.words(from, to),
                                 rect,
+                                source: (item.leaf, from + 1),
                             };
                             map.stop(stop);
                         }
@@ -343,10 +350,14 @@ impl Map {
                 Kind::Paint | Kind::Image if !item.link.is_empty() && item.w > 0. && item.h > 0. => {
                     let link = map.links.id(&item.link);
                     map.boxes.push(([item.x, item.y, item.w, item.h], link));
+                    if item.leaf == 0 {
+                        boxed += 1;
+                    }
                     map.stop(Stop {
                         link: item.link.clone(),
                         label: String::new(),
                         rect: [item.x, item.y, item.w, item.h],
+                        source: (item.leaf, if item.leaf == 0 { boxed } else { 0 }),
                     });
                 }
                 _ => {}
@@ -527,6 +538,7 @@ impl Map {
                     link: links.get(link).to_owned(),
                     label: run.words(from, to),
                     rect: run.bounds(from, to)?,
+                    source: (item.leaf, from + 1),
                 })
             })
             .collect()

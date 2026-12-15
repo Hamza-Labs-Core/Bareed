@@ -52,6 +52,9 @@ pub(crate) enum Picture {
     Sized(f32, f32),
     /// It could not be loaded. It keeps a place that says so.
     Failed,
+    /// Not shown, and a link: words stand in for it, in a room this wide
+    /// and high, so that the link can be seen, pointed at and reached.
+    Named(f32, f32),
 }
 
 /// The widest any box can ask to be. Sums of a few of these stay finite.
@@ -369,6 +372,8 @@ impl<'a> Engine<'a> {
         let s = &leaf.style;
         let natural = match (self.natural)(leaf) {
             Picture::Absent => return (0., 0.),
+            // The words are cut short rather than made to stick out.
+            Picture::Named(w, h) => return (if cw > 0. { w.min(cw) } else { w }, h),
             Picture::Sized(w, h) => Some((w, h)),
             Picture::Unknown | Picture::Failed => None,
         }
@@ -416,6 +421,7 @@ impl<'a> Engine<'a> {
         let (w, _) = self.picture(leaf, 0.);
         let natural = match (self.natural)(leaf) {
             Picture::Absent => return (0., 0.),
+            Picture::Named(w, _) => return (extra, w + extra),
             Picture::Sized(w, _) => w,
             Picture::Unknown | Picture::Failed => s.attr_w,
         };
@@ -818,8 +824,11 @@ impl<'a> Engine<'a> {
             let (w, h) = s.declared();
             let pixel = (w > 0. || h > 0.) && w <= 1. && h <= 1.;
             if !leaf.link.is_empty() && !s.is_backdrop && !pixel {
+                // It names its picture, so that it is told as that picture
+                // and not as another one that leads to the same place.
                 self.items.push(Item {
                     kind: Kind::Paint,
+                    leaf: s.leaf,
                     link: leaf.link.clone(),
                     ..Default::default()
                 });
