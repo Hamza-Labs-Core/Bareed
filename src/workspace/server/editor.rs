@@ -10,6 +10,7 @@ pub(in crate::workspace) struct Editor {
     caps: Value,
     bindings: Vec<Binding>,
     contacts: Vec<String>,
+    remote: Option<Value>,
 }
 #[derive(Clone)]
 enum Binding {
@@ -17,6 +18,7 @@ enum Binding {
     Graph(String, String),
     Token(Range<usize>, Token),
     Heading,
+    Mode(bool),
     Condition(usize),
     Option(sieve::options::OptionField),
     Add(Vec<(String, String)>),
@@ -71,6 +73,28 @@ fn friendly(key: &str) -> String {
             s
         }
     }
+}
+fn rule_choice(ui: &Desktop, key: &str) -> String {
+    match key {
+        "fyi" => tr(ui, "For your information"),
+        "julian" => tr(ui, "Modified Julian day"),
+        "iso8601" => "ISO 8601".into(),
+        "std11" => "RFC 822".into(),
+        _ => tr(ui, &friendly(key)),
+    }
+}
+fn pick_enum(ui: &Desktop, label: &str, options: Vec<String>, value: String) -> Field {
+    if options.is_empty() || !options.contains(&value) {
+        return pick(label, options, value);
+    }
+    let pairs: Vec<_> = options
+        .into_iter()
+        .map(|k| {
+            let shown = rule_choice(ui, &k);
+            (k, shown)
+        })
+        .collect();
+    choose_mapped_value(label, &pairs, &value)
 }
 fn pick(label: &str, options: Vec<String>, value: String) -> Field {
     Field {
@@ -233,7 +257,12 @@ pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
                     continue;
                 }
                 let value = if graph_fields(group == "actions").contains(&k.as_str()) {
-                    graph_text(k, v, a)
+                    let text = graph_text(k, v, a);
+                    if !k.ends_with("Folder") && graph_options(k, a).contains(&text) {
+                        rule_choice(ui, &text)
+                    } else {
+                        text
+                    }
                 } else {
                     v.to_string()
                 };
@@ -270,6 +299,9 @@ fn source(r: &Value) -> &str {
         .unwrap_or("")
 }
 impl Editor {
+    fn can_check(&self) -> bool {
+        self.caps["proton"] == true || self.caps["checkScript"] == true
+    }
     fn push(&mut self, fields: &mut Vec<Field>, f: Field, b: Binding) {
         fields.push(f);
         self.bindings.push(b)
@@ -288,7 +320,11 @@ impl Editor {
                     continue;
                 }
                 let value = graph_text(k, v, a);
-                let mut f = pick(&title, graph_options(k, a), value);
+                let mut f = if k.ends_with("Folder") {
+                    pick(&title, graph_options(k, a), value)
+                } else {
+                    pick_enum(ui, &title, graph_options(k, a), value)
+                };
                 if addresses(k) {
                     f.suggestions = model(self.contacts.iter().map(|x| x.as_str().into()).collect())
                 }
@@ -339,6 +375,44 @@ impl Editor {
             }
         }
     }
+    fn convert_unit(&self, fields: &mut [Field], i: usize) -> Result<Option<usize>> {
+        let Binding::Option(opt) = &self.bindings[i] else {
+            return Ok(None);
+        };
+        let Some(old) = &opt.interval_unit else {
+            return Ok(None);
+        };
+        if fields[i].value == old.as_str() {
+            return Ok(None);
+        }
+        let j = self
+            .bindings
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .take_while(|(j, _)| !fields[*j].heading)
+            .find_map(|(j, b)| matches!(b, Binding::Token(_, Token::Number)).then_some(j))
+            .ok_or("Invalid number")?;
+        let amount = number(fields[j].value.as_str()).ok_or("Invalid number")?;
+        let days = fields[i]
+            .choices
+            .iter()
+            .next()
+            .is_some_and(|v| v == fields[i].value);
+        let converted = if days {
+            if amount % 86400 != 0 {
+                return Err("Interval must be a whole number of days".into());
+            }
+            amount / 86400
+        } else {
+            amount
+                .checked_mul(86400)
+                .filter(|v| *v <= u32::MAX as u64)
+                .ok_or("Interval is too large")?
+        };
+        fields[j].value = converted.to_string().into();
+        Ok(Some(j))
+    }
     fn collect(&mut self, fields: &[Field], a: &Account, action: &str) -> Result<()> {
         let mut edits = vec![];
         let src = source(&self.draft);
@@ -347,10 +421,15 @@ impl Editor {
                 .required()
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case("variables"));
-        let dollar = sieve::literal_name(src);
+        let helper = if variables {
+            sieve::helper(&Script::parse(src)?).map(|(_, s)| s)
+        } else {
+            None
+        };
+        let dollar = helper.clone().unwrap_or_else(|| sieve::literal_name(src));
         let mut needs_dollar = false;
-        let mut literal = |s: &str| {
-            if variables && s.contains("${") {
+        let mut literal = |s: &str, expression: bool| {
+            if variables && !expression && s.contains("${") {
                 needs_dollar = true;
                 sieve::literal(s, &dollar)
             } else {
@@ -360,6 +439,7 @@ impl Editor {
         let mut controls = fields.to_vec();
         for (i, (b, f)) in self.bindings.iter().zip(fields).enumerate() {
             if let Binding::Option(opt) = b {
+                self.convert_unit(&mut controls, i)?;
                 if f.value != opt.initial.as_str() {
                     self.clear_conflicts(&mut controls, i, None)
                 }
@@ -371,7 +451,21 @@ impl Editor {
         let mut removed_end = 0;
         let mut remove_condition = None;
         for (i, (b, f)) in self.bindings.iter().zip(fields).enumerate() {
-            let s = f.value.as_str();
+            let (expression, mode_changed) =
+                if let Some(Binding::Mode(initial)) = self.bindings.get(i + 1) {
+                    let mode = &fields[i + 1];
+                    let selected = mode.choices.iter().nth(1).is_some_and(|v| v == mode.value);
+                    (selected, selected != *initial)
+                } else {
+                    (false, false)
+                };
+            let canonical;
+            let s = if f.choice_keys.iter().next().is_some() {
+                canonical = canonical_field_value(f);
+                canonical.as_str()
+            } else {
+                f.value.as_str()
+            };
             let remove = action == format!("Remove {i}");
             match b {
                 Binding::Name => {
@@ -402,8 +496,8 @@ impl Editor {
                 }
                 Binding::Condition(index) if remove => remove_condition = Some(*index),
                 Binding::Option(opt) if opt.span.start >= removed_end => {
-                    if let Some(text) = opt.change(f)? {
-                        edits.push((opt.span.clone(), literal(&text)))
+                    if let Some(text) = opt.change(f, mode_changed)? {
+                        edits.push((opt.span.clone(), literal(&text, expression)))
                     }
                 }
                 Binding::Token(span, kind) => {
@@ -417,7 +511,9 @@ impl Editor {
                         continue;
                     }
                     if matches!(kind, Token::Advanced | Token::Raw) && s == original
-                        || !matches!(kind, Token::Advanced | Token::Raw) && s == decode(original)
+                        || !matches!(kind, Token::Advanced | Token::Raw)
+                            && !mode_changed
+                            && s == sieve::shown(&decode(original), helper.as_deref())
                     {
                         continue;
                     }
@@ -426,8 +522,8 @@ impl Editor {
                             number(s).ok_or("Invalid number")?;
                             s.to_string()
                         }
-                        Token::Quoted => quote(&literal(s)),
-                        Token::Text => text_literal(&literal(s)),
+                        Token::Quoted => quote(&literal(s, expression)),
+                        Token::Text => text_literal(&literal(s, expression)),
                         _ => s.to_string(),
                     };
                     edits.push((span.clone(), new))
@@ -488,7 +584,7 @@ impl Editor {
                 let index = sieve::remap(src, &s, &edits, index.parse()?)?;
                 s = sieve::reorder(&s, index, dir == "Up")?;
             }
-            if needs_dollar {
+            if needs_dollar && helper.is_none() {
                 sieve::define_dollar(&mut s, &dollar)?
             }
             if s != src {
@@ -503,12 +599,85 @@ impl Editor {
         Ok(())
     }
 }
+// Use UTF-8 boundaries for the smallest contiguous changed range.
+fn difference<'a>(base: &str, next: &'a str) -> (Range<usize>, &'a str) {
+    let start = base
+        .chars()
+        .zip(next.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let tail = base[start..]
+        .chars()
+        .rev()
+        .zip(next[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    (start..base.len() - tail, &next[start..next.len() - tail])
+}
+fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
+    let mut merged = fresh.clone();
+    for (key, value) in mine.as_object().ok_or("Invalid rule")? {
+        if value == &old[key] || value == &fresh[key] {
+            continue;
+        }
+        if matches!(key.as_str(), "conditions" | "actions" | "exceptions") {
+            if !merged[key].is_object() {
+                merged[key] = json!({})
+            }
+            for (name, field) in value.as_object().ok_or("Invalid rule field")? {
+                if *field != old[key][name] {
+                    merged[key][name] = field.clone()
+                }
+            }
+        } else if matches!(key.as_str(), "script" | "Sieve") && old[key] != fresh[key] {
+            let base = old[key].as_str().ok_or("Missing script")?;
+            let mut server = fresh[key].as_str().ok_or("Missing script")?.to_owned();
+            let (mut local, replacement) =
+                difference(base, value.as_str().ok_or("Missing script")?);
+            let (remote, inserted) = difference(base, &server);
+            if remote == local {
+                local.end = local.start + inserted.len();
+            } else if remote.end <= local.start {
+                local = local.start - remote.len() + inserted.len()
+                    ..local.end - remote.len() + inserted.len();
+            } else if local.end > remote.start {
+                return Err(
+                    "The same part changed on the server. Review both versions before saving."
+                        .into(),
+                );
+            }
+            server.replace_range(local, replacement);
+            Script::parse(&server)?;
+            merged[key] = json!(server);
+        } else {
+            merged[key] = value.clone()
+        }
+    }
+    Ok(merged)
+}
 impl Workspace {
     pub(crate) fn rule_edited(&mut self, index: i32, ui: &Desktop) -> Option<u64> {
         self.server
             .editor
             .as_ref()?
             .clear_conflicts(&mut self.fields, index as usize, Some(ui));
+        let i = index as usize;
+        if let Some(e) = self.server.editor.as_mut().filter(|e| i < e.bindings.len()) {
+            use slint::Model;
+            // Even an initially empty option must produce a change notification
+            // when a mutually exclusive choice later clears its text.
+            if matches!(&e.bindings[i], Binding::Option(opt) if opt.string_field()) {
+                ui.get_fields().set_row_data(i, self.fields[i].clone());
+            }
+            if let Ok(Some(j)) = e.convert_unit(&mut self.fields, i) {
+                ui.get_fields().set_row_data(j, self.fields[j].clone());
+                if let Binding::Option(opt) = &mut e.bindings[i] {
+                    opt.interval_unit = Some(self.fields[i].value.to_string())
+                }
+            }
+        }
         self.server.revision += 1;
         ui.set_rule_error_index(index);
         ui.set_rule_error("".into());
@@ -524,7 +693,7 @@ impl Workspace {
             ui.set_rule_error(tr(ui, &err.to_string()).into());
             return None;
         }
-        if e.caps["sieve"].as_str().is_none() {
+        if !e.can_check() {
             return None;
         }
         Some(
@@ -617,19 +786,22 @@ impl Workspace {
                         "displayName" | "actions" | "conditions" | "exceptions"
                     )
                 });
-                draft["sequence"] = json!(rules
-                    .iter()
-                    .filter_map(|r| r["sequence"].as_u64())
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or("Invalid position")?);
+                draft["sequence"] = json!(
+                    rules
+                        .iter()
+                        .filter_map(|r| r["sequence"].as_u64())
+                        .max()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or("Invalid position")?
+                );
                 draft["isEnabled"] = json!(action == "New");
             }
             before = Value::Null;
         }
         let e = Editor {
             account: id.into(),
+            remote: None,
             draft,
             before,
             kind: if create {
@@ -650,6 +822,84 @@ impl Workspace {
                 .collect(),
         };
         self.show_server_editor(e, ui)
+    }
+    pub(super) fn show_rule_conflict(&mut self, account: &str, data: &Value, ui: &Desktop) -> bool {
+        let Some(e) = self
+            .server
+            .editor
+            .as_mut()
+            .filter(|e| e.account == account && e.kind == "update")
+        else {
+            return false;
+        };
+        let fresh = data["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| rid(r) == rid(&e.before))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut changes = Vec::new();
+        for key in [
+            "displayName",
+            "Name",
+            "isEnabled",
+            "Status",
+            "enabled",
+            "sequence",
+            "Priority",
+            "conditions",
+            "exceptions",
+            "actions",
+            "script",
+            "Sieve",
+        ] {
+            let old = &e.before[key];
+            let new = &fresh[key];
+            if old == new {
+                continue;
+            }
+            if matches!(key, "script" | "Sieve") {
+                let a = old.as_str().unwrap_or_default();
+                let b = new.as_str().unwrap_or_default();
+                let (span, replacement) = difference(a, b);
+                let left = a[..span.start].rfind('\n').map_or(0, |i| i + 1);
+                let right = a[span.end..].find('\n').map_or(a.len(), |i| i + span.end);
+                changes.push(format!(
+                    "- {}\n+ {}{}{}",
+                    &a[left..right],
+                    &a[left..span.start],
+                    replacement,
+                    &a[span.end..right]
+                ));
+            } else {
+                let name = match key {
+                    "displayName" | "Name" => "Rule name",
+                    "isEnabled" | "Status" | "enabled" => "Enabled",
+                    "sequence" | "Priority" => "Position",
+                    _ => &friendly(key),
+                };
+                changes.push(format!("{}  {} \u{2192} {}", tr(ui, name), old, new));
+            }
+        }
+        let msg = if fresh.is_null() {
+            tr(ui, "The rule was deleted on the server.")
+        } else {
+            format!(
+                "{}\n{}",
+                tr(ui, "Server changes"),
+                crate::bidi::strip_bidi_controls(&changes.join("\n"))
+            )
+        };
+        if fresh.is_null() || locked(&fresh) {
+            ui.set_form_actions(strings(&["Cancel"]));
+        } else {
+            ui.set_form_actions(strings(&["Cancel", "Reapply my changes"]));
+        }
+        e.remote = Some(fresh);
+        ui.set_rule_conflict(msg.clone().into());
+        ui.set_status(msg.into());
+        true
     }
     fn show_server_editor(&mut self, mut e: Editor, ui: &Desktop) -> Result<()> {
         let a = self
@@ -680,7 +930,7 @@ impl Workspace {
             } else {
                 e.sieve(&mut fields, a, ui)?
             }
-            let buttons: &[&str] = if e.caps["sieve"].is_string() {
+            let buttons: &[&str] = if e.can_check() {
                 &["Cancel", "Add", "Test rule", "Check", "Save"]
             } else {
                 &["Cancel", "Add", "Test rule", "Save"]
@@ -700,6 +950,7 @@ impl Workspace {
                 buttons,
             )
         }
+        ui.set_rule_conflict("".into());
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
         self.server.editor = Some(e);
@@ -718,6 +969,16 @@ impl Workspace {
             .ok_or("Account missing")?;
         if e.kind != "delete" {
             e.collect(&self.fields, a, action)?;
+            if let Some(fresh) = e.remote.take() {
+                if action != "Reapply my changes" || fresh.is_null() || locked(&fresh) {
+                    return Err(tr(ui, "Changed elsewhere, reloaded").into());
+                }
+                e.draft =
+                    reapply(&e.before, &e.draft, &fresh).map_err(|err| tr(ui, &err.to_string()))?;
+                e.before = fresh;
+                self.show_server_editor(e, ui)?;
+                return Ok(None);
+            }
             if action == "Add"
                 || action.starts_with("Remove ")
                 || action.starts_with("Up ")
@@ -731,7 +992,7 @@ impl Workspace {
                     json!({"op":"rule-preview","account":e.account,"body":e.draft}),
                 ));
             }
-            if action == "Check" {
+            if action == "Check" && e.can_check() {
                 return Ok(Some(job(
                     &e.account,
                     json!({"kind":"check","patch":e.draft}),

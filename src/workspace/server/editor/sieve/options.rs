@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::workspace::server::editor) struct OptionField {
     pub span: Range<usize>,
     pub initial: String,
+    pub interval_unit: Option<String>,
     family: Option<(usize, u8)>,
     clear: String,
     tag: String,
@@ -26,9 +27,12 @@ impl OptionField {
     pub fn clear_value(&self) -> &str {
         &self.clear
     }
-    pub fn change(&self, f: &Field) -> Result<Option<String>> {
+    pub fn string_field(&self) -> bool {
+        matches!(self.kind, Kind::String | Kind::List) && self.choices.is_empty()
+    }
+    pub fn change(&self, f: &Field, force: bool) -> Result<Option<String>> {
         let value = f.value.as_str();
-        if value == self.initial {
+        if !force && value == self.initial {
             return Ok(None);
         }
         let selected = || {
@@ -115,6 +119,8 @@ pub(super) fn render(
                     ":personal" => "Personal",
                     ":global" => "Global",
                     "" if label == "Body format" => "Content types",
+                    ":under" => "Under",
+                    ":over" => "Over",
                     ":text" => "Text",
                     ":raw" => "Raw content",
                     _ => return s.clone(),
@@ -163,6 +169,7 @@ pub(super) fn render(
             "Original zone" | "Time zone" => Some((at, 1)),
             "Lowercase" | "Uppercase" => Some((at, 2)),
             "Lowercase first" | "Uppercase first" => Some((at, 3)),
+            "Escape wildcards" | "Escape regular expression" => Some((at, 4)),
             _ => None,
         };
         let clear = values
@@ -181,6 +188,7 @@ pub(super) fn render(
             Binding::Option(OptionField {
                 span,
                 family,
+                interval_unit: (label == "Interval unit").then(|| initial.clone()),
                 clear,
                 initial,
                 kind,
@@ -242,6 +250,7 @@ pub(super) fn render(
                 control("Create missing folder", ":create", Switch, &[], "mailbox")
             }
         }
+        "size" => control("Match type", "", Choice, &[":over", ":under"], ""),
         "vacation" => {
             let units = if available(":seconds", &caps) || has(":seconds").is_some() {
                 vec![":days", ":seconds"]

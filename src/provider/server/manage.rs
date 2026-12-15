@@ -7,6 +7,7 @@ const LIMIT: usize = 8 * 1024 * 1024;
 struct Session {
     io: BufReader<Stream>,
     extensions: String,
+    check_script: bool,
 }
 fn quoted(s: &str) -> Result<String> {
     if s.contains(['\r', '\n', '\0']) || s.is_empty() {
@@ -104,6 +105,7 @@ pub(in crate::provider) fn run(
     let mut s = Session {
         io: BufReader::new(Stream::Plain(tcp)),
         extensions: String::new(),
+        check_script: false,
     };
     if !s
         .response()?
@@ -125,6 +127,7 @@ pub(in crate::provider) fn run(
     for line in s.response()? {
         let (key, rest) = string(&line)?;
         match key.to_ascii_uppercase().as_str() {
+            "VERSION" => s.check_script = true,
             "SASL" => sasl = string(rest)?.0.to_ascii_uppercase(),
             "SIEVE" => s.extensions = string(rest)?.0.to_ascii_lowercase(),
             _ => {}
@@ -276,7 +279,7 @@ impl Session {
 }
 impl ServerRules for Session {
     fn capabilities(&self) -> Value {
-        json!({"sieve":self.extensions,"singleActive":true})
+        json!({"sieve":self.extensions,"singleActive":true,"checkScript":self.check_script})
     }
     fn list(&mut self) -> Result<Vec<Value>> {
         self.names()?
@@ -293,6 +296,9 @@ impl ServerRules for Session {
         self.read(id, active)
     }
     fn check(&mut self, s: &str) -> Result<()> {
+        if !self.check_script {
+            return Ok(());
+        }
         self.command(&format!("CHECKSCRIPT {{{}+}}\r\n{s}", s.len()))?;
         Ok(())
     }

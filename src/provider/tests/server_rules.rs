@@ -159,6 +159,7 @@ fn sieve(script: &'static str, kind: &str) -> Result<Value> {
         c.say("OK");
         c.secure();
         c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"VERSION\" \"1.0\"");
         c.say("\"SIEVE\" \"fileinto imap4flags\"");
         c.say("OK");
         while let Some(line) = c.line() {

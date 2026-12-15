@@ -455,19 +455,16 @@ impl Context<'_> {
                                 },
                             );
                             if raw.is_empty() {
-                                if key == "to" && m["ruleMailbox"].is_string() {
-                                    vec![val(m, "/ruleMailbox")]
-                                } else {
-                                    headers(m, name)
-                                }
-                            } else {
-                                raw
+                                return Err(SERVER);
                             }
+                            raw
                         }
                     } else {
                         headers(m, name)
                     };
-                    if values.is_empty() && !complete_headers(m, name) {
+                    if !complete_headers(m, name)
+                        && (values.is_empty() || m["ruleHeadersPartial"] == true)
+                    {
                         incomplete = true
                     }
                     if a.has(":last") {
@@ -494,6 +491,9 @@ impl Context<'_> {
                 vec![date_part(Utc::now().fixed_offset(), a.scalar(0), &a).ok_or(SERVER)?]
             }
             "date" => {
+                if !complete_headers(m, a.scalar(0)) {
+                    return Err(SERVER);
+                }
                 let dates = headers(m, a.scalar(0));
                 let index = a
                     .tag(":index")
@@ -526,16 +526,9 @@ impl Context<'_> {
                 .into_iter()
                 .next()
                 .ok_or(SERVER)?;
-                let score = if spam && a.has(":percent") {
-                    let raw = score.parse::<u32>().map_err(|_| SERVER)?;
-                    match raw {
-                        0 => "0".to_owned(),
-                        1..=10 => (1 + 11 * (raw - 1)).to_string(),
-                        _ => return Err(SERVER),
-                    }
-                } else {
-                    score
-                };
+                if spam && a.has(":percent") {
+                    return Err(SERVER);
+                }
                 vec![score]
             }
             "environment" => {

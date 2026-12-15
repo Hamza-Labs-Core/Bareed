@@ -641,6 +641,7 @@ fn workers(
                         || w.view_version != view
                         || w.form_version != form
                     {
+                        if op=="server-rules" && w.form_version!=form{w.discard_rule_seed(&account)}
                         return;
                     }
                     if !ui.get_cat_manage_open() {

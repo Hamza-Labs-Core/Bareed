@@ -21,7 +21,7 @@ fn main() {
         .with_bundled_translations(&translations_dir)
         .with_default_translation_context(slint_build::DefaultTranslationContext::None)
         .with_debug_info(true);
-    slint_build::compile_with_config("src/ui/desktop.slint", config)
+    slint_build::compile_with_config("src/ui/app.slint", config)
         .expect("Unable to compile src/ui/desktop.slint");
 
     // 2. Generate Rust-side translation catalog from the exact same .po file.

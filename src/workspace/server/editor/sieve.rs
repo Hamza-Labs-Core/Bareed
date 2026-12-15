@@ -1,5 +1,27 @@
 use super::*;
 /// RFC 5229 section 3.1. Backslashes are resolved before variable expansion.
+pub(super) fn helper(ast: &Script) -> Option<(usize, String)> {
+    let i = *ast.roots.iter().find(|i| ast.nodes[**i].key != "require")?;
+    let n = &ast.nodes[i];
+    let args = ast.args(n);
+    if n.key != "set"
+        || args.len() != 2
+        || args[1] != "$"
+        || !args[0]
+            .strip_prefix("bareed_dollar")
+            .is_some_and(|s| s.chars().all(|c| c == '_'))
+    {
+        return None;
+    }
+    Some((i, args[0].clone()))
+}
+pub(super) fn shown(value: &str, helper: Option<&str>) -> String {
+    if let Some(name) = helper {
+        value.replace(&format!("${{{name}}}{{"), "${")
+    } else {
+        value.into()
+    }
+}
 pub(super) fn literal_name(src: &str) -> String {
     let lower = src.to_ascii_lowercase();
     let longest = lower
@@ -57,6 +79,21 @@ pub(super) mod options;
 pub(super) fn requirements(mut s: String, caps: &str) -> Result<String> {
     let ast = Script::parse(&s)?;
     let mut required = ast.required();
+    for n in ast.nodes.iter().rev().filter(|n| {
+        matches!(
+            n.key.as_str(),
+            "address" | "header" | "date" | "deleteheader"
+        )
+    }) {
+        let has = |tag: &str| {
+            n.args
+                .iter()
+                .any(|r| ast.source[r.clone()].eq_ignore_ascii_case(tag))
+        };
+        if has(":last") && !has(":index") {
+            s.insert_str(n.span.start + n.key.len(), " :index 1")
+        }
+    }
     for n in &ast.nodes {
         if n.advanced {
             continue;
@@ -219,7 +256,40 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
         if matches!(k, "if" | "elsif" | "else") {
             need = ""
         }
+        if matches!(k, "elsif" | "else") {
+            let branch = n
+                .filter(|n| matches!(n.key.as_str(), "if" | "elsif"))
+                .ok_or("Invalid branch position")?;
+            let mut next = branch.span.end;
+            while let Some(sibling) = ast
+                .nodes
+                .iter()
+                .find(|node| node.depth == branch.depth && node.span.start >= next)
+            {
+                if sibling.key == "else" {
+                    return Err("Invalid branch position".into());
+                }
+                if sibling.key != "elsif" {
+                    break;
+                }
+                next = sibling.span.end;
+            }
+        }
         let at = match n {
+            Some(group) if matches!(group.key.as_str(), "allof" | "anyof") => {
+                ast.nodes
+                    .iter()
+                    .rev()
+                    .find(|p| {
+                        matches!(p.key.as_str(), "if" | "elsif")
+                            && p.span.start < group.span.start
+                            && p.span.end >= group.span.end
+                    })
+                    .ok_or("Select a condition group")?
+                    .span
+                    .end
+                    - 1
+            }
             Some(n)
                 if matches!(n.key.as_str(), "if" | "elsif" | "else")
                     && !matches!(k, "elsif" | "else") =>
@@ -232,7 +302,8 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
                 n.span.end
             }
             Some(n) if ACTIONS.split_whitespace().any(|a| a == n.key) => n.span.end,
-            _ => s.len(),
+            None if target == usize::MAX => s.len(),
+            _ => return Err("Select a condition or action".into()),
         };
         text = format!("\r\n{text}\r\n");
         out.insert_str(at, &text)
@@ -242,15 +313,16 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
             return Err("Unsupported extension".into());
         }
         out.insert_str(0, &format!("require {};\r\n", quote(need)));
-        if need == "variables" && out.contains("${") {
+        if need == "variables" {
             let parsed = Script::parse(&out)?;
             let name = literal_name(&out);
             let mut changed = false;
             for n in parsed.nodes.iter().rev() {
                 for span in n.args.iter().rev() {
                     let token = &parsed.source[span.clone()];
-                    if token.contains("${") {
-                        out.replace_range(span.clone(), &literal(token, &name));
+                    let value = decode(token);
+                    if value.contains("${") {
+                        out.replace_range(span.clone(), &quote(&literal(&value, &name)));
                         changed = true
                     }
                 }
@@ -260,6 +332,7 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
             }
         }
     }
+    Script::parse(&out)?;
     Ok(out)
 }
 pub(super) fn remove_test(source: &str, index: usize) -> Result<String> {
@@ -305,8 +378,16 @@ impl Editor {
         let mut targets = vec![];
         let mut ids = vec![];
         let mut advanced = ast.advanced();
+        let variables = ast
+            .required()
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("variables"));
+        let helper = if variables { helper(&ast) } else { None };
         for (i, n) in ast.nodes.iter().enumerate() {
-            if n.span.start < until || n.key == "require" {
+            if n.span.start < until
+                || n.key == "require"
+                || helper.as_ref().is_some_and(|(id, _)| *id == i)
+            {
                 continue;
             }
             let indent = "    ".repeat(n.depth.min(8));
@@ -369,8 +450,8 @@ impl Editor {
                 let value = decode(raw);
                 let mut choices = vec![];
                 let kind = if raw.starts_with(':') {
-                    tag = raw.into();
-                    let tags: &[&str] = match raw {
+                    tag = raw.to_ascii_lowercase();
+                    let tags: &[&str] = match tag.as_str() {
                         ":is" | ":contains" | ":matches" | ":regex" => {
                             &[":is", ":contains", ":matches", ":regex"]
                         }
@@ -398,6 +479,7 @@ impl Editor {
                     Token::Number
                 };
                 let last = j + 1 == n.args.len();
+                let key_operand = n.operands.last().is_some_and(|r| r.contains(&j));
                 let label = if raw.starts_with(':') {
                     "Match type"
                 } else if n.key == "vacation" && !last {
@@ -431,7 +513,11 @@ impl Editor {
                     "Address"
                 } else if n.key.ends_with("flag") {
                     "Flag"
-                } else if !last && matches!(n.key.as_str(), "address" | "header" | "envelope") {
+                } else if key_operand && matches!(n.key.as_str(), "address" | "envelope") {
+                    "Address"
+                } else if !key_operand
+                    && matches!(n.key.as_str(), "address" | "header" | "envelope")
+                {
                     "Header"
                 } else {
                     "Value"
@@ -447,14 +533,65 @@ impl Editor {
                         choices.push(value.clone())
                     }
                 }
-                let mut f = pick(&format!("{indent}  {}", tr(ui, label)), choices, value);
+                let title = format!("{indent}  {}", tr(ui, label));
+                let mut f = if label == "Date part" {
+                    pick_enum(ui, &title, choices, value)
+                } else {
+                    pick(&title, choices, value)
+                };
                 f.multiline = matches!(kind, Token::Text) || label == "Message";
-                if matches!(n.key.as_str(), "redirect" | "address" | "envelope") && last {
+                if matches!(n.key.as_str(), "redirect" | "address" | "envelope") && key_operand {
                     f.suggestions = model(self.contacts.iter().map(|s| s.as_str().into()).collect())
                 }
                 self.push(fields, f, Binding::Token(r.clone(), kind));
                 tag.clear()
             }
+        }
+        if variables {
+            let name = helper.as_ref().map(|(_, s)| s.as_str());
+            let mut controls = Vec::new();
+            let mut bindings = Vec::new();
+            for (mut field, mut binding) in fields.drain(..).zip(self.bindings.drain(..)) {
+                let editable = match &binding {
+                    Binding::Token(_, Token::Text | Token::Quoted) => true,
+                    Binding::Option(opt) => opt.string_field(),
+                    _ => false,
+                };
+                let mut mode = None;
+                if editable {
+                    let raw = field.value.to_string();
+                    let display = shown(&raw, name);
+                    let expression = if let Some(name) = name {
+                        raw.replace(&format!("${{{name}}}{{"), "").contains("${")
+                    } else {
+                        raw.contains("${")
+                    };
+                    if let Binding::Option(opt) = &mut binding {
+                        opt.initial = display.clone()
+                    }
+                    if expression || display != raw {
+                        field.choices = Default::default()
+                    }
+                    field.value = display.into();
+                    let labels = vec![tr(ui, "Literal text"), tr(ui, "Uses variables")];
+                    mode = Some((
+                        pick(
+                            &tr(ui, "Field content"),
+                            labels.clone(),
+                            labels[expression as usize].clone(),
+                        ),
+                        Binding::Mode(expression),
+                    ));
+                }
+                controls.push(field);
+                bindings.push(binding);
+                if let Some((field, binding)) = mode {
+                    controls.push(field);
+                    bindings.push(binding)
+                }
+            }
+            *fields = controls;
+            self.bindings = bindings;
         }
         targets.push(tr(ui, "End of script"));
         ids.push(usize::MAX);
@@ -582,27 +719,60 @@ fn repro_action_added_to_condition_group_stays_conditional() {
 
 #[cfg(test)]
 mod repro_insert {
-use super::*;
-#[test]fn repro_groups(){
- for group in ["allof","anyof"]{for key in ["discard","redirect","fileinto"]{
-    let s=format!("if {group} (exists \"Subject\", true) {{keep;}}");
-    let result=insert(&s,1,key,"fileinto").unwrap();
-    let ast=Script::parse(&result).unwrap();
-    assert!(!ast.roots.iter().any(|i|ast.nodes[*i].key==key),"{result}");
- }}
-}
-#[test]fn repro_invalid_branch(){
- for src in ["else {stop;}","keep; elsif true {keep;}","if true {keep;} else {stop;} else {keep;}","if true {else {keep;}}"]{
-    assert!(Script::parse(src).is_err(),"accepted {src}")
- }
-}
-#[test]fn repro_insert_branch(){
- for k in ["else","elsif"]{for (s,i) in [("keep;",usize::MAX),("keep;",0),("if true {keep;} else {stop;}",0)]{
-    assert!(insert(s,i,k,"").is_err(),"{k} accepted at {i}");
- }}
-}
-#[test]fn repro_escaped_variable(){
- let result=insert(r#"if header :is "Subject" "Cost $\{x}" {keep;}"#,0,"set","variables").unwrap();
- assert_eq!(outcome(&json!({"script":result}),&json!({"ruleHeaders":[["Subject","Cost ${x}"]]})),Ok(true),"{result}");
-}
+    use super::*;
+    #[test]
+    fn repro_groups() {
+        for group in ["allof", "anyof"] {
+            for key in ["discard", "redirect", "fileinto"] {
+                let s = format!("if {group} (exists \"Subject\", true) {{keep;}}");
+                let result = insert(&s, 1, key, "fileinto").unwrap();
+                let ast = Script::parse(&result).unwrap();
+                assert!(
+                    !ast.roots.iter().any(|i| ast.nodes[*i].key == key),
+                    "{result}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn repro_invalid_branch() {
+        for src in [
+            "else {stop;}",
+            "keep; elsif true {keep;}",
+            "if true {keep;} else {stop;} else {keep;}",
+            "if true {else {keep;}}",
+        ] {
+            assert!(Script::parse(src).is_err(), "accepted {src}")
+        }
+    }
+    #[test]
+    fn repro_insert_branch() {
+        for k in ["else", "elsif"] {
+            for (s, i) in [
+                ("keep;", usize::MAX),
+                ("keep;", 0),
+                ("if true {keep;} else {stop;}", 0),
+            ] {
+                assert!(insert(s, i, k, "").is_err(), "{k} accepted at {i}");
+            }
+        }
+    }
+    #[test]
+    fn repro_escaped_variable() {
+        let result = insert(
+            r#"if header :is "Subject" "Cost $\{x}" {keep;}"#,
+            0,
+            "set",
+            "variables",
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(
+                &json!({"script":result}),
+                &json!({"ruleHeaders":[["Subject","Cost ${x}"]]})
+            ),
+            Ok(true),
+            "{result}"
+        );
+    }
 }

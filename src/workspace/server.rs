@@ -8,7 +8,7 @@ pub(super) struct State {
     revision: u64,
     cache: HashMap<String, (std::time::Instant, Value)>,
     pub(super) editor: Option<Editor>,
-    seed: Option<(String, Value)>,
+    pub(super) seed: Option<(String, Value)>,
 }
 fn tr(_ui: &Desktop, key: &str) -> String {
     crate::i18n::tr_str(key)
@@ -94,7 +94,8 @@ impl Workspace {
                     },
                 )
             } else {
-                tr(ui, "Run on %1's servers, even when Bareed is closed.").replace("%1", provider)
+                tr(ui, "Run on %1's servers, even when Bareed is closed.")
+                    .replace("%1", &crate::bidi::safe_identity(provider))
             };
             rows.push(Entry {
                 id: header(&a.id),
@@ -102,7 +103,11 @@ impl Workspace {
                 title: if unavailable {
                     a.email.clone()
                 } else {
-                    format!("{} – {}", tr(ui, "Server rules"), a.email)
+                    format!(
+                        "{} – {}",
+                        tr(ui, "Server rules"),
+                        crate::bidi::safe_address(&a.email)
+                    )
                 },
                 subtitle: note,
                 tab: if unavailable { "unsupported" } else { "header" }.into(),
@@ -112,7 +117,7 @@ impl Workspace {
                 rows.push(Entry {
                     id: format!("{}/{}", header(&a.id), rid(r)),
                     folder: a.id.clone(),
-                    title: label(r),
+                    title: crate::bidi::strip_bidi_controls(&label(r)),
                     subtitle: tr(
                         ui,
                         if locked(r) {
@@ -199,6 +204,16 @@ impl Workspace {
         }
         sync_tools(ui, &tools);
         Ok(())
+    }
+    pub(crate) fn discard_rule_seed(&mut self, account: &str) {
+        if self
+            .server
+            .seed
+            .as_ref()
+            .is_some_and(|(id, _)| id == account)
+        {
+            self.server.seed = None
+        }
     }
     pub(super) fn rule_from_message(&mut self, ui: &Desktop) -> Result<Option<Value>> {
         if !self.rules_supported() || !self.selected.is_object() {
@@ -318,8 +333,12 @@ impl Workspace {
                         self.setup_email = a.email.clone();
                         self.dialog(ui, "Server rules", vec![], None, &["Cancel", "Reconnect"]);
                         ui.set_form_title(
-                            format!("{} \u{2013} {}", tr(ui, "Server rules"), self.setup_email)
-                                .into(),
+                            format!(
+                                "{} \u{2013} {}",
+                                tr(ui, "Server rules"),
+                                crate::bidi::safe_address(&self.setup_email)
+                            )
+                            .into(),
                         );
                     }
                 }
@@ -355,10 +374,16 @@ impl Workspace {
             ui.set_status(tr(ui, "Script is valid").into());
             return;
         }
+        let conflict = data["conflict"] == true;
+        if conflict && self.show_rule_conflict(account, &data, ui) {
+            self.server
+                .cache
+                .insert(account.into(), (std::time::Instant::now(), data));
+            return;
+        }
         if self.server.editor.is_some() {
             self.close_form(ui)
         }
-        let conflict = data["conflict"] == true;
         if data["listHeader"].is_array() {
             if let Some((id, seed)) = &mut self.server.seed {
                 if id == account {

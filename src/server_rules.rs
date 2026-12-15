@@ -434,6 +434,18 @@ impl Script {
         while p.i < p.t.len() {
             roots.push(p.node(0, false)?)
         }
+        // An else/elsif must immediately follow an if or elsif in the same
+        // command list. Comments and whitespace have already been tokenized.
+        for group in std::iter::once(&roots).chain(p.nodes.iter().map(|n| &n.children)) {
+            let mut branch = false;
+            for &id in group {
+                let key = p.nodes[id].key.as_str();
+                if matches!(key, "else" | "elsif") && !branch {
+                    return Err("Invalid branch position".into());
+                }
+                branch = matches!(key, "if" | "elsif");
+            }
+        }
         Ok(Self {
             source: s.into(),
             nodes: p.nodes,
@@ -589,8 +601,12 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
             }
             "isApprovalRequest" => has("X-MS-Exchange-Organization-Approval-Requestor", ""),
             "isPermissionControlled" => has("Content-Class", "rpmsg"),
-            "messageActionFlag" => v.as_str().is_some_and(|value| has("X-Message-Flag", value)),
-            "hasAttachments" => m["attachments"].as_array().is_some_and(|a| !a.is_empty()),
+            "messageActionFlag" if !evaluate::headers(m, "X-Message-Flag").is_empty() => {
+                v.as_str().is_some_and(|value| has("X-Message-Flag", value))
+            }
+            "hasAttachments" if m["attachments"].is_array() => {
+                m["attachments"].as_array().is_some_and(|a| !a.is_empty())
+            }
             _ => {
                 pending = Err("server");
                 continue;

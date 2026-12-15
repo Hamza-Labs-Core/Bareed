@@ -2153,6 +2153,9 @@ impl Workspace {
             .iter()
             .position(|e| e.id == self.row_id && e.child == self.row_child)
             .or_else(|| self.entries.iter().position(|e| e.id == self.row_id))
+            .or_else(|| {
+                (self.section == "Rules").then(|| self.entries.iter().position(|e| !e.id.starts_with("@rules/"))).flatten()
+            })
             .unwrap_or(0);
         self.open_row(idx, ui)
     }
@@ -2880,6 +2883,9 @@ impl Workspace {
         }
         ui.set_cat_menu_open(false);
         self.form_version += 1;
+        self.server.seed=None;
+        self.server.editor=None;
+        ui.set_rule_conflict("".into());
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
         let fields_height: f32 = self
@@ -2915,6 +2921,8 @@ impl Workspace {
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
         self.server.editor = None;
+        self.server.seed=None;
+        ui.set_rule_conflict("".into());
         self.fields.clear();
         self.editing.clear();
         self.junk_edit = None;
@@ -7732,6 +7740,17 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn repro_line_resync(){
         let src=include_str!("ui/desktop.slint");
         assert!(src.contains("changed shown-value => { self.text = self.shown-value; }"),"LineEdit has no resync");
+        // Start empty, type, then clear via the mutually exclusive combo.
+        let mut v = completion_editor(r#"if body :raw "x" {keep;}"#);
+        let index = |label: &str| v.w.fields.iter().position(|f| f.label.trim() == label).unwrap();
+        let content = index("Content types");
+        let format = index("Body format");
+        for (i, text) in [(content, "text/plain"), (format, "Raw content")] {
+            v.w.edit_field(i, text.into(), &v.ui);
+            v.w.rule_edited(i as i32, &v.ui);
+            assert_eq!(v.ui.get_fields().row_data(content).unwrap().value.as_str(),
+                if i == content { "text/plain" } else { "" });
+        }
     }
     #[test]
     fn repro_stale_dialog(){

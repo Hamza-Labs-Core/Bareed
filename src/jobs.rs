@@ -3879,7 +3879,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "rule-preview" => {
             let config=s.config(account)?;
-            let inbox = config["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or("Inbox missing")?;
+            let inbox = config["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or(crate::i18n::tr("Inbox missing"))?;
             let recent = s.mail_from(account,&inbox,"",0.into(),false,false,None,&||false)?;
             let mut matches = vec![];
             let mut needs_body = 0;
@@ -3890,7 +3890,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 mail["ruleFolders"]=config["folders"].clone();
                 match crate::server_rules::outcome(b,&mail) {
                     Ok(true)=>matches.push(row.title.clone()),
-                    Err("body")=>needs_body+=1,
+                    Err(reason) if reason == "body" => needs_body += 1,
                     Err(_)=>server_only+=1,
                     Ok(false)=>{}
                 }

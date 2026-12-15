@@ -386,15 +386,36 @@ fn neon_graph_absent() {
     assert!(bad.is_empty(), "{bad:?}")
 }
 
-#[test]fn repro_partial(){
- let m=json!({"ruleHeaders":[["X-Tag","first"]],"ruleHeadersPartial":true});
- for t in [r#"header :is "X-Tag" "second""#,r#"header :count "eq" "X-Tag" "1""#]{assert_eq!(check_rule(t,m.clone()),Err("server"),"{t}")}
+#[test]
+fn repro_partial() {
+    let m = json!({"ruleHeaders":[["X-Tag","first"]],"ruleHeadersPartial":true});
+    for t in [
+        r#"header :is "X-Tag" "second""#,
+        r#"header :count "eq" "X-Tag" "1""#,
+    ] {
+        assert_eq!(check_rule(t, m.clone()), Err("server"), "{t}")
+    }
 }
-#[test]fn repro_received(){
- assert_eq!(check_rule(r#"date :is "Received" "year" "2026""#,read_review("Received: Tue, 01 Dec 2026 12:34:56 +0000")),Err("server"))
+#[test]
+fn repro_received() {
+    assert_eq!(
+        check_rule(
+            r#"date :is "Received" "year" "2026""#,
+            read_review("Received: Tue, 01 Dec 2026 12:34:56 +0000")
+        ),
+        Err("server")
+    )
 }
-#[test]fn repro_graph_missing(){
- for c in [json!({"hasAttachments":true}),json!({"messageActionFlag":"followUp"})]{
-    assert_eq!(crate::server_rules::outcome(&json!({"conditions":c}),&json!({})),Err("server"),"{c}");
- }
+#[test]
+fn repro_graph_missing() {
+    for c in [
+        json!({"hasAttachments":true}),
+        json!({"messageActionFlag":"followUp"}),
+    ] {
+        assert_eq!(
+            crate::server_rules::outcome(&json!({"conditions":c}), &json!({})),
+            Err("server"),
+            "{c}"
+        );
+    }
 }
