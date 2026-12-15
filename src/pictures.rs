@@ -1156,7 +1156,23 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
 /// default until positive block evidence is fetched.
 /// v2 requires explicit `aboveBoundary` metadata on every `authHeaders` entry
 /// and full header-only (`BODY.PEEK[HEADER]`) trace-block extraction.
-pub const POLICY_EVIDENCE_VERSION: u64 = 3;
+/// Bumping it refetches the headers of every cached message, so the delivery
+/// trace has a version of its own.
+pub const POLICY_EVIDENCE_VERSION: u64 = 2;
+/// Version of the stored `deliveryTrace`, kept in its `v`. A record without
+/// the current one shows no "Delivered to" line and is read again when it is
+/// next opened, never as a mailbox-wide refetch.
+pub const DELIVERY_TRACE_VERSION: u64 = 1;
+const MAX_TRACE_FIELDS: usize = 16;
+/// Headers a receiving server writes to record the envelope recipient.
+/// `X-Forwarded-For` is not one: it names the hops of a forward, not a mailbox.
+const DELIVERY_FIELDS: [&str; 5] = [
+    "Delivered-To",
+    "X-Original-To",
+    "Envelope-To",
+    "X-Forwarded-To",
+    "X-MS-Exchange-Organization-OriginalEnvelopeRecipients",
+];
 
 const MAX_AUTH_HEADERS: usize = 16;
 const MAX_HEADER_VALUE_CHARS: usize = 2048;
@@ -1398,6 +1414,14 @@ fn received_peer_ips(from_clause: &str, from_host: &str) -> Vec<std::net::IpAddr
 /// provider hostname while carrying an arbitrary public peer IP is treated as an
 /// external boundary.
 fn is_external_received(val: &str) -> bool {
+    received_is_external(val, false)
+}
+
+/// `strict` is for delivery evidence. A hop between two hosts of one provider
+/// may still cross from one customer to another, and everything below it is
+/// then the sender's. Only Exchange's own back-end hops stay internal: mail
+/// reaches a tenant through `*.protection.outlook.com`.
+fn received_is_external(val: &str, strict: bool) -> bool {
     // Collapse folded header whitespace so `\r\n\tby ` matches ` by `.
     let lower = val
         .split_whitespace()
@@ -1435,10 +1459,13 @@ fn is_external_received(val: &str) -> bool {
     if !peer_ips.is_empty() {
         // If any peer IP is public and NOT a verified internal IP of the same provider,
         // this hop is an external boundary (blocks hostile HELO spoofing and mixed IPs).
+        let internal_family = same_provider_family.filter(|fam| {
+            !strict
+                || (*fam == ReceivingProvider::Microsoft
+                    && !lower.contains("protection.outlook.com"))
+        });
         let has_external_peer = peer_ips.iter().any(|&ip| {
-            is_public_ip(ip)
-                && !same_provider_family
-                    .is_some_and(|fam| is_provider_internal_ip(fam, ip))
+            is_public_ip(ip) && !internal_family.is_some_and(|fam| is_provider_internal_ip(fam, ip))
         });
         return has_external_peer;
     }
@@ -1467,6 +1494,218 @@ fn is_trace_auth_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("ARC-Authentication-Results")
 }
 
+/// The receiving host of one `Received` header and the envelope recipient it
+/// names, read once for every later decision.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReceivedHop {
+    /// Lower case, without a trailing dot. Empty when the header names none.
+    pub by: String,
+    pub envelope_for: Option<String>,
+}
+
+/// The words of a `Received` value up to the `;` before its date. RFC 5322
+/// comments are dropped, nested ones too, and a quoted string stays one word,
+/// so nothing a sender put inside either can pose as a clause. `None` when a
+/// comment or quote never closes.
+fn received_words(val: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for c in val.chars() {
+        if escaped {
+            escaped = false;
+            if depth == 0 {
+                word.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => {
+                escaped = true;
+                if depth == 0 {
+                    word.push(c);
+                }
+            }
+            '"' if depth == 0 => {
+                quoted = !quoted;
+                word.push(c);
+            }
+            '(' if !quoted => {
+                depth += 1;
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            ')' if !quoted => depth = depth.checked_sub(1)?,
+            _ if depth > 0 => {}
+            ';' if !quoted => break,
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+        if words.len() > 256 {
+            return None;
+        }
+    }
+    if depth > 0 || quoted || escaped {
+        return None;
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Reads `[from <peer>] by <host> [via ..] [with ..] [id ..] [for <address>]`.
+/// The host is the first `by` after `from`, the same one the boundary check
+/// reads. Only a `for` in that clause list counts, with exactly one address
+/// and nothing after it. Any other word ends the list.
+pub(crate) fn parse_received(val: &str) -> Option<ReceivedHop> {
+    let words = received_words(val)?;
+    let is = |w: &String, name: &str| w.eq_ignore_ascii_case(name);
+    let at = if is(words.first()?, "from") {
+        words.iter().position(|w| is(w, "by"))?
+    } else if is(&words[0], "by") {
+        0
+    } else {
+        return None;
+    };
+    let by = words.get(at + 1)?.trim_end_matches('.').to_ascii_lowercase();
+    if by.is_empty()
+        || by.len() > 255
+        || !by.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]_".contains(c))
+    {
+        return None;
+    }
+    let mut envelope_for = None;
+    let mut rest = words[at + 2..].iter();
+    while let Some(word) = rest.next() {
+        match word.to_ascii_lowercase().as_str() {
+            "via" | "with" | "id" => {
+                if rest.next().is_none() {
+                    break;
+                }
+            }
+            "for" => {
+                envelope_for = rest.next().filter(|_| rest.next().is_none()).cloned();
+                break;
+            }
+            _ => break,
+        }
+    }
+    Some(ReceivedHop { by, envelope_for })
+}
+
+/// Headers a receiving server writes around its `Received` lines. Extension
+/// headers pass, since filters add many. Any other header is the message's own.
+fn is_trace_block_header(name: &str) -> bool {
+    is_trace_auth_header(name)
+        || name.eq_ignore_ascii_case("Return-Path")
+        || name.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("X-"))
+}
+
+/// Collects envelope recipient evidence from wire-ordered headers, top down.
+///
+/// The sender controls every header below the first hop that took the message
+/// from outside, so the walk ends there, and without such a boundary nothing is
+/// kept. It also ends at the first ordinary message header. Each delivery field
+/// records the receiving host of the hop directly below it (`host`) and of the
+/// hop directly above it (`above`), and a `for` records its own hop. The reader
+/// checks those hosts and the boundary against the account, since only it
+/// knows which servers the account trusts.
+fn delivery_trace(headers: &[(&str, &str)]) -> Value {
+    let none = || serde_json::json!({"v": DELIVERY_TRACE_VERSION});
+    let mut fields: Vec<Value> = Vec::new();
+    let mut waiting: Vec<usize> = Vec::new();
+    let mut above: Option<String> = None;
+    for &(name, val) in headers {
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("Received") {
+            let hop = parse_received(val).unwrap_or_default();
+            for i in waiting.drain(..) {
+                fields[i]["host"] = Value::String(hop.by.clone());
+            }
+            if let Some(address) = hop.envelope_for.as_ref().filter(|a| a.len() <= 324) {
+                if fields.len() < MAX_TRACE_FIELDS {
+                    fields.push(serde_json::json!({"field":"for","value":address,"host":hop.by}));
+                }
+            }
+            if received_is_external(val, true) {
+                if hop.by.is_empty() || fields.is_empty() {
+                    return none();
+                }
+                return serde_json::json!({"v":DELIVERY_TRACE_VERSION,"boundary":hop.by,"fields":fields});
+            }
+            above = Some(hop.by);
+        } else if let Some(field) = DELIVERY_FIELDS.iter().find(|f| name.eq_ignore_ascii_case(f)) {
+            if fields.len() < MAX_TRACE_FIELDS && val.len() <= 1024 {
+                let mut entry = serde_json::json!({"field":field.to_ascii_lowercase(),"value":val});
+                if let Some(host) = &above {
+                    entry["above"] = Value::String(host.clone());
+                }
+                waiting.push(fields.len());
+                fields.push(entry);
+            }
+        } else if !is_trace_block_header(name) {
+            break;
+        }
+    }
+    none()
+}
+
+/// The envelope recipient a stored `deliveryTrace` proves for an account whose
+/// receiving servers `trusted` recognizes, or `None` when anything is in doubt.
+/// `exchange` reads Exchange's own envelope field, the only one it writes.
+pub(crate) fn delivered_to(
+    record: &Value,
+    exchange: bool,
+    trusted: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let trace = &record["deliveryTrace"];
+    if trace["v"].as_u64() != Some(DELIVERY_TRACE_VERSION) {
+        return None;
+    }
+    let host = |v: &Value| v.as_str().is_some_and(|h| !h.is_empty() && trusted(h));
+    if !host(&trace["boundary"]) {
+        return None;
+    }
+    let fields = trace["fields"].as_array()?;
+    let wanted: &[&str] = if exchange {
+        &["x-ms-exchange-organization-originalenveloperecipients"]
+    } else {
+        &["delivered-to", "x-original-to", "envelope-to", "x-forwarded-to", "for"]
+    };
+    for key in wanted {
+        for entry in fields.iter().filter(|e| e["field"] == *key) {
+            if !host(&entry["host"]) || entry.get("above").is_some_and(|a| !host(a)) {
+                continue;
+            }
+            let raw = entry["value"].as_str().unwrap_or("").trim();
+            let address = raw
+                .strip_prefix('<')
+                .and_then(|a| a.strip_suffix('>'))
+                .unwrap_or(raw);
+            if address.len() <= 320
+                && address.matches('@').count() == 1
+                && !address.starts_with('@')
+                && !address.ends_with('@')
+                && address
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() && !"<>\"'(),;:\\[]".contains(c))
+            {
+                return Some(address.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Extracts only bounded policy evidence from an ordered top-down sequence of
 /// `(name, value)` headers into `target`, preserving wire order, header identity
 /// (`auth` vs `arc`), and whether each entry sat above the first external `Received`
@@ -1480,13 +1719,11 @@ pub fn apply_policy_headers<'a>(
     target: &mut Value,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
+    let headers: Vec<(&str, &str)> = headers.into_iter().collect();
+    target["deliveryTrace"] = delivery_trace(&headers);
     let mut auth_headers = Vec::new();
     let mut spam_flag: Option<String> = None;
     let mut exchange_scl: Option<i64> = None;
-    // Only retain bounded envelope fields before the first external hop.
-    // Bind them to the receiving host, checked against the account on read.
-    let mut envelope = Vec::new();
-    let mut receiver = String::new();
     let mut seen_external_received = false;
     for (name, raw_val) in headers {
         let val = raw_val.trim();
@@ -1497,17 +1734,6 @@ pub fn apply_policy_headers<'a>(
             if seen_external_received {
                 break;
             }
-            let words: Vec<_> = val.split_whitespace().take(256).collect();
-            if let Some(by) = words.iter().rposition(|s| s.eq_ignore_ascii_case("by")) {
-                if let Some(host) = words.get(by + 1) {
-                    receiver = host.trim_end_matches('.').chars().take(255).collect();
-                    if let Some(pair) = words[by..].windows(2).find(|p| p[0].eq_ignore_ascii_case("for")) {
-                        if envelope.len() < 16 && pair[1].len() <= 324 {
-                            envelope.push(serde_json::json!({"field":"for","value":pair[1],"host":receiver}));
-                        }
-                    }
-                }
-            }
             if is_external_received(val) {
                 seen_external_received = true;
             }
@@ -1517,12 +1743,6 @@ pub fn apply_policy_headers<'a>(
             break;
         }
         let above_boundary = !seen_external_received;
-        if above_boundary && envelope.len() < 16 && val.len() <= 1024
-            && ["Delivered-To", "X-Original-To", "Envelope-To", "X-Forwarded-To", "X-Forwarded-For",
-                "X-MS-Exchange-Organization-OriginalEnvelopeRecipients"].iter().any(|f| name.eq_ignore_ascii_case(f))
-        {
-            envelope.push(serde_json::json!({"field":name.to_ascii_lowercase(),"value":val}));
-        }
         if name.eq_ignore_ascii_case("Authentication-Results") {
             if auth_headers.len() < MAX_AUTH_HEADERS {
                 let bounded: String = val.chars().take(MAX_HEADER_VALUE_CHARS).collect();
@@ -1553,11 +1773,6 @@ pub fn apply_policy_headers<'a>(
             exchange_scl = val.parse::<i64>().ok();
         }
     }
-    target["deliveryTrace"] = if receiver.is_empty() || envelope.is_empty() {
-        Value::Null
-    } else {
-        serde_json::json!({"receiver":receiver,"fields":envelope})
-    };
     target["authHeaders"] = Value::Array(auth_headers);
     target["spamFlag"] = spam_flag.map(Value::String).unwrap_or(Value::Null);
     target["exchangeScl"] = exchange_scl
@@ -2991,6 +3206,88 @@ fn network<T: Send + 'static>(
     }
     None
 }
+/// Header fetches running for the reading pane, pictures and delivery evidence
+/// together. At most four, so opening messages quickly never piles up threads.
+static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct PolicySlot;
+impl PolicySlot {
+    fn take() -> Option<Self> {
+        POLICY_ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for PolicySlot {
+    fn drop(&mut self) {
+        POLICY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fields a header fetch may refresh on the message being read.
+const HEADER_EVIDENCE: [&str; 6] =
+    ["bccRecipients", "deliveryTrace", "authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"];
+
+/// Asks for the envelope evidence of the message just installed in the reading
+/// pane, when its record has none yet. It shares the bounded header queue with
+/// the picture worker, and `jobs::policy_headers` lets one of the two ask the
+/// server. A message is asked for once per opening, whatever the outcome.
+pub(crate) fn request_delivery_trace(
+    w: &mut crate::workspace::Workspace,
+    store: Arc<Store>,
+    ui: slint::Weak<Desktop>,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+) {
+    static ASKED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+    if w.selected["tracePending"] != true {
+        return;
+    }
+    let (account, id) = (w.current().id.clone(), w.selected_id().to_owned());
+    let key = Some((account.clone(), id.clone()));
+    {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if *asked == key {
+            return;
+        }
+        let Some(slot) = PolicySlot::take() else {
+            return;
+        };
+        *asked = key;
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            let Ok(updated) = crate::jobs::policy_headers(&store, &account, &id, (&epoch, generation)) else {
+                return;
+            };
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                if epoch.load(Ordering::Acquire) == generation {
+                    crate::with_state(|w| {
+                        install_delivery_trace(w, &ui, &account, &id, &updated);
+                    });
+                }
+            });
+        });
+    }
+}
+
+/// Shows fetched envelope evidence, if `id` of `account` is still the message
+/// being read.
+pub(crate) fn install_delivery_trace(w: &mut crate::workspace::Workspace, ui: &Desktop, account: &str, id: &str, updated: &Value) -> bool {
+    if w.selected_id() != id || w.current().id != account || !updated.is_object() {
+        return false;
+    }
+    for field in HEADER_EVIDENCE {
+        if let Some(value) = updated.get(field) {
+            w.selected[field] = value.clone();
+        }
+    }
+    if let Some(selected) = w.selected.as_object_mut() {
+        selected.remove("tracePending");
+    }
+    w.refresh_recipients(ui);
+    true
+}
+
 // Fire-and-forget bounded background fetch for Outlook Graph policy headers
 // (`String 0x007D` + `Integer 0x4076`) or native Proton cached messages whose
 // `policyEvidenceVersion` is obsolete (Proton has no header-only endpoint, so
@@ -3018,23 +3315,14 @@ fn spawn_policy_headers_fetch(
     has_one_time_grant: bool,
     tightened: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            POLICY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    if epoch.load(Ordering::Acquire) != generation
-        || POLICY_ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
-            .is_err()
-    {
+    if epoch.load(Ordering::Acquire) != generation {
         return;
     }
-    let slot = Slot;
+    let Some(slot) = PolicySlot::take() else {
+        return;
+    };
     let _ = std::thread::Builder::new().spawn(move || {
-        let _slot = slot;
+        let _slot: PolicySlot = slot;
         let Ok(updated) =
             crate::jobs::policy_headers(&store, &account, &id, (&epoch, generation))
         else {
@@ -6677,7 +6965,7 @@ Subject: Spoofed flags\r\n\r\nHello";
 
     #[test]
     fn legacy_auth_records_without_above_boundary_are_ignored() {
-        assert_eq!(POLICY_EVIDENCE_VERSION, 3);
+        assert_eq!(POLICY_EVIDENCE_VERSION, 2);
         // Legacy `authHeaders` without `aboveBoundary` boolean metadata are ignored.
         let legacy_no_flag = json!({
             "folder": "INBOX",

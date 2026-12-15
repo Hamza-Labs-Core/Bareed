@@ -793,6 +793,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&result)
                 }
                 "queue" => queue(io, &config, &mut c),
+                "policy-headers" => {
+                    io.emit(&json!({"policy": imap::policy_headers(&mut c, &val(&data, "/remote"))?}))
+                }
                 "folder" => {
                     let name = val(&data, "/name");
                     let created = imap::create_folder(&config, &mut c, &name);

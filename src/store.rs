@@ -1268,6 +1268,7 @@ impl Store {
         let _ = store.adopt_msal_tokens();
         store.resync_outlook_for_html()?;
         store.check_outlook_sync_schema()?;
+        store.check_outlook_bcc_cursors()?;
         store.index_queue()?;
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
@@ -1380,7 +1381,7 @@ impl Store {
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
         }
-        let search = key(&["settings", "search-index-v2-people-v1"]);
+        let search = key(&["settings", "search-index-v2"]);
         if store.db.get(&search)?.is_none()
             && store.rows(key(&["brief"])).next().is_none()
             && store.rows(key(&["search"])).next().is_none()
@@ -2025,6 +2026,30 @@ impl Store {
             }
         }
         self.db.put(key_ver, want)?;
+        Ok(())
+    }
+    /// Bcc joined the Graph `$select` after delta cursors were saved, and a
+    /// saved delta URL keeps the `$select` it was made with. Only Sent and
+    /// Drafts hold Bcc, so only their cursors are dropped, once: the rest of
+    /// the mailbox is not read again.
+    fn check_outlook_bcc_cursors(&self) -> Result<()> {
+        let done = key(&["settings", "outlook-bcc-cursors"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(());
+        }
+        for row in self.rows(key(&["account"])) {
+            let config = self.unpack(&row?.1)?;
+            if config["provider"] != "outlook" {
+                continue;
+            }
+            let account = val(&config, "/id");
+            for folder in config["folders"].as_array().into_iter().flatten() {
+                if matches!(folder["role"].as_str(), Some("sent" | "drafts")) {
+                    self.db.delete(key(&["cursor", &account, &val(folder, "/id")]))?;
+                }
+            }
+        }
+        self.db.put(done, b"1")?;
         Ok(())
     }
     /// Bareed 0.4 and earlier kept Microsoft sign-ins in a DPAPI-protected
@@ -2805,9 +2830,6 @@ impl Store {
         keys
     }
     fn has_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
-        if let Some(k) = self.person_keys(account,id,msg).first() {
-            if tx.get(k)?.is_none() { return Ok(false); }
-        }
         let (title, sender, address) = Self::search_fields(msg);
         let prefix: String = crate::search::normalize(&format!("{title} {sender} {address}")).chars().take(3).collect();
         let Some(token) = self.trigrams(&prefix).into_iter().next() else {
@@ -3580,17 +3602,17 @@ impl Store {
         self.index_search_in(INDEX_BATCH, cancelled)
     }
     pub fn index_search_in(&self, size: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
-        self.index_mail_in("search-index-v2-people-v1", size, usize::MAX, cancelled)
+        self.index_mail_in("search-index-v2", size, usize::MAX, cancelled)
     }
     #[cfg(test)]
     pub fn index_search_batches(&self, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
-        self.index_mail_in("search-index-v2-people-v1", size, batches, cancelled)
+        self.index_mail_in("search-index-v2", size, batches, cancelled)
     }
     fn index_mail_in(&self, marker: &str, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let mut indexed = self.index_set_aside(cancelled)?;
         let done = key(&["settings", marker]);
         if self.db.get(&done)?.is_some() {
-            if marker == "search-index-v2-people-v1" && self.rows(key(&["reindex"])).next().is_none() {
+            if marker == "search-index-v2" && self.rows(key(&["reindex"])).next().is_none() {
                 self.search_v2_ready.store(true, Ordering::Release);
             }
             if indexed {
@@ -3639,7 +3661,7 @@ impl Store {
                 }
             }
             if end {
-                if marker == "search-index-v2-people-v1" {
+                if marker == "search-index-v2" {
                     // Retry any messages deferred earlier in this run before
                     // deciding whether v2 migration is truly complete.
                     if self.index_set_aside(cancelled)? {
@@ -3694,7 +3716,7 @@ impl Store {
                 }
                 self.db.put(&done, b"1")?;
                 self.db.delete(&checkpoint)?;
-                if marker == "search-index-v2-people-v1" {
+                if marker == "search-index-v2" {
                     self.search_v2_ready.store(true, Ordering::Release);
                 }
                 break;
@@ -3702,6 +3724,93 @@ impl Store {
         }
         self.revision.fetch_add(1, Ordering::Release);
         Ok(indexed)
+    }
+    /// Backfills the per-address postings behind the contact card and `with:`
+    /// for mail stored before they existed. It has its own marker and
+    /// checkpoint and writes `person` keys only: no Mail record, brief or
+    /// search posting is rewritten, so search stays ready throughout.
+    pub fn index_people(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        self.index_people_in(INDEX_BATCH, usize::MAX, cancelled)
+    }
+    /// `index_people` in batches of `size`, stopping after `batches`.
+    pub fn index_people_in(&self, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let done = key(&["settings", "people-index-v1"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(false);
+        }
+        let checkpoint = key(&["settings", "people-index-v1-at"]);
+        let resume = self.db.get(&checkpoint)?;
+        let prefix = key(&["brief"]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mode = match &resume {
+            Some(at) => IteratorMode::From(at, Direction::Forward),
+            None => IteratorMode::Start,
+        };
+        let (mut batch, mut left, mut indexed) = (Vec::<(String, String)>::new(), batches, false);
+        let mut last: Option<Box<[u8]>> = None;
+        let mut rows = self.db.iterator_opt(mode, bounds);
+        loop {
+            let row = rows.next().transpose()?;
+            let end = row.is_none();
+            if let Some((k, _)) = row {
+                if resume.as_deref() == Some(&*k) {
+                    continue;
+                }
+                let parts = split_key(&k);
+                if parts.len() == 3 {
+                    batch.push((
+                        String::from_utf8_lossy(parts[1]).into_owned(),
+                        String::from_utf8_lossy(parts[2]).into_owned(),
+                    ));
+                }
+                last = Some(k);
+            }
+            if batch.len() == size || (end && !batch.is_empty()) {
+                if left == 0 || cancelled() {
+                    return Ok(indexed);
+                }
+                self.retrying(|| self.index_people_batch(&batch))?;
+                indexed = true;
+                batch.clear();
+                left -= 1;
+                if let Some(at) = &last {
+                    self.db.put(&checkpoint, at)?;
+                }
+            }
+            if end {
+                self.db.put(&done, b"1")?;
+                self.db.delete(&checkpoint)?;
+                return Ok(indexed);
+            }
+        }
+    }
+    /// One batch of `index_people`. Locks follow the store's order: account,
+    /// then the Mail records in key order, then the `person` keys.
+    fn index_people_batch(&self, batch: &[(String, String)]) -> Result<()> {
+        let mut accounts: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        accounts.sort();
+        accounts.dedup();
+        let locks: Vec<_> = accounts.iter().map(|a| crate::jobs::account_lock(&self.root, a)).collect();
+        let _guards: Vec<_> = locks.iter().map(|l| l.read().unwrap_or_else(|e| e.into_inner())).collect();
+        let tx = self.tx();
+        let mut ctx = WriteBatchCtx::default();
+        for (mk, account, id) in Self::ordered_index_batch(batch) {
+            let Some(data) = tx.get_for_update(&mk, true)? else {
+                continue;
+            };
+            // An unreadable record is search's to quarantine. It has no addresses to post.
+            let Ok(msg) = self.unpack(&data) else { continue };
+            let brief = key(&["brief", account, id]);
+            if tx.get(&brief)?.is_none() {
+                continue;
+            }
+            for k in self.person_keys(account, id, &msg) {
+                ctx.person_posts.insert(k, Some(brief.clone()));
+            }
+        }
+        self.flush_people(&tx, &mut ctx)?;
+        self.commit(tx)
     }
     /// Confirms whether a stored Mail record is permanently unreadable (invalid
     /// ciphertext or corrupt JSON) vs merely failed due to lock contention or
@@ -5192,7 +5301,7 @@ impl Store {
             Scope::Label(label) => prefixes.push(key(&["label", account, label])),
             Scope::Folder(f) if f == "@star" => prefixes.push(key(&["list", account, "@star"])),
             Scope::All if !filter.participant.is_empty()
-                && self.db.get(key(&["settings","search-index-v2-people-v1"]))?.is_some() => {
+                && self.db.get(key(&["settings","people-index-v1"]))?.is_some() => {
                 let tag=self.keyed_tag(b"person",&filter.participant[0].to_lowercase());
                 prefixes.push(key(&["person",account,&tag,"all"]));
             }
@@ -5431,7 +5540,7 @@ impl Store {
             if needs_remainder {
                 let acct_prefix = key(&["brief", account]);
                 if let Some(acct_end) = prefix_end(&acct_prefix) {
-                    let checkpoint = snapshot.get(key(&["settings", "search-index-v2-people-v1-at"]))?;
+                    let checkpoint = snapshot.get(key(&["settings", "search-index-v2-at"]))?;
                     let past_account = checkpoint
                         .as_deref()
                         .is_some_and(|cp| cp >= acct_end.as_slice());
@@ -6086,7 +6195,7 @@ impl Store {
         Ok(crate::pictures::trusted_host_name(&val(&cfg, "/imapHost")))
     }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
-    fn provider_of(&self, account: &str) -> Option<String> {
+    pub(crate) fn provider_of(&self, account: &str) -> Option<String> {
         self.db
             .get(key(&["account", account]))
             .ok()
@@ -8370,8 +8479,8 @@ impl Store {
                 self.db.delete(row?.0)?;
             }
         }
-        self.db.delete(key(&["settings", "search-index-v2-people-v1"]))?;
-        self.db.delete(key(&["settings", "search-index-v2-people-v1-at"]))?;
+        self.db.delete(key(&["settings", "search-index-v2"]))?;
+        self.db.delete(key(&["settings", "search-index-v2-at"]))?;
         self.search_v2_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -8826,13 +8935,13 @@ impl Store {
         self.commit(tx)
     }
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
-        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"4"))
+        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"3"))
     }
     pub fn pictures_synced(&self, account: &str) -> Result<()> {
         for row in self.rows(key(&["picture-sync", account])) {
             self.db.delete(row?.0)?;
         }
-        self.db.put(key(&["picture-sync", account]), b"4")?;
+        self.db.put(key(&["picture-sync", account]), b"3")?;
         Ok(())
     }
     pub fn picture_sync_retries(&self, account: &str) -> Result<u8> {
@@ -10201,8 +10310,11 @@ impl Store {
     }
     /// Like [`Self::forget`], deferring `tabstat` and `dirty` updates into
     /// `ctx` so callers updating another message in the same transaction obey
-    /// the unified lock order (sorted `record(Mail)` -> alias/conv/tablist/
-    /// convstat -> correspondent -> tabstat -> sequence -> dirty).
+    /// the unified lock order: account -> sorted `record(Mail)` ->
+    /// pending/recheck -> remote -> alias/conv/tablist/convstat ->
+    /// correspondent -> person -> tabstat -> sequence -> dirty ->
+    /// folder-target -> folder-job. `person` postings and their counters are
+    /// flushed by `flush_people` in key order, after the correspondent keys.
     fn forget_with(
         &self,
         tx: &Tx,
@@ -14709,5 +14821,105 @@ mod folder_checks {
             0,
             "lock order account -> pictures -> junk-senders -> junk-version must never deadlock"
         );
+    }
+}
+
+#[cfg(test)]
+mod reading_header_upgrade_tests {
+    use super::*;
+
+    fn outlook(store: &Store) -> String {
+        store
+            .connect_account(json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51",
+                "email":"me@outlook.com","homeId":"u.t","oauth":{"refreshToken":"r"},
+                "folders":[{"id":"in","name":"Inbox","role":"inbox"},{"id":"out","name":"Sent","role":"sent"},
+                    {"id":"dr","name":"Drafts","role":"drafts"},{"id":"ar","name":"Archive","role":"archive"}]}))
+            .unwrap()
+    }
+
+    #[test]
+    fn graph_bcc_resyncs_sent_and_drafts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = outlook(&store);
+        let imap = store
+            .connect_account(json!({"email":"a@b.test","provider":"imap","imapHost":"i.b.test","smtpHost":"s.b.test",
+                "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"a","password":"p",
+                "folders":[{"id":"out","name":"Sent","role":"sent"}]}))
+            .unwrap();
+        for folder in ["in", "out", "dr", "ar"] {
+            store.set_cursor(&account, folder, &json!(format!("https://cursor/{folder}"))).unwrap();
+        }
+        store.set_cursor(&imap, "out", &json!({"uidnext":7})).unwrap();
+        // A profile last opened before Bcc was selected has no marker.
+        store.db.delete(key(&["settings", "outlook-bcc-cursors"])).unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.cursors(&account).unwrap(),
+            json!({"in":"https://cursor/in","ar":"https://cursor/ar"}),
+            "only Sent and Drafts are read again, to pick up Bcc"
+        );
+        assert_eq!(store.cursors(&imap).unwrap(), json!({"out":{"uidnext":7}}));
+        // Only once: a cursor saved after the resync survives reopening.
+        store.set_cursor(&account, "out", &json!("https://next")).unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.cursors(&account).unwrap()["out"], "https://next");
+    }
+
+    #[test]
+    fn upgrade_keeps_search_ready_and_mail_records_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]})).unwrap();
+        for n in 0..3 {
+            store.ingest("a", &format!("m{n}"), json!({"folder":"Inbox","subject":format!("Note {n}"),
+                "from":{"emailAddress":{"name":"Sam","address":"sam@x.test"}},
+                "toRecipients":[{"emailAddress":{"address":"me@x.test"}}],
+                "body":{"content":"hello"},"receivedDateTime":format!("2026-12-0{}T10:00:00Z", n + 1)}), &[]).unwrap();
+        }
+        assert!(store.index_search(&|| false).is_ok());
+        // What a profile written by the released version looks like.
+        store.db.put(key(&["settings", "search-index-v2"]), b"1").unwrap();
+        for stale in ["people-index-v1", "people-index-v1-at"] {
+            store.db.delete(key(&["settings", stale])).unwrap();
+        }
+        let people: Vec<Box<[u8]>> = store.rows(key(&["person"])).map(|r| r.unwrap().0).collect();
+        for k in people {
+            store.db.delete(k).unwrap();
+        }
+        store.db.put(key(&["picture-sync", "a"]), b"3").unwrap();
+        let raw = |s: &Store| -> Vec<(Box<[u8]>, Box<[u8]>)> {
+            s.rows(key(&["record", "a", "Mail"])).map(|r| r.unwrap()).collect()
+        };
+        let before = raw(&store);
+        assert_eq!(before.len(), 3);
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.search_v2_ready(), "search stays ready across the upgrade");
+        assert!(!store.needs_picture_sync("a").unwrap(), "no mailbox-wide header refetch");
+        store.index_search(&|| false).unwrap();
+        assert!(store.search_v2_ready());
+        assert_eq!(raw(&store), before, "no Mail record is rewritten or re-encrypted");
+        // The card's postings come back on their own, a batch at a time.
+        assert_eq!(store.person_history("a", "sam@x.test").unwrap().count, 0);
+        assert!(store.index_people_in(2, 1, &|| false).unwrap());
+        assert!(store.db.get(key(&["settings", "people-index-v1"])).unwrap().is_none(), "one batch is not the end");
+        assert_eq!(store.person_history("a", "sam@x.test").unwrap().count, 2);
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.search_v2_ready());
+        assert!(store.index_people(&|| false).unwrap(), "it resumes after the last finished batch");
+        assert!(store.db.get(key(&["settings", "people-index-v1"])).unwrap().is_some());
+        let history = store.person_history("a", "sam@x.test").unwrap();
+        assert_eq!((history.count, history.messages.len()), (3, 3));
+        assert_eq!(store.person_history("a", "me@x.test").unwrap().count, 3);
+        // Running it again, or over mail indexed as it arrived, counts nothing twice.
+        store.db.delete(key(&["settings", "people-index-v1"])).unwrap();
+        store.index_people(&|| false).unwrap();
+        assert_eq!(store.person_history("a", "sam@x.test").unwrap().count, 3);
+        assert_eq!(raw(&store), before, "only person keys were written");
+        assert!(!store.index_people(&|| false).unwrap());
     }
 }

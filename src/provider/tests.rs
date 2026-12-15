@@ -4703,6 +4703,20 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
         );
     }
 
+    // Opening one message reads its header alone, without marking it read.
+    let before = state.lock().unwrap().commands.len();
+    let one = imap::policy_headers(&mut c, &remote).unwrap();
+    assert_eq!(one["remote"], remote);
+    assert_eq!(one["policyEvidenceVersion"], crate::pictures::POLICY_EVIDENCE_VERSION);
+    assert_eq!(one["deliveryTrace"]["v"], crate::pictures::DELIVERY_TRACE_VERSION);
+    {
+        let srv = state.lock().unwrap();
+        let sent = &srv.commands[before..];
+        assert!(sent.iter().any(|cmd| cmd.contains("BODY.PEEK[HEADER]")), "{sent:?}");
+        assert!(!sent.iter().any(|cmd| cmd.contains("BODY.PEEK[]") || cmd.contains("UID STORE")), "{sent:?}");
+    }
+    assert!(imap::policy_headers(&mut c, &imap::remote_key("INBOX", 41, 7)).is_err(), "a stale UIDVALIDITY is refused");
+
     // Not junk on IMAP clears server-side $Junk keyword before moving.
     let reply = imap::apply(
         &config,

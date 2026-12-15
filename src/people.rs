@@ -1,6 +1,6 @@
 //! Reading pane people and the local profile flyout.
 use crate::{
-    bidi::{safe_address, strip_bidi_controls},
+    bidi::{safe_address, safe_identity, strip_bidi_controls},
     pictures::{self, ReceivingProvider},
     store::{val, Store},
     workspace::model,
@@ -9,71 +9,82 @@ use crate::{
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc};
 
+#[cfg(test)]
+mod review_repros;
+
+/// A person as a chip, a row or a card shows them. `name` is empty when the
+/// display name adds nothing or cannot be trusted, and the view then shows
+/// `address`, so a name is never the only thing standing in for an address.
 pub fn person(name: &str, address: &str) -> Person {
-    let address = safe_address(address.trim());
-    let name = strip_bidi_controls(name.trim());
+    let address = plain_address(address);
     Person {
-        name: if safe_address(&name) == address {
-            "".into()
-        } else {
-            if name.contains('@') {
-                safe_address(&name).into()
-            } else {
-                name.into()
-            }
-        },
-        address: address.into(),
+        name: safe_identity(&shown_name(name, &address)).into(),
+        address: safe_address(&address).into(),
         group: false,
     }
 }
 
-fn delivery(m: &Value, provider: ReceivingProvider, host: &str) -> Option<String> {
-    let trace = &m["deliveryTrace"];
-    let trusted = |id: &str| match provider {
-        ReceivingProvider::Generic => !host.is_empty() && pictures::authserv_matches_host(id, host),
-        _ => provider.matches_authserv_id(id),
-    };
-    let receiver = val(trace, "/receiver");
-    if !trusted(&receiver) {
-        return None;
-    }
-    let fields = trace["fields"].as_array()?;
-    for key in [
-        "delivered-to",
-        "x-ms-exchange-organization-originalenveloperecipients",
-        "x-original-to",
-        "envelope-to",
-        "x-forwarded-to",
-        "for",
-        "x-forwarded-for",
-    ] {
-        for entry in fields.iter().filter(|e| e["field"] == key) {
-            if key == "for" && !trusted(&val(entry, "/host")) {
-                continue;
+/// An address without anything that could reorder, hide or split it.
+fn plain_address(address: &str) -> String {
+    strip_bidi_controls(address)
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace() && !hidden(*c))
+        .collect()
+}
+
+/// Zero-width and invisible characters that can hide inside a name.
+fn hidden(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// The display name worth showing beside `address`: without controls or
+/// hidden characters, and empty when it only repeats the address or shows a
+/// different one, including with a full-width or small `@`.
+pub(crate) fn shown_name(name: &str, address: &str) -> String {
+    let mut clean = String::new();
+    for c in strip_bidi_controls(name).chars().filter(|c| !hidden(*c)) {
+        match c {
+            '\u{ff20}' | '\u{fe6b}' => clean.push('@'),
+            c if c.is_whitespace() || c.is_control() => {
+                if c.is_whitespace() && !clean.ends_with(' ') {
+                    clean.push(' ')
+                }
             }
-            if key.starts_with("x-ms-") && provider != ReceivingProvider::Microsoft {
-                continue;
-            }
-            let raw = val(entry, "/value");
-            let addr = raw
-                .split([' ', ',', ';'])
-                .next()
-                .unwrap_or("")
-                .trim_matches(['<', '>']);
-            if !addr.starts_with('@')
-                && !addr.ends_with('@')
-                && addr.len() <= 320
-                && addr.matches('@').count() == 1
-                && !addr
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace() || "<>".contains(c))
-                && strip_bidi_controls(addr) == addr
-            {
-                return Some(addr.into());
-            }
+            c => clean.push(c),
         }
     }
-    None
+    let clean = clean.trim();
+    let address = plain_address(address);
+    if clean.to_lowercase() == address.to_lowercase()
+        || pictures::display_name_impersonates(clean, &address)
+    {
+        return String::new();
+    }
+    clean.to_owned()
+}
+
+/// What "Copy" puts on the clipboard. With `both` it is a single RFC 5322
+/// mailbox: a name with any special character is a quoted string, so a comma
+/// or an address inside the name can never paste as a second recipient.
+pub(crate) fn copy_text(name: &str, address: &str, both: bool) -> String {
+    let address = plain_address(address);
+    let name = shown_name(name, &address);
+    if !both || name.is_empty() {
+        return address;
+    }
+    if name.chars().all(|c| c.is_alphanumeric() || " !#$%&'*+-/=?^_`{|}~".contains(c)) {
+        return format!("{name} <{address}>");
+    }
+    format!("\"{}\" <{address}>", name.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The address a message was delivered to, from trusted envelope evidence
+/// only. Any doubt gives `None`: no line is better than a wrong one.
+fn delivery(m: &Value, provider: ReceivingProvider, host: &str) -> Option<String> {
+    pictures::delivered_to(m, provider == ReceivingProvider::Microsoft, |id| match provider {
+        ReceivingProvider::Generic => !host.is_empty() && pictures::authserv_matches_host(id, host),
+        _ => provider.matches_authserv_id(id),
+    })
 }
 
 pub fn recipients(m: &Value, provider: ReceivingProvider, host: &str) -> ModelRc<RecipientRow> {
@@ -125,30 +136,37 @@ pub fn recipients(m: &Value, provider: ReceivingProvider, host: &str) -> ModelRc
 pub fn wire(ui: &Desktop) {
     let weak = ui.as_weak();
     ui.on_copy_person(move |name, addr, both| {
-        let addr = strip_bidi_controls(&addr);
-        let name = strip_bidi_controls(&name);
-        let text = if both && !name.is_empty() && name != addr {
-            format!("{name} <{addr}>")
-        } else {
-            addr
-        };
         if let Some(ui) = weak.upgrade() {
-            ui.invoke_write_clipboard(text.into());
+            ui.invoke_write_clipboard(copy_text(&name, &addr, both).into());
         }
     });
     let weak = ui.as_weak();
     ui.on_open_person(move |name, addr| {
         if let Some(ui) = weak.upgrade() {
-            let addr = strip_bidi_controls(&addr);
+            let addr = plain_address(&addr);
             if addr.is_empty() {
                 return;
             }
+            // A caller may pass any text as the name. Check it again here.
+            let name = shown_name(&name, &addr);
             ui.set_person_name(if name.is_empty() {
                 safe_address(&addr).into()
             } else {
-                name
+                safe_identity(&name).into()
             });
             ui.set_person_address(safe_address(&addr).into());
+            // Nothing of the card before this one may show while the new one loads.
+            ui.set_person_contact(false);
+            ui.set_person_blocked(false);
+            ui.set_person_trusted(false);
+            ui.set_person_auth(0);
+            ui.set_person_count(0);
+            ui.set_person_first("".into());
+            ui.set_person_last("".into());
+            ui.set_person_info("".into());
+            ui.set_person_emails(Default::default());
+            ui.set_person_messages(Default::default());
+            ui.set_person_files(Default::default());
             let initials: String = ui
                 .get_person_name()
                 .split_whitespace()
@@ -187,6 +205,8 @@ pub fn wire(ui: &Desktop) {
 
 #[derive(Default)]
 pub struct Card {
+    /// The account every part of this card was read from.
+    pub account: String,
     pub count: usize,
     pub first: String,
     pub last: String,
@@ -197,54 +217,43 @@ pub struct Card {
     pub trusted: bool,
     pub auth: i32,
 }
+/// Everything the card shows about `addr`, read from `account` alone. Another
+/// account's subjects, folders, files and authentication results never appear
+/// in it, and the count is the one a search of this account finds.
 pub fn lookup(store: &Store, account: &str, addr: &str) -> Result<Card> {
+    let a = store
+        .accounts()?
+        .into_iter()
+        .find(|a| a.id == account)
+        .ok_or_else(|| crate::i18n::tr("Account not found"))?;
+    let hits = store.person_history(account, addr)?;
     let mut card = Card {
+        account: account.to_owned(),
         blocked: store.is_blocked_sender(account, addr)?,
         trusted: store.picture_permission(account, addr, None)?,
         contact: store.person_contact(account, addr)?,
+        count: hits.count,
+        first: hits.first,
+        files: hits.files,
         ..Default::default()
     };
-    let mut latest = 0;
-    for a in store.accounts()? {
-        let hits = store.person_history(&a.id, addr)?;
-        card.count += hits.count;
-        if !hits.first.is_empty() && (card.first.is_empty() || hits.first < card.first) {
-            card.first = hits.first;
+    for mut item in hits.messages {
+        if let Some(folder) = a.folders.iter().find(|f| item["folder"] == f.0) {
+            item["folderName"] = folder.1.clone().into();
         }
-        for mut item in hits.messages {
-            item["accountName"] = safe_address(&a.email).into();
-            if let Some(folder) = a.folders.iter().find(|f| item["folder"] == f.0) {
-                item["folderName"] = folder.1.clone().into();
-            }
-            card.messages.push(item);
-        }
-        if let Some(msg) = hits
-            .inbound
-            .filter(|m| m["stamp"].as_i64().unwrap_or_default() >= latest)
-        {
-            latest = msg["stamp"].as_i64().unwrap_or_default();
-            let pol = pictures::policy_input_from_map(
-                &a.id,
-                msg.as_object().unwrap(),
-                None,
-                a.receiving_provider,
-                "",
-            );
-            card.auth = match pictures::evaluate_auth_with_host(
-                &pol.auth_headers,
-                a.receiving_provider,
-                store.trusted_auth_host(&a.id)?.as_deref(),
-            ) {
-                pictures::AuthOutcome::Pass => 1,
-                pictures::AuthOutcome::Fail => -1,
-                _ => 0,
-            };
-        }
-        card.files.extend(hits.files);
+        card.messages.push(item);
     }
-    for list in [&mut card.messages, &mut card.files] {
-        list.sort_by_key(|v| std::cmp::Reverse(v["stamp"].as_i64().unwrap_or_default()));
-        list.truncate(5);
+    if let Some(msg) = hits.inbound.as_ref().and_then(Value::as_object) {
+        let policy = pictures::policy_input_from_map(account, msg, None, a.receiving_provider, "");
+        card.auth = match pictures::evaluate_auth_with_host(
+            &policy.auth_headers,
+            a.receiving_provider,
+            store.trusted_auth_host(account)?.as_deref(),
+        ) {
+            pictures::AuthOutcome::Pass => 1,
+            pictures::AuthOutcome::Fail => -1,
+            _ => 0,
+        };
     }
     if let Some(m) = card.messages.first() {
         card.last = val(m, "/date");
@@ -326,10 +335,9 @@ pub fn install(ui: &Desktop, card: &Card) {
             .map(|m| crate::PersonEntry {
                 title: strip_bidi_controls(&val(m, "/title")).into(),
                 detail: format!(
-                    "{} · {} · {}",
+                    "{} · {}",
                     day(&val(m, "/date")),
-                    val(m, "/accountName"),
-                    val(m, "/folderName")
+                    strip_bidi_controls(&val(m, "/folderName"))
                 )
                 .into(),
             })
@@ -352,80 +360,137 @@ pub fn install(ui: &Desktop, card: &Card) {
     ui.set_person_ready(true);
 }
 
-thread_local! {static CURRENT:std::cell::RefCell<Card>=std::cell::RefCell::new(Card::default());}
+type Request = (u64, std::sync::Arc<Store>, String, String);
+/// Work handed back to the UI thread.
+pub(crate) type Posted = Box<dyn FnOnce(&Desktop) + Send>;
+
+/// The newest card lookup. A single worker reads it, so clicks coalesce while
+/// the store is busy, and `serial` names the only lookup allowed to install.
+#[derive(Default)]
+struct Lookups {
+    serial: std::sync::atomic::AtomicU64,
+    latest: std::sync::Mutex<Option<Request>>,
+}
+impl Lookups {
+    /// Drops the queued lookup and outdates the running one.
+    fn cancel(&self) {
+        self.serial.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Card> = std::cell::RefCell::new(Card::default());
+    static LOOKUPS: std::cell::RefCell<Option<std::sync::Arc<Lookups>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+thread_local! {
+    /// Tests receive the worker's results here and run them when they choose.
+    pub(crate) static TEST_POST: std::cell::RefCell<Option<std::sync::mpsc::Sender<Posted>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Closes the card and cancels its lookup. The card belongs to the account it
+/// was opened from, so switching accounts ends it, and so does closing it.
+pub(crate) fn cancel(ui: &Desktop) {
+    LOOKUPS.with(|l| {
+        if let Some(lookups) = l.borrow().as_ref() {
+            lookups.cancel()
+        }
+    });
+    CURRENT.with(|c| *c.borrow_mut() = Card::default());
+    ui.set_person_ready(false);
+    ui.set_person_open(false);
+}
+
+fn poster(ui: &Desktop) -> Box<dyn Fn(Posted) + Send> {
+    #[cfg(test)]
+    if let Some(tx) = TEST_POST.with(|p| p.borrow().clone()) {
+        return Box::new(move |job| {
+            let _ = tx.send(job);
+        });
+    }
+    let weak = ui.as_weak();
+    Box::new(move |job| {
+        let _ = weak.upgrade_in_event_loop(move |ui| job(&ui));
+    })
+}
+
+/// Installs a finished lookup, unless a newer one replaced it, the card closed
+/// or the account it read is no longer the one shown.
+fn finish(ui: &Desktop, lookups: &Lookups, token: u64, account: &str, result: std::result::Result<Card, String>) {
+    if !ui.get_person_open() || lookups.serial.load(std::sync::atomic::Ordering::Acquire) != token {
+        return;
+    }
+    let mut shown = false;
+    crate::with_state(|w| shown = w.current().id == account);
+    if !shown {
+        cancel(ui);
+        return;
+    }
+    match result {
+        Ok(mut card) => {
+            // The editor reads the provider shape, including for local contacts.
+            if val(&card.contact, "/emailAddresses/0/address").is_empty() {
+                let email = val(&card.contact, "/email");
+                if !email.is_empty() {
+                    let mut emails = card.contact["emailAddresses"].as_array().cloned().unwrap_or_default();
+                    emails.insert(0, serde_json::json!({"address":email}));
+                    card.contact["emailAddresses"] = Value::Array(emails);
+                }
+            }
+            install(ui, &card);
+            CURRENT.with(|c| *c.borrow_mut() = card);
+        }
+        Err(e) => {
+            cancel(ui);
+            ui.set_status(e.into());
+        }
+    }
+}
 
 pub(super) fn connect(ui: &Desktop, send: crate::WorkQueues) {
-    use std::sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    };
-    // A single consumer coalesces clicks while the store is busy. Never
-    // install the result of a previous click over a newer card.
-    let serial = Arc::new(AtomicU64::new(0));
+    use std::sync::{atomic::Ordering, Arc};
+    let lookups = Arc::new(Lookups::default());
+    LOOKUPS.with(|l| *l.borrow_mut() = Some(lookups.clone()));
     let (wake, requests) = std::sync::mpsc::sync_channel::<()>(1);
-    type Request = (u64, Arc<Store>, String, String);
-    let latest = Arc::new(std::sync::Mutex::new(None::<Request>));
-    let pending = latest.clone();
-    let worker_serial = serial.clone();
-    let weak = ui.as_weak();
+    let (worker, post) = (lookups.clone(), poster(ui));
     std::thread::spawn(move || {
         while requests.recv().is_ok() {
-            let next = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let next = worker.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
             let Some((token, db, account, address)) = next else {
                 continue;
             };
+            // Cancelled while it waited: do not read the store for it.
+            if worker.serial.load(Ordering::Acquire) != token {
+                continue;
+            }
             let result = lookup(&db, &account, &address).map_err(|e| e.to_string());
-            let serial = worker_serial.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                if !ui.get_person_open() || serial.load(Ordering::Acquire) != token {
-                    return;
-                }
-                match result {
-                    Ok(mut card) => {
-                        // The editor reads the provider shape, including for local contacts.
-                        if val(&card.contact, "/emailAddresses/0/address").is_empty() {
-                            let email = val(&card.contact, "/email");
-                            if !email.is_empty() {
-                                let mut emails = card.contact["emailAddresses"]
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default();
-                                emails.insert(0, serde_json::json!({"address":email}));
-                                card.contact["emailAddresses"] = Value::Array(emails);
-                            }
-                        }
-                        install(&ui, &card);
-                        CURRENT.with(|c| *c.borrow_mut() = card);
-                    }
-                    Err(e) => {
-                        ui.set_person_open(false);
-                        ui.set_status(e.into());
-                    }
-                }
-            });
+            let lookups = worker.clone();
+            post(Box::new(move |ui| finish(ui, &lookups, token, &account, result)));
         }
     });
     ui.on_lookup_person(move |addr| {
         let Some(db) = crate::DB.with(|d| d.borrow().clone()) else {
             return;
         };
-        let mut account = String::new();
-        crate::with_state(|w| account = w.current().id.clone());
+        let mut account = None;
+        crate::with_state(|w| account = Some(w.current().id.clone()));
+        let Some(account) = account else { return };
         CURRENT.with(|c| *c.borrow_mut() = Card::default());
-        let token = serial.fetch_add(1, Ordering::AcqRel) + 1;
-        *latest.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((token, db, account, addr.to_string()));
+        let token = lookups.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        *lookups.latest.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((token, db, account, plain_address(&addr)));
         let _ = wake.try_send(());
     });
     let weak = ui.as_weak();
     ui.on_person_action(move |action, index| {
         let Some(ui) = weak.upgrade() else { return };
-        let address = strip_bidi_controls(&ui.get_person_address());
+        let address = plain_address(&ui.get_person_address());
         crate::with_state(|w| {
             let result = CURRENT
                 .with(|c| w.person_action(&ui, &action, index as usize, &address, &c.borrow()));
             if result.is_ok() {
-                ui.set_person_open(false);
+                cancel(&ui);
             }
             crate::dispatch(&send, w, &ui, result);
         });
@@ -530,7 +595,7 @@ mod ui_review {
         );
         assert_eq!(
             links.invoke_display_name(super::person("Mira", "mira@atelier.example")),
-            "Mira"
+            crate::bidi::safe_identity("Mira")
         );
     }
 

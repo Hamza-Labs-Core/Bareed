@@ -950,6 +950,10 @@ impl Workspace {
         if i >= self.accounts.len() {
             return Ok(());
         }
+        if self.account != i {
+            // The card shows one account's mail. It closes with that account.
+            crate::people::cancel(ui);
+        }
         self.account = i;
         self.folder = self.role("inbox").unwrap_or_default();
         self.navigate("Mail", ui)
@@ -1325,6 +1329,9 @@ impl Workspace {
         self.local.categories = local;
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
+        if self.current().id != aid {
+            crate::people::cancel(ui);
+        }
         if self.current().id != aid && ui.get_cat_manage_open() {
             self.close_category_dialog(ui);
         }
@@ -3012,6 +3019,12 @@ impl Workspace {
         if address.is_empty() {
             return Ok(None);
         }
+        // A card read from one account never acts on another. Until it has
+        // loaded there is nothing of it to act on but the address.
+        let loaded = card.account == self.current().id;
+        if !loaded && matches!(action, "message" | "contact" | "block" | "pictures" | "file") {
+            return Ok(None);
+        }
         // Never replace an unsaved editor with a different form.
         if !ui.get_form().is_empty() && matches!(action, "email" | "contact" | "rule" | "message" | "search") {
             return Err(ui.get_close_editor_hint().to_string().into());
@@ -3029,10 +3042,9 @@ impl Workspace {
                     let Some(msg) = card.messages.get(index) else {
                         return Ok(None);
                     };
-                    let Some(i) = self.accounts.iter().position(|a| a.id == msg["account"]) else {
+                    if msg["account"] != card.account {
                         return Ok(None);
-                    };
-                    self.account = i;
+                    }
                     self.folder = val(msg, "/folder");
                     target = val(msg, "/id");
                 }
@@ -3078,7 +3090,7 @@ impl Workspace {
                     .picture_permission(self.current().id.clone(), address.into(), !card.trusted)?
             }
             "file" => {
-                if let Some(file) = card.files.get(index) {
+                if let Some(file) = card.files.get(index).filter(|f| f["account"] == card.account) {
                     return Ok(Some(
                         json!({"op":"open-attachment","kind":"Mail","account":file["account"],"id":file["id"],"file":file["file"]}),
                     ));
@@ -7085,12 +7097,12 @@ mod view_tests {
         v.ui.set_rtl(true);
         let rows = v.ui.get_recipients();
         assert_eq!(rows.row_count(), 3);
-        assert_eq!(rows.row_data(0).unwrap().people.row_data(0).unwrap().name, "Me");
+        assert_eq!(rows.row_data(0).unwrap().people.row_data(0).unwrap().name, crate::bidi::safe_identity("Me"));
         assert_eq!(
             rows.row_data(1).unwrap().people.row_data(0).unwrap().address,
             "\u{2066}team@x.test\u{2069}"
         );
-        assert_eq!(rows.row_data(2).unwrap().people.row_data(0).unwrap().name, "Sam");
+        assert_eq!(rows.row_data(2).unwrap().people.row_data(0).unwrap().name, crate::bidi::safe_identity("Sam"));
     }
 
     #[test]
@@ -7113,6 +7125,200 @@ mod view_tests {
         assert!(!v.ui.get_person_open());
         v.ui.invoke_copy_person("Ann".into(), "ann@x.test".into(), true);
         CLIP.with(|c| assert_eq!(&*c.borrow(), "Ann <ann@x.test>"));
+    }
+
+    #[test]
+    fn header_copy_pastes_as_exactly_one_recipient() {
+        let v = View::new(false, &[("one", header_mail())]);
+        for (name, addr) in [
+            ("Bob, Finance", "bob@x.test"),
+            ("Alice <boss@evil.example.test>, Bob", "bob@x.test"),
+            ("Ann\r\nBcc: spy@evil.example.test", "ann@x.test"),
+            ("Quote \"Q\" \\ Slash", "q@x.test"),
+            ("Semi; Colon: x", "s@x.test"),
+            ("(Paren) Name", "p@x.test"),
+            ("Tab\tand\u{7}bell", "t@x.test"),
+        ] {
+            v.ui.invoke_copy_person(name.into(), addr.into(), true);
+            let text = CLIP.with(|c| c.borrow().clone());
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+            let parsed = crate::provider::mime::recipients(&text).unwrap_or_default();
+            assert_eq!(parsed.len(), 1, "{text:?} must paste as one recipient");
+            assert_eq!(parsed[0].1, addr, "{text:?}");
+        }
+        v.ui.invoke_copy_person("Bob, Finance".into(), "bob@x.test".into(), true);
+        CLIP.with(|c| assert_eq!(&*c.borrow(), "\"Bob, Finance\" <bob@x.test>"));
+        // A name that shows another address is not offered as this person's name.
+        v.ui.invoke_copy_person("ceo@company.example.test".into(), "bob@x.test".into(), true);
+        CLIP.with(|c| assert_eq!(&*c.borrow(), "bob@x.test"));
+    }
+
+    type CardResults = std::sync::mpsc::Receiver<crate::people::Posted>;
+    /// Hands the view to the app's globals and wires the card as `main` does.
+    /// The worker's results wait in the returned channel for the test to run.
+    fn wired(v: View) -> (Desktop, CardResults, std::sync::mpsc::Receiver<crate::Work>, tempfile::TempDir) {
+        let View { store, ui, w, _tmp, .. } = v;
+        let (post, results) = std::sync::mpsc::channel();
+        crate::people::TEST_POST.with(|p| *p.borrow_mut() = Some(post));
+        crate::DB.with(|d| *d.borrow_mut() = Some(std::sync::Arc::new(store)));
+        crate::STATE.with(|s| *s.borrow_mut() = Some(w));
+        let (tx, work) = std::sync::mpsc::sync_channel(8);
+        crate::people::connect(&ui, crate::WorkQueues { sign_in: tx.clone(), local: tx.clone(), provider: tx.clone(), toggles: tx });
+        (ui, results, work, _tmp)
+    }
+    fn unwire() {
+        crate::people::TEST_POST.with(|p| *p.borrow_mut() = None);
+        crate::STATE.with(|s| *s.borrow_mut() = None);
+        crate::DB.with(|d| *d.borrow_mut() = None);
+    }
+
+    #[test]
+    fn card_worker_installs_only_for_the_account_and_card_that_asked() {
+        use std::time::Duration;
+        let mut v = View::new(false, &[("one", header_mail())]);
+        v.store.save_config("b", &json!({"id":"b","email":"other@x.test","provider":"imap",
+            "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]})).unwrap();
+        for (id, subject) in [("two", "Payroll"), ("three", "Bonus")] {
+            let mut theirs = header_mail();
+            theirs["subject"] = json!(subject);
+            theirs["internetMessageId"] = json!(format!("<{id}@x.test>"));
+            theirs["attachments"] = json!([{"id":"f","name":"salaries.pdf","contentBytes":"YWJj"}]);
+            v.store.ingest("b", id, theirs, &[]).unwrap();
+        }
+        v.w = Workspace::new(Reader::manual(), v.store.accounts().unwrap()).unwrap();
+        v.w.conversations = false;
+        v.w.refresh(&v.ui).unwrap();
+        let (a, b) = (
+            v.w.accounts.iter().position(|x| x.id == "a").unwrap(),
+            v.w.accounts.iter().position(|x| x.id == "b").unwrap(),
+        );
+        v.w.account = a;
+        let (ui, results, work, _tmp) = wired(v);
+        let next = || results.recv_timeout(Duration::from_secs(20)).expect("the worker answers");
+        let titles = |ui: &Desktop| ui.get_person_messages().iter().map(|m| m.title.to_string()).collect::<Vec<_>>();
+        let open = |ui: &Desktop| ui.invoke_open_person("Ann".into(), "ann@x.test".into());
+
+        // The worker reads the shown account and the result is installed.
+        open(&ui);
+        assert!(ui.get_person_open() && !ui.get_person_ready());
+        next()(&ui);
+        assert!(ui.get_person_ready());
+        assert_eq!((ui.get_person_count(), titles(&ui)), (1, vec!["Launch".to_string()]));
+        assert_eq!(ui.get_person_files().row_count(), 0, "the other account's file is not shown");
+
+        // A lookup that finishes after the account changed fills nothing.
+        open(&ui);
+        let stale = next();
+        crate::with_state(|w| w.switch_account(b, &ui).unwrap());
+        assert!(!ui.get_person_open(), "the card closes with its account");
+        open(&ui);
+        assert_eq!(ui.get_person_count(), 0, "a new card starts empty");
+        assert_eq!(ui.get_person_messages().row_count(), 0);
+        stale(&ui);
+        assert!(!ui.get_person_ready(), "the first account's answer must not fill this card");
+        assert_eq!(ui.get_person_messages().row_count(), 0);
+        next()(&ui);
+        assert!(ui.get_person_ready());
+        assert_eq!(ui.get_person_count(), 2);
+        assert_eq!(titles(&ui), ["Payroll", "Bonus"]);
+        assert_eq!(ui.get_person_files().row_count(), 2);
+
+        // The card acts only on the account it was read from.
+        crate::with_state(|w| w.account = a);
+        ui.invoke_person_action("file".into(), 0);
+        ui.invoke_person_action("block".into(), 0);
+        assert!(work.try_recv().is_err(), "a card from another account must not act on this one");
+        assert!(!ui.get_person_open(), "and it closes");
+        crate::with_state(|w| w.account = b);
+        open(&ui);
+        next()(&ui);
+        ui.invoke_person_action("file".into(), 0);
+        let job = work.try_recv().expect("the card's own account opens its file");
+        assert_eq!((job.request["op"].as_str(), job.request["account"].as_str()), (Some("open-attachment"), Some("b")));
+        assert!(!ui.get_person_open());
+
+        // Even with no switch seen, an answer for another account is refused.
+        open(&ui);
+        let late = next();
+        crate::with_state(|w| w.account = a);
+        late(&ui);
+        assert!(!ui.get_person_open() && !ui.get_person_ready());
+
+        // Closing cancels: whatever the worker still posts changes nothing.
+        open(&ui);
+        crate::people::cancel(&ui);
+        if let Ok(cancelled) = results.recv_timeout(Duration::from_millis(500)) {
+            cancelled(&ui);
+        }
+        assert!(!ui.get_person_open() && !ui.get_person_ready());
+        assert_eq!(ui.get_person_count(), 0);
+        unwire();
+    }
+
+    #[test]
+    fn card_opens_with_a_checked_name_and_no_leftovers() {
+        let v = View::new(false, &[("one", header_mail())]);
+        v.ui.set_person_contact(true);
+        v.ui.set_person_count(9);
+        v.ui.invoke_open_person("ceo@company.example.test".into(), "attacker@evil.example.test".into());
+        assert_eq!(v.ui.get_person_name(), crate::bidi::safe_address("attacker@evil.example.test"));
+        assert_eq!(v.ui.get_person_address(), crate::bidi::safe_address("attacker@evil.example.test"));
+        assert!(!v.ui.get_person_contact(), "the last card's contact state is gone");
+        assert_eq!(v.ui.get_person_count(), 0);
+        v.ui.invoke_open_person("\u{202e}Ann".into(), "a\u{202e}nn@x.test".into());
+        assert_eq!(v.ui.get_person_name(), crate::bidi::safe_identity("Ann"));
+        assert_eq!(v.ui.get_person_address(), crate::bidi::safe_address("ann@x.test"));
+    }
+
+    #[test]
+    fn delivery_evidence_is_asked_for_on_open_and_installed_for_that_message_only() {
+        let v = View::new(false, &[]);
+        v.store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","imapHost":"mx.example.test",
+            "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"}]})).unwrap();
+        let mut sent = header_mail();
+        sent["folder"] = json!("Sent");
+        sent["internetMessageId"] = json!("<sent@x.test>");
+        v.store.merge_remote("a", "r-sent", &sent, &[]).unwrap();
+        v.store.merge_remote("a", "r-in", &header_mail(), &[]).unwrap();
+        let mut w = Workspace::new(Reader::manual(), v.store.accounts().unwrap()).unwrap();
+        w.conversations = false;
+        w.refresh(&v.ui).unwrap();
+        let mut v = View { w, ..v };
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected["tracePending"], true, "a received message without evidence asks for it");
+        assert_eq!(v.ui.get_recipients().row_count(), 3);
+        let id = v.w.selected_id().to_owned();
+        let mut patch = json!({});
+        crate::pictures::apply_policy_headers(
+            &mut patch,
+            [
+                ("Delivered-To", "alias@x.test"),
+                ("Received", "from outside.example.test (outside.example.test [8.8.8.8]) by mx.example.test with ESMTPS id abc; Tue, 1 Dec 2026 10:00:00 +0000"),
+            ],
+        );
+        // An answer for a message no longer shown is dropped.
+        assert!(!crate::pictures::install_delivery_trace(&mut v.w, &v.ui, "a", "another", &patch));
+        assert!(!crate::pictures::install_delivery_trace(&mut v.w, &v.ui, "b", &id, &patch));
+        assert_eq!(v.ui.get_recipients().row_count(), 3);
+        assert!(crate::pictures::install_delivery_trace(&mut v.w, &v.ui, "a", &id, &patch));
+        let rows = v.ui.get_recipients();
+        assert_eq!(rows.row_count(), 4);
+        assert_eq!(rows.row_data(3).unwrap().people.row_data(0).unwrap().address, crate::bidi::safe_address("alias@x.test"));
+        assert!(v.w.selected.get("tracePending").is_none());
+        // Once stored, the next opening asks for nothing. Sent mail never does.
+        v.store.cache_policy_headers("a", &id, "r-in", &patch).unwrap();
+        let stored = v.store.record("a", "Mail", &id).unwrap();
+        assert_eq!(stored["deliveryTrace"]["v"], crate::pictures::DELIVERY_TRACE_VERSION);
+        let sent_id = v.store.remote_id("a", "r-sent").unwrap().unwrap();
+        for (mail, pending) in [(id.as_str(), false), (sent_id.as_str(), false)] {
+            let mut job = None;
+            let q = crate::reader::Query::Detail { account: "a".into(), kind: "Mail".into(), id: mail.into(), index: 0, part: 0, consent: None, selection: 0, thread: String::new() };
+            let Ok(crate::reader::Data::Detail(_, m, _)) = crate::reader::read(&v.store, q, 1, &mut job, || false) else {
+                panic!("detail")
+            };
+            assert_eq!(m["tracePending"] == true, pending, "{mail}");
+        }
     }
 
     #[test]

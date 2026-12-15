@@ -1393,28 +1393,7 @@ pub fn sync_with_options(
                         "remote": remote_key(&fid, validity, uid as u64),
                         "folder": fid,
                     });
-                    let mut pairs: Vec<(String, String)> = Vec::new();
-                    if !raw.is_empty() {
-                        let mut buf = raw.to_vec();
-                        if !buf.ends_with(b"\r\n\r\n") {
-                            buf.extend_from_slice(b"\r\n\r\n");
-                        }
-                        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&buf) {
-                            for h in parsed.headers() {
-                                if let Some(val) = parsed
-                                    .raw_message()
-                                    .get(h.offset_start as usize..h.offset_end as usize)
-                                    .and_then(|b| std::str::from_utf8(b).ok())
-                                {
-                                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                    crate::pictures::apply_policy_headers(
-                        &mut patch,
-                        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
-                    );
+                    apply_header_block(&mut patch, raw);
                     io.emit(&json!({"policy": patch}))?;
                 }
             }
@@ -1556,6 +1535,52 @@ fn same_message(found: &Value, ours: &Value) -> bool {
 ///
 /// A connection that fails fails the whole lookup; the queue counts that
 /// as a lookup that couldn't place it too, and backs off.
+/// Writes the bounded policy evidence of a raw `BODY[HEADER]` block into
+/// `patch`, in wire order.
+fn apply_header_block(patch: &mut Value, raw: &[u8]) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if !raw.is_empty() {
+        let mut buf = raw.to_vec();
+        if !buf.ends_with(b"\r\n\r\n") {
+            buf.extend_from_slice(b"\r\n\r\n");
+        }
+        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&buf) {
+            for h in parsed.headers() {
+                if let Some(val) = parsed
+                    .raw_message()
+                    .get(h.offset_start as usize..h.offset_end as usize)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                {
+                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
+                }
+            }
+        }
+    }
+    crate::pictures::apply_policy_headers(patch, pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+}
+
+/// The policy evidence of one message, read from its header alone when the
+/// message is opened. The folder is opened read-only and nothing is marked.
+pub fn policy_headers(c: &mut Imap, remote: &str) -> Result<Value> {
+    let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
+    let (folder, validity, uid) = (
+        r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
+        r[1].as_u64().ok_or("Invalid remote message key.")?,
+        r[2].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("Invalid remote message key.")?,
+    );
+    if c.select(&folder, true)?.validity != validity {
+        return Err("This message is no longer where it was.".into());
+    }
+    let rows = c.fetch(&[uid], "(BODY.PEEK[HEADER])")?;
+    let raw = rows
+        .get(&uid)
+        .and_then(|row| row.body.as_deref())
+        .ok_or("The mail server did not return this message's header.")?;
+    let mut patch = json!({"remote": remote, "folder": folder});
+    apply_header_block(&mut patch, raw);
+    Ok(patch)
+}
+
 pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
     match locate_checked(config, c, remote, message) {
         Err(e) if no_of(e.as_ref()).is_some() => {

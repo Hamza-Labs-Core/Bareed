@@ -54,9 +54,12 @@ impl Store {
             for (kind, include) in [
                 ("all", true),
                 ("from", address == sender),
+                // A signature logo is not a file anyone looks for.
                 (
                     "file",
-                    m["attachments"].as_array().is_some_and(|a| !a.is_empty()),
+                    m["attachments"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|f| crate::pictures::inline_id(f).is_none())),
                 ),
             ] {
                 if include {
@@ -72,7 +75,8 @@ impl Store {
         for (k, value) in std::mem::take(&mut ctx.person_posts) {
             let parts = split_key(&k);
             if parts[3] == b"all" {
-                let existed = tx.get(&k)?.is_some();
+                // Locked, so two writers of one posting count it once.
+                let existed = tx.get_for_update(&k, true)?.is_some();
                 let delta = i64::from(value.is_some()) - i64::from(existed);
                 if delta != 0 {
                     let counter = key(&[
@@ -136,18 +140,24 @@ impl Store {
                 }
             }
         }
+        // The same snapshot as the count, so the card never shows a file or a
+        // sender check for a message its count and list do not include.
         for kind in ["from", "file"] {
-            for row in self
-                .rows(prefix(kind))
-                .take(if kind == "from" { 1 } else { 5 })
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(prefix(kind)));
+            // Bounded: a posting left by a message without files costs one read.
+            for row in snapshot
+                .iterator_opt(IteratorMode::Start, opts)
+                .take(if kind == "from" { 1 } else { 64 })
             {
                 let (k, _) = row?;
                 let parts = split_key(&k);
                 let Some(id) = parts.get(5) else { continue };
                 let id = String::from_utf8_lossy(id);
-                let Some(mut msg) = self.record_if_present(account, "Mail", &id)? else {
+                let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &id))? else {
                     continue;
                 };
+                let mut msg = self.unpack(&raw)?;
                 let stamp = received_micros(&msg);
                 if kind == "from" {
                     msg["stamp"] = json!(stamp);

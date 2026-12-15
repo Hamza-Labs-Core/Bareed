@@ -13,9 +13,10 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// messages after open without blocking initial picture display.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
-/// Cursor compatibility version. Bcc is also fetched by policy_headers for
-/// existing cursors, so it does not require invalidating every delta link.
-/// Bump for fields without a targeted backfill
+/// Cursor compatibility version. Adding Bcc did not bump it: only Sent and
+/// Drafts hold Bcc, and the store drops just those two cursors once
+/// (`check_outlook_bcc_cursors`) instead of reading every folder again.
+/// Bump for fields that any folder may hold
 /// so saved Graph delta URLs (which encode the old `$select` server-side) are
 /// dropped and the next sync re-selects the new fields.
 pub const SYNC_SCHEMA_VERSION: u32 = 2;
@@ -1870,6 +1871,9 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
         }
     }
 
+    // Only the raw transport block keeps wire order. Graph does not promise it
+    // for `internetMessageHeaders`, and delivery evidence is all about position.
+    let ordered = !pairs.is_empty();
     if pairs.is_empty() {
         if let Some(headers) = source["internetMessageHeaders"].as_array() {
             for h in headers {
@@ -1890,6 +1894,9 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
         target,
         pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
     );
+    if !ordered {
+        target["deliveryTrace"] = json!({"v": crate::pictures::DELIVERY_TRACE_VERSION});
+    }
     if let Some(scl) = mapi_scl {
         target["exchangeScl"] = json!(scl);
     }
@@ -2157,5 +2164,33 @@ impl Graph {
             }
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod delivery_trace_tests {
+    use super::extract_policy_headers;
+    use serde_json::json;
+
+    const EDGE: &str = "from outside.example.test (outside.example.test [8.8.8.8]) by BN8NAM11FT050.mail.protection.outlook.com (10.13.177.5) with Microsoft SMTP Server id 15.20.1; Tue, 1 Dec 2026 10:00:00 +0000";
+    const FIELD: &str = "X-MS-Exchange-Organization-OriginalEnvelopeRecipients";
+
+    #[test]
+    fn unordered_graph_headers_carry_no_delivery_evidence() {
+        // `internetMessageHeaders` promises no wire order, so position proves nothing.
+        let mut loose = json!({});
+        assert!(extract_policy_headers(
+            &json!({"internetMessageHeaders":[{"name":FIELD,"value":"boss@example.test"},{"name":"Received","value":EDGE}]}),
+            &mut loose
+        ));
+        assert!(loose["deliveryTrace"]["fields"].is_null(), "{}", loose["deliveryTrace"]);
+        // The raw transport headers keep their order.
+        let raw = format!("{FIELD}: alias@example.test\r\nReceived: {EDGE}\r\nFrom: a@outside.example.test\r\n");
+        let mut ordered = json!({});
+        assert!(extract_policy_headers(
+            &json!({"singleValueExtendedProperties":[{"id":"String 0x007D","value":raw}]}),
+            &mut ordered
+        ));
+        assert_eq!(ordered["deliveryTrace"]["fields"][0]["value"], "alias@example.test", "{ordered}");
     }
 }

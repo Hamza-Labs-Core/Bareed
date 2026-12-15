@@ -2749,7 +2749,27 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
 pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    // One fetch per message. A second caller waits here, then finds what the
+    // first one stored and asks the server nothing.
+    let gate = policy_gate(&format!("{}\0{account}\0{id}", s.root.display()));
+    let _one = gate.lock().unwrap_or_else(|e| e.into_inner());
     policy_headers_locked(s, account, id, Some(selection))
+}
+/// Providers `policy_headers` can ask for one message's header evidence.
+pub fn reads_policy_headers(provider: Option<&str>) -> bool {
+    matches!(provider, Some("outlook" | "proton-native" | "imap" | "proton"))
+}
+fn policy_gate(key: &str) -> std::sync::Arc<Mutex<()>> {
+    static GATES: Mutex<Option<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>> = Mutex::new(None);
+    let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+    let gates = gates.get_or_insert_with(Default::default);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(key).and_then(std::sync::Weak::upgrade) {
+        return gate;
+    }
+    let gate = std::sync::Arc::new(Mutex::new(()));
+    gates.insert(key.to_owned(), std::sync::Arc::downgrade(&gate));
+    gate
 }
 fn policy_headers_locked(
     s: &Store,
@@ -2759,11 +2779,13 @@ fn policy_headers_locked(
 ) -> Result<Value> {
     let config = s.config(account)?;
     let provider = val(&config, "/provider");
-    if !matches!(provider.as_str(), "outlook" | "proton-native") {
+    if !reads_policy_headers(Some(provider.as_str())) {
         return Ok(Value::Null);
     }
     let msg = s.record(account, "Mail", id)?;
-    if msg["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+    if msg["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+        && msg["deliveryTrace"]["v"].as_u64() == Some(crate::pictures::DELIVERY_TRACE_VERSION)
+    {
         return Ok(msg);
     }
     let remote = required(&msg, "/remote")?;
@@ -4384,4 +4406,30 @@ fn schedule_change_waits_for_a_timer_pass() {
         drop(guard);
         assert_eq!(change.join().unwrap()["cancelled"], true);
     });
+}
+
+#[cfg(test)]
+mod policy_gate_tests {
+    use super::{policy_gate, reads_policy_headers};
+    use std::sync::Arc;
+
+    #[test]
+    fn one_message_has_one_gate_while_anyone_holds_it() {
+        let first = policy_gate("root\0a\0one");
+        assert!(Arc::ptr_eq(&first, &policy_gate("root\0a\0one")), "a second caller waits on the first");
+        assert!(!Arc::ptr_eq(&first, &policy_gate("root\0a\0two")), "another message is not held up");
+        assert!(!Arc::ptr_eq(&first, &policy_gate("root\0b\0one")), "nor is another account");
+        let held = first.lock().unwrap();
+        assert!(policy_gate("root\0a\0one").try_lock().is_err());
+        drop(held);
+        assert!(policy_gate("root\0a\0one").try_lock().is_ok());
+    }
+
+    #[test]
+    fn every_mail_provider_can_read_one_message_header() {
+        for provider in ["outlook", "proton-native", "imap", "proton"] {
+            assert!(reads_policy_headers(Some(provider)));
+        }
+        assert!(!reads_policy_headers(Some("local")) && !reads_policy_headers(None));
+    }
 }

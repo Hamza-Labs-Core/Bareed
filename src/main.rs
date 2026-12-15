@@ -1254,6 +1254,15 @@ fn start() -> Result<()> {
                             }
                         }
                     });
+                    // Postings for the contact card and `with:`. They have their
+                    // own marker, so search above never waits for them.
+                    for _ in 0..3 {
+                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        if cancelled() || indexer.index_people(&cancelled).is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {

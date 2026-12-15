@@ -191,33 +191,25 @@ impl Reader {
                     if !current.current(lane, generation) {
                         continue;
                     }
-                    // Graph also needs envelope evidence for plain text, drafts
-                    // and sent mail, where the picture worker skips retrieval.
-                    if let Ok(Data::Detail(_,m,_))=&result {
-                        if m["graphTracePending"]==true {
-                            let (store,ui,epoch)=(store.clone(),ui.clone(),current.detail_epoch());
-                            let id=crate::store::val(m,"/id");
-                            let account=crate::store::val(m,"/graphTraceAccount");
-                            std::thread::spawn(move || {
-                                let Ok(updated)=crate::jobs::policy_headers(&store,&account,&id,(&epoch,generation)) else {return};
-                                let _=ui.upgrade_in_event_loop(move |ui| {
-                                    if epoch.load(Ordering::Acquire)!=generation {return}
-                                    crate::with_state(|w| {
-                                        if w.selected_id()!=id || w.current().id!=account {return}
-                                        for field in ["bccRecipients","deliveryTrace","authHeaders","spamFlag","exchangeScl","policyEvidenceVersion"] {
-                                            if let Some(value)=updated.get(field){w.selected[field]=value.clone();}
-                                        }
-                                        w.refresh_recipients(&ui);
-                                    });
-                                });
-                            });
-                        }
-                    }
                     let ok = result.is_ok();
                     let current = current.clone();
+                    let trace_store = store.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
                         if current.current(lane, generation) {
-                            crate::with_state(|w| answer(w, &ui, lane, generation, result));
+                            crate::with_state(|w| {
+                                answer(w, &ui, lane, generation, result);
+                                // Asked only once the message is installed, so the
+                                // evidence can never arrive before its selection.
+                                if lane == Lane::Detail {
+                                    crate::pictures::request_delivery_trace(
+                                        w,
+                                        trace_store,
+                                        slint::ComponentHandle::as_weak(&ui),
+                                        current.detail_epoch(),
+                                        generation,
+                                    );
+                                }
+                            });
                         }
                     });
                     if ok {
@@ -414,10 +406,17 @@ fn read_selected(
             }
             if kind == "Mail" {
                 record["traceHost"] = Value::String(store.trusted_auth_host(&account)?.unwrap_or_default());
-                if record["remote"].is_string() && record["policyEvidenceVersion"] != crate::pictures::POLICY_EVIDENCE_VERSION
-                    && store.receiving_provider(&account)? == crate::pictures::ReceivingProvider::Microsoft {
-                    record["graphTracePending"]=Value::Bool(true);
-                    record["graphTraceAccount"]=Value::String(account.clone());
+                // Envelope evidence is read for the message being opened, never
+                // mailbox-wide. Mail the account sent was never delivered to it.
+                if record["remote"].is_string()
+                    && record["deliveryTrace"]["v"] != crate::pictures::DELIVERY_TRACE_VERSION
+                    && crate::jobs::reads_policy_headers(store.provider_of(&account).as_deref())
+                    && !matches!(
+                        store.folder_role(&account, &crate::store::val(&record, "/folder"))?.as_deref(),
+                        Some("sent" | "drafts" | "outbox")
+                    )
+                {
+                    record["tracePending"] = Value::Bool(true);
                 }
             }
             // A message the change queue couldn't place on the server yet.
