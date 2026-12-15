@@ -263,7 +263,14 @@ pub fn install(ui: &Desktop, card: &Card) {
     let contact = &card.contact;
     let name = val(contact, "/displayName");
     if !name.is_empty() {
-        ui.set_person_name(strip_bidi_controls(&name).into());
+        let name = strip_bidi_controls(&name);
+        let initials: String = name
+            .split_whitespace()
+            .filter_map(|s| s.chars().find(|c| c.is_alphanumeric()))
+            .take(2)
+            .collect();
+        ui.set_person_initials(initials.to_uppercase().into());
+        ui.set_person_name(name.into());
     }
     ui.set_person_count(card.count.min(i32::MAX as usize) as i32);
     ui.set_person_first(day(&card.first).into());
@@ -374,7 +381,19 @@ pub(super) fn connect(ui: &Desktop, send: crate::WorkQueues) {
                     return;
                 }
                 match result {
-                    Ok(card) => {
+                    Ok(mut card) => {
+                        // The editor reads the provider shape, including for local contacts.
+                        if val(&card.contact, "/emailAddresses/0/address").is_empty() {
+                            let email = val(&card.contact, "/email");
+                            if !email.is_empty() {
+                                let mut emails = card.contact["emailAddresses"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                emails.insert(0, serde_json::json!({"address":email}));
+                                card.contact["emailAddresses"] = Value::Array(emails);
+                            }
+                        }
                         install(&ui, &card);
                         CURRENT.with(|c| *c.borrow_mut() = card);
                     }
@@ -499,5 +518,186 @@ mod ui_review {
             "sender click must select the second message"
         );
         assert!(!ui.get_person_open());
+    }
+    #[test]
+    fn address_like_names_cannot_replace_the_mailbox() {
+        let (ui, _) = window();
+        let links = ui.global::<crate::PersonLinks>();
+        let misleading = super::person("team@company.example", "other@outside.example");
+        assert_eq!(
+            links.invoke_display_name(misleading.clone()),
+            misleading.address
+        );
+        assert_eq!(
+            links.invoke_display_name(super::person("Mira", "mira@atelier.example")),
+            "Mira"
+        );
+    }
+
+    #[test]
+    fn stored_display_name_updates_avatar() {
+        let (ui, _) = window();
+        ui.set_person_initials("A".into());
+        let card = super::Card {
+            contact: serde_json::json!({"displayName":"Mira Hassan","email":"mira@studio.example"}),
+            ..Default::default()
+        };
+        super::install(&ui, &card);
+        assert_eq!(ui.get_person_initials(), "MH");
+    }
+
+    #[test]
+    fn card_focus_wraps_and_results_support_the_keyboard() {
+        use slint::platform::Key;
+        let (ui, win) = window();
+        let activated = Rc::new(Cell::new(0));
+        let track = activated.clone();
+        ui.on_person_action(move |action, _| {
+            if action == "message" {
+                track.set(track.get() | 1);
+            }
+            if action == "file" {
+                track.set(track.get() | 2);
+            }
+        });
+        let entry = super::model(vec![crate::PersonEntry {
+            title: "Studio samples".into(),
+            ..Default::default()
+        }]);
+        ui.set_person_messages(entry.clone());
+        ui.set_person_files(entry);
+        ui.set_person_ready(true);
+        ui.set_person_open(true);
+        render(&win);
+        let press = |text: slint::SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            render(&win);
+        };
+        press(Key::Backtab.into());
+        press(Key::Tab.into());
+        assert!(ui.get_person_open());
+        // Walk to the first result, passing the header and the action buttons.
+        for _ in 0..11 {
+            press(Key::Tab.into());
+            press(Key::Return.into());
+            if activated.get() != 0 {
+                break;
+            }
+        }
+        assert_eq!(activated.get(), 1);
+        press(Key::Tab.into());
+        press(" ".into());
+        assert_eq!(activated.get(), 3);
+        press(Key::Tab.into());
+        press(Key::Return.into());
+        assert!(!ui.get_person_open());
+    }
+
+    #[test]
+    fn review_captures() {
+        let Some(dir) = std::env::var_os("BAREED_REVIEW_CAPTURE") else {
+            return;
+        };
+        let out = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&out).unwrap();
+        let (ui, win) = window();
+        let address = "mira@atelier.example";
+        let author = super::person("Mira Hassan", address);
+        let spoof = super::person("director@atelier.example", "external@vendor.example");
+        ui.set_rows(super::model(vec![
+            Row {
+                subtitle: "Mira Hassan".into(),
+                title: "Studio review".into(),
+                preview: "Hi Alex, could we meet on Thursday?".into(),
+                meta: "10:30".into(),
+                ..Default::default()
+            },
+            Row {
+                subtitle: spoof.name.clone(),
+                title: "Updated estimate".into(),
+                preview: "Here are the revised figures.".into(),
+                meta: "09:16".into(),
+                ..Default::default()
+            },
+            Row {
+                subtitle: "Sam Lee; Alex Kim".into(),
+                title: "Material samples".into(),
+                count: 3,
+                meta: "Mon".into(),
+                preview: "The samples are ready.".into(),
+                ..Default::default()
+            },
+        ]));
+        ui.set_row_people(super::model(vec![
+            author.clone(),
+            spoof.clone(),
+            super::person("Sam Lee", "sam@studio.example"),
+        ]));
+        ui.set_author(author.clone());
+        ui.set_sender(author.name.clone());
+        ui.set_recipients(super::model(vec![
+            super::RecipientRow {
+                kind: 0,
+                people: super::model(vec![
+                    super::person("Alex Kim", "alex@studio.example"),
+                    spoof,
+                ]),
+            },
+            super::RecipientRow {
+                kind: 1,
+                people: super::model(vec![super::person("Sam Lee", "sam@studio.example")]),
+            },
+        ]));
+        ui.set_info("10:30".into());
+        ui.set_subject("Studio review".into());
+        ui.set_body("Hi Alex,\n\nCould we meet on Thursday to review the new material samples?\n\nBest,\nMira".into());
+        let capture = |name: &str, dark: bool, rtl: bool| {
+            slint::select_bundled_translation(if rtl { "ar" } else { "" }).unwrap();
+            ui.set_dark(dark);
+            ui.set_rtl(rtl);
+            ui.global::<crate::Dir>().set_rtl(rtl);
+            slint::platform::update_timers_and_animations();
+            let mut buf = vec![PremultipliedRgbaColor::default(); 1280 * 840];
+            win.draw_if_needed(|r| {
+                r.render(&mut buf, 1280);
+            });
+            let bytes: Vec<_> = buf
+                .iter()
+                .flat_map(|p| [p.red, p.green, p.blue, p.alpha])
+                .collect();
+            image::save_buffer(out.join(name), &bytes, 1280, 840, image::ColorType::Rgba8).unwrap();
+        };
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(310., 248.),
+        });
+        capture("list-row-and-spoofed-chips.png", false, false);
+        ui.set_person_open(true);
+        ui.set_person_address(author.address);
+        ui.set_person_name(author.name);
+        ui.set_person_initials("MH".into());
+        let date = "2026-12-10T15:30:00Z";
+        let mut card = super::Card {
+            count: 1,
+            first: date.into(),
+            last: date.into(),
+            auth: 1,
+            messages: vec![
+                serde_json::json!({"title":"Studio review","accountName":"Studio","folderName":"Inbox","date":date}),
+            ],
+            files: vec![serde_json::json!({"name":"Studio brief.pdf","size":98304,"date":date})],
+            ..Default::default()
+        };
+        super::install(&ui, &card);
+        capture("card-empty-badges.png", false, false);
+        card.contact = serde_json::json!({"displayName":"Mira Hassan","companyName":"Atelier","jobTitle":"Designer","email":address});
+        card.trusted = true;
+        super::install(&ui, &card);
+        capture("card-light.png", false, false);
+        capture("card-dark.png", true, false);
+        capture("card-ar.png", false, true);
+        capture("card-ar-dark.png", true, true);
     }
 }
