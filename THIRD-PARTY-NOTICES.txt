@@ -5544,10 +5544,6 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-licenses/Apache-2.0.txt: the same text as const-field-offset 0.2.1 above.
-
-licenses/MIT.txt: the same text as const-field-offset 0.2.1 above.
-
 
 ================================================================
 const-oid 0.10.3
@@ -6493,10 +6489,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-licenses/Apache-2.0.txt: the same text as crc-catalog 2.5.0 above.
-
-licenses/MIT.txt: the same text as crc-catalog 2.5.0 above.
 
 
 ================================================================
@@ -10174,10 +10166,6 @@ Source: https://github.com/stalwartlabs/encodify
 LICENSES/Apache-2.0.txt: the same text as ahash 0.8.17 above.
 
 LICENSES/MIT.txt: the same text as adler2 2.0.1 above.
-
-licenses/Apache-2.0.txt: the same text as ahash 0.8.17 above.
-
-licenses/MIT.txt: the same text as adler2 2.0.1 above.
 
 
 ================================================================
@@ -14679,10 +14667,6 @@ LICENSES/Apache-2.0.txt: the same text as ahash 0.8.17 above.
 
 LICENSES/MIT.txt: the same text as adler2 2.0.1 above.
 
-licenses/Apache-2.0.txt: the same text as ahash 0.8.17 above.
-
-licenses/MIT.txt: the same text as adler2 2.0.1 above.
-
 
 ================================================================
 mail-parser 0.11.9
@@ -14693,10 +14677,6 @@ Source: https://github.com/stalwartlabs/mail-parser
 LICENSES/Apache-2.0.txt: the same text as ahash 0.8.17 above.
 
 LICENSES/MIT.txt: the same text as adler2 2.0.1 above.
-
-licenses/Apache-2.0.txt: the same text as ahash 0.8.17 above.
-
-licenses/MIT.txt: the same text as adler2 2.0.1 above.
 
 
 ================================================================
@@ -21382,10 +21362,6 @@ Source: https://github.com/slint-ui/slint
 LICENSES/Apache-2.0.txt: the same text as const-field-offset 0.2.1 above.
 
 LICENSES/MIT.txt: the same text as const-field-offset 0.2.1 above.
-
-licenses/Apache-2.0.txt: the same text as const-field-offset 0.2.1 above.
-
-licenses/MIT.txt: the same text as const-field-offset 0.2.1 above.
 
 
 ================================================================

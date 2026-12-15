@@ -10,7 +10,7 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode},
     thread,
     time::{Duration, Instant},
@@ -78,7 +78,7 @@ fn run(args: &[&str]) -> Result {
         }
         #[cfg(windows)]
         ["sign-legacy", dir] => {
-            let path = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?)
+            let path = std::path::PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?)
                 .join("BareedRelease/update.dpapi");
             let seed = dpapi::unprotect(&fs::read(path)?)?;
             let key = SigningKey::from_bytes(&seed.as_slice().try_into().map_err(|_| "Bad legacy key")?);
@@ -611,7 +611,21 @@ fn write_notices(check: bool) -> Result {
     if check {
         let committed = fs::read_to_string(notices::FILE).unwrap_or_default();
         if !notices::same(&committed, &text) {
-            return Err(format!("{} is out of date: run cargo xtask notices and commit it", notices::FILE).into());
+            // Say where it differs, so a platform-specific difference is easy to see in CI.
+            let committed = committed.replace("\r\n", "\n");
+            let line = committed.lines().zip(text.lines()).position(|(a, b)| a != b);
+            let line = line.unwrap_or_else(|| committed.lines().count().min(text.lines().count()));
+            let show = |t: &str| t.lines().skip(line.saturating_sub(2)).take(5).collect::<Vec<_>>().join("\n    ");
+            fs::create_dir_all("target")?;
+            fs::write("target/THIRD-PARTY-NOTICES.generated.txt", &text)?;
+            return Err(format!(
+                "{} is out of date: run cargo xtask notices and commit it.\nFirst difference at line {}:\n  committed:\n    {}\n  generated (target/THIRD-PARTY-NOTICES.generated.txt):\n    {}",
+                notices::FILE,
+                line + 1,
+                show(&committed),
+                show(&text)
+            )
+            .into());
         }
         println!("{} is current: {} packages, all licences allowed", notices::FILE, packages.len());
     } else {

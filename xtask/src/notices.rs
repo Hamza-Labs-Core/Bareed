@@ -227,18 +227,34 @@ fn licence_files(p: &Package) -> Vec<PathBuf> {
             .iter()
             .any(|w| upper.starts_with(w))
     };
-    for dir in [p.dir.clone(), p.dir.join("LICENSES"), p.dir.join("licenses")] {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+    // The licence folder under the name the crate gives it: on Windows and
+    // macOS "LICENSES" and "licenses" are the same folder, on Linux they are
+    // not, and the file must come out the same everywhere.
+    let mut dirs = vec![p.dir.clone()];
+    if let Ok(entries) = fs::read_dir(&p.dir) {
+        dirs.extend(
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("LICENSES") && e.path().is_dir())
+                .map(|e| e.path()),
+        );
+    }
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
         for e in entries.flatten() {
             let path = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            if path.is_file() && (dir != p.dir || wanted(&name)) && !name.ends_with(".rs") {
+            if path.is_file() && (*dir != p.dir || wanted(&name)) && !name.ends_with(".rs") {
                 files.insert(path);
             }
         }
     }
+    // Cargo.toml's license-file, unless it is one of those under another spelling.
     if let Some(f) = p.license_file.as_ref().filter(|f| f.is_file()) {
-        files.insert(f.clone());
+        let key = |f: &Path| f.strip_prefix(&p.dir).unwrap_or(f).to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !files.iter().any(|g| key(g) == key(f)) {
+            files.insert(f.clone());
+        }
     }
     let mut files: Vec<PathBuf> = files.into_iter().collect();
     for (_, bundled) in BUNDLED.iter().filter(|(name, _)| *name == p.name) {
@@ -391,6 +407,22 @@ mod tests {
         assert_eq!(bad.len(), 2, "{bad:?}");
         assert!(bad[0].contains("readline-clone") && bad[0].contains("GPL-3.0-or-later"));
         assert!(bad[1].contains("no-licence"));
+    }
+
+    #[test]
+    fn a_lowercase_licences_folder_is_read_once_under_its_own_name() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("licenses")).unwrap();
+        fs::write(root.path().join("licenses").join("MIT.txt"), "MIT text").unwrap();
+        fs::write(root.path().join("LICENSE"), "Root text").unwrap();
+        let mut p = package(root.path(), "crc-catalog", "MIT");
+        // Cargo.toml naming the same file with another case is not a second file.
+        p.license_file = Some(root.path().join("LICENSES").join("MIT.txt"));
+        let names: Vec<String> = licence_files(&p)
+            .iter()
+            .map(|f| f.strip_prefix(root.path()).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(names, ["LICENSE", "licenses/MIT.txt"]);
     }
 
     #[test]
