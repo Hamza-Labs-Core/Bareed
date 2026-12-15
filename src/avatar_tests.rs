@@ -2460,7 +2460,7 @@ fn r2_p1_reading_pane_holds_remote_lookup_until_picture_verdict() {
             trusted: false,
             known_sender: true,
             sender: "spoofed@contoso.test".into(),
-            block_reason: Some(crate::pictures::BlockReason::Suspicious),
+            block_reason: Some(crate::pictures::BlockReason::AuthFailure),
             detail: None,
             authorship: crate::pictures::Authorship::Failed,
             is_junk: false,
@@ -6733,7 +6733,7 @@ fn r4_07_directory_reconnect_dialog_and_errors_are_translated_in_arabic_rtl() {
         err_msg.contains("حساب Microsoft مختلف"),
         "R4-7: wrong-account OAuth error must translate to Arabic; got {err_msg:?}"
     );
-    w.finish_sign_in(form_ver, Err(err_msg), &ui);
+    w.finish_sign_in(form_ver, Err(err_msg.to_string()), &ui);
     let sign_in_status = ui.get_sign_in_status().to_string();
     assert!(
         sign_in_status.contains("حساب Microsoft مختلف"),
@@ -7814,7 +7814,6 @@ fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_block
 
     // (b) Reply to Junk message -> 0 lookups both BEFORE and AFTER editing To!
     let junk_entries = store.mail(acct, "junkemail", "", 0, false, false, &|| false).unwrap();
-    w.folder = "junkemail".into();
     w.present(junk_entries, accounts, vec![], (0, 0), &ui).unwrap();
     let rec_junk = store.record(acct, "Mail", "m-r5-chip-junk").unwrap();
     w.show_detail(0, rec_junk, &ui).unwrap();
