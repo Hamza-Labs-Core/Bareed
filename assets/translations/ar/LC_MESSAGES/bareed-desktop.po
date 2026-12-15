@@ -3347,6 +3347,33 @@ msgstr "إلغاء حظر {}"
 msgid "Unblock this sender"
 msgstr "إلغاء حظر هذا المرسِل"
 
+msgid "Pictures blocked. The sender failed authentication."
+msgstr "حُظرت الصور. فشل التحقق من هوية المرسِل."
+
+msgid "Pictures blocked. The display name shows a different email address."
+msgstr "حُظرت الصور. يظهر في اسم المرسِل عنوان بريد إلكتروني مختلف."
+
+msgid "Pictures blocked. A link shows {} but opens {}."
+msgstr "حُظرت الصور. يظهر في أحد الروابط {} لكنه يفتح {}."
+
+msgid "Pictures blocked. Your email provider marked this message as spam."
+msgstr "حُظرت الصور. صنّف مزوّد بريدك الإلكتروني هذه الرسالة ضمن البريد العشوائي."
+
+msgid "Pictures blocked. An organization unrelated to {} relayed this message through Microsoft 365."
+msgstr "حُظرت الصور. مرّرت مؤسسة لا علاقة لها بالنطاق {} هذه الرسالة عبر Microsoft 365."
+
+msgid "Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}."
+msgstr "حُظرت الصور. مرّرت مؤسسة Microsoft 365 لا علاقة لها بالمرسِل ({}) هذه الرسالة كأنها واردة من {}."
+
+msgid "This message came through {}'s mail servers, but we couldn't confirm {} sent it."
+msgstr "وصلت هذه الرسالة عبر خوادم بريد {}، لكن تعذّر تأكيد أنها مرسلة من {}."
+
+msgid "We checked how this message arrived, but couldn't confirm it came from {}."
+msgstr "تحققنا من طريقة وصول هذه الرسالة، لكن تعذّر تأكيد أنها من {}."
+
+msgid "We checked how this message arrived, but couldn't confirm it came from {}. It arrived through the Microsoft 365 organization {}."
+msgstr "تحققنا من طريقة وصول هذه الرسالة، لكن تعذّر تأكيد أنها من {}. وصلت عبر مؤسسة {} على Microsoft 365."
+
 msgid "This message may be suspicious. Pictures were blocked to help protect your privacy."
 msgstr "قد تكون هذه الرسالة مريبة. حُظرت الصور للمساعدة في حماية خصوصيتك."
 
@@ -3424,3 +3451,32 @@ msgstr "استخدام DNS المشفَّر من Cloudflare وGoogle لشعار�
 
 msgid "Sends sender-logo DNS lookups directly to Cloudflare (1.1.1.1) and Google (8.8.8.8) over DNS-over-HTTPS instead of your system resolver. These DNS lookups ignore your system proxy."
 msgstr "يرسل استعلامات DNS لشعارات المرسِلين مباشرة إلى Cloudflare (1.1.1.1) وGoogle (8.8.8.8) عبر DNS-over-HTTPS بدلًا من محلِّل النظام. تتجاهل هذه الاستعلامات إعدادات الوكيل في النظام."
+
+# --- About Bareed & open-source licences ---
+
+msgid "About Bareed"
+msgstr "حول بريد"
+
+msgid "Bareed is free and open-source software under the Mozilla Public License 2.0. It is built with Slint and other open-source components."
+msgstr "بريد برنامج حر ومفتوح المصدر بموجب رخصة موزيلا العامة 2.0، وهو مبني باستخدام Slint ومكونات أخرى مفتوحة المصدر."
+
+msgid "Licence: MPL-2.0"
+msgstr "الترخيص: MPL-2.0"
+
+msgid "Read the licence"
+msgstr "قراءة الترخيص"
+
+msgid "Open the Mozilla Public License 2.0 in your browser"
+msgstr "فتح رخصة موزيلا العامة 2.0 في المتصفح"
+
+msgid "Open-source licences"
+msgstr "تراخيص البرامج مفتوحة المصدر"
+
+msgid "Show the licences of the open-source software in Bareed"
+msgstr "عرض تراخيص البرامج مفتوحة المصدر المستخدمة في بريد"
+
+msgid "Close open-source licences"
+msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
+
+msgid "Version {}"
+msgstr "الإصدار {}"

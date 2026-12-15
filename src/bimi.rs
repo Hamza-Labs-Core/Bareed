@@ -8,9 +8,10 @@
 //! HMAC-keyed storage keys.
 
 use crate::pictures::{
-    display_name_impersonates, evaluate_auth_with_host, is_hard_junk, is_junk_folder,
-    is_public_routable_ip, link_domain_mismatch, policy_input_from_map, split_clauses_raw_pub,
-    strip_rfc822_comments_pub, trusted_auth_headers, AuthOutcome, PolicyInput, ReceivingProvider,
+    authorship, display_name_impersonates, has_link_domain_mismatch, is_hard_junk, is_junk_folder,
+    is_message_on_hold, is_public_routable_ip, org_identity, policy_input_from_map,
+    split_clauses_raw_pub, strip_rfc822_comments_pub, trusted_auth_headers, PolicyInput,
+    ReceivingProvider,
 };
 use crate::store::Store;
 use base64::Engine as _;
@@ -389,7 +390,7 @@ impl SystemDnsResolver {
             data: DnsTxtDataW,
         }
         #[link(name = "dnsapi")]
-        extern "system" {
+        unsafe extern "system" {
             fn DnsQuery_W(
                 pszname: *const u16,
                 wtype: u16,
@@ -473,7 +474,7 @@ impl SystemDnsResolver {
 
         #[cfg(target_os = "macos")]
         #[link(name = "resolv")]
-        extern "C" {
+        unsafe extern "C" {
             #[link_name = "res_9_query"]
             fn os_res_query(
                 dname: *const c_char,
@@ -485,7 +486,7 @@ impl SystemDnsResolver {
         }
         #[cfg(target_os = "linux")]
         #[link(name = "resolv")]
-        extern "C" {
+        unsafe extern "C" {
             #[link_name = "res_query"]
             fn os_res_query(
                 dname: *const c_char,
@@ -496,11 +497,11 @@ impl SystemDnsResolver {
             ) -> c_int;
         }
         #[cfg(target_os = "macos")]
-        extern "C" {
-            fn __h_errno() -> *const c_int;
+        unsafe extern "C" {
+            static h_errno: c_int;
         }
         #[cfg(target_os = "linux")]
-        extern "C" {
+        unsafe extern "C" {
             fn __h_errno_location() -> *const c_int;
         }
 
@@ -514,8 +515,7 @@ impl SystemDnsResolver {
             let herr = unsafe {
                 #[cfg(target_os = "macos")]
                 {
-                    let p = __h_errno();
-                    if p.is_null() { 0 } else { *p }
+                    h_errno
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -1416,28 +1416,6 @@ struct TrustedAuthEvidence {
     dkim_results: Vec<DkimAuthResult>,
 }
 
-/// Checks whether a DKIM signing domain `d=` is relaxed-aligned with the
-/// message's `From` domain (exact match or shared organizational domain).
-pub fn is_domain_aligned(candidate: &str, from_domain: &str, org_domain: &str) -> bool {
-    let Some(norm) = normalize_domain(candidate) else {
-        return false;
-    };
-    norm == from_domain || organizational_domain(&norm).as_deref() == Some(org_domain)
-}
-
-/// Returns `true` iff at least one trusted `dkim=pass` result has a signing
-/// domain (`header.d=` or `header.i=@domain`) aligned with `(from_domain, org_domain)`.
-/// Required for every BIMI logo: SPF/DMARC/ARC alone prove transport path, not authorship.
-pub fn has_aligned_dkim_pass(
-    from_domain: &str,
-    org_domain: &str,
-    dkim_pass_domains: &[String],
-) -> bool {
-    dkim_pass_domains
-        .iter()
-        .any(|d| is_domain_aligned(d, from_domain, org_domain))
-}
-
 fn b_prefix_matches(sig_b: &str, auth_b: &str) -> bool {
     let a: String = sig_b.chars().filter(|c| !c.is_whitespace()).collect();
     let b: String = auth_b
@@ -1518,11 +1496,6 @@ fn extract_trusted_auth_evidence(policy: &PolicyInput) -> Option<TrustedAuthEvid
         (!policy.trusted_auth_host.is_empty()).then_some(policy.trusted_auth_host.as_str());
     let trusted = trusted_auth_headers(&policy.auth_headers, policy.provider, trusted_host);
     if trusted.is_empty() {
-        return None;
-    }
-    if evaluate_auth_with_host(&policy.auth_headers, policy.provider, trusted_host)
-        != AuthOutcome::Pass
-    {
         return None;
     }
     let mut dmarc_domain: Option<String> = None;
@@ -1628,18 +1601,25 @@ fn extract_trusted_auth_evidence(policy: &PolicyInput) -> Option<TrustedAuthEvid
 /// Evaluates local message-level BIMI eligibility (before DNS lookup).
 /// Enforces:
 /// - setting ON
+/// - not on hold awaiting policy headers ([`is_message_on_hold`])
 /// - not junk, not blocked sender
 /// - not suspicious (display-name impersonation, link domain mismatch)
+/// - `pictures::authorship(&above_boundary_policy).signed_domain()` is `Some`
+///   (single authorship trust gate: rejects `PathOnly`, `ForeignTenant`, `Failed`, `Unknown`,
+///   and any forged below-boundary `Authentication-Results`, including Gmail)
 /// - strictly above-boundary trusted `dmarc=pass` with exact `header.from == from_domain`
-/// - aligned `dkim=pass` (`d=` aligned to `from_domain`); SPF-only auth gets no logo
 /// - `BIMI-Selector` ignored (falls back to `"default"`) unless covered by a
-///   DKIM signature that itself passed and is aligned with `from_domain`
+///   DKIM signature that itself passed and is aligned with `signed_domain`
 /// - exact `from_domain|selector` cache key
 pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarget> {
     if !input.show_sender_logos {
         return None;
     }
     let p = input.policy;
+    if is_message_on_hold(p) {
+        trace_log("eligibility", "reject: message on hold awaiting policy headers");
+        return None;
+    }
     if p.sender_blocked {
         trace_log("eligibility", "reject: blocked sender");
         return None;
@@ -1659,13 +1639,28 @@ pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarg
         trace_log("eligibility", "reject: display-name impersonation");
         return None;
     }
-    if !p.html.is_empty() && link_domain_mismatch(&p.html) {
+    if !p.html.is_empty() && has_link_domain_mismatch(&p.html) {
         trace_log("eligibility", "reject: link domain mismatch");
         return None;
     }
     let from_domain = extract_sender_domain(&p.sender)?;
     let org_domain = organizational_domain(&from_domain)?;
-    let evidence = extract_trusted_auth_evidence(p)?;
+
+    // For BIMI, require Authentication-Results strictly above the first external
+    // Received boundary for every provider (including Gmail), then delegate the
+    // authorship trust decision solely to `Authorship::signed_domain()`.
+    let mut bimi_policy = p.clone();
+    bimi_policy.auth_headers.retain(|h| h.above_boundary);
+    let verdict = authorship(&bimi_policy);
+    let Some(signed_dom) = verdict.signed_domain() else {
+        trace_log(
+            "eligibility",
+            &format!("reject: authorship not signed ({verdict:?})"),
+        );
+        return None;
+    };
+
+    let evidence = extract_trusted_auth_evidence(&bimi_policy)?;
     // Require exact equality between the message's From domain and the DMARC-passing header.from.
     if evidence.dmarc_header_from != from_domain {
         trace_log(
@@ -1677,23 +1672,8 @@ pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarg
         );
         return None;
     }
-    // Require an aligned DKIM pass (`dkim=pass` with `d=` aligned to From):
-    // SPF/DMARC/ARC alone prove transport path, not authorship.
-    let dkim_pass_domains: Vec<String> = evidence
-        .dkim_results
-        .iter()
-        .filter(|r| r.passed)
-        .filter_map(|r| r.domain.clone())
-        .collect();
-    if !has_aligned_dkim_pass(&from_domain, &org_domain, &dkim_pass_domains) {
-        trace_log(
-            "eligibility",
-            &format!("reject: missing aligned dkim=pass for from={from_domain}"),
-        );
-        return None;
-    }
     // Always use "default" unless a custom BIMI-Selector is covered by a DKIM
-    // signature that itself passed and is aligned with `from_domain`.
+    // signature that itself passed and is aligned with `signed_dom`.
     let selector = match input.bimi_selector.and_then(parse_bimi_selector) {
         Some(sel) if sel != "default" => {
             let dkim_covered_and_passed = if !input.bimi_selector_dkim_signatures.is_empty() {
@@ -1701,7 +1681,7 @@ pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarg
                     let Some(norm_d) = normalize_domain(&sig.domain) else {
                         return false;
                     };
-                    is_domain_aligned(&norm_d, &from_domain, &org_domain)
+                    org_identity(&norm_d) == signed_dom
                         && dkim_signature_passed(
                             &norm_d,
                             sig.selector.as_deref(),
@@ -1714,7 +1694,7 @@ pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> Option<EligibleTarg
                     let Some(norm_d) = normalize_domain(d) else {
                         return false;
                     };
-                    is_domain_aligned(&norm_d, &from_domain, &org_domain)
+                    org_identity(&norm_d) == signed_dom
                         && dkim_signature_passed(&norm_d, None, None, &evidence.dkim_results)
                 })
             };
@@ -3675,6 +3655,12 @@ impl Worker {
             .ok()
             .flatten()
             .unwrap_or_default();
+        policy.own_domain = store
+            .account_domain(&probe.account)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        policy.own_tenant = store.account_tenant(&probe.account).ok().flatten();
         if let Ok(senders) = store.junk_senders(&probe.account) {
             policy.sender_blocked = senders.is_blocked(&policy.sender);
         }
@@ -7316,6 +7302,250 @@ mod tests {
             })
             .is_none(),
             "Gmail with only a forged Authentication-Results below boundary must give None"
+        );
+    }
+
+    #[test]
+    fn tdd_r3_authorship_signed_allows_logo() {
+        use crate::pictures::Authorship;
+        let p = base_policy(
+            "billing@acme.example",
+            Some("mx.google.com; spf=pass smtp.mailfrom=acme.example; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example"),
+        );
+        let verdict = authorship(&p);
+        assert_eq!(verdict, Authorship::Signed("acme.example".into()));
+        assert_eq!(verdict.signed_domain(), Some("acme.example"));
+        let elig = evaluate_eligibility(&EligibilityInput {
+            policy: &p,
+            bimi_selector: None,
+            bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
+            show_sender_logos: true,
+        });
+        assert!(elig.is_some(), "Authorship::Signed must allow BIMI eligibility");
+    }
+
+    #[test]
+    fn tdd_r3_authorship_softseal_path_only_blocks_logo() {
+        use crate::pictures::Authorship;
+        // SoftSeal scenario: SPF passes, DMARC passes, ARC-Authentication-Results
+        // reports aligned DKIM pass, and a third-party relay DKIM passes — but there
+        // is NO aligned DKIM pass in the receiving server's Authentication-Results.
+        let mut p = base_policy(
+            "billing@acme.example",
+            Some("mx.google.com; spf=pass smtp.mailfrom=relay.example; dkim=pass header.d=relay.example; dmarc=pass header.from=acme.example"),
+        );
+        p.auth_headers.push(AuthHeader {
+            kind: AuthHeaderKind::Arc,
+            value: "i=1; mx.google.com; spf=pass smtp.mailfrom=acme.example; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example".into(),
+            above_boundary: true,
+        });
+        let verdict = authorship(&p);
+        assert!(
+            matches!(verdict, Authorship::PathOnly { .. }),
+            "SoftSeal message must be Authorship::PathOnly, got {verdict:?}"
+        );
+        assert!(verdict.signed_domain().is_none());
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "SoftSeal / PathOnly message (SPF + DMARC + ARC pass, no aligned DKIM) must get no logo"
+        );
+    }
+
+    #[test]
+    fn tdd_r3_authorship_foreign_tenant_blocks_logo() {
+        use crate::pictures::{Authorship, PathHints};
+        // Non-relayed ForeignTenant (note-only for pictures, still no logo for BIMI)
+        let mut p_note = base_policy(
+            "billing@acme.example",
+            Some("mx.google.com; spf=pass smtp.mailfrom=acme.example; dmarc=pass header.from=acme.example"),
+        );
+        p_note.path_hints = PathHints {
+            orgs: vec!["other-tenant.onmicrosoft.com".into()],
+            ..Default::default()
+        };
+        let v_note = authorship(&p_note);
+        assert!(
+            matches!(v_note, Authorship::ForeignTenant { relayed: false, .. }),
+            "expected ForeignTenant(relayed=false), got {v_note:?}"
+        );
+        assert!(v_note.signed_domain().is_none());
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_note,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "ForeignTenant (relayed=false) must never get a logo"
+        );
+
+        // Relayed ForeignTenant (warning for pictures, also no logo for BIMI)
+        let mut p_relayed = p_note;
+        p_relayed.path_hints.hybrid = true;
+        p_relayed.path_hints.sfp_1501 = true;
+        let v_relayed = authorship(&p_relayed);
+        assert!(
+            matches!(v_relayed, Authorship::ForeignTenant { relayed: true, .. }),
+            "expected ForeignTenant(relayed=true), got {v_relayed:?}"
+        );
+        assert!(v_relayed.signed_domain().is_none());
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_relayed,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "ForeignTenant (relayed=true) must never get a logo"
+        );
+    }
+
+    #[test]
+    fn tdd_r3_authorship_failed_blocks_logo() {
+        use crate::pictures::Authorship;
+        let p = base_policy(
+            "billing@acme.example",
+            Some("mx.google.com; spf=fail; dkim=fail header.d=acme.example; dmarc=fail header.from=acme.example"),
+        );
+        let verdict = authorship(&p);
+        assert_eq!(verdict, Authorship::Failed);
+        assert!(verdict.signed_domain().is_none());
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "Authorship::Failed must never get a logo"
+        );
+    }
+
+    #[test]
+    fn tdd_r3_authorship_unknown_blocks_logo() {
+        use crate::pictures::Authorship;
+        let p = base_policy("billing@acme.example", None);
+        let verdict = authorship(&p);
+        assert_eq!(verdict, Authorship::Unknown);
+        assert!(verdict.signed_domain().is_none());
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "Authorship::Unknown must never get a logo"
+        );
+    }
+
+    #[test]
+    fn tdd_r3_message_on_hold_blocks_logo() {
+        // 1. Microsoft message held while awaiting policy headers (has_policy_evidence = false)
+        //    with a tracked link (the exact AwaitingEvidence hold path).
+        let mut p_ms_hold = PolicyInput {
+            account: "acct-ms".into(),
+            sender: "news@acme.example".into(),
+            from_name: "Acme News".into(),
+            folder: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Microsoft,
+            has_policy_evidence: false,
+            html: r#"<a href="https://track.example/c">https://acme.example/story</a>"#.into(),
+            ..Default::default()
+        };
+        assert!(is_message_on_hold(&p_ms_hold), "Microsoft message awaiting evidence must be on hold");
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_ms_hold,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "message on hold must never get a logo"
+        );
+
+        // Even if stale/partial auth headers exist on a pre-v3 Microsoft message still
+        // awaiting current policy evidence, it must stay blocked until evidence arrives.
+        p_ms_hold.html = "<p>Hello</p>".into();
+        p_ms_hold.auth_headers.push(AuthHeader {
+            kind: AuthHeaderKind::Auth,
+            value: "spf=pass; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example".into(),
+            above_boundary: true,
+        });
+        assert!(is_message_on_hold(&p_ms_hold));
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_ms_hold,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "Microsoft message with has_policy_evidence=false must not show a logo while held"
+        );
+
+        // Once current policy evidence arrives, the hold clears and Signed becomes eligible.
+        p_ms_hold.has_policy_evidence = true;
+        assert!(!is_message_on_hold(&p_ms_hold));
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_ms_hold,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_some(),
+            "once hold clears with aligned DKIM + DMARC pass, message becomes BIMI-eligible"
+        );
+
+        // 2. Proton message awaiting policy headers (has_policy_evidence = false) is also held.
+        let p_proton_hold = PolicyInput {
+            account: "acct-proton".into(),
+            sender: "news@acme.example".into(),
+            from_name: "Acme News".into(),
+            folder: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Proton,
+            has_policy_evidence: false,
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mailin01.protonmail.ch; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example".into(),
+                above_boundary: true,
+            }],
+            ..Default::default()
+        };
+        assert!(is_message_on_hold(&p_proton_hold));
+        assert!(
+            evaluate_eligibility(&EligibilityInput {
+                policy: &p_proton_hold,
+                bimi_selector: None,
+                bimi_selector_dkim_domains: &[],
+                bimi_selector_dkim_signatures: &[],
+                show_sender_logos: true,
+            })
+            .is_none(),
+            "Proton message on hold must not show a logo"
         );
     }
 }
