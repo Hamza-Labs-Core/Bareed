@@ -118,6 +118,22 @@ pub(super) fn remap(
         .ok_or_else(|| "Select a condition or action".into())
 }
 pub(super) mod options;
+const HEADER_CHOICES: &[&str] = &[
+    "Subject",
+    "From",
+    "To",
+    "Cc",
+    "Reply-To",
+    "List-Id",
+    "List-Unsubscribe",
+    "X-Spam-Flag",
+    "X-Spam-Status",
+    "Return-Path",
+    "Received",
+    "Message-ID",
+    "Delivered-To",
+    "Sender",
+];
 pub(super) fn requirements(mut s: String, caps: &str) -> Result<String> {
     let ast = Script::parse(&s)?;
     let mut required = ast.required();
@@ -555,6 +571,7 @@ impl Editor {
                     "Variable"
                 } else if n.key == "date" && op_len >= 3 && op_idx == Some(op_len - 3)
                     || n.key == "exists"
+                    || n.key == "addheader" && op_len >= 2 && op_idx == Some(op_len - 2)
                 {
                     "Header"
                 } else if matches!(n.key.as_str(), "date" | "currentdate")
@@ -584,6 +601,15 @@ impl Editor {
                 } else {
                     "Value"
                 };
+                let mut editable_choices = false;
+                if label == "Header" {
+                    choices = if n.key == "envelope" {
+                        vec!["from".into(), "to".into()]
+                    } else {
+                        HEADER_CHOICES.iter().map(|s| (*s).to_owned()).collect()
+                    };
+                    editable_choices = true;
+                }
                 if matches!(n.key.as_str(), "fileinto" | "mailboxexists") && key_operand {
                     choices = a
                         .folders
@@ -601,6 +627,7 @@ impl Editor {
                 } else {
                     pick(&title, choices, value)
                 };
+                f.editable_choices = editable_choices;
                 f.multiline = matches!(kind, Token::Text) || label == "Message";
                 if matches!(n.key.as_str(), "redirect" | "address" | "envelope") && key_operand {
                     f.suggestions = model(self.contacts.iter().map(|s| s.as_str().into()).collect())
@@ -631,12 +658,16 @@ impl Editor {
                     if let Binding::Option(opt) = &mut binding {
                         opt.initial = display.clone()
                     }
-                    let saved_choices = field
-                        .choices
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>();
-                    if expression || display != raw {
+                    let saved_choices = if field.editable_choices {
+                        Vec::new()
+                    } else {
+                        field
+                            .choices
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                    };
+                    if !field.editable_choices && (expression || display != raw) {
                         field.choices = Default::default()
                     }
                     field.value = display.into();

@@ -342,11 +342,21 @@ impl Workspace {
                         );
                     }
                 }
-                ui.set_status(tr(ui, &e).into());
+                if !self.show_rule_line_error(&e, ui) {
+                    ui.set_rule_error("".into());
+                    ui.set_rule_error_index(-1);
+                    ui.set_rule_error_rule_index(-1);
+                }
+                let (friendly, details) = editor::friendly_server_error(&e, ui);
+                ui.set_status(friendly.into());
+                ui.set_status_details(details.unwrap_or_default().into());
+                ui.set_status_details_open(false);
                 return;
             }
             Ok(v) => v,
         };
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         if let Some(list) = data["preview"].as_array() {
             let titles = list
                 .iter()
@@ -354,13 +364,17 @@ impl Workspace {
                 .collect::<Vec<_>>()
                 .join("\n");
             let mut text = format!("{} / {}", list.len(), data["total"]);
-            for (key, what) in [
-                ("needsBody", "needs message body"),
-                ("serverOnly", "requires server data"),
-            ] {
-                if let Some(n) = data[key].as_u64().filter(|n| *n > 0) {
-                    text.push_str(&format!("  \u{b7}  {n} {}", tr(ui, what)));
-                }
+            if let Some(n) = data["needsBody"].as_u64().filter(|n| *n > 0) {
+                text.push_str(&format!("  \u{b7}  {n} {}", tr(ui, "needs message body")));
+            }
+            if let Some(n) = data["serverOnly"].as_u64().filter(|n| *n > 0) {
+                text.push_str(&format!(
+                    "  \u{b7}  {n} \u{2014} {}",
+                    tr(
+                        ui,
+                        "Can't tell here; this rule will be checked on the server"
+                    )
+                ));
             }
             text.push('\n');
             text.push_str(&titles);
@@ -371,6 +385,9 @@ impl Workspace {
             return;
         }
         if data["checked"] == true {
+            ui.set_rule_error("".into());
+            ui.set_rule_error_index(-1);
+            ui.set_rule_error_rule_index(-1);
             ui.set_status(tr(ui, "Script is valid").into());
             return;
         }

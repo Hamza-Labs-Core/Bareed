@@ -374,6 +374,9 @@ pub fn highlight(source: &str) -> slint::StyledText {
     md.push_str(&escape(&source[last..]));
     slint::StyledText::from_markdown(&md).unwrap_or_else(|_| fallback())
 }
+pub fn tokens(s: &str) -> Result<Vec<Range<usize>>> {
+    lex(s)
+}
 pub fn separator(s: &str) -> Result<usize> {
     lex(s)?
         .into_iter()

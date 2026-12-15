@@ -3,8 +3,8 @@ use crate::{
     categories::{self, Category},
     store::{val, Account, Cursor, Entry, PAGE},
     Agenda, AgendaRow, Attachment, CalAllDay, CalBar, CalBlock, CalCol, CalDay, CalSource,
-    CategoryChip, CategoryOption, ColorPreset, Desktop, Field, MiniDay, Nav, Result, Row,
-    ThreadItem,
+    CategoryChip, CategoryOption, ColorPreset, ConflictLine, Desktop, Field, MiniDay, Nav, Result,
+    Row, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
@@ -233,7 +233,7 @@ pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: 
     } else {
         field.value = value;
     }
-    if field.choices.row_count() > 0 {
+    if field.choices.row_count() > 0 && !field.editable_choices {
         // Keep the source model current even after the widget has changed
         // its own selection, so another change to Custom is observable.
         model.set_row_data(i, field.clone());
@@ -2888,6 +2888,13 @@ impl Workspace {
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_mine("".into());
         ui.set_rule_conflict_server("".into());
+        ui.set_rule_conflict_mine_lines(model(vec![]));
+        ui.set_rule_conflict_server_lines(model(vec![]));
+        ui.set_rule_draft_open(true);
+        ui.set_rule_error_rule_index(-1);
+        ui.set_rule_picker_open_index(-1);
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
         let fields_height: f32 = self
@@ -2927,6 +2934,13 @@ impl Workspace {
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_mine("".into());
         ui.set_rule_conflict_server("".into());
+        ui.set_rule_conflict_mine_lines(model(vec![]));
+        ui.set_rule_conflict_server_lines(model(vec![]));
+        ui.set_rule_draft_open(true);
+        ui.set_rule_error_rule_index(-1);
+        ui.set_rule_picker_open_index(-1);
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         self.fields.clear();
         self.editing.clear();
         self.junk_edit = None;
@@ -7941,6 +7955,378 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         }
         let parse_err=crate::server_rules::Script::parse("keep").unwrap_err().to_string();
         assert!(!parse_err.starts_with("Expected "), "parser Expected message not translated in Arabic: {parse_err}");
+    }
+    // ---- Round 5 review repros (Astra) ----
+    #[test]
+    fn r5_conflict_dialog_panes_visible_and_all_three_actions() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let remote = r#"if header :is "Subject" "theirs" { keep; }"#;
+            v.w.server_result(
+                "a",
+                Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+                &v.ui,
+            );
+            let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+            for expected in ["Cancel", "Load server version", "Reapply my changes"] {
+                assert!(actions.iter().any(|a| a == expected), "rtl={rtl} missing action {expected} in {actions:?}");
+            }
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let shot = v.ui.window().take_snapshot().unwrap();
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "conflict-ar.png" } else { "conflict-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+            v.ui.hide().unwrap();
+            // Both side-by-side script bodies (below the pane headings: y=210..335,
+            // left pane x=195..530, right pane x=555..890) must render visible text ink.
+            let body_ink = |x0: usize, x1: usize, y0: usize, y1: usize| {
+                (y0..y1)
+                    .flat_map(|y| (x0..x1).map(move |x| y * 1100 + x))
+                    .filter(|&i| {
+                        let p = shot.as_slice()[i];
+                        p.g < 180
+                    })
+                    .count()
+            };
+            let left_ink = body_ink(195, 530, 210, 335);
+            let right_ink = body_ink(555, 890, 210, 335);
+            assert!(left_ink > 120 && right_ink > 120, "rtl={rtl} side-by-side panes look empty: left_ink={left_ink}, right_ink={right_ink}");
+            // Primary Reapply button must be visibly rendered in the footer (y=680..775).
+            let (ax0, ax1) = if rtl { (180, 420) } else { (680, 920) };
+            let primary_px = (680..775)
+                .flat_map(|y| (ax0..ax1).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert!(primary_px > 400, "rtl={rtl} conflict primary button not visible: primary_px={primary_px}");
+        }
+    }
+    #[test]
+    fn r5_load_server_version_long_script_keeps_actions_on_screen() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let prefix = "keep;\n".repeat(40);
+            let base = format!(r#"{prefix}if header :is "Subject" "old" {{ keep; }}"#);
+            let remote = base.replace("old", "theirs");
+            let mut v = completion_localized_editor(&base, rtl);
+            v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            v.w.server_result(
+                "a",
+                Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+                &v.ui,
+            );
+            v.w.submit_server("Load server version", &v.ui).unwrap();
+            assert!(
+                v.ui.get_status().lines().count() <= 3,
+                "rtl={rtl} footer status must stay bounded, got {} lines",
+                v.ui.get_status().lines().count()
+            );
+            assert!(v.ui.get_rule_conflict_mine().contains("mine"));
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let shot = v.ui.window().take_snapshot().unwrap();
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "long-load-ar.png" } else { "long-load-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+            v.ui.hide().unwrap();
+            // Primary Save button (accent purple/blue #2a00e0) must remain visible in the dialog footer (y=680..775).
+            let (x0, x1) = if rtl { (250, 450) } else { (650, 850) };
+            let accent_pixels = (680..775)
+                .flat_map(|y| (x0..x1).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert!(accent_pixels > 400, "rtl={rtl} primary Save button pushed off-screen: accent_pixels={accent_pixels}");
+        }
+    }
+    #[test]
+    fn r5_modal_focus_trap_and_escape_returns_focus() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let remote = r#"if header :is "Subject" "theirs" { keep; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+            &v.ui,
+        );
+        let ui = &v.ui;
+        let minimized = std::rc::Rc::new(std::cell::Cell::new(false));
+        let min_flag = minimized.clone();
+        ui.on_chrome(move |c| {
+            if c == "minimize" {
+                min_flag.set(true);
+            }
+        });
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel_flag = cancelled.clone();
+        let weak = ui.as_weak();
+        ui.on_submit(move |a| {
+            if a == "Cancel" {
+                cancel_flag.set(true);
+                if let Some(u) = weak.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+        let main_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let hits = main_hits.clone();
+        ui.on_shortcut(move |text, _, _, _, typing| {
+            if text == "r" && !typing {
+                hits.set(hits.get() + 1);
+                return "Handled".into();
+            }
+            "".into()
+        });
+        ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        ui.show().unwrap();
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+        };
+        // Tabbing repeatedly inside the conflict modal must never reach the titlebar minimize button.
+        for _ in 0..2 {
+            press(Key::Tab.into());
+        }
+        let shot = ui.window().take_snapshot().unwrap();
+        // Titlebar minimize button area (x=990..1035, y=0..38) must not have focus ring accent color.
+        let min_focus_px = (0..38)
+            .flat_map(|y| (990..1035).map(move |x| y * 1100 + x))
+            .filter(|&i| {
+                let p = shot.as_slice()[i];
+                p.b > 180 && p.r < 90 && p.g < 60
+            })
+            .count();
+        assert_eq!(min_focus_px, 0, "Tab escaped modal to titlebar minimize button ({min_focus_px} focus px)");
+        assert!(!minimized.get(), "minimize button activated inside modal");
+        press(Key::Escape.into());
+        assert!(cancelled.get(), "Escape must cancel the conflict modal");
+        assert!(ui.get_form().is_empty(), "form must close on Escape");
+        press("r".into());
+        assert_eq!(main_hits.get(), 1, "focus must return to main window after closing modal");
+        ui.hide().unwrap();
+    }
+    #[test]
+    fn r5_server_syntax_error_maps_to_rule_and_field_inline() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            v.w.server_result("a", Err(r#"NO "line 1: Invalid test""#.into()), &v.ui);
+            assert!(
+                v.ui.get_rule_error_index() >= 0,
+                "rtl={rtl} syntax error stayed in footer with field index {}",
+                v.ui.get_rule_error_index()
+            );
+            assert!(
+                v.ui.get_rule_error_rule_index() >= 0,
+                "rtl={rtl} rule heading was not highlighted"
+            );
+            assert!(
+                !v.ui.get_rule_error().is_empty(),
+                "rtl={rtl} inline rule_error message was empty"
+            );
+            assert!(
+                v.ui.get_status_details().contains("line 1: Invalid test"),
+                "rtl={rtl} raw details missing"
+            );
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "syntax-error-ar.png" } else { "syntax-error-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r5_header_name_is_editable_picker() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if exists "Subject" { keep; }"#, rtl);
+            let idx = v
+                .w
+                .fields
+                .iter()
+                .position(|f| f.value == "Subject")
+                .unwrap();
+            assert!(v.w.fields[idx].editable_choices, "Header field must be editable picker");
+            let choices: Vec<String> = v.w.fields[idx].choices.iter().map(|s| s.to_string()).collect();
+            for hdr in [
+                "Subject",
+                "From",
+                "To",
+                "Cc",
+                "Reply-To",
+                "List-Id",
+                "List-Unsubscribe",
+                "X-Spam-Flag",
+                "X-Spam-Status",
+                "Return-Path",
+                "Received",
+                "Message-ID",
+                "Delivered-To",
+                "Sender",
+            ] {
+                assert!(choices.iter().any(|c| c == hdr), "missing header choice {hdr} in {choices:?}");
+            }
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                v.ui.set_rule_picker_open_index(idx as i32);
+                v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "header-picker-ar.png" } else { "header-picker-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+            }
+            v.w.edit_field(idx, "X-Custom-Tag".into(), &v.ui);
+            v.w.rule_edited(idx as i32, &v.ui);
+            assert!(review_save(&mut v).contains(r#""X-Custom-Tag""#));
+        }
+    }
+    #[test]
+    fn r5_preview_undecidable_friendly_en_and_ar() {
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = View::new(false, &[]);
+            v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
+            let st = v.ui.get_status().to_string();
+            assert!(!st.contains("requires server data"), "old alarming copy remained: {st}");
+            assert!(st.to_lowercase().contains("checked on the server"), "unexpected EN copy: {st}");
+        }
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut v = View::new(false, &[]);
+            v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
+            let st = v.ui.get_status().to_string();
+            assert!(!st.contains("requires server data") && !st.contains("checked on the server"), "untranslated AR copy: {st}");
+            assert!(st.contains("الخادم"), "missing natural Arabic copy: {st}");
+        }
+    }
+    #[test]
+    fn r5_all_action_labels_translated_in_arabic() {
+        let slint = include_str!("ui/desktop.slint");
+        let fn_start = slint.find("pure function tr-action(").unwrap();
+        let fn_end = slint[fn_start..].find("return id;").unwrap() + fn_start;
+        let tr_action_body = &slint[fn_start..fn_end];
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        for action in [
+            "Load server version",
+            "Reapply my changes",
+            "Apply",
+            "Use an app password instead",
+            "Server settings",
+            "Sign in",
+            "Cancel",
+            "Save",
+            "Add",
+            "Test rule",
+            "Check",
+            "Delete",
+            "Reconnect",
+            "Duplicate",
+            "Move up",
+            "Move down",
+            "Server rules",
+        ] {
+            assert!(
+                tr_action_body.contains(&format!("if (id == \"{action}\")")),
+                "tr-action in desktop.slint missing {action}"
+            );
+            assert_ne!(
+                crate::i18n::tr_str(action),
+                action,
+                "missing Arabic translation in .po for action {action}"
+            );
+        }
+    }
+    #[test]
+    fn r5_friendly_connection_and_auth_errors() {
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            v.w.server_result(
+                "a",
+                Err("No connection could be made because the target machine actively refused it. (os error 10061)".into()),
+                &v.ui,
+            );
+            let down = v.ui.get_status().to_string();
+            assert!(!down.contains("os error 10061") && !down.contains("actively refused"), "rtl={rtl} raw OS error shown: {down}");
+            assert!(v.ui.get_status_details().contains("10061"), "rtl={rtl} details missing raw OS error");
+            v.w.server_result("a", Err(r#"NO "Authentication failed""#.into()), &v.ui);
+            let auth = v.ui.get_status().to_string();
+            assert!(!auth.starts_with("NO "), "rtl={rtl} raw NO response shown: {auth}");
+            assert!(v.ui.get_status_details().contains("Authentication failed"), "rtl={rtl} details missing raw auth error");
+        }
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,_rtl:bool)->View {

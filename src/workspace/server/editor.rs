@@ -623,12 +623,14 @@ impl Editor {
         Ok(())
     }
 }
-// Use UTF-8 boundaries for the smallest contiguous changed range within a slice.
-fn single_hunk<'a>(
+// Use UTF-8 boundaries for the smallest contiguous changed range within a slice,
+// returning `(base_range, next_range)` relative to the full strings.
+fn single_hunk_spans(
     base: &str,
-    next: &'a str,
+    next: &str,
     base_offset: usize,
-) -> Option<(Range<usize>, &'a str)> {
+    next_offset: usize,
+) -> Option<(Range<usize>, Range<usize>)> {
     if base == next {
         return None;
     }
@@ -647,7 +649,7 @@ fn single_hunk<'a>(
         .sum::<usize>();
     Some((
         base_offset + start..base_offset + base.len() - tail,
-        &next[start..next.len() - tail],
+        next_offset + start..next_offset + next.len() - tail,
     ))
 }
 fn line_ranges(s: &str) -> Vec<Range<usize>> {
@@ -659,15 +661,15 @@ fn line_ranges(s: &str) -> Vec<Range<usize>> {
     }
     out
 }
-// Compute multiple minimal non-overlapping UTF-8 byte replacement hunks.
-fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
+// Compute multiple minimal non-overlapping UTF-8 byte replacement spans `(base_span, next_span)`.
+fn differences_spans(base: &str, next: &str) -> Vec<(Range<usize>, Range<usize>)> {
     if base == next {
         return Vec::new();
     }
     let bl = line_ranges(base);
     let nl = line_ranges(next);
     if bl.is_empty() || nl.is_empty() {
-        return single_hunk(base, next, 0).into_iter().collect();
+        return single_hunk_spans(base, next, 0, 0).into_iter().collect();
     }
     let mut p = 0;
     while p < bl.len() && p < nl.len() && base[bl[p].clone()] == next[nl[p].clone()] {
@@ -693,7 +695,7 @@ fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
         .unwrap_or_else(|| nl.get(p).map_or(next.len(), |r| r.start));
     let n_end = nm.last().map_or(n_start, |r| r.end);
     if bm.is_empty() || nm.is_empty() || bm.len().saturating_mul(nm.len()) > 250_000 {
-        return single_hunk(&base[b_start..b_end], &next[n_start..n_end], b_start)
+        return single_hunk_spans(&base[b_start..b_end], &next[n_start..n_end], b_start, n_start)
             .into_iter()
             .collect();
     }
@@ -715,8 +717,12 @@ fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
     let mut gap_n = n_start;
     while i < bm.len() && j < nm.len() {
         if base[bm[i].clone()] == next[nm[j].clone()] {
-            if let Some(h) = single_hunk(&base[gap_b..bm[i].start], &next[gap_n..nm[j].start], gap_b)
-            {
+            if let Some(h) = single_hunk_spans(
+                &base[gap_b..bm[i].start],
+                &next[gap_n..nm[j].start],
+                gap_b,
+                gap_n,
+            ) {
                 hunks.push(h);
             }
             gap_b = bm[i].end;
@@ -729,14 +735,69 @@ fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
             j += 1;
         }
     }
-    if let Some(h) = single_hunk(&base[gap_b..b_end], &next[gap_n..n_end], gap_b) {
+    if let Some(h) = single_hunk_spans(&base[gap_b..b_end], &next[gap_n..n_end], gap_b, gap_n) {
         hunks.push(h);
     }
     hunks
 }
+fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
+    differences_spans(base, next)
+        .into_iter()
+        .map(|(bs, ns)| (bs, &next[ns]))
+        .collect()
+}
+fn is_token_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace() || b"{}[](),;".contains(&b)
+}
+/// Expand character-level hunks onto whole Sieve token boundaries so merges
+/// never splice characters inside a string, number, or identifier.
+fn token_hunks<'a>(
+    base: &str,
+    next: &'a str,
+    tokens: &[Range<usize>],
+) -> Vec<(Range<usize>, &'a str)> {
+    let raw = differences_spans(base, next);
+    let mut snapped: Vec<(Range<usize>, Range<usize>)> = Vec::with_capacity(raw.len());
+    for (b_span, n_span) in raw {
+        let rep = &next[n_span.clone()];
+        let mut s = b_span.start;
+        let mut e = b_span.end;
+        for t in tokens {
+            let touches = if b_span.is_empty() {
+                (t.start < b_span.start && b_span.start < t.end)
+                    || (b_span.start == t.end
+                        && rep.as_bytes().first().is_some_and(|&b| !is_token_boundary(b)))
+                    || (b_span.start == t.start
+                        && rep.as_bytes().last().is_some_and(|&b| !is_token_boundary(b)))
+            } else {
+                b_span.start < t.end && t.start < b_span.end
+            };
+            if touches {
+                s = s.min(t.start);
+                e = e.max(t.end);
+            }
+        }
+        let dl = b_span.start - s;
+        let dr = e - b_span.end;
+        let ns = (n_span.start - dl)..(n_span.end + dr);
+        if let Some((pb, pn)) = snapped.last_mut() {
+            if s < pb.end || (s == pb.end && pb.start < pb.end && s < e) {
+                pb.end = pb.end.max(e);
+                pn.end = pn.end.max(ns.end);
+                continue;
+            }
+        }
+        snapped.push((s..e, ns));
+    }
+    snapped
+        .into_iter()
+        .map(|(bs, ns)| (bs, &next[ns]))
+        .collect()
+}
 fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
-    let local = differences(base, mine);
-    let remote = differences(base, server);
+    let base_tokens = crate::server_rules::tokens(base)?;
+    let local = token_hunks(base, mine, &base_tokens);
+    let remote = token_hunks(base, server, &base_tokens);
     let conflict =
         || Err("The same part changed on the server. Review both versions before saving.".into());
     let mut out = String::with_capacity(server.len().max(mine.len()));
@@ -750,8 +811,11 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                         out.push_str(&base[pos..ls.start]);
                         out.push_str(lt);
                         pos = ls.end;
-                    } else if ls.is_empty() {
-                        // Two insertions at the same offset: keep both.
+                    } else if ls.is_empty()
+                        && Script::parse(rt).is_ok()
+                        && Script::parse(lt).is_ok()
+                    {
+                        // Two whole-rule/command insertions at the same token boundary: keep both.
                         out.push_str(&base[pos..ls.start]);
                         out.push_str(rt);
                         out.push_str(lt);
@@ -803,6 +867,161 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
     out.push_str(&base[pos..]);
     Script::parse(&out)?;
     Ok(out)
+}
+fn conflict_lines(mine: &str, server: &str) -> (Vec<ConflictLine>, Vec<ConflictLine>) {
+    let m: Vec<&str> = mine.lines().collect();
+    let s: Vec<&str> = server.lines().collect();
+    let mut m_same = vec![false; m.len()];
+    let mut s_same = vec![false; s.len()];
+    if !m.is_empty() && !s.is_empty() && m.len().saturating_mul(s.len()) <= 250_000 {
+        let cols = s.len() + 1;
+        let mut dp = vec![0u32; (m.len() + 1) * cols];
+        for i in (0..m.len()).rev() {
+            for j in (0..s.len()).rev() {
+                dp[i * cols + j] = if m[i] == s[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m.len() && j < s.len() {
+            if m[i] == s[j] {
+                m_same[i] = true;
+                s_same[j] = true;
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    } else {
+        for (i, (a, b)) in m.iter().zip(s.iter()).enumerate() {
+            if a == b {
+                m_same[i] = true;
+                s_same[i] = true;
+            }
+        }
+    }
+    let to_lines = |lines: &[&str], same: &[bool]| -> Vec<ConflictLine> {
+        if lines.is_empty() {
+            return vec![ConflictLine {
+                text: "".into(),
+                changed: false,
+            }];
+        }
+        lines
+            .iter()
+            .zip(same)
+            .map(|(line, &eq)| ConflictLine {
+                text: crate::bidi::strip_bidi_controls(line).into(),
+                changed: !eq,
+            })
+            .collect()
+    };
+    (to_lines(&m, &m_same), to_lines(&s, &s_same))
+}
+fn extract_error_line(error: &str) -> Option<usize> {
+    let lower = error.to_ascii_lowercase();
+    let idx = lower.find("line ")?;
+    error[idx + 5..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+fn strip_sieve_response(raw: &str) -> String {
+    let s = raw.trim();
+    let rest = s
+        .strip_prefix("NO ")
+        .or_else(|| s.strip_prefix("BYE "))
+        .or_else(|| s.strip_prefix("no "))
+        .or_else(|| s.strip_prefix("bye "))
+        .unwrap_or(s)
+        .trim();
+    if let Some(inner) = rest.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        rest.to_owned()
+    }
+}
+pub(super) fn friendly_server_error(raw: &str, ui: &Desktop) -> (String, Option<String>) {
+    let lower = raw.to_ascii_lowercase();
+    let clean = strip_sieve_response(raw);
+    if let Some(line) = extract_error_line(raw) {
+        let detail = clean
+            .split_once(':')
+            .map(|(_, r)| r.trim())
+            .filter(|r| !r.is_empty());
+        let msg = match detail {
+            Some(reason) => format!(
+                "{}: {}",
+                crate::i18n::tr_fmt("Rule syntax error on line {}", &[&line]),
+                crate::bidi::strip_bidi_controls(reason)
+            ),
+            None => crate::i18n::tr_fmt("Rule syntax error on line {}", &[&line]),
+        };
+        return (msg, Some(raw.to_owned()));
+    }
+    if lower.contains("authentication failed")
+        || lower.contains("auth failed")
+        || lower.contains("invalid credentials")
+        || lower.contains("login failed")
+        || lower.contains("bad username")
+        || lower.contains("wrong password")
+        || lower.contains("unauthorized")
+        || lower.contains("no compatible managesieve sign-in")
+    {
+        return (
+            tr(
+                ui,
+                "Sign-in rejected by the server. Check your password or reconnect this account.",
+            ),
+            Some(raw.to_owned()),
+        );
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("10060") {
+        return (
+            tr(ui, "The server took too long to respond. Try again."),
+            Some(raw.to_owned()),
+        );
+    }
+    if lower.contains("actively refused")
+        || lower.contains("connection refused")
+        || lower.contains("10061")
+        || lower.contains("os error")
+        || lower.contains("could not find")
+        || lower.contains("failed to lookup")
+        || lower.contains("network is unreachable")
+        || lower.contains("host unreachable")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+    {
+        return (
+            tr(
+                ui,
+                "Can't reach the server. Check your connection and try again.",
+            ),
+            Some(raw.to_owned()),
+        );
+    }
+    if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
+        return (
+            tr(ui, "Couldn't verify a secure connection to the server."),
+            Some(raw.to_owned()),
+        );
+    }
+    if raw.starts_with("NO ") || raw.starts_with("BYE ") || raw == "NO" || raw == "BYE" {
+        return (
+            tr(ui, "The server rejected this rule change."),
+            Some(raw.to_owned()),
+        );
+    }
+    (tr(ui, raw), None)
 }
 fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
     let mut merged = fresh.clone();
@@ -885,11 +1104,14 @@ impl Workspace {
                         .nth(1)
                         .is_some_and(|v| v == self.fields[i].value);
                     if uses_vars {
-                        if self.fields[i - 1].choices.row_count() > 0 {
+                        if !self.fields[i - 1].editable_choices
+                            && self.fields[i - 1].choices.row_count() > 0
+                        {
                             self.fields[i - 1].choices = Default::default();
                             ui.get_fields().set_row_data(i - 1, self.fields[i - 1].clone());
                         }
-                    } else if !saved_choices.is_empty()
+                    } else if !self.fields[i - 1].editable_choices
+                        && !saved_choices.is_empty()
                         && self.fields[i - 1].choices.row_count() == 0
                         && !self.fields[i - 1].value.contains("${")
                     {
@@ -917,8 +1139,78 @@ impl Workspace {
         }
         self.server.revision += 1;
         ui.set_rule_error_index(index);
+        ui.set_rule_error_rule_index(-1);
         ui.set_rule_error(edit_error.unwrap_or_default().into());
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         Some(self.server.revision)
+    }
+    pub(super) fn show_rule_line_error(&self, error: &str, ui: &Desktop) -> bool {
+        let Some(line) = extract_error_line(error) else {
+            return false;
+        };
+        let Some(e) = self.server.editor.as_ref() else {
+            return false;
+        };
+        let script = source(&e.draft);
+        let ast = Script::parse(script).ok();
+        let line_of = |at: usize| {
+            let clamped = at.min(script.len());
+            script[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+        };
+        let binding_span = |i: usize, b: &Binding| -> Option<Range<usize>> {
+            match b {
+                Binding::Token(span, _) => Some(span.clone()),
+                Binding::Option(opt) if !opt.span.is_empty() => Some(opt.span.clone()),
+                Binding::Condition(idx) => ast.as_ref()?.nodes.get(*idx).map(|n| n.span.clone()),
+                Binding::Heading => {
+                    let idx = usize::try_from(self.fields.get(i)?.node_index).ok()?;
+                    ast.as_ref()?.nodes.get(idx).map(|n| n.span.clone())
+                }
+                _ => None,
+            }
+        };
+        let mut best_field = None;
+        let mut best_heading = None;
+        let mut best_covering = None;
+        let mut nearest_before = None;
+        for (i, b) in e.bindings.iter().enumerate() {
+            let Some(span) = binding_span(i, b) else {
+                continue;
+            };
+            let start_line = line_of(span.start);
+            let end_line = line_of(span.end.saturating_sub(1).max(span.start));
+            let is_heading = self.fields.get(i).is_some_and(|f| f.heading);
+            if start_line == line {
+                if !is_heading && best_field.is_none() {
+                    best_field = Some(i);
+                } else if is_heading && best_heading.is_none() {
+                    best_heading = Some(i);
+                }
+            } else if start_line <= line && line <= end_line && best_covering.is_none() {
+                best_covering = Some(i);
+            }
+            if start_line <= line {
+                nearest_before = Some(i);
+            }
+        }
+        let Some(field_idx) = best_field
+            .or(best_heading)
+            .or(best_covering)
+            .or(nearest_before)
+            .or_else(|| (!self.fields.is_empty()).then_some(0))
+        else {
+            return false;
+        };
+        let rule_idx = (0..=field_idx)
+            .rev()
+            .find(|&k| self.fields.get(k).is_some_and(|f| f.heading))
+            .unwrap_or(field_idx);
+        let (friendly_msg, _) = friendly_server_error(error, ui);
+        ui.set_rule_error_rule_index(rule_idx as i32);
+        ui.set_rule_error_index(field_idx as i32);
+        ui.set_rule_error(friendly_msg.into());
+        true
     }
     pub(crate) fn rule_check(&self, revision: u64, ui: &Desktop) -> Option<Value> {
         if self.server.revision != revision {
@@ -948,26 +1240,16 @@ impl Workspace {
             return;
         }
         let error = result.err().unwrap_or_default();
-        if let Some(line) = error
-            .split("line ")
-            .nth(1)
-            .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            let e = self.server.editor.as_ref().unwrap();
-            let script = source(&e.draft);
-            if let Some(i) = e.bindings.iter().position(|b| {
-                let at = match b {
-                    Binding::Token(span, _) => span.start,
-                    Binding::Option(opt) => opt.span.start,
-                    _ => return false,
-                };
-                script[..at].bytes().filter(|b| *b == b'\n').count() + 1 == line
-            }) {
-                ui.set_rule_error_index(i as i32)
-            }
+        if error.is_empty() {
+            ui.set_rule_error("".into());
+            ui.set_rule_error_index(-1);
+            ui.set_rule_error_rule_index(-1);
+            return;
         }
-        ui.set_rule_error(error.into());
+        if !self.show_rule_line_error(&error, ui) {
+            let (friendly_msg, _) = friendly_server_error(&error, ui);
+            ui.set_rule_error(friendly_msg.into());
+        }
     }
     pub(in crate::workspace::server) fn edit_server(
         &mut self,
@@ -1082,7 +1364,10 @@ impl Workspace {
             ui.set_rule_conflict(msg.clone().into());
             ui.set_rule_conflict_mine("".into());
             ui.set_rule_conflict_server("".into());
+            ui.set_rule_conflict_mine_lines(model(vec![]));
+            ui.set_rule_conflict_server_lines(model(vec![]));
             ui.set_rule_error_index(0);
+            ui.set_rule_error_rule_index(-1);
             ui.set_status(msg.into());
             return true;
         }
@@ -1154,45 +1439,49 @@ impl Workspace {
         let overlap = !fresh.is_null()
             && !locked(&fresh)
             && reapply(&e.before, &preview.draft, &fresh).is_err();
-        let msg = if fresh.is_null() {
+        let summary_change = crate::bidi::strip_bidi_controls(&changes.join("\n"));
+        let bounded_change: String = summary_change.lines().take(2).collect::<Vec<_>>().join("\n");
+        let banner_msg = if fresh.is_null() {
             tr(ui, "The rule was deleted on the server.")
         } else if overlap {
-            format!(
-                "{}\n{}\n{}",
-                tr(
-                    ui,
-                    "The same part changed on the server. Review both versions before saving."
-                ),
-                tr(ui, "Server changes"),
-                crate::bidi::strip_bidi_controls(&changes.join("\n"))
+            tr(
+                ui,
+                "The same part changed on the server. Review both versions before saving.",
             )
         } else {
-            format!(
-                "{}\n{}",
-                tr(ui, "Server changes"),
-                crate::bidi::strip_bidi_controls(&changes.join("\n"))
-            )
+            format!("{}\n{}", tr(ui, "Server changes"), bounded_change)
+        };
+        let footer_msg = if fresh.is_null() {
+            tr(ui, "The rule was deleted on the server.")
+        } else if bounded_change.is_empty() {
+            banner_msg.clone()
+        } else {
+            format!("{}\n{}", tr(ui, "Server changes"), bounded_change)
         };
         if fresh.is_null() || locked(&fresh) {
             ui.set_form_actions(strings(&["Cancel"]));
             ui.set_rule_conflict_mine(draft_text.into());
             ui.set_rule_conflict_server("".into());
-        } else if overlap {
-            ui.set_form_actions(strings(&["Cancel", "Load server version"]));
-            ui.set_rule_conflict_mine(draft_text.into());
-            ui.set_rule_conflict_server(server_text.into());
+            ui.set_rule_conflict_mine_lines(model(vec![]));
+            ui.set_rule_conflict_server_lines(model(vec![]));
+            ui.set_rule_draft_open(true);
         } else {
+            let (mine_lines, server_lines) = conflict_lines(&draft_text, &server_text);
             ui.set_form_actions(strings(&[
                 "Cancel",
                 "Load server version",
                 "Reapply my changes",
             ]));
-            ui.set_rule_conflict_mine("".into());
-            ui.set_rule_conflict_server("".into());
+            ui.set_rule_conflict_mine(draft_text.into());
+            ui.set_rule_conflict_server(server_text.into());
+            ui.set_rule_conflict_mine_lines(model(mine_lines));
+            ui.set_rule_conflict_server_lines(model(server_lines));
         }
         e.remote = Some(fresh);
-        ui.set_rule_conflict(msg.clone().into());
-        ui.set_status(msg.into());
+        ui.set_rule_conflict(banner_msg.into());
+        ui.set_status(footer_msg.into());
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         true
     }
     fn show_server_editor(&mut self, mut e: Editor, ui: &Desktop) -> Result<()> {
@@ -1247,8 +1536,14 @@ impl Workspace {
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_mine("".into());
         ui.set_rule_conflict_server("".into());
+        ui.set_rule_conflict_mine_lines(model(vec![]));
+        ui.set_rule_conflict_server_lines(model(vec![]));
+        ui.set_rule_draft_open(true);
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
+        ui.set_rule_error_rule_index(-1);
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         self.server.editor = Some(e);
         Ok(())
     }
@@ -1283,9 +1578,12 @@ impl Workspace {
                         "Loaded server version. Your previous draft is shown below to copy.",
                     );
                     ui.set_rule_conflict(note.clone().into());
-                    ui.set_rule_conflict_mine(draft_copy.clone().into());
+                    ui.set_rule_conflict_mine(draft_copy.into());
                     ui.set_rule_conflict_server("".into());
-                    ui.set_status(format!("{note}\n{draft_copy}").into());
+                    ui.set_rule_conflict_mine_lines(model(vec![]));
+                    ui.set_rule_conflict_server_lines(model(vec![]));
+                    ui.set_rule_draft_open(true);
+                    ui.set_status(note.into());
                     return Ok(None);
                 }
                 if action != "Reapply my changes" {
@@ -1309,9 +1607,16 @@ impl Workspace {
                         } else {
                             source(&fresh).to_owned()
                         };
-                        ui.set_form_actions(strings(&["Cancel", "Load server version"]));
+                        let (mine_lines, server_lines) = conflict_lines(&draft_copy, &server_copy);
+                        ui.set_form_actions(strings(&[
+                            "Cancel",
+                            "Load server version",
+                            "Reapply my changes",
+                        ]));
                         ui.set_rule_conflict_mine(draft_copy.into());
                         ui.set_rule_conflict_server(server_copy.into());
+                        ui.set_rule_conflict_mine_lines(model(mine_lines));
+                        ui.set_rule_conflict_server_lines(model(server_lines));
                         return Err(tr(ui, &err.to_string()).into());
                     }
                 }
@@ -1413,5 +1718,19 @@ mod r4_editor {
         assert!(reapply(&old, &mine, &theirs).is_err(), "equal differing span must conflict");
         let same = reapply(&old, &mine, &mine).unwrap();
         assert_eq!(same["script"], mine["script"]);
+    }
+    #[test]
+    fn r5_reapply_same_token_old_a_old_b_conflicts() {
+        let old = json!({"script": r#"if header :is "Subject" "old" { keep; }"#});
+        let mine = json!({"script": r#"if header :is "Subject" "oldA" { keep; }"#});
+        let fresh = json!({"script": r#"if header :is "Subject" "oldB" { keep; }"#});
+        let res = reapply(&old, &mine, &fresh);
+        assert!(res.is_err(), "oldA/oldB inside one string must conflict, got: {res:?}");
+
+        let n_old = json!({"script": "if size :over 10 { keep; }"});
+        let n_mine = json!({"script": "if size :over 100 { keep; }"});
+        let n_fresh = json!({"script": "if size :over 105 { keep; }"});
+        let n_res = reapply(&n_old, &n_mine, &n_fresh);
+        assert!(n_res.is_err(), "same numeric token edited by both sides must conflict, got: {n_res:?}");
     }
 }

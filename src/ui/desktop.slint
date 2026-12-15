@@ -7,7 +7,8 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string], suggestions:[string], heading:bool, removable:bool, advanced:bool, draggable:bool, node-index:int  }
+export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string], editable-choices:bool, suggestions:[string], heading:bool, removable:bool, advanced:bool, draggable:bool, node-index:int }
+export struct ConflictLine { text: string, changed: bool }
 export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, hijri: string, date-label: string, today: bool, selected: bool }
@@ -44,6 +45,9 @@ global Colors {
     out property <color> hover: dark ? #3c3647 : #d6cfe8;
     out property <color> chip: dark ? #40366a : #ddd4ff;
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
+}
+global Modal {
+    in-out property <bool> open;
 }
 export global Dir {
     in-out property <bool> rtl;
@@ -254,8 +258,9 @@ component Action inherits Rectangle {
             }
         }
     }
+    in property <bool> modal: false;
     keys := FocusScope {
-        enabled: root.enabled;
+        enabled: root.enabled && (root.modal || !Modal.open);
         changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (e.text == Key.Escape) { Tips.dismiss(); }
@@ -337,6 +342,7 @@ component InfoLink inherits Rectangle {
         }
     }
     keys := FocusScope {
+        enabled: !Modal.open;
         changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (e.text == Key.Escape) { Tips.dismiss(); }
@@ -504,6 +510,110 @@ component ThreadCard inherits Rectangle {
         }
         if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
         if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; horizontal-alignment:Dir.start; }
+    }
+}
+component ConflictPane inherits Rectangle {
+    in property <string> heading;
+    in property <[ConflictLine]> lines;
+    in property <bool> server-tint;
+    horizontal-stretch: 1;
+    height: 156px;
+    background: Colors.list;
+    border-width: 1px;
+    border-color: Colors.edge;
+    border-radius: 6px;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        Label { text: root.heading; color: Colors.muted; font-size: 12px; font-weight: 600; height: 18px; horizontal-alignment: Dir.start; }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            VerticalLayout {
+                alignment: start;
+                spacing: 2px;
+                for line in root.lines: Rectangle {
+                    background: !line.changed ? transparent
+                        : root.server-tint ? (Colors.dark ? #1e3a4c : #e6f3ff)
+                        : (Colors.dark ? #4a2436 : #fde8ef);
+                    border-radius: 3px;
+                    HorizontalLayout {
+                        padding-left: 6px; padding-right: 6px; padding-top: 2px; padding-bottom: 2px;
+                        Text {
+                            text: line.text;
+                            color: !line.changed ? Colors.ink
+                                : root.server-tint ? (Colors.dark ? #bae0ff : #0b4c8c)
+                                : (Colors.dark ? #ffc4d6 : #8a1230);
+                            font-size: 12px;
+                            font-weight: line.changed ? 600 : 400;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+component HeaderPicker inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <[string]> choices;
+    in property <bool> open;
+    callback toggle();
+    callback edited(string);
+    callback picked(string);
+    spacing: 4px;
+    FlexboxLayout {
+        flex-direction: Dir.row;
+        flex-wrap: no-wrap;
+        alignment: stretch;
+        spacing: 4px;
+        height: 32px;
+        hdr-input := LineEdit {
+            horizontal-stretch: 1;
+            horizontal-alignment: Dir.start;
+            property <string> shown-value: root.value;
+            text: self.shown-value;
+            changed shown-value => { self.text = self.shown-value; }
+            accessible-label: root.label;
+            edited(s) => { root.edited(s); }
+        }
+        Action {
+            modal: true;
+            width: 32px;
+            height: 32px;
+            icon: @image-url("icons/drop.svg");
+            hint: @tr("Choose a header");
+            trigger => { root.toggle(); }
+        }
+    }
+    if root.open: Rectangle {
+        height: 148px;
+        background: Colors.paper;
+        border-width: 1px;
+        border-color: Colors.edge;
+        border-radius: 5px;
+        ScrollView {
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                alignment: start;
+                for choice in root.choices: Action {
+                    modal: true;
+                    height: 26px;
+                    text: choice;
+                    selected: choice == hdr-input.text;
+                    trigger => {
+                        hdr-input.text = choice;
+                        root.picked(choice);
+                    }
+                }
+            }
+        }
     }
 }
 component RuleGrip inherits FocusScope {
@@ -794,7 +904,14 @@ export component Desktop inherits Window {
     in property <string> rule-conflict;
     in property <string> rule-conflict-mine;
     in property <string> rule-conflict-server;
+    in property <[ConflictLine]> rule-conflict-mine-lines;
+    in property <[ConflictLine]> rule-conflict-server-lines;
+    in-out property <bool> rule-draft-open: true;
     in property <int> rule-error-index: -1;
+    in property <int> rule-error-rule-index: -1;
+    in-out property <int> rule-picker-open-index: -1;
+    in property <string> status-details;
+    in-out property <bool> status-details-open: false;
     callback drag-rule(int,int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string); callback language(string); callback toggle-hijri(bool);
@@ -875,7 +992,7 @@ export component Desktop inherits Window {
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
+    changed form => { Modal.open = root.form != ""; flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -977,6 +1094,11 @@ export component Desktop inherits Window {
         if (id == "Light") { return @tr("Light"); }
         if (id == "Dark") { return @tr("Dark"); }
         if (id == "Reapply my changes") { return @tr("Reapply my changes"); }
+        if (id == "Load server version") { return @tr("Load server version"); }
+        if (id == "Apply") { return @tr("Apply"); }
+        if (id == "Use an app password instead") { return @tr("Use an app password instead"); }
+        if (id == "Server settings") { return @tr("Server settings"); }
+        if (id == "Sign in") { return @tr("Sign in"); }
         if (id == "Check") { return @tr("Check"); }
         if (id == "Test rule") { return @tr("Test rule"); }
         if (id == "Add") { return @tr("Add"); }
@@ -991,7 +1113,7 @@ export component Desktop inherits Window {
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
-    shortcuts := FocusScope { key-pressed(e) => {
+    shortcuts := FocusScope { enabled: !Modal.open; key-pressed(e) => {
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
             if e.text == Key.Return { root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
             if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
@@ -1218,6 +1340,7 @@ export component Desktop inherits Window {
                         padding:6px; spacing:4px; vertical-stretch:0;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
                             ComboBox {
+                                enabled: !Modal.open;
                                 model: [@tr("This folder"), @tr("All folders")];
                                 property <string> shown-value: root.tr-search-scope(root.search-scope);
                                 current-value: self.shown-value;
@@ -1229,6 +1352,7 @@ export component Desktop inherits Window {
                                 }
                             }
                             ComboBox {
+                                enabled: !Modal.open;
                                 model: root.filter-date == "Custom dates"
                                     ? [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year"), @tr("Custom dates")]
                                     : [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year")];
@@ -2130,6 +2254,7 @@ export component Desktop inherits Window {
                                 accessible-action-default => { root.toggle-ask-pictures(!root.ask-before-pictures); }
                                 forward-focus: ask-keys;
                                 ask-keys := FocusScope {
+                                    enabled: !Modal.open;
                                     key-pressed(e) => {
                                         if (e.text == Key.Return || e.text == " ") {
                                             root.toggle-ask-pictures(!root.ask-before-pictures);
@@ -2407,7 +2532,10 @@ export component Desktop inherits Window {
     // A dialog: Escape closes it, Ctrl+Enter sends a new message. Ctrl+Enter
     // is taken before the message body sees it; Escape is left to a field
     // that uses it first.
-    if root.form!="": FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
+    if root.form!="": form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
+        property <string> conflict-banner: root.rule-conflict;
+        init => { self.focus(); }
+        changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
         capture-key-pressed(e) => {
             if (e.text == Key.Return && e.modifiers.control) {
                 root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
@@ -2416,9 +2544,17 @@ export component Desktop inherits Window {
             return reject;
         }
         key-pressed(e) => {
+            if (e.text == Key.Escape && root.rule-picker-open-index >= 0) {
+                root.rule-picker-open-index = -1;
+                return accept;
+            }
             root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
-            if (root.key-result == "") { return reject; }
-            return accept;
+            if (root.key-result != "") { return accept; }
+            if (e.text == Key.Escape) {
+                root.submit("Cancel");
+                return accept;
+            }
+            return reject;
         }
         Rectangle {background:#0006; TouchArea {}
         Rectangle { width:min(root.rule-conflict-server != "" ? 760px : 580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
@@ -2427,28 +2563,54 @@ export component Desktop inherits Window {
                 ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.rule-conflict!="": Label {text:root.rule-conflict;color:Colors.accent;wrap:word-wrap;horizontal-alignment:Dir.start;}
-                        if root.rule-conflict-mine!="" || root.rule-conflict-server!="": HorizontalLayout {
-                            spacing:8px;
-                            if root.rule-conflict-mine!="": VerticalLayout {
-                                horizontal-stretch:1;
-                                spacing:3px;
-                                Label {text:@tr("Your draft");color:Colors.muted;font-size:12px;horizontal-alignment:Dir.start;}
-                                TextEdit {preferred-height:110px;text:root.rule-conflict-mine;read-only:true;wrap:word-wrap;accessible-label:@tr("Your draft");}
+                        if root.rule-conflict-server!="": FlexboxLayout {
+                            flex-direction: Dir.row;
+                            flex-wrap: no-wrap;
+                            alignment: stretch;
+                            spacing: 10px;
+                            padding-right: 14px;
+                            height: 156px;
+                            ConflictPane { heading: @tr("Your draft"); lines: root.rule-conflict-mine-lines; server-tint: false; }
+                            ConflictPane { heading: @tr("Server version"); lines: root.rule-conflict-server-lines; server-tint: true; }
+                        }
+                        if root.rule-conflict-mine!="" && root.rule-conflict-server=="": VerticalLayout {
+                            spacing: 4px;
+                            padding-right: 14px;
+                            FlexboxLayout {
+                                flex-direction: Dir.row;
+                                flex-wrap: no-wrap;
+                                alignment: start;
+                                spacing: 8px;
+                                height: 28px;
+                                Action {
+                                    modal: true;
+                                    height: 26px;
+                                    text: root.rule-draft-open ? @tr("Hide previous draft") : @tr("Your previous draft");
+                                    trigger => { root.rule-draft-open = !root.rule-draft-open; }
+                                }
                             }
-                            if root.rule-conflict-server!="": VerticalLayout {
-                                horizontal-stretch:1;
-                                spacing:3px;
-                                Label {text:@tr("Server version");color:Colors.muted;font-size:12px;horizontal-alignment:Dir.start;}
-                                TextEdit {preferred-height:110px;text:root.rule-conflict-server;read-only:true;wrap:word-wrap;accessible-label:@tr("Server version");}
+                            if root.rule-draft-open: TextEdit {
+                                height: 130px;
+                                text: root.rule-conflict-mine;
+                                read-only: true;
+                                wrap: word-wrap;
+                                accessible-label: @tr("Your previous draft");
                             }
                         }
-                        for field[i] in root.fields: VerticalLayout{spacing:3px;padding-right:root.mode=="Rules" ? 10px : 0px;
-                            HorizontalLayout {
-                                if field.removable && root.rtl: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
-                                if field.draggable && !root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
-                                Label{text:field.label;color:field.advanced || field.heading ? Colors.accent : Colors.body;height:22px;horizontal-stretch:1;horizontal-alignment: root.rtl ? right : left;}
-                                if field.draggable && root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
-                                if field.removable && !root.rtl: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                        for field[i] in root.fields: VerticalLayout{
+                            property <bool> is-err: root.rule-error != "" && (i == root.rule-error-index || (field.heading && i == root.rule-error-rule-index));
+                            spacing:3px;padding-right:root.mode=="Rules" ? 10px : 0px;
+                            Rectangle {
+                                background: is-err ? (Colors.dark ? #3d222c : #fff0f3) : transparent;
+                                border-radius: 4px;
+                                height: 22px;
+                                HorizontalLayout {
+                                    if field.removable && root.rtl: Action {modal:true;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                    if field.draggable && !root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
+                                    Label{text:field.label;color:is-err ? (Colors.dark ? #ff9288 : #b42318) : (field.advanced || field.heading ? Colors.accent : Colors.body);font-weight:is-err ? 600 : 400;height:22px;horizontal-stretch:1;horizontal-alignment: root.rtl ? right : left;}
+                                    if field.draggable && root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
+                                    if field.removable && !root.rtl: Action {modal:true;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                }
                             }
                             if field.choices.length==0 && !field.multiline && !field.heading && field.suggestions.length==0: LineEdit{
                                 horizontal-alignment:field.secret ? left : Dir.start;
@@ -2456,7 +2618,7 @@ export component Desktop inherits Window {
                                 text:self.shown-value;
                                 changed shown-value => { self.text = self.shown-value; }
                                 accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
-                            if field.suggestions.length>0: VerticalLayout {
+                            if field.choices.length==0 && field.suggestions.length>0: VerticalLayout {
                                 input := LineEdit {horizontal-alignment:Dir.start;
                                     property <string> shown-value:field.value;
                                     text:self.shown-value;
@@ -2464,17 +2626,26 @@ export component Desktop inherits Window {
                                     accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                                 if input.has-focus: HorizontalLayout {alignment:start;
                                     for suggestion[j] in root.rule-suggestions(field.suggestions,input.text): HorizontalLayout {
-                                        if j < 4: Action {text:suggestion; height:24px;trigger=>{input.text=suggestion;root.change-field(i,suggestion);}}
+                                        if j < 4: Action {modal:true;text:suggestion; height:24px;trigger=>{input.text=suggestion;root.change-field(i,suggestion);}}
                                     }
                                 }
+                            }
+                            if field.choices.length>0 && field.editable-choices: HeaderPicker {
+                                label: field.label;
+                                value: field.value;
+                                choices: field.choices;
+                                open: root.rule-picker-open-index == i;
+                                toggle => { root.rule-picker-open-index = root.rule-picker-open-index == i ? -1 : i; }
+                                edited(s) => { root.change-field(i, s); }
+                                picked(s) => { root.rule-picker-open-index = -1; root.change-field(i, s); }
                             }
                             if field.advanced: VerticalLayout {
                                 StyledText {text:root.highlight-sieve(advanced-code.text);default-color:Colors.body;default-font-size:12px;}
                                 advanced-code := TextEdit {preferred-height:90px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             }
                             if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
-                            if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.accent;wrap:word-wrap;}
-                            if field.choices.length>0: Rectangle {
+                            if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
+                            if field.choices.length>0 && !field.editable-choices: Rectangle {
                                 preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
                                 picker := ComboBox {
                                 width:parent.width;
@@ -2502,15 +2673,15 @@ export component Desktop inherits Window {
                             Label {text:@tr("Select text to format it. Preview shows the formatted message.");color:Colors.muted;font-size:12px;height:18px;}
                             FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; spacing:2px;alignment:start;height:32px;
                                 for style in ["Bold","Italic","Underline","Bullets","Numbers","Small","Large","Clear"]: IconAction {
-                                    preserve-focus:true; command:style;
+                                    modal:true; preserve-focus:true; command:style;
                                     trigger=>{root.format-text(style,writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,"");}
                                 }
                             }
                             FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px;height:32px;
                                 url := LineEdit { placeholder-text:"https://";horizontal-alignment:left;accessible-label:@tr("Link address");horizontal-stretch:1;}
-                                IconAction {preserve-focus:true;command:"Link";trigger=>{root.format-text("Link",writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,url.text);}}
-                                IconAction {preserve-focus:true;command:"Insert picture";trigger=>{root.picture(false,writer.cursor-position-byte-offset);}}
-                                IconAction {preserve-focus:true;command:"Paste picture";trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
+                                IconAction {modal:true;preserve-focus:true;command:"Link";trigger=>{root.format-text("Link",writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,url.text);}}
+                                IconAction {modal:true;preserve-focus:true;command:"Insert picture";trigger=>{root.picture(false,writer.cursor-position-byte-offset);}}
+                                IconAction {modal:true;preserve-focus:true;command:"Paste picture";trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
                             }
                             Rectangle {border-width:1px;border-color:writer.has-focus ? Colors.accent : Colors.edge;border-radius:5px;height:174px;
                                 edit-scroll := ScrollView {x:6px;y:6px;width:parent.width - 12px;height:parent.height - 12px;content-width:self.width;
@@ -2531,8 +2702,8 @@ export component Desktop inherits Window {
                                 }
                             }
                             FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:5px;height:32px;
-                                Action {text:@tr("Preview");trigger=>{root.format-text("Preview",0,0,"");}}
-                                if root.has-quote: Action {text:@tr("Remove quoted message");trigger=>{root.has-quote=false;root.body-edited(root.editor-body);}}
+                                Action {modal:true;text:@tr("Preview");trigger=>{root.format-text("Preview",0,0,"");}}
+                                if root.has-quote: Action {modal:true;text:@tr("Remove quoted message");trigger=>{root.has-quote=false;root.body-edited(root.editor-body);}}
                             }
                             for block in root.preview-blocks: VerticalLayout {spacing:4px;
                                 if block.has-text: StyledText {text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:block.font-px * 1px;horizontal-alignment:block.rtl ? right : left;}
@@ -2545,16 +2716,44 @@ export component Desktop inherits Window {
                                 Rectangle {width:18px; Image {width:15px;height:15px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
                                 Label{text:f.name;horizontal-stretch:1;}
                                 Label{text:f.size;color:Colors.muted;font-size:11px;horizontal-alignment:Dir.end;width:72px;}
-                                Action{text:@tr("Remove");hint:@tr("Remove {}", f.name);trigger=>{if (!root.busy){root.remove-file(i);}}}
+                                Action{modal:true;text:@tr("Remove");hint:@tr("Remove {}", f.name);trigger=>{if (!root.busy){root.remove-file(i);}}}
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;height:32px;
-                                Action{text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
+                                Action{modal:true;text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
                             }
                         }
                     }
                 }
-                if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.sign-in-status!="" || root.status!="": VerticalLayout {
+                    spacing: 4px;
+                    Label {
+                        text: root.sign-in-status!="" ? root.sign-in-status : root.status;
+                        color: Colors.muted;
+                        wrap: word-wrap;
+                        max-height: 54px;
+                        overflow: elide;
+                    }
+                    if root.status-details != "": FlexboxLayout {
+                        flex-direction: Dir.row;
+                        flex-wrap: no-wrap;
+                        alignment: start;
+                        height: 26px;
+                        Action {
+                            modal: true;
+                            height: 24px;
+                            text: root.status-details-open ? @tr("Hide details") : @tr("Details");
+                            trigger => { root.status-details-open = !root.status-details-open; }
+                        }
+                    }
+                    if root.status-details != "" && root.status-details-open: TextEdit {
+                        height: 76px;
+                        text: root.status-details;
+                        read-only: true;
+                        wrap: word-wrap;
+                        accessible-label: @tr("Details");
+                    }
+                }
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{modal:true;text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

@@ -4260,3 +4260,51 @@ msgstr "عدد النصوص الحرفية في ManageSieve أكبر من الم
 
 msgid "Too many Sieve scripts"
 msgstr "عدد برامج Sieve النصية أكبر من المسموح"
+
+msgid "Apply"
+msgstr "تطبيق"
+
+msgid "Use an app password instead"
+msgstr "استخدام كلمة مرور تطبيق بدلًا من ذلك"
+
+msgid "Server settings"
+msgstr "إعدادات الخادم"
+
+msgid "Sign in"
+msgstr "تسجيل الدخول"
+
+msgid "Your previous draft"
+msgstr "مسودتك السابقة"
+
+msgid "Hide previous draft"
+msgstr "إخفاء المسودة السابقة"
+
+msgid "Choose a header"
+msgstr "اختر ترويسة"
+
+msgid "Details"
+msgstr "التفاصيل"
+
+msgid "Hide details"
+msgstr "إخفاء التفاصيل"
+
+msgid "Can't tell here; this rule will be checked on the server"
+msgstr "لا يمكن التحقق هنا؛ سيُتحقق من هذه القاعدة على الخادم"
+
+msgid "Rule syntax error on line {}"
+msgstr "خطأ في صياغة القاعدة في السطر {}"
+
+msgid "Sign-in rejected by the server. Check your password or reconnect this account."
+msgstr "رفض الخادم تسجيل الدخول. تحقق من كلمة المرور أو أعد توصيل هذا الحساب."
+
+msgid "The server took too long to respond. Try again."
+msgstr "استغرق الخادم وقتًا طويلًا للاستجابة. حاول مرة أخرى."
+
+msgid "Can't reach the server. Check your connection and try again."
+msgstr "تعذّر الاتصال بالخادم. تحقق من اتصالك بالإنترنت وحاول مرة أخرى."
+
+msgid "Couldn't verify a secure connection to the server."
+msgstr "تعذّر التحقق من أمان الاتصال بالخادم."
+
+msgid "The server rejected this rule change."
+msgstr "رفض الخادم هذا التعديل على القاعدة."
