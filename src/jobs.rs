@@ -127,8 +127,10 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     }
 }
 
-/// A running provider job: `bareed-desktop --provider` speaking
-/// newline-delimited JSON. Unit tests run the same code on a thread.
+thread_local! { static REFRESH_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) fn set_refresh_worker(refresh:bool) { REFRESH_WORKER.set(refresh); }
+
+/// A running provider job speaking newline-delimited JSON.
 struct Transport<'a> {
     store: &'a Store,
     account: String,
@@ -302,7 +304,13 @@ impl<'a> Transport<'a> {
             if remaining.is_zero() {
                 return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
             }
-            let buf = match self.lines.recv_timeout(remaining) {
+            let interruptible = REFRESH_WORKER.get() && refresh_guard.is_none();
+            if interruptible && crate::updating() {
+                return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
+            }
+            let interval = if interruptible { remaining.min(Duration::from_millis(200)) } else { remaining };
+            let buf = match self.lines.recv_timeout(interval) {
+                Err(mpsc::RecvTimeoutError::Timeout) if interval < remaining => continue,
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(crate::i18n::tr("The mail provider process ended before confirming the operation.").into());

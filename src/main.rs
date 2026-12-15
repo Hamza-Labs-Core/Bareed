@@ -65,22 +65,66 @@ fn wide(s: &str) -> Vec<u16> {
 fn theme_hint(root: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let path = root.join("theme.txt");
-    if !security::plain(root, true).ok()? || !security::plain(&path, false).ok()? {
+    if !security::plain(root.parent()?, true).ok()? || !security::plain(root, true).ok()? || !security::plain(&path, false).ok()? {
         return None;
     }
     let mut mode = String::new();
-    std::fs::File::open(path).ok()?.take(7).read_to_string(&mut mode).ok()?;
+    let mut options = std::fs::File::options();
+    security::nofollow(options.read(true), &path).ok()?;
+    options.open(path).ok()?.take(7).read_to_string(&mut mode).ok()?;
     matches!(mode.as_str(), "Light" | "Dark" | "System").then_some(mode)
 }
 
 fn save_theme_hint(root: &std::path::Path, mode: &str) -> Result<()> {
     use std::io::Write;
-    if matches!(mode, "Light" | "Dark" | "System") && theme_hint(root).as_deref() != Some(mode) {
+    if security::plain(root, true)? && security::plain(root.parent().ok_or("Missing profile directory")?, true)? && matches!(mode, "Light" | "Dark" | "System") && theme_hint(root).as_deref() != Some(mode) {
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         file.write_all(mode.as_bytes())?;
         file.persist(root.join("theme.txt"))?;
     }
     Ok(())
+}
+
+// Windows discards drawing to an unmapped software surface. Present the
+// pre-rendered pixels synchronously as soon as the HWND becomes visible,
+// before opening the workspace can delay the first queued WM_PAINT.
+#[cfg(windows)]
+fn present_first_frame(ui: &Desktop, frame: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>) {
+    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
+    let binding = ui.window().window_handle();
+    let Ok(handle) = binding.window_handle() else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let hwnd = handle.hwnd.get() as _;
+    let paper = if ui.get_dark() { 0x17161c } else { 0xffffff };
+    // A hidden window may not have an allocated surface or a size yet.
+    let (w, h, pixels) = match frame {
+        Some(frame) if frame.width() > 0 && frame.height() > 0 => {
+            let pixels = frame.as_slice().iter().map(|p| {
+                if p.a == 0 { paper } else { u32::from_le_bytes([p.b, p.g, p.r, 255]) }
+            }).collect::<Vec<_>>();
+            (frame.width() as i32, frame.height() as i32, pixels)
+        }
+        _ => (1, 1, vec![paper]),
+    };
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    let mut rect = RECT::default();
+    // The window belongs to this thread. The top-down DIB has one u32 per
+    // pixel and remains alive until the synchronous GDI operation completes.
+    unsafe {
+        if GetClientRect(hwnd, &mut rect) == 0 { return; }
+        let dc = GetDC(hwnd);
+        if dc.is_null() { return; }
+        StretchDIBits(dc, 0, 0, rect.right, rect.bottom, 0, 0, w, h,
+            pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+        GdiFlush();
+        ReleaseDC(hwnd, dc);
+    }
+    ui.window().request_redraw();
 }
 
 fn is_dark(mode: &str) -> bool {
@@ -194,6 +238,15 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
 // their separate FIFO. A failed enqueue drops its guard immediately.
 static SAVE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
+
+fn mutates(op:&str) -> bool {
+    !matches!(op, "sync" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
+        | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
+        | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check")
+}
+
 struct Pending;
 impl Pending {
     fn new() -> Self {
@@ -239,6 +292,9 @@ struct WorkQueues {
 }
 impl WorkQueues {
     fn submit(&self, mut work: Work, provider: &str) -> bool {
+        // All queues, including the scheduler and follow-up moves, converge here.
+        work.pending = work.request["op"].as_str().filter(|op| mutates(op)).map(|_| Pending::new());
+        if work.pending.is_none() && updating() { return false; }
         if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
             work.request["replyOrder"] = json!(store::undo_order());
         }
@@ -328,7 +384,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 return;
             }
             let work = Work {
-                pending: Some(Pending::new()),
+                pending: None,
                 sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
                 account: account.clone(),
@@ -427,6 +483,7 @@ fn rename_trigger_wakes_backoff_without_duplicates() {
 }
 
 fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::Sender<String> {
+    let store = Arc::downgrade(&store);
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         use std::time::Instant;
@@ -453,7 +510,14 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                 continue;
             };
             let (account, _, attempts) = pending.remove(index).unwrap();
+            let Some(store) = store.upgrade() else { break };
+            let _pending = Pending::new();
+            if updating() {
+                pending.push_back((account,Instant::now()+Duration::from_secs(1),attempts));
+                continue;
+            }
             let result = jobs::execute(&store, &account, json!({"op":"continue-rename"}));
+            if result.is_err() { SAVE_FAILURES.fetch_add(1,std::sync::atomic::Ordering::Release); }
             let (status, done) = match result {
                 Ok(v) if v.is_null() => continue,
                 Ok(v) => {
@@ -541,11 +605,13 @@ fn workers(
     for _ in 0..count {
         let renames = renames.clone();
         let rx = rx.clone();
-        let store = store.clone();
+        let store = Arc::downgrade(&store);
         let weak = weak.clone();
         std::thread::spawn(move || loop {
             let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
             let Ok(mut work) = work else { break };
+            let Some(store) = store.upgrade() else { break };
+            jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
@@ -1168,11 +1234,24 @@ fn start() -> Result<()> {
     let hint = theme_hint(&root);
     // Existing profiles from before the hint was introduced may override
     // the system. Keep the window hidden until their first store read.
-    let defer_show = hint.is_none() && root.join("vault").is_file();
+    let defer_show = hint.is_none() && matches!(security::plain(&root.join("vault"), false), Ok(true));
     let initial = hint.as_deref().unwrap_or("System");
     window_theme::select(is_dark(initial)).map_err(|_| "Cannot initialize display")?;
     i18n::register_bundled_fonts();
-    let guard = install_paths::installed_lock()?;
+    let guard = match install_paths::installed_lock() {
+        // Setup may have given up on an unresponsive lock holder. Give the
+        // holder a moment to release the lock as the progress window closes.
+        Err(_) if update_failed => {
+            let mut guard = install_paths::installed_lock();
+            for _ in 0..50 {
+                if guard.is_ok() { break; }
+                std::thread::sleep(Duration::from_millis(100));
+                guard = install_paths::installed_lock();
+            }
+            guard?
+        }
+        other => other?,
+    };
     let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     apply_theme(&ui, initial);
@@ -1205,8 +1284,6 @@ fn start() -> Result<()> {
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel();
     let theme_tx = SettingsSender(theme_tx);
-    let live_store: Arc<Mutex<Option<Arc<store::Store>>>> = Arc::new(Mutex::new(None));
-    let startup_store = live_store.clone();
     ui.set_status(i18n::tr("Opening mailbox...").into());
     let weak = ui.as_weak();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1243,15 +1320,22 @@ fn start() -> Result<()> {
                 (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
             ))
         })()
-        .map_err(|e| startup_message(e.as_ref()));
+        .map_err(|e| profile_message(e.as_ref()));
         let reveal = move |ui: &Desktop| {
-            if defer_show && ui.show().is_err() {
+            if !defer_show { return; }
+            // Render with the resolved theme while the native window is still hidden.
+            #[cfg(windows)]
+            let frame = ui.window().take_snapshot();
+            if ui.show().is_err() {
                 let _ = slint::quit_event_loop();
+                return;
             }
+            #[cfg(windows)]
+            present_first_frame(ui, frame.ok());
         };
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => {
-                ui.set_status(e.into());
+                ui.set_profile_error(e.into());
                 reveal(&ui);
             }
             Ok((
@@ -1263,9 +1347,7 @@ fn start() -> Result<()> {
                 system_dark,
                 (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
             )) => {
-                *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 apply_theme(&ui, &theme);
-                reveal(&ui);
                 update::bind(&ui, installed, resolved_root, update_failed);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
@@ -1291,6 +1373,7 @@ fn start() -> Result<()> {
                 std::thread::spawn(move || {
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
+                        if updating() { return; }
                         match indexer.complete_focused_tag_migration() {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
@@ -1305,7 +1388,7 @@ fn start() -> Result<()> {
                     }
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
-                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        let cancelled = || updating() || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
                         if cancelled() {
                             return;
                         }
@@ -1323,7 +1406,7 @@ fn start() -> Result<()> {
                     }
                     let mut pause = Duration::from_millis(500);
                     for attempt in 1..=4 {
-                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        let cancelled = || updating() || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
                         if cancelled() {
                             break;
                         }
@@ -1360,7 +1443,7 @@ fn start() -> Result<()> {
                     });
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
-                        if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
+                        if updating() || stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
                         match indexer.index_focused() {
@@ -1376,7 +1459,7 @@ fn start() -> Result<()> {
                         }
                     }
                 });
-                let settings_store = store.clone();
+                let settings_store = Arc::downgrade(&store);
                 let settings_ui = ui.as_weak();
                 std::thread::spawn(move || {
                     #[cfg(windows)]
@@ -1384,7 +1467,9 @@ fn start() -> Result<()> {
                     let mut last_print_sweep = std::time::Instant::now();
                     let print_sweep_interval = Duration::from_secs(10 * 60);
                     loop {
-                        match theme_rx.recv_timeout(Duration::from_secs(3)) {
+                        let next = theme_rx.recv_timeout(Duration::from_secs(3));
+                        let Some(settings_store) = settings_store.upgrade() else { break };
+                        match next {
                             Ok((mode, _pending)) => {
                                 // Settings writes stay off the UI thread; prefixed keys name specific settings.
                                 let saved = if let Some(n) = mode.strip_prefix("sync:") {
@@ -1489,10 +1574,19 @@ fn start() -> Result<()> {
                         STATE.with(|s| *s.borrow_mut() = Some(w));
                         DB.with(|s| *s.borrow_mut() = Some(store));
                     }
-                    Err(e) => ui.set_status(e.to_string().into()),
+                    Err(e) => ui.set_profile_error(e.to_string().into()),
                 }
+                reveal(&ui);
             }
         });
+    });
+    ui.on_choose_profile(|| {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            let result = env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe).arg("--data-dir").arg(path).spawn()
+            });
+            if result.is_ok() { let _ = slint::quit_event_loop(); }
+        }
     });
     ui.on_chrome({
         let weak = ui.as_weak();
@@ -1518,18 +1612,13 @@ fn start() -> Result<()> {
     });
     ui.on_toggle_ask_pictures({
         let theme_tx = theme_tx.clone();
-        let live_store = live_store.clone();
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 ui.set_ask_before_pictures(on);
-                let rev = live_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|store| store.publish_ask_before_pictures(on))
-                    .unwrap_or(0);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_ask_before_pictures(on)).unwrap_or(0));
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
@@ -2215,6 +2304,7 @@ fn start() -> Result<()> {
                 DB.with(|d| {
                     let db = d.borrow();
                     let Some(store) = db.as_ref() else { return };
+                    if updating() { return; }
                     let revision = store.revision.load(std::sync::atomic::Ordering::Acquire);
                     let clock = tick.get();
                     tick.set(clock.wrapping_add(1));
@@ -2422,6 +2512,19 @@ fn install_diagnostics() {
     std::panic::set_hook(Box::new(|_| {
         eprintln!("Bareed E_PANIC: Unexpected application failure.")
     }));
+}
+
+fn profile_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    let diagnostic = startup_message(error);
+    match diagnostic.split_once(": ").map(|(code, _)| code) {
+        Some("Bareed E_IO") => i18n::tr("Cannot access local storage."),
+        Some("Bareed E_KEY") => i18n::tr("Cannot unlock the mailbox key."),
+        Some("Bareed E_DATABASE") => i18n::tr("Cannot open the mailbox database."),
+        Some("Bareed E_DIRECTORY") => i18n::tr("Choose a dedicated empty profile directory."),
+        Some("Bareed E_PATH" | "Bareed E_OWNER" | "Bareed E_PRIVATE") =>
+            i18n::tr("Check the profile folder and its permissions."),
+        _ => diagnostic,
+    }
 }
 
 fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {

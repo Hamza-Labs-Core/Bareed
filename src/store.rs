@@ -1154,6 +1154,15 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_profile(root, true)
     }
+    /// A synchronous WAL write also commits all preceding writes. TransactionDB
+    /// does not expose flush_wal, so use a tombstone outside the record keys.
+    pub fn sync_for_update(&self) -> Result<()> {
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        self.db.delete_opt(b"bareed-update-barrier", &opts)?;
+        Ok(())
+    }
+
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
         Self::open_profile_with_pool(root, custom, &FD_POOL, effective_nofile_limit())
     }

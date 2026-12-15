@@ -37,7 +37,9 @@ fn main() {
     let icon = manifest_dir.join("website/bareed.ico");
     let script = out_dir.join("bareed.rc");
     let quoted = icon.display().to_string().replace('\\', "\\\\");
-    fs::write(&script, format!("101 ICON \"{quoted}\"\n")).unwrap();
+    println!("cargo:rerun-if-changed=packaging/bareed.manifest");
+    let manifest = manifest_dir.join("packaging/bareed.manifest").display().to_string().replace('\\', "\\\\");
+    fs::write(&script, format!("101 ICON \"{quoted}\"\n1 24 \"{manifest}\"\n")).unwrap();
     embed_resource::compile(&script, embed_resource::NONE)
         .manifest_required()
         .expect("Unable to compile the Windows icon resource");

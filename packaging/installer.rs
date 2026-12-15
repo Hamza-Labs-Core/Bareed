@@ -1,9 +1,9 @@
 #![windows_subsystem = "windows"]
 mod install;
-#[path = "../src/window_theme.rs"]
-mod window_theme;
 #[path = "../src/install_paths.rs"]
 mod paths;
+#[path = "../src/window_theme.rs"]
+mod window_theme;
 #[cfg(not(windows))]
 use slint::winit_030::WinitWindowAccessor;
 use slint::ComponentHandle;
@@ -19,6 +19,87 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAYLOAD: &[u8] = include_bytes!(env!("BAREED_PAYLOAD"));
 slint::slint! { #[edition = "1.19"] export {Setup} from "packaging/setup.slint"; }
+
+struct Relaunch {
+    dir: std::path::PathBuf,
+    armed: bool,
+}
+impl Relaunch {
+    fn launch(&mut self, failure: Option<&str>) -> Result<()> {
+        install::recover(&self.dir)?;
+        let mut command = Command::new(paths::executable(&self.dir));
+        if let Some(reason) = failure {
+            let _ = paths::write_failure(&self.dir, reason);
+            command.arg(paths::UPDATE_FAILED);
+        }
+        command.spawn()?;
+        self.armed = false;
+        Ok(())
+    }
+}
+impl Drop for Relaunch {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.launch(Some("Setup stopped unexpectedly."));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn detached_worker_detects_lost_supervisor() {
+    struct Disconnected;
+    impl std::io::Write for Disconnected {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    assert!(!supervisor_present(Disconnected));
+    assert!(supervisor_present(Vec::new()));
+}
+
+fn apply_update(dir: &std::path::Path) -> Result<()> {
+    install::run_bounded(
+        dir,
+        PAYLOAD,
+        &AtomicBool::new(false),
+        true,
+        Some(std::time::Duration::from_secs(90)),
+        |_, _| {},
+    )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn supervisor_present(mut pipe: impl std::io::Write) -> bool {
+    pipe.write_all(b"finished\n").and_then(|_| pipe.flush()).is_ok()
+}
+
+fn supervise(dir: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Keep the window and recovery guard outside the process doing the swap.
+        let output = Command::new(env::current_exe()?)
+            .arg("--apply-update")
+            .output()?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message.trim().trim_start_matches("Bareed Setup failed. ");
+            return Err(if message.is_empty() {
+                "Setup stopped unexpectedly."
+            } else {
+                message
+            }
+            .to_owned()
+            .into());
+        }
+        let _ = dir;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    apply_update(dir)
+}
 
 fn start() -> Result<()> {
     let dir = paths::destination()?;
@@ -37,16 +118,31 @@ fn start() -> Result<()> {
         }
         return Ok(());
     }
-    if mode == "--update" {
-        let result = install::run(&dir, PAYLOAD, &cancel, true, |_, _| {});
-        let mut launch = Command::new(paths::executable(&dir));
-        if result.is_err() {
-            launch.arg(paths::UPDATE_FAILED);
+    #[cfg(windows)]
+    if mode == "--apply-update" {
+        let result = apply_update(&dir);
+        // The progress window normally owns relaunch. If it exited during
+        // the swap, the worker is the only process left to bring Bareed back.
+        if !supervisor_present(std::io::stdout().lock()) {
+            let reason = result.as_ref().err().map(ToString::to_string);
+            Relaunch { dir, armed: true }.launch(reason.as_deref())?;
         }
-        launch.spawn()?;
-        return result.map(|_| ());
+        return result;
     }
-    let dark = window_theme::system_dark();
+    let automatic = mode == "--update";
+    let mut guard = Relaunch {
+        dir: dir.clone(),
+        armed: automatic,
+    };
+    let dark = if automatic {
+        match env::args_os().nth(3).as_deref().and_then(|s| s.to_str()) {
+            Some("Dark") => true,
+            Some("Light") => false,
+            _ => window_theme::system_dark(),
+        }
+    } else {
+        window_theme::system_dark()
+    };
     window_theme::select(dark)?;
     let ui = Setup::new()?;
     ui.set_dark(dark);
@@ -55,6 +151,40 @@ fn start() -> Result<()> {
     ui.set_version(VERSION.into());
     ui.set_location(dir.display().to_string().into());
     ui.set_updating(dir.exists());
+    if automatic {
+        ui.set_compact(true);
+        ui.set_arabic(env::args_os().nth(2).is_some_and(|lang| lang == "ar"));
+        ui.window()
+            .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+        #[cfg(windows)]
+        center(&ui);
+        ui.show()?;
+        let target = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let result = std::panic::catch_unwind(|| supervise(&target).map_err(|e| e.to_string()))
+                .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
+            let _ = tx.send(result);
+            let _ = slint::quit_event_loop();
+        })?;
+        slint::run_event_loop()?;
+        let result = rx.recv()?;
+        match guard.launch(result.as_ref().err().map(String::as_str)) {
+            Ok(()) => return result.map_err(Into::into),
+            Err(error) => {
+                guard.armed = false;
+                ui.set_compact(false);
+                ui.set_failed(true);
+                ui.set_message(
+                    format!(
+                        "Setup failed. {}",
+                        result.err().unwrap_or_else(|| error.to_string())
+                    )
+                    .into(),
+                );
+            }
+        }
+    }
     let weak = ui.as_weak();
     ui.on_drag(move || {
         if let Some(ui) = weak.upgrade() {
@@ -182,7 +312,11 @@ fn center(ui: &Setup) {
         },
     };
     // setup.slint's window size, in logical pixels.
-    const SIZE: (f32, f32) = (540.0, 380.0);
+    let size = if ui.get_compact() {
+        (340.0, 112.0)
+    } else {
+        (540.0, 380.0)
+    };
     unsafe {
         let mut cursor = POINT { x: 0, y: 0 };
         GetCursorPos(&mut cursor);
@@ -197,7 +331,10 @@ fn center(ui: &Setup) {
             dpi = 96;
         }
         let scale = dpi as f32 / 96.0;
-        let (width, height) = ((SIZE.0 * scale).round() as i32, (SIZE.1 * scale).round() as i32);
+        let (width, height) = (
+            (size.0 * scale).round() as i32,
+            (size.1 * scale).round() as i32,
+        );
         let work = info.rcWork;
         let x = work.left + (work.right - work.left - width).max(0) / 2;
         let y = work.top + (work.bottom - work.top - height).max(0) / 2;

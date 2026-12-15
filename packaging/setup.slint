@@ -15,7 +15,17 @@ component Button inherits Rectangle {
 }
 export component Setup inherits Window {
     in property <bool> dark;
-    title:"Bareed Setup";no-frame:true;width:540px;height:380px;
+    in property <bool> compact;
+    in property <bool> arabic;
+    title:"Bareed Setup";no-frame:true;width:root.compact ? 340px : 540px;height:root.compact ? 112px : 380px;
+    if root.compact: Rectangle {
+        border-width:1px;border-color:root.dark ? #3a3a44 : #d6d3df;
+        VerticalLayout { alignment:center; spacing:10px;
+            Image { source:@image-url("../website/logo.png"); height:32px; image-fit:contain; }
+            Text { text:root.arabic ? "جارٍ تحديث بريد…" : "Updating Bareed…";
+                horizontal-alignment:center; font-size:16px; color:root.dark ? #ffffff : #25242b; }
+        }
+    }
     background:(root.dark ? #0b0b0e : #faf9fd);icon:@image-url("../website/logo.png");
     in property <string> version;
     in property <string> location;
@@ -30,7 +40,7 @@ export component Setup inherits Window {
     // Bareed is open: the next Install/Update click closes it.
     in-out property <bool> confirm;
     callback go();callback cancel();callback drag();
-    Rectangle{border-width:1px;border-color:(root.dark ? #3a3a44 : #d6d3df);
+    if !root.compact: Rectangle{border-width:1px;border-color:(root.dark ? #3a3a44 : #d6d3df);
         background:@radial-gradient(circle,(root.dark ? #16122b : #f1edff) 0%, (root.dark ? #0b0b0e : #faf9fd) 85%);
         // Only the top bar moves the window, so text below can be selected.
         Rectangle{x:1px;y:1px;width:parent.width - 2px;height:56px;background:(root.dark ? #131218 : #ffffff);

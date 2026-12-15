@@ -14,8 +14,18 @@ pub fn marker(dir: &Path) -> PathBuf {
     #[cfg(not(target_os = "macos"))]
     return dir.join(".bareed-version");
 }
-fn version(dir: &Path) -> Result<semver::Version> {
-    if dir.is_symlink() || !executable(dir).is_file() {
+pub fn recover(dir:&Path) -> Result<()> {
+    let previous = dir.parent().unwrap().join(".bareed-previous");
+    if !dir.try_exists()? {
+        version(&previous)?;
+        settle(&previous,false,&mut |_,_,_| false,|| fs::rename(&previous,dir))?;
+    }
+    version(dir)?;
+    Ok(())
+}
+
+pub fn version(dir: &Path) -> Result<semver::Version> {
+    if !plain(dir,true) || !plain(&executable(dir),false) || !plain(&marker(dir),false) {
         return Err("Unexpected installation directory".into());
     }
     let value = fs::read_to_string(marker(dir))
@@ -107,8 +117,20 @@ pub fn run(
     payload: &[u8],
     cancel: &AtomicBool,
     wait: bool,
+    notify: impl FnMut(&str, bool),
+) -> Result<Option<String>> {
+    run_bounded(dir,payload,cancel,wait,None,notify)
+}
+
+pub fn run_bounded(
+    dir: &Path,
+    payload: &[u8],
+    cancel: &AtomicBool,
+    wait: bool,
+    limit: Option<Duration>,
     mut notify: impl FnMut(&str, bool),
 ) -> Result<Option<String>> {
+    let started = std::time::Instant::now();
     let base = dir.parent().unwrap();
     fs::create_dir_all(base)?;
     let lock = lock(dir)?;
@@ -122,6 +144,9 @@ pub fn run(
     while let Err(e) = lock.try_lock() {
         if let fs::TryLockError::Error(err) = e {
             return Err(err.into());
+        }
+        if limit.is_some_and(|d| started.elapsed() >= d) {
+            return Err("Timed out waiting for Bareed to close.".into());
         }
         if !wait {
             return Err("Close Bareed before installing.".into());
@@ -152,6 +177,7 @@ pub fn run(
         }
     }
     drop(asking);
+    if limit.is_some() { recover(dir)?; }
     if cancelled() {
         return Err("Installation cancelled".into());
     }
@@ -314,6 +340,58 @@ fn register(_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn abrupt_exit_during_swap_restores_managed_app() {
+        const CASE:&str = "BAREED_TEST_SWAP_ROOT";
+        if let Some(root) = std::env::var_os(CASE) {
+            let root = PathBuf::from(root);
+            assert!(root.starts_with(std::env::temp_dir()));
+            let current = root.join("current");
+            let next = root.join("next");
+            switch(&current,&next,|| Ok(()),&mut |_,_,tries| {
+                if tries == 0 { std::process::exit(71); }
+                false
+            }).unwrap();
+            panic!("missing rename checkpoint");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        fixture(&current,"0.1.0");
+        fixture(&tmp.path().join("next"),VERSION);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","install::tests::abrupt_exit_during_swap_restores_managed_app"])
+            .env(CASE,tmp.path()).status().unwrap();
+        assert_eq!(status.code(),Some(71));
+        assert!(!current.exists());
+        recover(&current).unwrap();
+        assert_eq!(version(&current).unwrap().to_string(),"0.1.0");
+    }
+
+    #[test]
+    fn restore_gap_but_never_launch_unmanaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        fixture(&tmp.path().join(".bareed-previous"),VERSION);
+        recover(&current).unwrap();
+        assert!(version(&current).is_ok());
+        fs::remove_file(marker(&current)).unwrap();
+        assert!(recover(&current).is_err());
+    }
+
+    #[test]
+    fn update_lock_timeout_and_bounded_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        fixture(&dir,VERSION);
+        let guard = lock(&dir).unwrap();
+        guard.try_lock().unwrap();
+        let err = run_bounded(&dir,&[],&AtomicBool::new(false),true,Some(Duration::ZERO),|_,_|{}).unwrap_err();
+        assert!(err.to_string().contains("Timed out"));
+        write_failure(&dir,&"x".repeat(2000)).unwrap();
+        assert!(take_failure(&dir).unwrap().len() <= 512);
+        assert!(take_failure(&dir).is_none());
+    }
+
     fn fixture(d: &Path, v: &str) {
         fs::create_dir_all(marker(d).parent().unwrap()).unwrap();
         fs::create_dir_all(executable(d).parent().unwrap()).unwrap();

@@ -52,3 +52,62 @@ pub fn installed_lock() -> io::Result<Option<fs::File>> {
 }
 
 pub const UPDATE_FAILED: &str = "--update-failed";
+
+fn failure_path(dir: &Path) -> PathBuf {
+    dir.parent().unwrap().join(".bareed-update-failed")
+}
+
+#[allow(dead_code)]
+pub fn write_failure(dir: &Path, reason: &str) -> io::Result<()> {
+    use io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(dir.parent().unwrap())?;
+    let mut text = String::new();
+    for c in reason.chars().filter(|c| !c.is_control()) {
+        if text.len() + c.len_utf8() > 512 {
+            break;
+        }
+        text.push(c);
+    }
+    file.write_all(text.as_bytes())?;
+    file.persist(failure_path(dir))?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn take_failure(dir: &Path) -> Option<String> {
+    use io::Read;
+    let path = failure_path(dir);
+    if !plain(&path, false) {
+        return None;
+    }
+    let mut opts = fs::File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut opts,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut reason = String::new();
+    let result = opts.open(&path).ok()?.take(513).read_to_string(&mut reason);
+    let _ = fs::remove_file(path);
+    result.ok()?;
+    (!reason.is_empty() && reason.len() <= 512 && !reason.contains(char::is_control))
+        .then_some(reason)
+}
+
+pub fn plain(path: &Path, directory: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+        return false;
+    }
+    if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }
+}
