@@ -112,13 +112,14 @@ export component Desktop inherits Window {
         : root.picture-warning.kind == "display-name" ? @tr("Pictures blocked. The display name shows a different email address.")
         : root.picture-warning.kind == "link" ? @tr("Pictures blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
         : root.picture-warning.kind == "spam" ? @tr("Pictures blocked. Your email provider marked this message as spam.")
-        : root.picture-warning.kind == "tenant" ? @tr("Pictures blocked. Sent by an unrelated Microsoft 365 organization ({}), not by {}.", root.picture-warning.shown, root.picture-warning.target)
+        : root.picture-warning.kind == "relay" ? @tr("Pictures blocked. An organization unrelated to {} relayed this message through Microsoft 365.", root.picture-warning.target)
         : root.picture-warning.kind == "tenant-relay" ? @tr("Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}.", root.picture-warning.shown, root.picture-warning.target)
         : @tr("This message may be suspicious. Pictures were blocked to help protect your privacy.");
     in property <AuthorshipNote> authorship-note;
     out property <string> authorship-message:
         root.authorship-note.kind == "relay" ? @tr("Sent through {} servers; not signed by {}.", root.authorship-note.relay, root.authorship-note.domain)
-        : root.authorship-note.kind == "path" ? @tr("Not signed by {}; only its delivery path was checked.", root.authorship-note.domain)
+        : root.authorship-note.kind == "path" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}.", root.authorship-note.domain)
+        : root.authorship-note.kind == "tenant" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}. It was sent by the Microsoft 365 organization {}.", root.authorship-note.domain, root.authorship-note.relay)
         : "";
     in property <bool> junk-message;
     in property <bool> ask-before-pictures;
@@ -1533,6 +1534,7 @@ export component Desktop inherits Window {
                             if root.focus-open && !root.junk-message && root.blocked-pictures
                                 && root.picture-block-reason != "junk"
                                 && root.picture-block-reason != "blocked-sender"
+                                && root.picture-block-reason != "pending"
                                 && root.picture-block-reason != "suspicious": InfoBar {
                                 message: root.picture-block-reason == "picture-blocked"
                                     ? @tr("Pictures from this sender are blocked.")

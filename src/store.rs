@@ -2346,7 +2346,10 @@ impl Store {
                 }
             }
             for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
-                if name != "oauth" && !(name == "categoryConsentMissing" && value.is_boolean()) {
+                if name != "oauth"
+                    && !(name == "categoryConsentMissing" && value.is_boolean())
+                    && !(name == "tenant" && value.is_object())
+                {
                     return Err("Unexpected credential field".into());
                 }
                 config[name] = value.clone();
@@ -6053,6 +6056,17 @@ impl Store {
         let cfg = self.unpack(&raw)?;
         Ok(crate::pictures::address_domain(&val(&cfg, "/email")))
     }
+    /// The account's own Microsoft 365 organization, once a sync has learned
+    /// it. `None` for other providers and until then.
+    pub fn account_tenant(&self, account: &str) -> Result<Option<crate::pictures::OwnTenant>> {
+        if account.is_empty() {
+            return Ok(None);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(None);
+        };
+        Ok(crate::pictures::OwnTenant::from_config(&self.unpack(&raw)?))
+    }
     /// Returns the account's normalized IMAP server hostname for matching
     /// `Authentication-Results` `authserv-id` on Generic IMAP accounts.
     pub fn trusted_auth_host(&self, account: &str) -> Result<Option<String>> {
@@ -8806,6 +8820,9 @@ impl Store {
         tx.put(key(&["remote", account, remote]), id.as_bytes())?;
         self.commit(tx)
     }
+    // The marker "3" is this recovery's own revision. It happens to equal
+    // `pictures::POLICY_EVIDENCE_VERSION` today; the two are unrelated and
+    // change independently.
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
         Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"3"))
     }

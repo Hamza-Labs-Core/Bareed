@@ -15318,10 +15318,12 @@ mod toolbar {
         i_slint_backend_testing::init_no_event_loop();
         let desktop = crate::Desktop::new().unwrap();
         crate::i18n::apply_ui_lang(&desktop);
-        for (entities, text) in [
-            (vec![], "Sent by an unrelated Microsoft 365 organization"),
-            (vec!["HybridOnPrem".to_owned()], "relayed this message as if it came from"),
+        // Named by its own stamp, or shown only by stamps too many to keep.
+        for (orgs, more_orgs, text) in [
+            (vec!["relay-example.onmicrosoft.com".to_owned()], false, "relayed this message as if it came from"),
+            (vec![], true, "relayed this message through Microsoft 365"),
         ] {
+            let named = !orgs.is_empty();
             let policy = PolicyInput {
                 sender: "noreply@harbor-example.test".into(),
                 trusted_auth_host: "mx.test".into(),
@@ -15331,8 +15333,9 @@ mod toolbar {
                     above_boundary: true,
                 }],
                 path_hints: PathHints {
-                    orgs: vec!["relay-example.onmicrosoft.com".into()],
-                    entities,
+                    orgs,
+                    more_orgs,
+                    hybrid: true,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -15344,9 +15347,42 @@ mod toolbar {
             assert_eq!(desktop.get_picture_block_reason(), "suspicious");
             let message = desktop.get_suspicious_picture_message();
             assert!(message.contains(text), "{message}");
-            assert!(message.contains(&crate::bidi::safe_address("relay-example.onmicrosoft.com")), "{message}");
+            assert_eq!(
+                message.contains(&crate::bidi::safe_address("relay-example.onmicrosoft.com")),
+                named,
+                "{message}"
+            );
             assert!(message.contains(&crate::bidi::safe_address("harbor-example.test")), "{message}");
         }
+        // Without a relay marker the same finding is a note, not a warning.
+        let policy = PolicyInput {
+            sender: "noreply@harbor-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test".into(),
+                above_boundary: true,
+            }],
+            path_hints: PathHints {
+                orgs: vec!["parent-example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let verdict = pictures::judge_pictures(&policy, |_, _| false);
+        assert_eq!(verdict.decision, Decision::Allow);
+        assert!(verdict.detail.is_none());
+        pictures::set_picture_reason(&desktop, None, verdict.detail);
+        pictures::set_authorship_note(&desktop, &verdict.authorship, &policy.sender);
+        assert_eq!(desktop.get_picture_block_reason(), "");
+        let note = desktop.get_authorship_message();
+        assert!(
+            note.starts_with("We checked how this message arrived, but couldn't confirm it came from ")
+                && note.contains("It was sent by the Microsoft 365 organization"),
+            "{note}"
+        );
+        assert!(note.contains(&crate::bidi::safe_address("parent-example.test")), "{note}");
+        assert!(note.contains(&crate::bidi::safe_address("harbor-example.test")), "{note}");
     }
 
     #[test]
@@ -15362,9 +15398,18 @@ mod toolbar {
         let note = desktop.get_authorship_message();
         assert!(note.starts_with("Sent through ") && note.contains("servers; not signed by"), "{note}");
         assert!(note.contains(&crate::bidi::safe_address("outlook.com")) && note.contains(&domain), "{note}");
-        pictures::set_authorship_note(&desktop, &Authorship::PathOnly { relay: String::new() }, sender);
-        let note = desktop.get_authorship_message();
-        assert!(note.starts_with("Not signed by ") && note.contains(&domain), "{note}");
+        for unnamed in [
+            Authorship::PathOnly { relay: String::new() },
+            Authorship::ForeignTenant { org: String::new(), relayed: false },
+        ] {
+            pictures::set_authorship_note(&desktop, &unnamed, sender);
+            let note = desktop.get_authorship_message();
+            assert_eq!(
+                note,
+                format!("We checked how this message arrived, but couldn't confirm it came from {domain}."),
+                "{unnamed:?}"
+            );
+        }
         for quiet in [
             Authorship::Signed("harbor-example.test".into()),
             Authorship::ForeignTenant { org: "relay-example.onmicrosoft.com".into(), relayed: true },

@@ -1259,6 +1259,8 @@ pub enum BlockReason {
     LinkDomainMismatch,
     ProviderSpamFlag,
     AskBeforeDownloading,
+    /// Held quietly until the message's headers arrive ([`awaits_evidence`]).
+    AwaitingEvidence,
 }
 
 impl BlockReason {
@@ -1275,6 +1277,7 @@ impl BlockReason {
             | Self::LinkDomainMismatch
             | Self::ProviderSpamFlag => "suspicious",
             Self::AskBeforeDownloading => "privacy",
+            Self::AwaitingEvidence => "pending",
         }
     }
 }
@@ -1515,57 +1518,83 @@ pub const POLICY_EVIDENCE_FIELDS: [&str; 5] = [
     "policyEvidenceVersion",
 ];
 
+/// Values kept from each end of a repeated routing header.
 const MAX_PATH_HINTS: usize = 4;
 
-/// Bounded routing hints copied from headers that the sending side writes
-/// (`X-OriginatorOrg`, `X-MS-Exchange-CrossTenant-FromEntityHeader`,
-/// `X-Forefront-Antispam-Report`), plus the delivering host the receiving
-/// server resolved. A sender can forge or omit all of them, so they are a
-/// one-way signal: a value may raise suspicion, and a missing or
-/// ordinary-looking value proves nothing.
+/// Routing hints copied from the stamps Exchange Online leaves on a message
+/// (`X-OriginatorOrg`, `X-MS-Exchange-CrossTenant-*`,
+/// `X-Forefront-Antispam-Report`).
+///
+/// A sender can add any of these headers, but cannot remove the ones a
+/// service stamps after it. So every header of the message is read and each
+/// field only accumulates: one more header can raise suspicion and can never
+/// lower it. Nothing here is evidence in a sender's favour.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathHints {
-    /// Organizations named by `X-OriginatorOrg`, as normalized hosts.
+    /// Distinct organizations named by `X-OriginatorOrg`, as normalized hosts
+    /// in header order: the first and the last [`MAX_PATH_HINTS`] of them.
     pub orgs: Vec<String>,
-    /// Values of `X-MS-Exchange-CrossTenant-FromEntityHeader`.
-    pub entities: Vec<String>,
+    /// More distinct organizations were named than `orgs` holds.
+    pub more_orgs: bool,
+    /// Distinct `X-MS-Exchange-CrossTenant-Id` values, kept like `orgs`.
+    pub tenants: Vec<String>,
+    /// More distinct tenant ids were named than `tenants` holds.
+    pub more_tenants: bool,
+    /// An `X-MS-Exchange-CrossTenant-FromEntityHeader` said `HybridOnPrem`.
+    pub hybrid: bool,
+    /// An `X-MS-Exchange-CrossTenant-AuthAs` said `Internal`.
+    pub internal: bool,
     /// An `X-Forefront-Antispam-Report` carried `SFP:1501`.
     pub sfp_1501: bool,
     /// An `X-Forefront-Antispam-Report` named a HELO address (`H:`) that is
     /// not its connecting address (`CIP:`).
     pub helo_mismatch: bool,
-    /// Reverse-DNS name the receiving server recorded for the delivering host.
-    pub relay: String,
 }
 
 impl PathHints {
-    fn push(list: &mut Vec<String>, item: String) {
-        if list.len() < MAX_PATH_HINTS && !list.contains(&item) {
-            list.push(item);
+    /// Records one more distinct value, keeping the first and the last
+    /// [`MAX_PATH_HINTS`] seen and reporting whether one had to be dropped.
+    ///
+    /// A service adds its stamp at one end of the headers it was handed, so
+    /// headers a sender wrote can never push the genuine stamp out. The cap
+    /// bounds only what is stored and shown: a dropped value sets the
+    /// overflow flag, which counts as an unrelated value.
+    fn remember(list: &mut Vec<String>, item: String) -> bool {
+        if list.contains(&item) {
+            return false;
         }
+        let dropped = list.len() == 2 * MAX_PATH_HINTS;
+        if dropped {
+            list.remove(MAX_PATH_HINTS);
+        }
+        list.push(item);
+        dropped
     }
 
     fn add_org(&mut self, raw: &str) {
+        // Normalizing lower-cases the host, so values differing only in case
+        // are one organization.
         if let Some(host) = idna_normalize_host(raw).filter(|h| valid_domain_labels(h)) {
-            Self::push(&mut self.orgs, host);
+            self.more_orgs |= Self::remember(&mut self.orgs, host);
         }
     }
 
-    fn add_entity(&mut self, raw: &str) {
-        let entity = raw.trim();
-        if !entity.is_empty()
-            && entity.len() <= 32
-            && entity.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
-            Self::push(&mut self.entities, entity.to_owned());
+    fn add_tenant(&mut self, raw: &str) {
+        let id = raw.trim().to_ascii_lowercase();
+        if is_tenant_id(&id) {
+            self.more_tenants |= Self::remember(&mut self.tenants, id);
         }
     }
 
     fn observe(&mut self, name: &str, val: &str) {
         if name.eq_ignore_ascii_case("X-OriginatorOrg") {
             self.add_org(val);
+        } else if name.eq_ignore_ascii_case("X-MS-Exchange-CrossTenant-Id") {
+            self.add_tenant(val);
         } else if name.eq_ignore_ascii_case("X-MS-Exchange-CrossTenant-FromEntityHeader") {
-            self.add_entity(val);
+            self.hybrid |= val.trim().eq_ignore_ascii_case("HybridOnPrem");
+        } else if name.eq_ignore_ascii_case("X-MS-Exchange-CrossTenant-AuthAs") {
+            self.internal |= val.trim().eq_ignore_ascii_case("Internal");
         } else if name.eq_ignore_ascii_case("X-Forefront-Antispam-Report") {
             let (mut cip, mut helo) = (None, None);
             for field in val.split(';').take(64) {
@@ -1604,13 +1633,18 @@ impl PathHints {
         }
         serde_json::json!({
             "orgs": self.orgs,
-            "entities": self.entities,
+            "moreOrgs": self.more_orgs,
+            "tenants": self.tenants,
+            "moreTenants": self.more_tenants,
+            "hybrid": self.hybrid,
+            "internal": self.internal,
             "sfp1501": self.sfp_1501,
             "heloMismatch": self.helo_mismatch,
-            "relay": self.relay,
         })
     }
 
+    /// Reads stored hints through the same accumulating rules as a header
+    /// scan, so a stored record can say no less than its headers did.
     fn from_json(v: &Value) -> Self {
         let mut hints = Self::default();
         let strings = |key: &str| {
@@ -1619,48 +1653,118 @@ impl PathHints {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .take(MAX_PATH_HINTS)
                 .collect::<Vec<_>>()
         };
         for org in strings("orgs") {
             hints.add_org(org);
         }
-        for entity in strings("entities") {
-            hints.add_entity(entity);
+        for tenant in strings("tenants") {
+            hints.add_tenant(tenant);
         }
+        hints.more_orgs |= v["moreOrgs"] == true;
+        hints.more_tenants |= v["moreTenants"] == true;
+        // Records written before the flags existed listed the entity values.
+        hints.hybrid = v["hybrid"] == true
+            || strings("entities")
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case("HybridOnPrem"));
+        hints.internal = v["internal"] == true;
         hints.sfp_1501 = v["sfp1501"] == true;
         hints.helo_mismatch = v["heloMismatch"] == true;
-        hints.relay = v["relay"]
-            .as_str()
-            .and_then(idna_normalize_host)
-            .filter(|h| valid_domain_labels(h))
-            .unwrap_or_default();
         hints
     }
 }
 
-/// The name the receiving server resolved for the peer of a `Received:` hop
-/// (`from helo (name. [address])`). The HELO name itself is sender-chosen and
-/// is never returned.
-fn received_peer_name(val: &str) -> Option<String> {
-    let lower = val
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let after_from = &lower[lower.find("from ")? + 5..];
-    let from_clause = after_from
-        .find(" by ")
-        .map_or(after_from, |by| &after_from[..by]);
-    let inside = from_clause.split_once('(')?.1.split(')').next()?;
-    let name = inside
-        .split(|c: char| c.is_whitespace() || c == '[')
-        .next()?
-        .trim_end_matches('.');
-    if name.parse::<std::net::IpAddr>().is_ok() {
-        return None;
+/// A directory (tenant) id: a lower-case GUID.
+fn is_tenant_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// The tenant personal Microsoft accounts sign in to.
+const CONSUMER_SIGN_IN_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+/// The tenant Outlook.com stamps on personal mailboxes' mail.
+const CONSUMER_MAIL_TENANT: &str = "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa";
+/// Verified domains kept for one organization. A larger organization is
+/// treated as unknown rather than judged against a partial list.
+pub const MAX_TENANT_DOMAINS: usize = 500;
+
+/// The Microsoft 365 organization an account's mailbox belongs to. Its own
+/// stamps on a message can be told from a sender's only by knowing it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnTenant {
+    /// Tenant ids the mailbox's own organization stamps.
+    pub ids: Vec<String>,
+    /// Identities ([`org_identity`]) of the organization's verified domains.
+    pub domains: Vec<String>,
+    /// A personal Microsoft account, whose organization is Outlook.com.
+    pub consumer: bool,
+}
+
+impl OwnTenant {
+    /// Reads the organization from an account's stored configuration: the
+    /// tenant id from its sign-in, and the verified domains a sync cached in
+    /// `tenant`. `None` when the account is not a Microsoft one or its
+    /// organization has not been learned.
+    pub fn from_config(config: &Value) -> Option<Self> {
+        if config["provider"] != "outlook" {
+            return None;
+        }
+        let home = config["homeId"].as_str()?.rsplit_once('.')?.1.to_ascii_lowercase();
+        if !is_tenant_id(&home) {
+            return None;
+        }
+        let own_address = config["email"].as_str().and_then(address_domain);
+        if home == CONSUMER_SIGN_IN_TENANT {
+            return Some(Self {
+                ids: vec![home, CONSUMER_MAIL_TENANT.to_owned()],
+                domains: own_address.into_iter().collect(),
+                consumer: true,
+            });
+        }
+        let tenant = &config["tenant"];
+        let id = tenant["id"].as_str()?.to_ascii_lowercase();
+        let listed = tenant["domains"].as_array()?;
+        if !is_tenant_id(&id) || listed.is_empty() || listed.len() > MAX_TENANT_DOMAINS {
+            return None;
+        }
+        let mut domains: Vec<String> = listed
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(idna_normalize_host)
+            .filter(|h| valid_domain_labels(h))
+            .map(|h| org_identity(&h))
+            .chain(own_address)
+            .collect();
+        domains.sort();
+        domains.dedup();
+        let mut ids = vec![id];
+        if !ids.contains(&home) {
+            ids.push(home);
+        }
+        Some(Self {
+            ids,
+            domains,
+            consumer: false,
+        })
     }
-    idna_normalize_host(name).filter(|h| valid_domain_labels(h))
+
+    /// Whether `identity` is one of this organization's own domains.
+    fn owns(&self, identity: &str) -> bool {
+        self.domains.iter().any(|d| d == identity)
+            || (self.consumer && is_microsoft_consumer_domain(identity))
+    }
+}
+
+/// Mailbox domains of personal Microsoft accounts.
+fn is_microsoft_consumer_domain(identity: &str) -> bool {
+    matches!(identity, "msn.com" | "passport.com" | "windowslive.com")
+        || identity
+            .split_once('.')
+            .is_some_and(|(label, _)| matches!(label, "outlook" | "hotmail" | "live"))
 }
 
 #[derive(Default)]
@@ -1676,9 +1780,10 @@ struct PolicyScan {
 /// Trusted evidence (`Authentication-Results`, spam verdicts) is taken only
 /// from headers above the first external `Received` header and from the
 /// contiguous trace/auth block of that first external hop, which ends at the
-/// first non-trace header or the next `Received`. Sender-side [`PathHints`]
-/// are read from the whole block, because the sending service writes them
-/// below that boundary.
+/// first non-trace header or the next `Received`. [`PathHints`] are read
+/// from every header: Exchange Online writes its stamps at the foot of the
+/// block on the sending and on the receiving side alike, so position cannot
+/// separate the two, and each hint only ever accumulates.
 fn scan_policy_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> PolicyScan {
     let mut scan = PolicyScan::default();
     let mut seen_external_received = false;
@@ -1697,7 +1802,6 @@ fn scan_policy_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>
                 trace_open = false;
             } else if is_external_received(val) {
                 seen_external_received = true;
-                scan.hints.relay = received_peer_name(val).unwrap_or_default();
             }
             continue;
         }
@@ -1750,6 +1854,8 @@ pub struct PolicyInput {
     /// Registrable domain of the account's own address. An organization header
     /// naming it was stamped by the receiving side, not by the sender.
     pub own_domain: String,
+    /// The account's own Microsoft 365 organization, once it is known.
+    pub own_tenant: Option<OwnTenant>,
     pub path_hints: PathHints,
     pub has_policy_evidence: bool,
     #[allow(dead_code)]
@@ -1915,6 +2021,7 @@ pub fn policy_input_from_map(
         provider,
         trusted_auth_host: String::new(),
         own_domain: String::new(),
+        own_tenant: None,
         path_hints,
         has_policy_evidence,
         own_sender: false,
@@ -2461,15 +2568,18 @@ pub fn evaluate_auth_with_host(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Authorship {
     /// A passing DKIM signature whose domain aligns with the From domain
-    /// (relaxed alignment on the registrable domain). Carries that domain.
+    /// (relaxed alignment on [`org_identity`]), with no DMARC failure
+    /// reported beside it. Carries that domain.
     Signed(String),
     /// The delivery path passed (`spf=pass`, `dmarc=pass` or another domain's
-    /// signature) without an aligned signature. `relay` names the delivering
-    /// domain when the receiving server recorded one, and is empty otherwise.
+    /// signature) without an aligned signature. `relay` names another domain
+    /// that SPF or DKIM verified, and is empty when there is none.
     PathOnly { relay: String },
-    /// A path-only message whose Microsoft 365 headers name a sending
-    /// organization unrelated to the From domain. `relayed` is set when the
-    /// headers also carry on-premises relay markers.
+    /// A path-only message whose Microsoft 365 headers show a sending
+    /// organization unrelated to the From domain; `org` is empty when they
+    /// do not name it. `relayed` is set when the headers also carry relay
+    /// markers: only then is the message warned about and its pictures
+    /// blocked. Without them it gets a neutral note.
     ForeignTenant { org: String, relayed: bool },
     /// The receiving provider reported an authentication failure.
     Failed,
@@ -2505,7 +2615,7 @@ struct AuthClause {
 }
 
 impl AuthClause {
-    /// Registrable domain named by the first present property in `keys`.
+    /// Identity ([`org_identity`]) named by the first present property in `keys`.
     fn domain(&self, keys: &[&str]) -> Option<String> {
         let (_, value) = self
             .props
@@ -2515,7 +2625,7 @@ impl AuthClause {
         let host = value.rsplit_once('@').map_or(value, |(_, host)| host);
         idna_normalize_host(host)
             .filter(|h| valid_domain_labels(h))
-            .map(|h| registrable_domain(&h))
+            .map(|h| org_identity(&h))
     }
 }
 
@@ -2548,62 +2658,105 @@ fn auth_clauses(value: &str) -> Vec<AuthClause> {
         .collect()
 }
 
+/// Free and shared mailbox provider domains, vendored as data. The file's
+/// header names its source and licence.
+static SHARED_MAILBOX_DOMAINS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        include_str!("../assets/free-email-domains.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    });
+
+/// Shared providers the vendored list lacks: mailing-list hosts, whose domain
+/// signs for every list they carry, and a few mailbox providers.
+const SHARED_MAILBOX_EXTRA: [&str; 15] = [
+    "groups.io", "hey.com", "googlegroups.com", "yahoogroups.com", "freelists.org",
+    "simplelogin.com", "duck.com", "mozmail.com", "passport.com", "pm.me", "proton.me",
+    "tuta.com", "tuta.io", "skiff.com", "mailbox.org",
+];
+
 /// Mailbox providers whose domain is shared by every one of their users, so a
 /// signature from it says nothing about a link that names the domain. Takes a
 /// registrable domain; the families cover the providers' country domains.
 fn is_shared_mailbox_domain(domain: &str) -> bool {
-    const DOMAINS: [&str; 17] = [
-        "gmail.com", "googlemail.com", "msn.com", "ymail.com", "rocketmail.com", "icloud.com",
-        "me.com", "mac.com", "proton.me", "pm.me", "protonmail.com", "protonmail.ch", "aol.com",
-        "mail.ru", "zoho.com", "zohomail.com", "passport.com",
+    const FAMILIES: [&str; 9] = [
+        "outlook", "hotmail", "live", "yahoo", "gmx", "yandex", "fastmail", "zoho", "sina",
     ];
-    const FAMILIES: [&str; 6] = ["outlook", "hotmail", "live", "yahoo", "gmx", "yandex"];
-    DOMAINS.contains(&domain)
+    SHARED_MAILBOX_EXTRA.contains(&domain)
+        || SHARED_MAILBOX_DOMAINS.binary_search(&domain).is_ok()
         || domain
             .split_once('.')
             .is_some_and(|(label, _)| FAMILIES.contains(&label))
 }
 
-/// Registrable domain of an address's host part.
+/// Suffixes under which Microsoft hands every organization its own name. The
+/// public suffix list does not carry them, so without this every tenant
+/// would share one registrable domain. Tenant names are first come, first
+/// served: a name resembling a brand says nothing about who holds it.
+const TENANT_SUFFIXES: [&str; 3] = [
+    ".mail.onmicrosoft.com",
+    ".onmicrosoft.com",
+    ".microsoftonline.com",
+];
+
+/// The identity a normalized host is compared by when asking who signed or
+/// sent a message: the whole host under a [`TENANT_SUFFIXES`] entry, and the
+/// registrable domain everywhere else.
+pub(crate) fn org_identity(host: &str) -> String {
+    if TENANT_SUFFIXES.iter().any(|suffix| host.ends_with(suffix)) {
+        host.to_owned()
+    } else {
+        registrable_domain(host)
+    }
+}
+
+/// Identity ([`org_identity`]) of an address's host part.
 pub(crate) fn address_domain(address: &str) -> Option<String> {
     let (_, host) = address.rsplit_once('@')?;
     idna_normalize_host(host)
-        .map(|h| registrable_domain(&h))
+        .map(|h| org_identity(&h))
         .filter(|d| !d.is_empty())
 }
 
 /// The unrelated organization that sent a path-only message, if its headers
-/// name one, and whether on-premises relay markers accompany it.
+/// show one, and whether relay markers accompany it. The organization's name
+/// is empty when the headers show one without naming it.
 ///
-/// The headers are sender-controlled, so this only ever adds suspicion.
+/// Every input is a header a sender may have written, and each can only add
+/// suspicion.
 fn foreign_tenant(input: &PolicyInput, from_domain: &str) -> Option<(String, bool)> {
     let hints = &input.path_hints;
-    // A Microsoft mailbox carries the receiving organization's own stamps in
-    // the same headers, and they cannot be told apart from the sender's.
-    if input.provider == ReceivingProvider::Microsoft {
+    let tenant = input.own_tenant.as_ref();
+    let microsoft = input.provider == ReceivingProvider::Microsoft;
+    if microsoft {
+        // A Microsoft mailbox carries its own organization's stamps in the
+        // same headers. Until that organization is known they cannot be told
+        // from a sender's, and its own mail is not judged here.
+        if tenant?.owns(from_domain) {
+            return None;
+        }
+    }
+    let ours = |identity: &str| {
+        identity == input.own_domain || tenant.is_some_and(|t| t.owns(identity))
+    };
+    // The stamp nearest the foot of the headers is the likeliest genuine one.
+    let org = hints.orgs.iter().rev().find(|org| {
+        let identity = org_identity(org);
+        identity != from_domain && !ours(&identity)
+    });
+    let foreign_id = tenant.filter(|_| microsoft).is_some_and(|t| {
+        hints.more_tenants || hints.tenants.iter().any(|id| !t.ids.contains(id))
+    });
+    // The receiving organization's own stamps: it took the message as its
+    // own internal mail, although the From domain is not one of its domains.
+    let taken_as_internal = microsoft && (hints.hybrid || hints.internal);
+    if org.is_none() && !hints.more_orgs && !foreign_id && !taken_as_internal {
         return None;
     }
-    // `Internet` is stamped by an organization that received the message from
-    // outside, so those headers describe a receiver rather than the sender.
-    if !hints.entities.is_empty()
-        && hints
-            .entities
-            .iter()
-            .all(|e| e.eq_ignore_ascii_case("Internet"))
-    {
-        return None;
-    }
-    let org = hints.orgs.iter().find(|org| {
-        let domain = registrable_domain(org);
-        domain != from_domain && domain != input.own_domain
-    })?;
-    let relayed = hints.sfp_1501
-        || hints.helo_mismatch
-        || hints
-            .entities
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case("HybridOnPrem"));
-    Some((org.clone(), relayed))
+    let relayed = hints.sfp_1501 || hints.helo_mismatch || hints.hybrid || taken_as_internal;
+    Some((org.cloned().unwrap_or_default(), relayed))
 }
 
 /// Computes the [`Authorship`] verdict for a message.
@@ -2619,12 +2772,31 @@ pub fn authorship(input: &PolicyInput) -> Authorship {
         return Authorship::Unknown;
     };
     let mut signed = false;
+    // The receiving server reported a DMARC failure, enforced or not.
+    let mut dmarc_failed = false;
     // The path passed for the From domain itself (SPF-aligned DMARC).
     let mut aligned_path = false;
     let mut other_path = false;
+    // A domain SPF or DKIM verified that is not the From domain.
     let mut passing_domain = None;
     for header in provider_auth_headers(&input.auth_headers, input.provider, trusted_host) {
         for clause in auth_clauses(&header.value) {
+            if clause.method == "dmarc" {
+                // The receiving server judged a From domain other than the
+                // one shown, so its verdict is about a different sender.
+                if clause
+                    .domain(&["header.from"])
+                    .is_some_and(|domain| domain != from_domain)
+                {
+                    return Authorship::Failed;
+                }
+                match clause.result.as_str() {
+                    "pass" => aligned_path = true,
+                    "fail" => dmarc_failed = true,
+                    _ => {}
+                }
+                continue;
+            }
             if clause.result != "pass" {
                 continue;
             }
@@ -2638,14 +2810,6 @@ pub fn authorship(input: &PolicyInput) -> Authorship {
                     // A pass that names no domain cannot be aligned with anything.
                     None => {}
                 },
-                "dmarc" => {
-                    if clause
-                        .domain(&["header.from"])
-                        .is_none_or(|domain| domain == from_domain)
-                    {
-                        aligned_path = true;
-                    }
-                }
                 "spf" => match clause.domain(&["smtp.mailfrom"]) {
                     Some(domain) if domain == from_domain => aligned_path = true,
                     Some(domain) => {
@@ -2659,9 +2823,12 @@ pub fn authorship(input: &PolicyInput) -> Authorship {
             }
         }
     }
-    if signed {
+    if signed && !dmarc_failed {
         return Authorship::Signed(from_domain);
     }
+    // A signature the receiving server's DMARC check did not accept (strict
+    // alignment, say) is no more than a path that passed.
+    other_path |= signed;
     if aligned_path {
         if let Some((org, relayed)) = foreign_tenant(input, &from_domain) {
             return Authorship::ForeignTenant { org, relayed };
@@ -2669,12 +2836,12 @@ pub fn authorship(input: &PolicyInput) -> Authorship {
     } else if !other_path {
         return Authorship::Unknown;
     }
-    let relay = if input.path_hints.relay.is_empty() {
-        passing_domain.unwrap_or_default()
-    } else {
-        registrable_domain(&input.path_hints.relay)
-    };
-    Authorship::PathOnly { relay }
+    // Only a domain SPF or DKIM verified is named. The host name a server
+    // resolved for the connecting address is whatever that address's owner
+    // published, so it is never shown.
+    Authorship::PathOnly {
+        relay: passing_domain.unwrap_or_default(),
+    }
 }
 
 fn is_format_char(c: char) -> bool {
@@ -3012,21 +3179,19 @@ fn effective_href_host(href: &str) -> Option<String> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LinkMismatch {
     shown: String,
     target: String,
 }
 
 /// What a suspicious-message warning names so it can say exactly why.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum WarningDetail {
     Link(LinkMismatch),
-    Tenant {
-        org: String,
-        domain: String,
-        relayed: bool,
-    },
+    /// An unrelated organization relayed the message; `org` is empty when the
+    /// headers do not name it.
+    Tenant { org: String, domain: String },
 }
 
 /// The picture decision for one message with everything the banner shows.
@@ -3157,7 +3322,7 @@ pub fn has_provider_spam_flag(
 ///
 /// Pictures are blocked ONLY on positive evidence: Junk (folder, flags, labels),
 /// blocked sender, explicit per-sender picture block, clear provider auth failure,
-/// a path-only message from an unrelated sending organization,
+/// a path-only message relayed by an unrelated sending organization,
 /// display-name or link-domain impersonation, provider spam flag (unless cleared
 /// by a local Not-junk override outside Junk), or global "Ask before downloading"
 /// for untrusted senders. Anything missing, unresolved, or ambiguous allows.
@@ -3183,15 +3348,16 @@ pub(crate) fn decide_pictures_with_link(
     (verdict.decision, verdict.detail)
 }
 
-/// The warning for a path-only message sent by an unrelated organization.
+/// The warning for a path-only message that an unrelated organization
+/// relayed. Without relay markers the same finding is only a neutral note:
+/// one organization sending for another's domain is ordinary.
 fn tenant_warning(input: &PolicyInput, authorship: &Authorship) -> Option<WarningDetail> {
-    let Authorship::ForeignTenant { org, relayed } = authorship else {
+    let Authorship::ForeignTenant { org, relayed: true } = authorship else {
         return None;
     };
     Some(WarningDetail::Tenant {
         org: org.clone(),
         domain: address_domain(&input.sender).unwrap_or_default(),
-        relayed: *relayed,
     })
 }
 
@@ -3349,18 +3515,14 @@ pub(crate) fn set_picture_reason(
         }
         (
             Some(BlockReason::ForeignTenant),
-            Some(WarningDetail::Tenant {
-                org,
-                domain,
-                relayed,
-            }),
+            Some(WarningDetail::Tenant { org, domain }),
         ) => {
             warning.shown = crate::bidi::safe_address(&org).into();
             warning.target = crate::bidi::safe_address(&domain).into();
-            if relayed {
-                "tenant-relay"
+            if org.is_empty() {
+                "relay"
             } else {
-                "tenant"
+                "tenant-relay"
             }
         }
         _ => "",
@@ -3370,12 +3532,22 @@ pub(crate) fn set_picture_reason(
 }
 
 /// Shows the neutral delivery note for a path-only message. A path-only pass is
-/// never presented as verified, and it is not a warning either.
+/// never presented as verified, and it is not a warning either. The note names
+/// only what was verified: another domain SPF or DKIM passed for, or the
+/// sending organization.
 pub(crate) fn set_authorship_note(ui: &Desktop, authorship: &Authorship, sender: &str) {
     let mut note = crate::AuthorshipNote::default();
-    if let (Authorship::PathOnly { relay }, Some(domain)) = (authorship, address_domain(sender)) {
-        note.kind = if relay.is_empty() { "path" } else { "relay" }.into();
-        note.relay = crate::bidi::safe_address(relay).into();
+    let (kind, named) = match authorship {
+        Authorship::PathOnly { relay } if !relay.is_empty() => ("relay", relay.as_str()),
+        // A relayed message carries the warning instead.
+        Authorship::ForeignTenant { relayed: true, .. } => ("", ""),
+        Authorship::ForeignTenant { org, .. } if !org.is_empty() => ("tenant", org.as_str()),
+        Authorship::PathOnly { .. } | Authorship::ForeignTenant { .. } => ("path", ""),
+        _ => ("", ""),
+    };
+    if let (false, Some(domain)) = (kind.is_empty(), address_domain(sender)) {
+        note.kind = kind.into();
+        note.relay = crate::bidi::safe_address(named).into();
         note.domain = crate::bidi::safe_address(&domain).into();
     }
     ui.set_authorship_note(note);
@@ -3535,8 +3707,106 @@ fn network<T: Send + 'static>(
 // cached bodies display immediately and refresh bounded headers lazily).
 // Never blocks initial picture display and never bumps the global policy epoch
 // (scoped to this message's exact `(account, id, generation, picture_generation)`
-// via `tightened`). Skips tightening when a one-time "Download pictures" grant
+// via `tightened`). Skips re-judging when a one-time "Download pictures" grant
 // is active, and reconciles through `install_with_banner`.
+/// How long pictures stay quietly blocked while a message's headers are
+/// fetched, before the warning its first look found is shown after all.
+const EVIDENCE_HOLD: Duration = Duration::from_secs(10);
+
+/// Whether a first look made without the message's headers should wait for
+/// them instead of warning.
+///
+/// Outlook and Proton hand the headers over a moment after the message. Until
+/// then nothing says who signed it, so a brand's own tracked link looks like
+/// a mismatch. When that link is the only thing against the message, warning
+/// at once and clearing the warning a second later would teach the reader to
+/// ignore it: the pictures stay blocked with no warning until the headers
+/// decide. An account whose server never reports authentication has nothing
+/// to wait for and keeps the warning.
+fn awaits_evidence(input: &PolicyInput, first: Decision) -> bool {
+    if first != Decision::Block(BlockReason::LinkDomainMismatch)
+        || input.has_policy_evidence
+        || !matches!(
+            input.provider,
+            ReceivingProvider::Microsoft | ReceivingProvider::Proton
+        )
+    {
+        return false;
+    }
+    let Some(domain) = address_domain(&input.sender) else {
+        return false;
+    };
+    // Judge the message as if its sender's domain had signed it: anything
+    // still suspicious then does not depend on the missing headers.
+    let (decision, _) =
+        decide_pictures_with_authorship(input, &Authorship::Signed(domain), |_, _| true);
+    !matches!(decision, Decision::Block(reason) if reason.ui_code() == "suspicious")
+}
+
+/// What headers fetched after a message was shown change about it.
+enum LateVerdict {
+    /// The message is suspicious: block its pictures and say why.
+    Warn(BlockReason, Judgement),
+    /// The message was held for these headers and they clear it: judge it
+    /// again in full, with the reader's own settings.
+    Release,
+    /// Nothing to warn about: show what the headers say about its delivery.
+    Note(Authorship),
+}
+
+/// Judges late headers exactly like a first decision, in both directions, so
+/// a late spam verdict never replaces a more specific warning and a warning
+/// keeps its detail. Reasons that depend on the reader's own settings are
+/// left to the first decision, or to the full second one after a release.
+fn late_verdict(refreshed: &PolicyInput, held: bool) -> LateVerdict {
+    let verdict = judge_pictures(refreshed, |_, _| true);
+    match verdict.decision {
+        Decision::Block(reason) if reason.ui_code() == "suspicious" => {
+            LateVerdict::Warn(reason, verdict)
+        }
+        _ if held => LateVerdict::Release,
+        _ => LateVerdict::Note(verdict.authorship),
+    }
+}
+
+/// Ends a hold without headers: shows the warning the first look found.
+#[allow(clippy::too_many_arguments)]
+fn show_held_warning(
+    ui: &slint::Weak<Desktop>,
+    epoch: &Arc<AtomicU64>,
+    generation: u64,
+    picture_epoch: &Arc<AtomicU64>,
+    picture_generation: u64,
+    account: &str,
+    id: &str,
+    detail: WarningDetail,
+) {
+    let (epoch, picture_epoch) = (epoch.clone(), picture_epoch.clone());
+    let (account, id) = (account.to_owned(), id.to_owned());
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        if epoch.load(Ordering::Acquire) != generation
+            || picture_epoch.load(Ordering::Acquire) != picture_generation
+        {
+            return;
+        }
+        crate::with_state(|w| {
+            if w.current().id != account
+                || w.selected_id() != id
+                || w.section != "Mail"
+                || w.detail_pending()
+            {
+                return;
+            }
+            if ui.get_picture_block_reason() == BlockReason::AwaitingEvidence.ui_code() {
+                set_picture_reason(&ui, Some(BlockReason::LinkDomainMismatch), Some(detail));
+            }
+        });
+    });
+}
+
+/// Starts the fetch and reports whether it started. `held` is the warning a
+/// first look found and is holding back for these headers; it is shown if
+/// they do not arrive within [`EVIDENCE_HOLD`] or cannot be fetched.
 #[allow(clippy::too_many_arguments)]
 fn spawn_policy_headers_fetch(
     store: Arc<Store>,
@@ -3555,7 +3825,8 @@ fn spawn_policy_headers_fetch(
     files: Value,
     has_one_time_grant: bool,
     tightened: Arc<std::sync::atomic::AtomicBool>,
-) {
+    held: Option<WarningDetail>,
+) -> bool {
     static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     struct Slot;
     impl Drop for Slot {
@@ -3568,20 +3839,67 @@ fn spawn_policy_headers_fetch(
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
             .is_err()
     {
-        return;
+        return false;
     }
     let slot = Slot;
-    let _ = std::thread::Builder::new().spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let _slot = slot;
-        let Ok(updated) =
-            crate::jobs::policy_headers(&store, &account, &id, (&epoch, generation))
-        else {
-            return;
+        let mut held = held;
+        let was_held = held.is_some();
+        let (answered, answer) = mpsc::channel();
+        let fetching = {
+            let (store, account, id, epoch) =
+                (store.clone(), account.clone(), id.clone(), epoch.clone());
+            std::thread::Builder::new().spawn(move || {
+                let found =
+                    crate::jobs::policy_headers(&store, &account, &id, (&epoch, generation)).ok();
+                let _ = answered.send(found);
+            })
         };
+        let mut updated = None;
+        if fetching.is_ok() {
+            updated = if was_held {
+                match answer.recv_timeout(EVIDENCE_HOLD) {
+                    Ok(found) => found,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(detail) = held.take() {
+                            show_held_warning(
+                                &ui,
+                                &epoch,
+                                generation,
+                                &picture_epoch,
+                                picture_generation,
+                                &account,
+                                &id,
+                                detail,
+                            );
+                        }
+                        // Late headers still re-judge the message, both ways.
+                        answer.recv().ok().flatten()
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                answer.recv().ok().flatten()
+            };
+        }
         if epoch.load(Ordering::Acquire) != generation {
             return;
         }
-        let Some(map) = updated.as_object() else {
+        let Some(map) = updated.as_ref().and_then(Value::as_object) else {
+            // No headers will come, so the first look stands.
+            if let Some(detail) = held.take() {
+                show_held_warning(
+                    &ui,
+                    &epoch,
+                    generation,
+                    &picture_epoch,
+                    picture_generation,
+                    &account,
+                    &id,
+                    detail,
+                );
+            }
             return;
         };
         let mut refreshed = policy_input_from_map(
@@ -3592,6 +3910,7 @@ fn spawn_policy_headers_fetch(
             &check_html,
         );
         refreshed.own_domain = store.account_domain(&account).ok().flatten().unwrap_or_default();
+        refreshed.own_tenant = store.account_tenant(&account).ok().flatten();
         let mut reconciled = serde_json::Map::new();
         for field in POLICY_EVIDENCE_FIELDS {
             if let Some(v) = map.get(field) {
@@ -3600,11 +3919,14 @@ fn spawn_policy_headers_fetch(
         }
         let still_same_picture_gen =
             picture_epoch.load(Ordering::Acquire) == picture_generation;
-        let tightened_reason = if has_one_time_grant || !still_same_picture_gen {
-            None
-        } else {
-            tightened_warning(&refreshed)
-        };
+        let (mut tightened_reason, mut release, mut note) = (None, false, None);
+        if !has_one_time_grant && still_same_picture_gen {
+            match late_verdict(&refreshed, was_held) {
+                LateVerdict::Warn(reason, verdict) => tightened_reason = Some((reason, verdict)),
+                LateVerdict::Release => release = true,
+                LateVerdict::Note(authorship) => note = Some(authorship),
+            }
+        }
         let tightened_render = tightened_reason.and_then(|(reason, verdict)| {
             // Cancel only this message's active picture job, never another message's.
             tightened.store(true, Ordering::Release);
@@ -3635,7 +3957,8 @@ fn spawn_policy_headers_fetch(
                 {
                     return;
                 }
-                if picture_epoch.load(Ordering::Acquire) == picture_generation {
+                let same_pictures = picture_epoch.load(Ordering::Acquire) == picture_generation;
+                if same_pictures {
                     if let Some((reason, verdict, ver, structured, blocks)) = tightened_render {
                         install_with_banner(
                             w,
@@ -3664,22 +3987,20 @@ fn spawn_policy_headers_fetch(
                         selected.insert(k, v);
                     }
                 }
+                if !same_pictures {
+                    return;
+                }
+                if release {
+                    // The headers are cached now, so reading the message again
+                    // judges it in full and loads what it may.
+                    w.rejudge_pictures(&ui);
+                } else if let Some(authorship) = note {
+                    set_authorship_note(&ui, &authorship, &sender);
+                }
             });
         });
-    });
-}
-
-/// The warning that headers fetched after a message was shown add to it.
-///
-/// It is judged exactly like the first decision, so a late spam verdict never
-/// replaces a more specific warning and the warning keeps its detail. Reasons
-/// that depend on the user's own settings are left to the first decision.
-fn tightened_warning(refreshed: &PolicyInput) -> Option<(BlockReason, Judgement)> {
-    let verdict = judge_pictures(refreshed, |_, _| true);
-    match verdict.decision {
-        Decision::Block(reason) if reason.ui_code() == "suspicious" => Some((reason, verdict)),
-        _ => None,
-    }
+    })
+    .is_ok()
 }
 
 #[cfg(test)]
@@ -3998,8 +4319,8 @@ impl Worker {
                         // Proton mail with obsolete policyEvidenceVersion, fetch bounded policy
                         // headers asynchronously in the background (never blocking initial
                         // rendering). Scoped to this exact `(account, id, generation)` and skips
-                        // tightening when a one-time "Download pictures" grant is active.
-                        if !hard_junk
+                        // re-judging when a one-time "Download pictures" grant is active.
+                        let fetch_evidence = !hard_junk
                             && !sender_blocked
                             && !own_mail_folder
                             && matches!(
@@ -4007,9 +4328,14 @@ impl Worker {
                                 ReceivingProvider::Microsoft | ReceivingProvider::Proton
                             )
                             && !policy.has_policy_evidence
-                            && !stale()
-                        {
-                            spawn_policy_headers_fetch(
+                            && !stale();
+                        // A warning those headers may yet clear waits for them.
+                        let hold =
+                            fetch_evidence && !policy.once && awaits_evidence(&policy, base_decision);
+                        let mut detail = detail;
+                        let mut held = false;
+                        if fetch_evidence {
+                            held = hold & spawn_policy_headers_fetch(
                                 store.clone(),
                                 ui.clone(),
                                 epoch.clone(),
@@ -4026,11 +4352,15 @@ impl Worker {
                                 job.files.clone(),
                                 policy_once,
                                 tightened.clone(),
+                                if hold { detail.clone() } else { None },
                             );
                         }
 
                         let decision = if policy.once && !hard_blocked {
                             Decision::Allow
+                        } else if held {
+                            detail = None;
+                            Decision::Block(BlockReason::AwaitingEvidence)
                         } else {
                             base_decision
                         };
@@ -7137,6 +7467,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             Value::Null,
             false,
             tightened.clone(),
+            None,
         );
         assert!(wait_cached(&id_tighten));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -7173,6 +7504,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             Value::Null,
             true,
             tightened_once.clone(),
+            None,
         );
         assert!(wait_cached(&id_once));
         std::thread::sleep(Duration::from_millis(40));
@@ -7202,6 +7534,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             Value::Null,
             false,
             tightened_stale.clone(),
+            None,
         );
         std::thread::sleep(Duration::from_millis(50));
         assert!(!tightened_stale.load(Ordering::Acquire));
@@ -7790,7 +8123,7 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert_eq!(verdict.authorship.signed_domain(), None);
         assert!(matches!(
             verdict.detail,
-            Some(WarningDetail::Tenant { ref org, ref domain, relayed: true })
+            Some(WarningDetail::Tenant { ref org, ref domain })
                 if org == "relay-example.onmicrosoft.com" && domain == "harbor-example.test"
         ));
         // One-time consent still loads the pictures, as for every suspicious reason.
@@ -7819,11 +8152,16 @@ Subject: Spoofed flags\r\n\r\nHello";
                 foreign("relay-example.onmicrosoft.com", relayed),
                 "{marker}"
             );
-            assert_eq!(
-                decide_pictures(&p, |_, _| false),
-                Decision::Block(BlockReason::ForeignTenant),
-                "{marker}"
-            );
+            // Only a relay marker turns the finding into a warning; without
+            // one it is a neutral note and the pictures load.
+            let expected = if relayed {
+                Decision::Block(BlockReason::ForeignTenant)
+            } else {
+                Decision::Allow
+            };
+            let verdict = judge_pictures(&p, |_, _| false);
+            assert_eq!(verdict.decision, expected, "{marker}");
+            assert_eq!(verdict.detail.is_some(), relayed, "{marker}");
         }
     }
 
@@ -7834,7 +8172,7 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert_eq!(
             verdict.authorship,
             Authorship::PathOnly {
-                relay: "outlook.com".into()
+                relay: String::new()
             }
         );
         // Not blocked: legitimate SPF-only senders exist.
@@ -7924,22 +8262,25 @@ Subject: Spoofed flags\r\n\r\nHello";
 
         // The account's own organization stamped the header while receiving.
         let mut own = flagged.clone();
-        own.own_domain = registrable_domain("relay-example.onmicrosoft.com");
+        own.own_domain = org_identity("relay-example.onmicrosoft.com");
         assert!(matches!(authorship(&own), Authorship::PathOnly { .. }));
 
-        // Headers stamped by an organization that received the message.
+        // An `Internet` stamp excuses nothing, because a sender can add one:
+        // the organization is still named, in a note rather than a warning.
         let receiver = concat!(
             "X-MS-Exchange-CrossTenant-FromEntityHeader: Internet\r\n",
             "X-OriginatorOrg: relay-example.onmicrosoft.com\r\n",
         );
         let p = gmail_policy(&relayed_message("", receiver, ""));
-        assert!(matches!(authorship(&p), Authorship::PathOnly { .. }));
+        assert_eq!(authorship(&p), foreign("relay-example.onmicrosoft.com", false));
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
         // A second, conflicting stamp does not hide the relay marker.
         let both = format!("{receiver}X-MS-Exchange-CrossTenant-FromEntityHeader: HybridOnPrem\r\n");
         let p = gmail_policy(&relayed_message("", &both, ""));
         assert_eq!(authorship(&p), foreign("relay-example.onmicrosoft.com", true));
 
-        // A Microsoft mailbox carries its own organization's stamps.
+        // A Microsoft mailbox carries its own organization's stamps, which
+        // cannot be told from a sender's until that organization is known.
         let mut microsoft = flagged.clone();
         microsoft.provider = ReceivingProvider::Microsoft;
         microsoft.auth_headers = vec![AuthHeader {
@@ -7958,7 +8299,6 @@ Subject: Spoofed flags\r\n\r\nHello";
             value: "mx.google.com; spf=pass smtp.mailfrom=bounce@lists-example.test".into(),
             above_boundary: false,
         }];
-        unaligned.path_hints.relay.clear();
         assert_eq!(
             authorship(&unaligned),
             Authorship::PathOnly {
@@ -8001,11 +8341,18 @@ Subject: Spoofed flags\r\n\r\nHello";
             rec["pathHints"],
             json!({
                 "orgs": ["relay-example.onmicrosoft.com"],
-                "entities": ["HybridOnPrem"],
+                "moreOrgs": false,
+                "tenants": ["11111111-2222-3333-4444-555555555555"],
+                "moreTenants": false,
+                "hybrid": true,
+                "internal": false,
                 "sfp1501": true,
                 "heloMismatch": true,
-                "relay": "mail-bn7nam10on2071.outbound.protection.outlook.com",
             })
+        );
+        assert_eq!(
+            PathHints::from_json(&rec["pathHints"]),
+            gmail_policy(&relayed_message("", RELAY_TENANT, "")).path_hints
         );
         assert!(POLICY_EVIDENCE_FIELDS.contains(&"pathHints"));
         // Nothing to record leaves an explicit null.
@@ -8013,6 +8360,8 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert_eq!(plain["pathHints"], Value::Null);
         assert_eq!(PathHints::from_json(&Value::Null), PathHints::default());
 
+        // The first and the last few distinct values are kept, and dropping
+        // one is itself recorded.
         let many: Vec<String> = (0..40).map(|i| format!("org{i}.example.test")).collect();
         let headers: Vec<(&str, &str)> = many
             .iter()
@@ -8020,33 +8369,25 @@ Subject: Spoofed flags\r\n\r\nHello";
             .chain([
                 ("X-OriginatorOrg", "not a host"),
                 ("X-OriginatorOrg", "198.51.100.7"),
+                ("X-OriginatorOrg", "ORG39.Example.Test"),
                 ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Hybrid On Prem; x"),
+                ("X-MS-Exchange-CrossTenant-Id", "not-a-tenant"),
             ])
             .collect();
         let hints = scan_policy_headers(headers).hints;
-        assert_eq!(hints.orgs.len(), MAX_PATH_HINTS);
-        assert!(hints.entities.is_empty());
-        let stored = json!({"orgs": many, "entities": ["a b", "Hosted"], "relay": "x y"});
+        assert_eq!(hints.orgs.len(), 2 * MAX_PATH_HINTS);
+        assert_eq!(hints.orgs[0], "org0.example.test");
+        assert_eq!(hints.orgs.last().unwrap(), "org39.example.test");
+        assert!(hints.more_orgs && !hints.hybrid && hints.tenants.is_empty());
+        // Stored hints are read by the same rules, and can only say more.
+        let stored = json!({"orgs": many, "entities": ["a b", "hybridonprem"], "relay": "x y"});
         let read = PathHints::from_json(&stored);
-        assert_eq!(read.orgs.len(), MAX_PATH_HINTS);
-        assert_eq!(read.entities, ["Hosted"]);
-        assert_eq!(read.relay, "");
+        assert_eq!(read.orgs, hints.orgs);
+        assert!(read.more_orgs && read.hybrid);
+        let round_trip = PathHints::from_json(&hints.to_json());
+        assert_eq!(round_trip, hints);
     }
 
-    #[test]
-    fn received_peer_name_is_the_resolved_name_never_the_helo() {
-        for (received, name) in [
-            ("from helo.sender-example.test (mx.relay-example.test. [203.0.113.5]) by mx.google.com", Some("mx.relay-example.test")),
-            ("from helo.sender-example.test (unknown [203.0.113.5]) by mx.example.org", None),
-            ("from helo.sender-example.test (203.0.113.5) by host.outlook.com", None),
-            ("from helo.sender-example.test ([203.0.113.5]) by mx.example.org", None),
-            ("from [203.0.113.5] (helo=helo.sender-example.test) by mx.example.org", None),
-            ("from helo.sender-example.test by mx.example.org (mx.example.org [203.0.113.9])", None),
-            ("by 2002:a05:6808:1a12 with SMTP id x", None),
-        ] {
-            assert_eq!(received_peer_name(received).as_deref(), name, "{received}");
-        }
-    }
     fn labelled_link(
         sender: &str,
         provider: ReceivingProvider,
@@ -8197,6 +8538,13 @@ Subject: Spoofed flags\r\n\r\nHello";
             "bank-example.test",
         );
         p.spam_flag = Some("YES".into());
+        fn tightened_warning(p: &PolicyInput) -> Option<(BlockReason, Judgement)> {
+            match late_verdict(p, false) {
+                LateVerdict::Warn(reason, verdict) => Some((reason, verdict)),
+                LateVerdict::Release => panic!("nothing was held"),
+                LateVerdict::Note(_) => None,
+            }
+        }
         let (reason, verdict) = tightened_warning(&p).unwrap();
         assert_eq!(reason, BlockReason::LinkDomainMismatch);
         assert!(matches!(verdict.detail, Some(WarningDetail::Link(_))));
@@ -8260,5 +8608,698 @@ Subject: Spoofed flags\r\n\r\nHello";
             );
             assert_eq!(CALLS.load(Ordering::Relaxed), u64::from(!blocked));
         }
+    }
+}
+
+/// Review findings on the authorship verdict, each pinned by a test.
+#[cfg(test)]
+mod authorship_review {
+    use super::*;
+    use serde_json::json;
+
+    const OWN_TENANT: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    const OTHER_TENANT: &str = "bbbbbbbb-1111-2222-3333-444444444444";
+
+    fn auth(value: &str) -> AuthHeader {
+        AuthHeader { kind: AuthHeaderKind::Auth, value: value.into(), above_boundary: true }
+    }
+    fn input(provider: ReceivingProvider, sender: &str, ar: &[AuthHeader], hints: PathHints) -> PolicyInput {
+        PolicyInput {
+            account: "acct".into(),
+            sender: sender.into(),
+            folder_role: "inbox".into(),
+            provider,
+            own_domain: "gmail.com".into(),
+            auth_headers: ar.to_vec(),
+            path_hints: hints,
+            has_policy_evidence: true,
+            ..Default::default()
+        }
+    }
+    fn gmail(sender: &str, ar: &str) -> PolicyInput {
+        input(ReceivingProvider::Gmail, sender, &[auth(ar)], PathHints::default())
+    }
+    fn foreign(org: &str, relayed: bool) -> Authorship {
+        Authorship::ForeignTenant { org: org.into(), relayed }
+    }
+    const RELAY_STAMPS: [(&str, &str); 3] = [
+        ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+        ("X-Forefront-Antispam-Report", "CIP:198.51.100.7;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:198.51.100.9;SFP:1501;"),
+        ("X-OriginatorOrg", "relay-attacker.onmicrosoft.com"),
+    ];
+    /// A relayed message as Gmail receives it. `before` and `after` are
+    /// headers a sender adds on either side of the relaying tenant's stamps.
+    fn relayed_with<'a>(before: &[(&'a str, &'a str)], after: &[(&'a str, &'a str)]) -> PolicyInput {
+        let mut h: Vec<(&'a str, &'a str)> = vec![
+            ("Delivered-To", "me@gmail.com"),
+            ("Received", "by 2002:a05:6000:1::1 with SMTP id x; Mon, 14 Dec 2026 10:00:00 -0800"),
+            ("Received", "from EUR05-AM6-obe.outbound.protection.outlook.com (mail-am6eur05on2101.outbound.protection.outlook.com. [40.107.22.101]) by mx.google.com with ESMTPS id y"),
+            ("Received-SPF", "pass (google.com: domain of billing@harbor-example.test designates 40.107.22.101 as permitted sender)"),
+            ("Authentication-Results", "mx.google.com; spf=pass smtp.mailfrom=billing@harbor-example.test; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=harbor-example.test"),
+            ("From", "Harbor <billing@harbor-example.test>"),
+        ];
+        h.extend_from_slice(before);
+        h.extend_from_slice(&RELAY_STAMPS);
+        h.extend_from_slice(after);
+        let scan = scan_policy_headers(h);
+        input(ReceivingProvider::Gmail, "billing@harbor-example.test", &scan.auth_headers, scan.hints)
+    }
+    fn relayed(extra: &[(&'static str, &'static str)]) -> PolicyInput {
+        relayed_with(extra, &[])
+    }
+    const TENANT_BLOCK: Decision = Decision::Block(BlockReason::ForeignTenant);
+    const LINK_BLOCK: Decision = Decision::Block(BlockReason::LinkDomainMismatch);
+
+    // ---------- alignment ----------
+    #[test]
+    fn align_relaxed_case_dot_idn_and_header_i() {
+        for (sender, ar) in [
+            ("a@harbor-example.test", "mx.google.com; dkim=pass header.i=@harbor-example.test"),
+            ("a@harbor-example.test", "mx.google.com; dkim=pass header.d=HARBOR-EXAMPLE.TEST."),
+            ("a@harbor-example.test", "mx.google.com; dkim=pass header.i=@mail.news.harbor-example.test"),
+            ("a@harbor-example.test.", "mx.google.com; dkim=pass header.d=harbor-example.test"),
+            ("a@bücher.de", "mx.google.com; dkim=pass header.d=xn--bcher-kva.de"),
+            ("a@xn--bcher-kva.de", "mx.google.com; dkim=pass header.d=bücher.de"),
+            // One valid aligned signature is enough beside failing and unrelated ones.
+            ("a@harbor-example.test", "mx.google.com; dkim=fail header.d=harbor-example.test; dkim=pass header.d=harbor-example.test; dkim=pass header.d=esp-example.net"),
+        ] {
+            let a = authorship(&gmail(sender, ar));
+            assert!(a.is_verified(), "{sender} / {ar}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn align_unrelated_or_failing_signatures_never_sign() {
+        for ar in [
+            "mx.google.com; dkim=pass header.d=esp-example.net; spf=pass smtp.mailfrom=esp-example.net",
+            "mx.google.com; dkim=fail header.d=harbor-example.test; dkim=pass header.d=esp-example.net",
+            "mx.google.com; dkim=pass header.s=sel; spf=pass smtp.mailfrom=harbor-example.test",
+            "mx.google.com; dkim=pass header.d=harbor-example.test.evil-example.net",
+        ] {
+            let a = authorship(&gmail("a@harbor-example.test", ar));
+            assert!(!a.is_verified(), "{ar}: {a:?}");
+        }
+        for sender in ["", "garbled", "<>", "a@"] {
+            let a = authorship(&gmail(sender, "mx.google.com; dkim=pass header.d=harbor-example.test"));
+            assert_eq!(a, Authorship::Unknown, "{sender:?}");
+        }
+    }
+
+    /// Item 4. A DMARC failure the receiver reported, even one it did not
+    /// enforce (`p=none`, `dis=NONE`), means its own alignment check rejected
+    /// the signature: a strict-alignment domain whose subdomain key a mailing
+    /// service holds. The relaxed match must not sign for it.
+    #[test]
+    fn dmarc_failure_beside_an_aligned_signature_is_not_signed() {
+        let mut p = gmail(
+            "ceo@harbor-example.test",
+            "mx.google.com; dkim=pass header.i=@esp.harbor-example.test; spf=pass smtp.mailfrom=bounce.esp-example.net; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=harbor-example.test",
+        );
+        let a = authorship(&p);
+        assert_eq!(a, Authorship::PathOnly { relay: "esp-example.net".into() });
+        assert_eq!(a.signed_domain(), None);
+        // So the signature earns no link allowance either.
+        p.html = r#"<a href="https://login.evil-example.net/x">https://harbor-example.test/account</a>"#.into();
+        assert_eq!(decide_pictures(&p, |_, _| false), LINK_BLOCK);
+        // Whatever order the clauses come in, and with nothing else passing.
+        for ar in [
+            "mx.google.com; dmarc=fail (p=NONE dis=NONE) header.from=harbor-example.test; dkim=pass header.d=harbor-example.test",
+            "mx.google.com; dkim=pass header.d=harbor-example.test; dmarc=fail (p=QUARANTINE dis=NONE) header.from=harbor-example.test",
+        ] {
+            let a = authorship(&gmail("ceo@harbor-example.test", ar));
+            assert!(!a.is_verified() && a != Authorship::Unknown, "{ar}: {a:?}");
+        }
+    }
+
+    /// Item 5. `onmicrosoft.com` is not a public suffix, so the registrable
+    /// domain alone would make every tenant one sender.
+    #[test]
+    fn onmicrosoft_tenants_do_not_alias_each_other() {
+        assert_eq!(registrable_domain("victim.onmicrosoft.com"), "onmicrosoft.com");
+        for (host, identity) in [
+            ("victim.onmicrosoft.com", "victim.onmicrosoft.com"),
+            ("victim.mail.onmicrosoft.com", "victim.mail.onmicrosoft.com"),
+            ("victim.microsoftonline.com", "victim.microsoftonline.com"),
+            ("mail.harbor-example.test", "harbor-example.test"),
+        ] {
+            assert_eq!(org_identity(host), identity);
+        }
+        // Tenant A's default signature does not sign for tenant B.
+        let p = gmail(
+            "it@victim.onmicrosoft.com",
+            "mx.google.com; dkim=pass header.d=attacker.onmicrosoft.com; spf=pass smtp.mailfrom=attacker.onmicrosoft.com",
+        );
+        assert_eq!(authorship(&p), Authorship::PathOnly { relay: "attacker.onmicrosoft.com".into() });
+        // A tenant's own signature still signs for it.
+        let p = gmail("it@victim.onmicrosoft.com", "mx.google.com; dkim=pass header.d=victim.onmicrosoft.com");
+        assert_eq!(authorship(&p), Authorship::Signed("victim.onmicrosoft.com".into()));
+        // And another tenant counts as an unrelated organization.
+        let hints = scan_policy_headers([
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+            ("X-OriginatorOrg", "attacker.onmicrosoft.com"),
+        ])
+        .hints;
+        let p = input(
+            ReceivingProvider::Gmail,
+            "it@victim.onmicrosoft.com",
+            &[auth("mx.google.com; spf=pass smtp.mailfrom=victim.onmicrosoft.com; dmarc=pass header.from=victim.onmicrosoft.com")],
+            hints,
+        );
+        assert_eq!(authorship(&p), foreign("attacker.onmicrosoft.com", true));
+        assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+    }
+
+    /// Item 9. With several From headers the receiver may judge one and the
+    /// reader see another: its verdict is then about a different sender.
+    #[test]
+    fn dmarc_header_from_mismatch_is_a_failure() {
+        for result in ["pass", "none", "bestguesspass"] {
+            let p = gmail(
+                "ceo@harbor-example.test",
+                &format!("mx.google.com; dkim=pass header.i=@evil-example.net; spf=pass smtp.mailfrom=evil-example.net; dmarc={result} (p=NONE sp=NONE dis=NONE) header.from=evil-example.net"),
+            );
+            assert_eq!(authorship(&p), Authorship::Failed, "{result}");
+            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::AuthFailure));
+        }
+        // Not even the shown domain's own signature outweighs it.
+        let p = gmail(
+            "ceo@harbor-example.test",
+            "mx.google.com; dkim=pass header.d=harbor-example.test; dmarc=pass header.from=evil-example.net",
+        );
+        assert_eq!(authorship(&p), Authorship::Failed);
+        // A subdomain of the shown domain is the same sender.
+        let p = gmail(
+            "ceo@harbor-example.test",
+            "mx.google.com; dkim=pass header.d=harbor-example.test; dmarc=pass header.from=mail.harbor-example.test",
+        );
+        assert!(authorship(&p).is_verified());
+    }
+
+    // ---------- forgery ----------
+    #[test]
+    fn forged_below_boundary_and_arc_results_are_ignored() {
+        let below = AuthHeader { above_boundary: false, ..auth("dkim=pass header.d=harbor-example.test") };
+        for provider in [ReceivingProvider::Microsoft, ReceivingProvider::Proton, ReceivingProvider::Generic] {
+            let p = input(provider, "a@harbor-example.test", &[below.clone()], PathHints::default());
+            assert_eq!(authorship(&p), Authorship::Unknown, "{provider:?}");
+        }
+        let arc = AuthHeader { kind: AuthHeaderKind::Arc, ..auth("i=1; mx.google.com; dkim=pass header.i=@harbor-example.test") };
+        let p = input(ReceivingProvider::Gmail, "a@harbor-example.test", &[arc], PathHints::default());
+        assert_eq!(authorship(&p), Authorship::Unknown);
+        // A sender-written Google result after Gmail's own one in the trace block loses.
+        let scan = scan_policy_headers([
+            ("Received", "from mail.evil-example.net (mail.evil-example.net. [203.0.113.5]) by mx.google.com with ESMTPS id y"),
+            ("Authentication-Results", "mx.google.com; spf=pass smtp.mailfrom=evil-example.net"),
+            ("Authentication-Results", "mx.google.com; dkim=pass header.i=@harbor-example.test"),
+        ]);
+        let p = input(ReceivingProvider::Gmail, "a@harbor-example.test", &scan.auth_headers, scan.hints);
+        assert!(!authorship(&p).is_verified());
+    }
+
+    #[test]
+    fn forged_originator_org_on_signed_mail_does_not_flag() {
+        let hints = PathHints {
+            orgs: vec!["relay-attacker.onmicrosoft.com".into()],
+            hybrid: true,
+            sfp_1501: true,
+            ..Default::default()
+        };
+        let p = input(
+            ReceivingProvider::Gmail,
+            "a@harbor-example.test",
+            &[auth("mx.google.com; dkim=pass header.i=@harbor-example.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test")],
+            hints,
+        );
+        assert_eq!(authorship(&p), Authorship::Signed("harbor-example.test".into()));
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+    }
+
+    #[test]
+    fn relayed_baseline_is_flagged() {
+        let p = relayed(&[]);
+        assert_eq!(authorship(&p), foreign("relay-attacker.onmicrosoft.com", true));
+        assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+    }
+
+    /// Item 1. Headers a sender adds can never push the relaying tenant's own
+    /// stamp out of what is kept, wherever they sit and however many.
+    #[test]
+    fn forged_orgs_cannot_evict_the_real_tenant_stamp() {
+        let p = relayed(&[
+            ("X-OriginatorOrg", "harbor-example.test"),
+            ("X-OriginatorOrg", "mail.harbor-example.test"),
+            ("X-OriginatorOrg", "corp.harbor-example.test"),
+            ("X-OriginatorOrg", "gmail.com"),
+        ]);
+        assert!(p.path_hints.orgs.iter().any(|o| o == "relay-attacker.onmicrosoft.com"), "{:?}", p.path_hints.orgs);
+        assert_eq!(authorship(&p), foreign("relay-attacker.onmicrosoft.com", true));
+        assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+
+        // Forty names related to the sender, and forty unrelated ones.
+        let related: Vec<String> = (0..40).map(|i| format!("s{i}.harbor-example.test")).collect();
+        let unrelated: Vec<String> = (0..40).map(|i| format!("org{i}.example.test")).collect();
+        let none: &[(&str, &str)] = &[];
+        for names in [&related, &unrelated] {
+            let forged: Vec<(&str, &str)> = names.iter().map(|n| ("X-OriginatorOrg", n.as_str())).collect();
+            // Above the stamp, below it, and on both sides at once.
+            for (before, after) in [(&forged[..], none), (none, &forged[..]), (&forged[..20], &forged[20..])] {
+                let p = relayed_with(before, after);
+                let a = authorship(&p);
+                assert!(matches!(a, Authorship::ForeignTenant { relayed: true, .. }), "{a:?}");
+                assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+            }
+        }
+        // A stamp at either end of the organization headers is kept by name.
+        let forged: Vec<(&str, &str)> = related.iter().map(|n| ("X-OriginatorOrg", n.as_str())).collect();
+        for (before, after) in [(&forged[..], none), (none, &forged[..])] {
+            assert_eq!(authorship(&relayed_with(before, after)), foreign("relay-attacker.onmicrosoft.com", true));
+        }
+        // Buried in the middle it is dropped, and the drop itself is counted.
+        let p = relayed_with(&forged[..20], &forged[20..]);
+        assert!(p.path_hints.more_orgs);
+        assert_eq!(authorship(&p), foreign("", true));
+        let verdict = judge_pictures(&p, |_, _| false);
+        assert!(matches!(verdict.detail, Some(WarningDetail::Tenant { ref org, .. }) if org.is_empty()));
+
+        // Case variants are one organization, not three.
+        let p = relayed(&[
+            ("X-OriginatorOrg", "RELAY-ATTACKER.onmicrosoft.com"),
+            ("x-originatororg", "Relay-Attacker.OnMicrosoft.Com."),
+        ]);
+        assert_eq!(p.path_hints.orgs, ["relay-attacker.onmicrosoft.com"]);
+        assert!(!p.path_hints.more_orgs);
+    }
+
+    /// Item 1. No added entity header lowers suspicion: `Internet` excuses
+    /// nothing, and a relay marker seen once stays seen.
+    #[test]
+    fn forged_internet_entities_cannot_suppress_the_check() {
+        let internet = [
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Internet"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "INTERNET"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "internet"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "iNTERNET"),
+        ];
+        let none: &[(&str, &str)] = &[];
+        for (before, after) in [(&internet[..], none), (none, &internet[..])] {
+            let p = relayed_with(before, after);
+            assert!(p.path_hints.hybrid);
+            assert_eq!(authorship(&p), foreign("relay-attacker.onmicrosoft.com", true));
+            assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+        }
+        // Every marker is matched without regard to case.
+        let hints = scan_policy_headers([
+            ("x-ms-exchange-crosstenant-fromentityheader", "hybridonprem"),
+            ("X-MS-EXCHANGE-CROSSTENANT-AUTHAS", "INTERNAL"),
+            ("x-forefront-antispam-report", "cip:198.51.100.7;sfp:1501;h:[198.51.100.9]"),
+            ("X-MS-Exchange-CrossTenant-Id", "AAAAAAAA-1111-2222-3333-444444444444"),
+        ])
+        .hints;
+        assert!(hints.hybrid && hints.internal && hints.sfp_1501 && hints.helo_mismatch);
+        assert_eq!(hints.tenants, [OWN_TENANT]);
+    }
+
+    // ---------- Microsoft 365 recipients ----------
+    fn own_tenant() -> OwnTenant {
+        OwnTenant::from_config(&json!({
+            "provider": "outlook",
+            "homeId": format!("00000000-0000-0000-0000-000000000001.{OWN_TENANT}"),
+            "email": "me@my-org-example.test",
+            "tenant": {"id": OWN_TENANT.to_uppercase(),
+                "domains": ["my-org-example.test", "MyOrg.onmicrosoft.com", "brand-two-example.test"]},
+        }))
+        .unwrap()
+    }
+    /// A path-only message in a Microsoft 365 mailbox whose organization is known.
+    fn microsoft(sender: &str, hints: PathHints) -> PolicyInput {
+        let domain = sender.rsplit('@').next().unwrap();
+        let mut p = input(
+            ReceivingProvider::Microsoft,
+            sender,
+            &[auth(&format!("spf=pass (sender IP is 198.51.100.7) smtp.mailfrom={domain}; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from={domain};compauth=pass reason=100"))],
+            hints,
+        );
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        p
+    }
+
+    #[test]
+    fn own_tenant_is_read_from_the_account() {
+        let tenant = own_tenant();
+        assert_eq!(tenant.ids, [OWN_TENANT]);
+        assert_eq!(tenant.domains, ["brand-two-example.test", "my-org-example.test", "myorg.onmicrosoft.com"]);
+        assert!(tenant.owns("my-org-example.test") && tenant.owns("myorg.onmicrosoft.com"));
+        assert!(!tenant.owns("other.onmicrosoft.com") && !tenant.owns("outlook.com"));
+        // A personal account's organization is Outlook.com, known without asking.
+        let personal = OwnTenant::from_config(&json!({
+            "provider": "outlook",
+            "homeId": format!("00000000-0000-0000-0000-000000000001.{CONSUMER_SIGN_IN_TENANT}"),
+            "email": "me@outlook.com",
+        }))
+        .unwrap();
+        assert!(personal.consumer && personal.ids.contains(&CONSUMER_MAIL_TENANT.to_owned()));
+        for domain in ["outlook.com", "hotmail.co.uk", "live.com", "msn.com"] {
+            assert!(personal.owns(domain), "{domain}");
+        }
+        assert!(!personal.owns("harbor-example.test"));
+        // Not learned yet, not a Microsoft account, or too large to hold.
+        let home = format!("u.{OWN_TENANT}");
+        let too_many: Vec<String> = (0..=MAX_TENANT_DOMAINS).map(|i| format!("d{i}.example.test")).collect();
+        for config in [
+            json!({"provider": "outlook", "homeId": home, "email": "me@my-org-example.test"}),
+            json!({"provider": "outlook", "homeId": home, "tenant": {"id": OWN_TENANT, "domains": []}}),
+            json!({"provider": "outlook", "homeId": home, "tenant": {"id": OWN_TENANT, "domains": too_many}}),
+            json!({"provider": "outlook", "homeId": "u.t", "tenant": {"id": OWN_TENANT, "domains": ["a.example.test"]}}),
+            json!({"provider": "imap", "homeId": home, "tenant": {"id": OWN_TENANT, "domains": ["a.example.test"]}}),
+        ] {
+            assert_eq!(OwnTenant::from_config(&config), None, "{config}");
+        }
+    }
+
+    /// Item 2. A Microsoft 365 mailbox is checked too, once its own
+    /// organization is known and its stamps can be told from a sender's.
+    #[test]
+    fn microsoft_recipient_gets_the_tenant_check() {
+        let attacker = || PathHints {
+            orgs: vec!["relay-attacker.onmicrosoft.com".into()],
+            tenants: vec![OWN_TENANT.into()],
+            ..Default::default()
+        };
+        // Named by an unrelated organization and relayed: warned about.
+        let p = microsoft("ceo@harbor-example.test", PathHints { hybrid: true, sfp_1501: true, ..attacker() });
+        assert_eq!(authorship(&p), foreign("relay-attacker.onmicrosoft.com", true));
+        assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+        // Named without a relay marker: a note, and the pictures load.
+        let p = microsoft("ceo@harbor-example.test", attacker());
+        assert_eq!(authorship(&p), foreign("relay-attacker.onmicrosoft.com", false));
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+        // Until the organization is known, nothing changes from before.
+        let mut unknown = microsoft("ceo@harbor-example.test", PathHints { hybrid: true, sfp_1501: true, ..attacker() });
+        unknown.own_tenant = None;
+        assert!(matches!(authorship(&unknown), Authorship::PathOnly { .. }));
+        assert_eq!(decide_pictures(&unknown, |_, _| false), Decision::Allow);
+
+        // The mailbox's own stamps alone say nothing.
+        let own = PathHints { tenants: vec![OWN_TENANT.into()], ..Default::default() };
+        assert!(matches!(authorship(&microsoft("ceo@harbor-example.test", own.clone())), Authorship::PathOnly { .. }));
+        // Nor does one of its own verified domains as the organization.
+        for org in ["myorg.onmicrosoft.com", "mail.brand-two-example.test"] {
+            let hints = PathHints { orgs: vec![org.into()], ..own.clone() };
+            assert!(matches!(authorship(&microsoft("ceo@harbor-example.test", hints)), Authorship::PathOnly { .. }), "{org}");
+        }
+        // Another tenant's id is an unrelated organization without a name.
+        for hints in [
+            PathHints { tenants: vec![OWN_TENANT.into(), OTHER_TENANT.into()], ..Default::default() },
+            PathHints { more_tenants: true, ..own.clone() },
+        ] {
+            let p = microsoft("ceo@harbor-example.test", hints);
+            assert_eq!(authorship(&p), foreign("", false));
+            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+        }
+
+        // Taken as the organization's own internal mail, although the From
+        // domain is not one of its domains: the strongest sign.
+        for hints in [
+            PathHints { internal: true, ..own.clone() },
+            PathHints { hybrid: true, ..own.clone() },
+        ] {
+            let p = microsoft("ceo@harbor-example.test", hints.clone());
+            assert_eq!(authorship(&p), foreign("", true), "{hints:?}");
+            let verdict = judge_pictures(&p, |_, _| false);
+            assert_eq!(verdict.decision, TENANT_BLOCK);
+            assert!(matches!(
+                verdict.detail,
+                Some(WarningDetail::Tenant { ref org, ref domain }) if org.is_empty() && domain == "harbor-example.test"
+            ));
+            // The organization's own mail is internal by right.
+            for sender in ["boss@my-org-example.test", "boss@brand-two-example.test", "boss@myorg.onmicrosoft.com"] {
+                let p = microsoft(sender, hints.clone());
+                assert!(matches!(authorship(&p), Authorship::PathOnly { .. }), "{sender}");
+                assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow, "{sender}");
+            }
+        }
+        // On other mailboxes `AuthAs: Internal` is the sender's own business.
+        let mut p = relayed(&[]);
+        p.path_hints = PathHints { internal: true, ..Default::default() };
+        assert!(matches!(authorship(&p), Authorship::PathOnly { .. }));
+        // A signature still outranks every stamp.
+        let mut signed = microsoft("ceo@harbor-example.test", PathHints { internal: true, hybrid: true, ..attacker() });
+        signed.auth_headers = vec![auth("spf=pass smtp.mailfrom=harbor-example.test; dkim=pass (signature was verified) header.d=harbor-example.test;dmarc=pass action=none header.from=harbor-example.test;compauth=pass reason=100")];
+        assert_eq!(authorship(&signed), Authorship::Signed("harbor-example.test".into()));
+    }
+
+    /// Item 3. One organization sending for another's domain is ordinary: a
+    /// parent company's tenant sending for a brand it owns. Without a relay
+    /// marker it is named in a neutral note and nothing is blocked.
+    #[test]
+    fn parent_tenant_sending_for_a_brand_gets_a_note_not_a_warning() {
+        let scan = scan_policy_headers([
+            ("Received", "from EUR05-AM6-obe.outbound.protection.outlook.com (mail-am6eur05on2101.outbound.protection.outlook.com. [40.107.22.101]) by mx.google.com with ESMTPS id y"),
+            ("Authentication-Results", "mx.google.com; dkim=pass header.i=@parentco.onmicrosoft.com; spf=pass smtp.mailfrom=news@brand-example.test; dmarc=pass (p=QUARANTINE sp=QUARANTINE dis=NONE) header.from=brand-example.test"),
+            ("From", "Brand <news@brand-example.test>"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Hosted"),
+            ("X-Forefront-Antispam-Report", "CIP:255.255.255.255;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:AM6PR05MB1234.eurprd05.prod.outlook.com;"),
+            ("X-OriginatorOrg", "parentco-example.com"),
+        ]);
+        let mut p = input(ReceivingProvider::Gmail, "news@brand-example.test", &scan.auth_headers, scan.hints);
+        p.html = r#"<p>Sale</p><img src="https://cdn.brand-example.test/hero.png">"#.into();
+        let j = judge_pictures(&p, |_, _| false);
+        assert_eq!(j.authorship, foreign("parentco-example.com", false));
+        assert_eq!(j.decision, Decision::Allow);
+        assert!(j.detail.is_none());
+        assert_eq!(j.authorship.signed_domain(), None);
+        // A tenant name resembling the brand earns nothing: names are first come.
+        for org in ["parentco.onmicrosoft.com", "brand-example.onmicrosoft.com"] {
+            let mut q = p.clone();
+            q.path_hints.orgs = vec![org.into()];
+            assert_eq!(authorship(&q), foreign(org, false));
+            // With a relay marker the same organization is warned about.
+            q.path_hints.sfp_1501 = true;
+            assert_eq!(authorship(&q), foreign(org, true));
+            assert_eq!(decide_pictures(&q, |_, _| false), TENANT_BLOCK);
+        }
+    }
+
+    /// Item 6. The note names the domain SPF or DKIM verified, never the host
+    /// name the connecting address's owner published for it.
+    #[test]
+    fn relay_note_names_the_verified_domain_not_the_ptr() {
+        let scan = scan_policy_headers([
+            ("Received", "from mx.evil-example.net (mail.harbor-example.test. [203.0.113.5]) by mx.google.com with ESMTPS id y"),
+            ("Authentication-Results", "mx.google.com; dkim=pass header.i=@evil-example.net; spf=pass smtp.mailfrom=evil-example.net; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=harbor-example.test"),
+        ]);
+        let p = input(ReceivingProvider::Gmail, "billing@harbor-example.test", &scan.auth_headers, scan.hints);
+        assert_eq!(authorship(&p), Authorship::PathOnly { relay: "evil-example.net".into() });
+        // Nothing but the From domain verified: no other domain to name.
+        let scan = scan_policy_headers([
+            ("Received", "from mx.evil-example.net (mail.bank-example.test. [203.0.113.5]) by mx.google.com with ESMTPS id y"),
+            ("Authentication-Results", "mx.google.com; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test"),
+        ]);
+        let p = input(ReceivingProvider::Gmail, "billing@harbor-example.test", &scan.auth_headers, scan.hints);
+        assert_eq!(authorship(&p), Authorship::PathOnly { relay: String::new() });
+    }
+
+    // ---------- missing evidence ----------
+    const SIGNED_HARBOR: &str = "spf=pass smtp.mailfrom=harbor-example.test; dkim=pass (signature was verified) header.d=harbor-example.test;dmarc=pass action=none header.from=harbor-example.test;compauth=pass reason=100";
+    const PATH_HARBOR: &str = "spf=pass smtp.mailfrom=harbor-example.test; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from=harbor-example.test;compauth=pass reason=100";
+    const OWN_TRACKED_LINK: &str = r#"<a href="https://harbor.list-manage-example.com/track?u=1">www.harbor-example.test/offers</a><img src="https://cdn.x.test/a.png">"#;
+
+    fn unseen(provider: ReceivingProvider, sender: &str, html: &str) -> PolicyInput {
+        let mut p = input(provider, sender, &[], PathHints::default());
+        p.has_policy_evidence = false;
+        p.html = html.into();
+        p
+    }
+
+    /// Item 7. Where the headers arrive after the message, a warning they
+    /// may yet clear is held back instead of shown and then withdrawn.
+    #[test]
+    fn missing_evidence_holds_only_what_late_headers_could_clear() {
+        assert_eq!(BlockReason::AwaitingEvidence.ui_code(), "pending");
+        for provider in [ReceivingProvider::Microsoft, ReceivingProvider::Proton] {
+            let first = unseen(provider, "news@harbor-example.test", OWN_TRACKED_LINK);
+            assert_eq!(authorship(&first), Authorship::Unknown);
+            let decision = decide_pictures(&first, |_, _| false);
+            assert_eq!(decision, LINK_BLOCK);
+            assert!(awaits_evidence(&first, decision), "{provider:?}");
+            // Asking before every download changes nothing about the hold.
+            let mut asking = first.clone();
+            asking.ask_before_downloading = true;
+            assert!(awaits_evidence(&asking, decide_pictures(&asking, |_, _| false)));
+        }
+        let held = |p: &PolicyInput| awaits_evidence(p, decide_pictures(p, |_, _| false));
+        // No server to wait for: generic IMAP without a matching result, and
+        // Gmail, whose headers come with the message.
+        for provider in [ReceivingProvider::Generic, ReceivingProvider::Gmail] {
+            let p = unseen(provider, "news@harbor-example.test", OWN_TRACKED_LINK);
+            assert_eq!(decide_pictures(&p, |_, _| false), LINK_BLOCK);
+            assert!(!held(&p), "{provider:?}");
+        }
+        let microsoft = |sender: &str, html: &str| unseen(ReceivingProvider::Microsoft, sender, html);
+        // The headers are already here.
+        let mut seen = microsoft("news@harbor-example.test", OWN_TRACKED_LINK);
+        seen.has_policy_evidence = true;
+        assert!(!held(&seen));
+        // The link names someone else's domain: no signature would clear it.
+        let other = microsoft("news@harbor-example.test", r#"<a href="https://login.evil-example.net/x">bank-example.test</a>"#);
+        assert_eq!(decide_pictures(&other, |_, _| false), LINK_BLOCK);
+        assert!(!held(&other));
+        // The target is an address: no signature would clear it.
+        let literal = microsoft("news@harbor-example.test", r#"<a href="https://203.0.113.9/x">harbor-example.test</a>"#);
+        assert!(!held(&literal));
+        // A shared mailbox domain's signature clears nothing.
+        let shared = microsoft("someone@gmail.com", r#"<a href="https://login.evil-example.net/x">accounts.gmail.com</a>"#);
+        assert_eq!(decide_pictures(&shared, |_, _| false), LINK_BLOCK);
+        assert!(!held(&shared));
+        // The link is not the only reason.
+        let mut spam = microsoft("news@harbor-example.test", OWN_TRACKED_LINK);
+        spam.spam_flag = Some("YES".into());
+        assert!(!held(&spam));
+        let mut named = microsoft("news@harbor-example.test", OWN_TRACKED_LINK);
+        named.from_name = "support@bank-example.test".into();
+        assert!(!held(&named));
+        // Nothing to hold when nothing is wrong.
+        assert!(!held(&microsoft("news@harbor-example.test", "<p>hello</p>")));
+    }
+
+    /// Item 7. Late headers re-judge the message in full, in both directions.
+    #[test]
+    fn late_headers_decide_a_held_message_both_ways() {
+        let first = unseen(ReceivingProvider::Microsoft, "news@harbor-example.test", OWN_TRACKED_LINK);
+        let late = |value: Option<&str>| {
+            let mut p = first.clone();
+            p.has_policy_evidence = true;
+            p.auth_headers = value.into_iter().map(auth).collect();
+            p
+        };
+        // Signed by the sender's own domain: released, to be judged again in full.
+        let signed = late(Some(SIGNED_HARBOR));
+        assert!(authorship(&signed).is_verified());
+        assert_eq!(decide_pictures(&signed, |_, _| false), Decision::Allow);
+        assert!(matches!(late_verdict(&signed, true), LateVerdict::Release));
+        // Anything else warns, with the link it was held for.
+        for value in [Some(PATH_HARBOR), None] {
+            let p = late(value);
+            match late_verdict(&p, true) {
+                LateVerdict::Warn(BlockReason::LinkDomainMismatch, verdict) => {
+                    assert!(matches!(verdict.detail, Some(WarningDetail::Link(_))), "{value:?}");
+                    assert!(!verdict.authorship.is_verified());
+                }
+                _ => panic!("{value:?} must warn"),
+            }
+        }
+        let failed = late(Some("spf=fail smtp.mailfrom=harbor-example.test; dkim=none;dmarc=fail action=oreject header.from=harbor-example.test;compauth=fail reason=000"));
+        assert!(matches!(late_verdict(&failed, true), LateVerdict::Warn(BlockReason::AuthFailure, _)));
+
+        // A message that was not held is never released, only annotated.
+        let mut plain = late(Some(SIGNED_HARBOR));
+        plain.html = "<p>hello</p>".into();
+        assert!(matches!(late_verdict(&plain, false), LateVerdict::Note(Authorship::Signed(_))));
+        let mut path = late(Some(PATH_HARBOR));
+        path.html = "<p>hello</p>".into();
+        assert!(matches!(late_verdict(&path, false), LateVerdict::Note(Authorship::PathOnly { .. })));
+        // Reasons that are the reader's own settings are not warnings.
+        let mut asking = late(Some(SIGNED_HARBOR));
+        asking.ask_before_downloading = true;
+        assert!(matches!(late_verdict(&asking, true), LateVerdict::Release));
+    }
+
+    // ---------- shared mailbox list ----------
+    /// Item 8. A signature from a domain every user of a provider shares says
+    /// nothing about a link that names the domain.
+    #[test]
+    fn shared_mailbox_domains_never_get_the_allowance() {
+        for (sender, shown) in [
+            ("someone@qq.com", "https://mail.qq.com/login"),
+            ("someone@163.com", "https://mail.163.com/login"),
+            ("someone@126.com", "https://mail.126.com/login"),
+            ("someone@sina.com", "https://mail.sina.com/login"),
+            ("someone@sina.cn", "https://mail.sina.cn/login"),
+            ("someone@naver.com", "https://mail.naver.com/login"),
+            ("someone@daum.net", "https://mail.daum.net/login"),
+            ("someone@web.de", "https://web.de/login"),
+            ("someone@gmx.de", "https://www.gmx.de/login"),
+            ("someone@gmx.net", "https://www.gmx.net/login"),
+            ("someone@t-online.de", "https://email.t-online.de/login"),
+            ("someone@orange.fr", "https://login.orange.fr/"),
+            ("someone@free.fr", "https://webmail.free.fr/"),
+            ("someone@laposte.net", "https://www.laposte.net/login"),
+            ("someone@mail.ru", "https://account.mail.ru/login"),
+            ("someone@yandex.ru", "https://passport.yandex.ru/"),
+            ("someone@yandex.com", "https://passport.yandex.com/"),
+            ("someone@rambler.ru", "https://id.rambler.ru/login"),
+            ("someone@fastmail.com", "https://www.fastmail.com/login"),
+            ("someone@fastmail.fm", "https://www.fastmail.fm/login"),
+            ("someone@zoho.com", "https://accounts.zoho.com/signin"),
+            ("someone@zoho.eu", "https://accounts.zoho.eu/signin"),
+            ("group@googlegroups.com", "https://groups.googlegroups.com/x"),
+            ("list@groups.io", "https://groups.io/login"),
+            ("someone@hey.com", "https://app.hey.com/sign_in"),
+            ("someone@gmail.com", "https://accounts.gmail.com/"),
+            ("someone@outlook.com", "https://login.outlook.com/"),
+            ("someone@yahoo.co.jp", "https://login.yahoo.co.jp/"),
+            ("someone@icloud.com", "https://www.icloud.com/"),
+            ("someone@proton.me", "https://account.proton.me/"),
+        ] {
+            let domain = sender.split('@').nth(1).unwrap();
+            let mut p = gmail(sender, &format!("mx.google.com; dkim=pass header.i=@{domain}; dmarc=pass header.from={domain}"));
+            assert!(authorship(&p).is_verified(), "{sender}");
+            p.html = format!(r#"<a href="https://login.evil-example.net/x">{shown}</a>"#);
+            assert_eq!(decide_pictures(&p, |_, _| false), LINK_BLOCK, "{sender}");
+        }
+        // A domain that is one sender's own keeps its allowance.
+        let mut p = gmail("news@harbor-example.test", "mx.google.com; dkim=pass header.i=@harbor-example.test");
+        p.html = r#"<a href="https://click.tracker-example.net/x">https://harbor-example.test/offers</a>"#.into();
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+    }
+
+    #[test]
+    fn vendored_mailbox_list_is_sorted_for_lookup() {
+        let list = &*SHARED_MAILBOX_DOMAINS;
+        assert!(list.len() > 30_000, "{}", list.len());
+        assert!(list.windows(2).all(|pair| pair[0] < pair[1]), "the list must be sorted and unique");
+        assert!(list.iter().all(|d| *d == d.to_ascii_lowercase() && d.contains('.')));
+        // The licence travels with the list.
+        assert!(include_str!("../assets/free-email-domains.LICENSE.txt").contains("MIT License"));
+        assert!(include_str!("../assets/free-email-domains.txt").starts_with("# Free and shared mailbox provider domains"));
+    }
+
+    #[test]
+    fn allowance_never_covers_ip_or_punctuation_targets() {
+        for href in ["https://203.0.113.9/x", "https://[2001:db8::1]/x", "https://0x7f.1/x"] {
+            let mut p = gmail("a@harbor-example.test", "mx.google.com; dkim=pass header.i=@harbor-example.test");
+            p.html = format!(r#"<a href="{href}">harbor-example.test</a>"#);
+            assert_eq!(decide_pictures(&p, |_, _| false), LINK_BLOCK, "{href}");
+        }
+    }
+
+    // ---------- precedence ----------
+    #[test]
+    fn precedence_junk_blocked_and_spam_vs_tenant() {
+        let mut p = relayed(&[]);
+        p.folder_role = "junkemail".into();
+        p.folder = "Junk".into();
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::Junk));
+        let mut p = relayed(&[]);
+        p.sender_blocked = true;
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::BlockedSender));
+        let mut p = relayed(&[]);
+        p.spam_flag = Some("YES".into());
+        assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+        p.not_junk_override = true;
+        assert_eq!(decide_pictures(&p, |_, _| false), TENANT_BLOCK);
+        let mut p = gmail("a@harbor-example.test", "mx.google.com; dkim=pass header.i=@harbor-example.test");
+        p.from_name = "support@bank-example.test".into();
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::DisplayNameImpersonation));
+        p.from_name.clear();
+        p.spam_flag = Some("YES".into());
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::ProviderSpamFlag));
+        p.not_junk_override = true;
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+        // One-time consent loads the pictures of a relayed message too.
+        let mut once = relayed(&[]);
+        once.once = true;
+        assert_eq!(decide_pictures(&once, |_, _| false), Decision::Allow);
     }
 }

@@ -4068,6 +4068,80 @@ fn seed_screenshot_profile_when_requested() {
     }
 }
 
+/// Seeds a profile whose three messages show the relay warning, the
+/// sending-organization note and the path-only note, for screenshots.
+#[test]
+fn seed_authorship_profile_when_requested() {
+    let Some(dir) = std::env::var_os("BAREED_SEED_AUTHORSHIP_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&root).unwrap();
+    let s = store::Store::open(&root).unwrap();
+    s.set_theme("Light").unwrap();
+    s.set_sync_minutes(0).unwrap();
+    s.set_language("system").unwrap();
+    s.set_hijri_dates(false).unwrap();
+    // Nothing is downloaded: the pictures wait for the reader either way.
+    s.set_ask_before_pictures(true).unwrap();
+    s.save_config(
+        "demo",
+        &json!({
+            "id": "demo",
+            "email": "sara.almansour@bareed.example",
+            "provider": "imap",
+            "imapHost": "mx.bareed.example",
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "Sent", "name": "Sent", "role": "sent"},
+                {"id": "Junk", "name": "Junk Email", "role": "junk"},
+                {"id": "Trash", "name": "Deleted Items", "role": "trash"}
+            ]
+        }),
+    )
+    .unwrap();
+    let path_only = "mx.bareed.example; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test";
+    for (id, subject, date, hints) in [
+        (
+            "relayed",
+            "Your account needs attention",
+            "2026-12-14T10:30:00Z",
+            json!({"orgs": ["relay-example.onmicrosoft.com"], "hybrid": true, "sfp1501": true}),
+        ),
+        (
+            "organization",
+            "Winter offers from Harbor",
+            "2026-12-14T09:15:00Z",
+            json!({"orgs": ["parent-example.test"]}),
+        ),
+        ("path", "Your monthly statement", "2026-12-14T08:00:00Z", Value::Null),
+    ] {
+        let html = r#"<p>Hello Sara,</p><p>Your Harbor account summary is ready.</p><img src="https://cdn.harbor-example.test/hero.png" width="320" height="80">"#;
+        s.ingest(
+            "demo",
+            id,
+            json!({
+                "folder": "INBOX",
+                "subject": subject,
+                "from": {"emailAddress": {"name": "Harbor", "address": "noreply@harbor-example.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Sara Al-Mansour", "address": "sara.almansour@bareed.example"}}],
+                "receivedDateTime": date,
+                "isRead": true,
+                "hasAttachments": false,
+                "categories": [],
+                "body": {"contentType": "html", "content": html},
+                "html": html,
+                "pictureHtml": html,
+                "authHeaders": [{"kind": "auth", "aboveBoundary": true, "value": path_only}],
+                "pathHints": hints,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+            }),
+            &[],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn scanner_regression_fixtures_catch_all_four_patterns() {
     // 1. Formatted error inside closures: assert ok_or_else and map_err SEPARATELY

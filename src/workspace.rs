@@ -5041,6 +5041,13 @@ impl Workspace {
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
     }
+    /// Reads the open message again so its pictures are judged afresh, after
+    /// evidence about it arrived late.
+    pub(crate) fn rejudge_pictures(&mut self, ui: &Desktop) {
+        if let Some(i) = self.picked_row() {
+            let _ = self.open_row(i, ui);
+        }
+    }
     /// True while the reading pane is waiting on a detail read (not yet shown).
     pub fn detail_pending(&self) -> bool {
         self.loading.detail.is_some() || self.loading.detail_awaits_list
@@ -7086,6 +7093,29 @@ mod view_tests {
             let expected = if lang == crate::i18n::Lang::Ar { "أُرسلت عبر خوادم" } else { "Sent through" };
             assert!(note.contains(expected), "{lang:?}: {note}");
             assert!(note.contains(&crate::bidi::safe_address("outlook.com")), "{lang:?}: {note}");
+
+            // The path-only note and the sending-organization note.
+            for (authorship, en, ar) in [
+                (
+                    Authorship::PathOnly { relay: String::new() },
+                    "We checked how this message arrived, but couldn't confirm it came from",
+                    "تحققنا من طريقة وصول هذه الرسالة، لكن تعذّر تأكيد أنها من",
+                ),
+                (
+                    Authorship::ForeignTenant { org: "parent-example.test".into(), relayed: false },
+                    "It was sent by the Microsoft 365 organization",
+                    "أرسلتها مؤسسة",
+                ),
+            ] {
+                crate::pictures::set_authorship_note(&v.ui, &authorship, "noreply@harbor-example.test");
+                let note = v.ui.get_authorship_message();
+                let expected = if lang == crate::i18n::Lang::Ar { ar } else { en };
+                assert!(note.contains(expected), "{lang:?}: {note}");
+                assert!(note.contains(&crate::bidi::safe_address("harbor-example.test")), "{lang:?}: {note}");
+                if let Authorship::ForeignTenant { org, .. } = &authorship {
+                    assert!(note.contains(&crate::bidi::safe_address(org)), "{lang:?}: {note}");
+                }
+            }
 
             // Opening other content clears both.
             let mut changed = v.w.selected.clone();
