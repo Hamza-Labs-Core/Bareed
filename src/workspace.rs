@@ -2324,6 +2324,8 @@ impl Workspace {
         self.bidi_blocks.clear();
         self.structured_text = None;
         ui.set_body_blocks(model(vec![]));
+        // The next message starts at its top, with nothing selected.
+        crate::pictures::mail::forget(ui);
         ui.set_blocked_pictures(false);
         ui.set_picture_room(false);
         ui.set_trusted_pictures(false);
@@ -2463,6 +2465,14 @@ impl Workspace {
             && self.entries.get(i).is_some()
             && self.detail_account == self.current().id
             && v["id"] == self.selected_id;
+        if !same_record {
+            // Another message: nothing of the last one's place or selection
+            // is kept, and outside a conversation it is read from its top.
+            crate::pictures::mail::forget(ui);
+            if ui.get_thread_focus() < 0 {
+                ui.set_mail_top_tick(ui.get_mail_top_tick().wrapping_add(1));
+            }
+        }
         let same_mail = !force_retranslate && same_record;
         if same_mail {
             v["categories"] = json!(self.overlay_pending(categories::names_of(&v)));
@@ -7342,7 +7352,9 @@ mod view_tests {
                     trusted: true,
                     known_sender: true,
                     sender: "studio@x.test".into(),
-                    block_reason: "",
+                    block_reason: None,
+            detail: None,
+            authorship: crate::pictures::Authorship::Unknown,
                     is_junk: false,
                     failed_pictures: failed,
                     enriched_policy: None,
@@ -7510,7 +7522,7 @@ mod view_tests {
                 .unwrap();
             }
             // The pages a review wrote are kept in the dark theme as well.
-            if let Some(out) = out.as_ref().filter(|_| name.starts_with("seventh-") && !name.contains("dark")) {
+            if let Some(out) = out.as_ref().filter(|_| (name.starts_with("seventh-") || name.starts_with("eighth-")) && !name.contains("dark")) {
                 v.ui.set_dark(true);
                 let dark = v.ui.window().take_snapshot().unwrap();
                 image::save_buffer(
@@ -7757,6 +7769,317 @@ mod view_tests {
             "the reader's place was at {before} and is at {after}; the message is {} above the pane",
             crate::pictures::mail::offset()
         );
+    }
+
+    // Eighth review.
+
+    thread_local! {
+        /// Links the reader was asked to open, and keys that reached the shortcuts.
+        static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        static KEYS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The window as the app wires it, as far as these tests look.
+    fn wired(v: &View) {
+        OPENED.with(|o| o.borrow_mut().clear());
+        KEYS.with(|k| k.borrow_mut().clear());
+        v.ui.on_open_link(|url| OPENED.with(|o| o.borrow_mut().push(url.to_string())));
+        v.ui.on_shortcut(|text, _, _, _, _| {
+            KEYS.with(|k| k.borrow_mut().push(text.to_string()));
+            Default::default()
+        });
+    }
+
+    fn pointer(v: &View, origin: slint::LogicalPosition, x: f32, y: f32) -> slint::LogicalPosition {
+        let _ = v;
+        slint::LogicalPosition::new(origin.x + x, origin.y + y)
+    }
+
+    fn click(v: &View, position: slint::LogicalPosition) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let button = PointerEventButton::Left;
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    fn drag(v: &View, from: slint::LogicalPosition, to: slint::LogicalPosition) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let button = PointerEventButton::Left;
+        let window = v.ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position: from });
+        window.dispatch_event(WindowEvent::PointerPressed { position: from, button });
+        for step in 1..=20 {
+            let t = step as f32 / 20.;
+            let position = slint::LogicalPosition::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+        }
+        window.dispatch_event(WindowEvent::PointerReleased { position: to, button });
+    }
+
+    fn press_keys(v: &View, keys: &[slint::SharedString]) {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        for text in keys {
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        }
+        for text in keys.iter().rev() {
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: text.clone() });
+        }
+    }
+
+    fn copy(v: &View) -> String {
+        COPIED.with(|copied| copied.borrow_mut().clear());
+        press_keys(v, &[slint::platform::Key::Control.into(), "c".into()]);
+        COPIED.with(|copied| copied.borrow().clone())
+    }
+
+    #[test]
+    fn eighth_02_a_long_link_is_text_to_select_and_only_a_click_opens_it() {
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-06-url.html").unwrap();
+        let v = reading(&html, (1500, 900));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let link = items.iter().find(|i| i.label.starts_with("https://files.example.test/share/")).unwrap();
+        let href = link.label.to_string();
+        // A drag from the first line into the second selects, and opens nothing.
+        drag(&v, pointer(&v, origin, link.x + 2., link.y + 8.), pointer(&v, origin, link.x + 300., link.y + 30.));
+        shot(&v, "eighth-long-link-selected");
+        let got = copy(&v);
+        assert!(got.starts_with("https://files.example") && href.contains(&got), "copied {got:?}");
+        assert!(OPENED.with(|o| o.borrow().is_empty()), "a drag opened {:?}", OPENED.with(|o| o.borrow().clone()));
+        // A click opens the link, once.
+        click(&v, pointer(&v, origin, link.x + 40., link.y + 30.));
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), [href]);
+    }
+
+    const LINKS: &str = r##"<table><tr><td><a href="https://shop.example.test/go" style="display:block;background:#123456;padding:10px 24px;color:#ffffff;text-decoration:none;line-height:20px">Shop the sale</a></td></tr><tr><td style="padding:12px 0;font-size:14px">Read <a href="https://shop.example.test/terms">the terms</a> before you order.</td></tr><tr><td><a href="https://shop.example.test/lookbook"><img src="https://img.example.test/look.png" width="200" height="100" alt="Lookbook" style="display:block"></a></td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">No link in this line.</td></tr></table>"##;
+
+    #[test]
+    fn eighth_03_hovering_any_link_shows_where_it_leads() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let mut v = reading(LINKS, (1200, 800));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (200, 100));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let tip = |v: &View, x: f32, y: f32| {
+            v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer(v, origin, x, y) });
+            slint::platform::update_timers_and_animations();
+            v.ui.global::<crate::Tips>().get_message().to_string()
+        };
+        // The box of the button, outside its words.
+        let button = items.iter().find(|i| i.kind == 0 && !i.link.is_empty()).unwrap();
+        assert_eq!(tip(&v, button.x + 4., button.y + 4.), "https://shop.example.test/go");
+        // Words that are a link inside a sentence, and the words beside them.
+        let sentence = items.iter().find(|i| i.label.starts_with("Read the terms")).unwrap();
+        assert_eq!(tip(&v, sentence.x + 50., sentence.y + sentence.h / 2.), "https://shop.example.test/terms");
+        shot(&v, "eighth-hover");
+        assert_eq!(tip(&v, sentence.x + 5., sentence.y + sentence.h / 2.), "");
+        let picture = items.iter().find(|i| i.kind == 3).unwrap();
+        assert_eq!(tip(&v, picture.x + 100., picture.y + 50.), "https://shop.example.test/lookbook");
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        assert_eq!(tip(&v, plain.x + 20., plain.y + 10.), "");
+        // A screen reader is told the same.
+        let described = ElementHandle::find_by_accessible_label(&v.ui, "Shop the sale")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .filter_map(|e| e.accessible_description())
+            .any(|d| d == "https://shop.example.test/go");
+        assert!(described, "the button says where it leads");
+        // A click in the sentence follows the link under the pointer, and only there.
+        click(&v, pointer(&v, origin, sentence.x + 5., sentence.y + sentence.h / 2.));
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        click(&v, pointer(&v, origin, sentence.x + 50., sentence.y + sentence.h / 2.));
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn eighth_04_after_a_click_in_the_message_the_keys_still_reach_the_list() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::Key;
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-04-receipt.html").unwrap();
+        let v = reading(&html, (1500, 1000));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.kind == 1 && i.link.is_empty() && i.w > 40.).unwrap();
+        click(&v, pointer(&v, origin, run.x + 10., run.y + run.h.min(20.) / 2.));
+        for key in [Key::DownArrow, Key::UpArrow, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Delete] {
+            let key: slint::SharedString = key.into();
+            press_keys(&v, std::slice::from_ref(&key));
+            assert_eq!(KEYS.with(|k| k.borrow().last().cloned()), Some(key.to_string()), "the key did not reach the shortcuts");
+        }
+        // No run of text is an input to stop at with Tab.
+        let page = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().unwrap();
+        let (top, left) = (page.absolute_position().y, page.absolute_position().x);
+        let inside = ElementHandle::find_by_element_type_name(&v.ui, "TextInput")
+            .filter(|e| {
+                let p = e.absolute_position();
+                p.y >= top && p.y < top + page.size().height && p.x >= left && p.x < left + page.size().width && e.size().height > 0.
+            })
+            .count();
+        assert_eq!(inside, 0, "runs of text are inputs");
+    }
+
+    #[test]
+    fn eighth_05_a_selection_crosses_runs_and_ctrl_a_takes_the_whole_message() {
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-04-receipt.html").unwrap();
+        let v = reading(&html, (1500, 1000));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let mut runs: Vec<&crate::MailItem> = items.iter().filter(|i| (i.kind == 1 || i.kind == 2) && i.w > 30.).collect();
+        runs.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let (first, last) = (runs[0], runs[runs.len() - 1]);
+        assert!(last.y > first.y + first.h, "the receipt has more than one row of text");
+        let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+        // From the start of the first run to the end of the last.
+        drag(&v, pointer(&v, origin, first.x + 1., first.y + 4.), pointer(&v, origin, last.x + last.w - 1., last.y + last.h - 3.));
+        shot(&v, "eighth-selection");
+        let got = squeezed(&copy(&v));
+        let middle = runs[runs.len() / 2];
+        for run in [first, middle, last] {
+            let words = squeezed(run.label.as_str());
+            assert!(got.contains(&words[..words.len().min(12)]), "{:?} is not in what was copied: {got:?}", run.label);
+        }
+        // A click elsewhere ends the selection.
+        click(&v, pointer(&v, origin, first.x + 1., first.y + 4.));
+        assert_eq!(copy(&v), "");
+        // Ctrl+A in the message takes all of its text, in reading order.
+        press_keys(&v, &[slint::platform::Key::Control.into(), "a".into()]);
+        let all = squeezed(&copy(&v));
+        let places: Vec<usize> = [first, middle, last]
+            .iter()
+            .map(|run| {
+                let words = squeezed(run.label.as_str());
+                all.find(&words[..words.len().min(12)]).unwrap_or_else(|| panic!("{:?} is missing from {all:?}", run.label))
+            })
+            .collect();
+        assert!(places[0] <= places[1] && places[1] <= places[2], "{places:?}");
+    }
+
+    #[test]
+    fn eighth_07_a_message_opened_after_another_was_scrolled_keeps_its_own_place() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let long = format!(r#"<div style="font-size:16px;line-height:22px;padding:16px"><p>A long letter</p><table>{rows}</table></div>"#);
+        let news = NEWS.replace("IMG", r#"width="360""#).replace("REST", "");
+        let mut mails = vec![];
+        for (id, subject, at, html) in [("a", "Long", "2026-12-09T09:00:00Z", long.as_str()), ("b", "News", "2026-12-08T09:00:00Z", news.as_str())] {
+            let mut mail = message(subject, "Studio", at, &format!("<{id}@x>"), "");
+            let safe = crate::provider::mime::safe_html(html);
+            mail["body"]["content"] = json!(crate::rich::plain(&safe));
+            mail["html"] = json!(safe);
+            mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+            mails.push((id, mail));
+        }
+        let mut v = View::new(false, &mails);
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 700));
+        v.ui.show().unwrap();
+        let start = place_of(&v, "Row number 7");
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..3 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        assert!(place_of(&v, "Row number 7") < start - 100., "the long letter is scrolled");
+        assert!(crate::pictures::mail::offset() > 100.);
+        // The other message, whose picture says only its width.
+        v.w.open_row(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(crate::pictures::mail::offset() <= 0., "the place in the last message was kept for the next: {}", crate::pictures::mail::offset());
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        let before = place_of(&v, "Below the picture");
+        let pane = canvas(&v).0;
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 400));
+        let after = place_of(&v, "Below the picture");
+        let pane_after = canvas(&v).0;
+        // The pane is not scrolled: the page is where it was.
+        assert!((pane_after.y - pane.y).abs() < 0.5, "the page was at {} and is at {}", pane.y, pane_after.y);
+        // Room was kept for a picture 360 wide before its height was known:
+        // 180 of the 240 it turned out to need. The text moves by the rest.
+        assert!((after - before - 60.).abs() < 1., "the text was at {before} and is at {after}");
+    }
+
+    #[test]
+    fn eighth_02_the_menu_copies_where_a_link_leads_and_the_whole_message() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let sentence = items.iter().find(|i| i.label.starts_with("Read the terms")).unwrap();
+        let menu = |v: &View, x: f32, y: f32| -> Vec<&'static str> {
+            let position = pointer(v, origin, x, y);
+            let button = PointerEventButton::Right;
+            v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            ["Copy", "Copy link address", "Select all message text", "Copy message text"]
+                .into_iter()
+                .filter(|label| ElementHandle::find_by_accessible_label(&v.ui, label).next().is_some())
+                .collect()
+        };
+        let pick = |v: &View, label: &str| {
+            COPIED.with(|copied| copied.borrow_mut().clear());
+            ElementHandle::find_by_accessible_label(&v.ui, label).next().unwrap().invoke_accessible_default_action();
+            COPIED.with(|copied| copied.borrow().clone())
+        };
+        // On a link the menu offers its address, and copies it without opening it.
+        let offered = menu(&v, sentence.x + 50., sentence.y + sentence.h / 2.);
+        assert_eq!(offered, ["Copy link address", "Select all message text", "Copy message text"]);
+        shot(&v, "eighth-menu");
+        assert_eq!(pick(&v, "Copy link address"), "https://shop.example.test/terms");
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        assert!(ElementHandle::find_by_accessible_label(&v.ui, "Copy message text").next().is_none(), "the menu closes");
+        // Off a link it does not. The whole message is copied in reading order.
+        let offered = menu(&v, sentence.x + 5., sentence.y + sentence.h / 2.);
+        assert_eq!(offered, ["Select all message text", "Copy message text"]);
+        let all = pick(&v, "Copy message text");
+        let places: Vec<usize> = ["Shop the sale", "Read the terms before you order.", "No link in this line."]
+            .iter()
+            .map(|words| all.find(words).unwrap_or_else(|| panic!("{words:?} is missing from {all:?}")))
+            .collect();
+        assert!(places[0] < places[1] && places[1] < places[2]);
+        // Select all, then Copy is offered and copies the same.
+        menu(&v, sentence.x + 5., sentence.y + sentence.h / 2.);
+        pick(&v, "Select all message text");
+        assert!(v.ui.get_mail_chosen() && v.ui.get_mail_marks().row_count() >= 3);
+        let offered = menu(&v, sentence.x + 5., sentence.y + sentence.h / 2.);
+        assert_eq!(offered[0], "Copy");
+        assert_eq!(pick(&v, "Copy"), all);
+    }
+
+    /// The room where the picture bar was is given back once it is out of
+    /// sight, and the pane keeps the reader's place while it goes.
+    #[test]
+    fn eighth_15_the_room_of_the_picture_bar_is_given_back_out_of_sight() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = NEWS.replace("IMG", r#"width="360" height="180""#).replace("REST", &format!("<table>{rows}</table>"));
+        let mut v = reading(&html, (1200, 700));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+        assert!(v.ui.get_picture_room());
+        let start = place_of(&v, "Row number 20");
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..3 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        let scrolled = place_of(&v, "Row number 20");
+        assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
+        // The pane moved by what was scrolled and no more: the strip went without a jump.
+        let third = place_of(&v, "Row number 20");
+        assert!((scrolled - third).abs() < 0.5 && (start - scrolled - 360.).abs() < 1.5, "{start} then {scrolled}");
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";

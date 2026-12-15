@@ -567,7 +567,7 @@ impl Layout {
     /// original layout and resolves all sources, including local images.
     pub(crate) fn interim(&self) -> Option<Vec<Block>> {
         self.structured.then(|| {
-            self.blocks.iter().filter(|b| !b.text.is_empty() || (!b.src.is_empty() && b.style.reserve())).cloned().collect()
+            self.blocks.iter().filter(|b| !b.text.is_empty() || (!b.src.is_empty() && mail::roomy(&b.style))).cloned().collect()
         })
     }
 }
@@ -3513,13 +3513,13 @@ pub(crate) fn early_block(
     policy.picture_blocked = store.is_picture_blocked(account, sender).ok()?;
     policy.ask_before_downloading = store.ask_before_pictures().ok()?;
     let allowed = store.pictures_allowed(account, sender, false).ok()?;
-    let decision = decide_pictures(&policy, |account, address| {
+    let verdict = judge_pictures(&policy, |account, address| {
         allowed
             || senders.is_safe(address)
             || store.is_correspondent(account, address).unwrap_or(false)
             || store.is_contact(account, address).unwrap_or(false)
     });
-    match decision {
+    match verdict.decision {
         Decision::Block(reason) => Some(reason.ui_code()),
         Decision::Allow => None,
     }
@@ -3568,6 +3568,7 @@ fn install(
         // A picture arriving above what is being read pushes it down: the
         // pane scrolls by as much, and the reader's place stays put.
         let moved = mail::anchor(&ui.get_body_blocks(), &rows);
+        mail::carry(ui, &rows);
         ui.set_body_blocks(crate::workspace::model(rows));
         if moved != 0. {
             ui.set_mail_shift(moved);
@@ -3714,7 +3715,9 @@ pub(crate) fn render_allowed_fixture(w: &mut crate::workspace::Workspace, ui: &D
         trusted: false,
         known_sender: false,
         sender: String::new(),
-        block_reason: "",
+        block_reason: None,
+            detail: None,
+            authorship: Authorship::Unknown,
         is_junk: false,
         failed_pictures: false,
         enriched_policy: None,

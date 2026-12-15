@@ -15,6 +15,7 @@ Every page here is laid out by the reader and compared, box by box, with what a 
 | `arabic-newsletter.html` | Written for this corpus: a right-to-left newsletter with columns, a button and mixed-direction text | Part of this repository |
 | `review-01-hybrid-columns.html` to `review-12-typography.html` | Written for this corpus. Each one isolates a rule that a review found broken, so the gate keeps it fixed | Part of this repository |
 | `seventh-01-gmail.html` to `seventh-10-legal.html` | Written by a reviewer of the seventh round as everyday mail: a forwarded and a quoted reply, a newsletter, a receipt, a right-to-left list, a long address, preformatted code, a dark panel and a legal footer. Each one showed a difference; the gate keeps it gone | Part of this repository |
+| `eighth-01-break-all-link.html`, `eighth-06-link-colour.html`, `eighth-08-pre-size.html` | Written for the eighth round: a sentence with a link in it, an address and a long reference under `word-break: break-all`; a footer link the author coloured like the words around it, beside one left to the reader; and preformatted text under ancestors that set a font size | Part of this repository |
 
 The reading-pane fixtures in [../fixtures](../fixtures/) are compared the same way. Their references are in [reference/fixtures](reference/fixtures/).
 
@@ -52,4 +53,4 @@ For every page, each of these is one comparison, and each must hold:
 
 An edge passes within 4 pixels, or 2 percent of the box's size along that axis when that is more. The edges are compared, not the origin and the size: a box 4 pixels to the right and 4 pixels wider is 8 pixels out at its right edge, and fails.
 
-Three differences are the reader's on purpose and are not counted: text with no authored colour is the reader's ink rather than black, a link with no authored colour is the reader's link colour, and an authored colour that cannot be read on its background is replaced.
+Three differences are the reader's on purpose and are not counted: text with no authored colour is the reader's ink rather than black, a link with no authored colour is the reader's link colour (only where the browser drew it in its own default link colour, `#0000ee`: a link the browser drew in any other colour has to match), and an authored colour that cannot be read on its background is replaced.

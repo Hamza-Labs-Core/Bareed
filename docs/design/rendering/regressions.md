@@ -6,6 +6,73 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Eighth review of `0a5d6bf`: links, one selection and the keys
+
+Two reviewers read `0a5d6bf` and both said fix. Seventeen items came out of it. Each has a test that failed first, except where the table says otherwise. Three corpus pages were added with browser references: `eighth-01-break-all-link`, `eighth-06-link-colour` and `eighth-08-pre-size`.
+
+The largest change is how the reader takes the pointer. Until now every run of text was its own Slint element with its own selection and its own focus, and every link its own click area. Now nothing painted in a message takes the pointer or the keyboard. One area over the page tells Rust where the pointer is, and Rust knows what is there from the shaping that broke the lines: which link, and which character. That gives one selection for the whole message, a click that is told apart from a drag, the address of every link under the pointer, and no text input in the message to hold the keys.
+
+| # | Finding | Test | Failed with | Now |
+| --- | --- | --- | --- | --- |
+| 1 | A sentence with a link in it, under an inherited `word-break: break-all`, lost the link: the run was painted as plain text | `eighth_01_a_link_inside_a_sentence_that_may_break_anywhere_stays_a_link`, `eighth_01_a_link_in_a_sentence_that_may_break_anywhere_can_still_be_followed`, gate page `eighth-01-break-all-link` | `a sentence with a link in it is rich text, so the link can be followed` | Only a link on its own, or text with no link, is a plain run that breaks anywhere. A sentence with a link in it stays rich text and keeps its link. Such a sentence breaks between words when it wraps |
+| 2 | A long address, and a link without an underline, could not be selected or copied, and a drag over one opened it | `eighth_02_a_long_link_is_text_to_select_and_only_a_click_opens_it`, `eighth_02_the_menu_copies_where_a_link_leads_and_the_whole_message` | `copied ""` after a drag along the address | Every link is text like any other. A drag selects and opens nothing. A click, press and release on the same link without moving, opens it. The menu on a link has Copy link address |
+| 3 | Nothing showed where a link leads before the click | `eighth_03_hovering_any_link_shows_where_it_leads`, `eighth_03_every_link_says_where_it_leads_under_the_pointer` | the tip was `""` where `"https://shop.example.test/go"` was expected | The address is shown beside the pointer as soon as it is on a link: a box that is a link, a linked picture, the words of a link in a sentence, a long address. It is the address as written, with direction marks left out. Link boxes, linked pictures and link runs carry it as their accessible description |
+| 4 | Each run was a text input that kept the focus after a click: the arrow keys, Home, End, Page Up, Page Down and Delete stopped reaching the list, and Tab stopped at every run | `eighth_04_after_a_click_in_the_message_the_keys_still_reach_the_list` | `the key did not reach the shortcuts`: `None` for the Down arrow | No run is an input. A press in the message gives the focus to the shortcuts, so every key reaches the list as before the click, and Tab passes the message |
+| 5 | A selection stopped at the end of each run | `eighth_05_a_selection_crosses_runs_and_ctrl_a_takes_the_whole_message`, `eighth_05_one_selection_runs_through_the_whole_message`, `eighth_05_text_read_from_the_right_is_selected_from_the_right` | `"Shipping" is not in what was copied: "Invoice#8421"` | One selection, kept in Rust as two places in the message. It crosses runs, rows and cells. Copied text is in reading order: runs on their own line are lines, cells of a row are set apart by tabs. Ctrl+A after a press in the message selects all of it, Ctrl+C copies, a second press takes a word, Shift and a press stretch the selection. The menu has Select all message text and Copy message text |
+| 6 | A link the author coloured the same as the words around it lost that colour, and the gate's exemption for link colours hid it | `eighth_06_a_link_coloured_like_the_words_around_it_keeps_that_colour`, `eighth_06_the_gate_excuses_a_link_colour_only_when_the_browser_used_its_own`, gate page `eighth-06-link-colour` | `left: None right: Some(7829367)`; the gate's notes for the page were `[]` | Whether the link or something inside it set a colour is recorded where the style is computed, and values are no longer compared. The gate excuses the reader's link colour only where the browser drew its own `#0000ee` |
+| 7 | The place kept for one message was used for the next: opening a message after scrolling another could scroll it when its pictures arrived | `eighth_07_a_message_opened_after_another_was_scrolled_keeps_its_own_place` | `the place in the last message was kept for the next: 234` | The place is forgotten when another message is shown, the page reports where it is when it is made, and outside a conversation the pane starts the new message at its top. Before, it stayed scrolled where the last message was left |
+| 8 | `<pre>` was 13/16 of the size around it even when an ancestor set a size | `eighth_08_preformatted_text_is_smaller_only_when_nobody_set_a_size`, gate page `eighth-08-pre-size` | `left: 13.0 right: 16.0` | The smaller default is used only when no size was set above the `<pre>` |
+| 9 | Small grey text was unreadable on the dark pane: 9 px `#777777` at 4.0 to 1 | `eighth_09_small_text_on_the_dark_pane_is_lifted_to_be_read_and_keeps_its_hue` | `#777777: 4.015…` | On the dark pane text needs 4.5 to 1, or 3 to 1 from 24 px (18.66 px bold). A colour short of that keeps its hue and saturation and is made lighter until it is met |
+| 10 | A picture that says only its width pushed the text under it down when it arrived | `eighth_10_a_picture_that_says_only_its_width_keeps_a_likely_room_until_it_arrives`, `a_message_opened_again_reserves_the_room_of_its_pictures`, `eighth_07_…` | Written with the fix; the seventh round measured the move | See [pictures of unknown height](#pictures-of-unknown-height) |
+| 11 | The cap on empty lines did not hold inside `<pre>` | `eighth_11_a_flood_of_lines_inside_preformatted_text_is_capped_too` | `the message is laid out` (the parser gave up on the message) | At most 24 empty lines follow each other in preformatted text too |
+| 12 | Naming a link walked every leaf for every painted item on each layout | `eighth_12_a_link_is_named_from_a_list_made_once` | Written with the fix | The names are made once when the message is shown |
+| 13 | A debug assertion on the engine's numbers could stop a debug build on hostile markup | `eighth_13_hostile_tables_lay_out_without_tripping_an_assertion`, and the seventh round's random markup | No input was found that trips it: 1,500 hostile tables and 600 random messages pass | The assertion is gone. The engine counts the numbers it had to repair, and both tests require the count to be zero |
+| 14 | A long address painted as plain text had no underline | `eighth_14_a_long_address_is_underlined_on_each_of_its_lines`, `eighth_14_each_line_of_a_long_address_gets_its_own_underline` | `one underline for each line`: 0 instead of 3 | One rule under the ink of each line, from the widths the shaping gave, in the colour of the link |
+| 15 | The 30 px where the picture bar had been stayed for as long as the message was open | `eighth_15_the_room_of_the_picture_bar_is_given_back_out_of_sight` | `the empty strip is still kept` | Once the reader has scrolled past it the room is given back, and the pane scrolls by as much in the same update, so nothing in view moves |
+| 16 | Shaped text is kept with up to eight shown messages | Measured, see below | | The three newest keep theirs |
+| 17 | Background pictures are fetched once pictures are allowed | | | See the note below |
+
+The window tests of items 2, 3, 4, 5, 7 and 15 and the paint test of item 14 were written against the reader as it was and failed there in one run, quoted above. Items 10 and 12 were written with their fix.
+
+Side by side with the browser, both 680 px wide: [the sentence with a link under break-all](side/eighth-break-all-link.png), [the footer links, light and dark](side/eighth-link-colour.png), [preformatted text under a set size](side/eighth-pre-size.png), [the underlined long address](side/eighth-url-underline.png) and [the legal footer on the dark pane](side/eighth-legal-footer.png). In the window: [the address under the pointer, and the menu](side/eighth-hover-and-menu.png) and [one selection across a receipt, and over a long address](side/eighth-selection.png).
+
+### Pictures of unknown height
+
+Nothing is fetched to learn a size before the policy allows the pictures, so a picture that says only its width has no height when the message opens. Three things now keep the text under it still:
+
+- A size learned once is kept for the session, so a message opened again reserves the real room from the first frame. This was already so.
+- A picture that says its width and not its height keeps a provisional room: half as tall as wide, and never taller than 240 px. When it arrives, what is under it moves by the difference only, and not at all for a picture of that shape. A picture that says neither keeps no room, as before.
+- All pictures of a message arrive in one update, and the page is laid out once for all of them.
+
+Sizes are not kept between sessions. The store is encrypted and has no table for them, and a plain file of picture addresses beside it would say which mail had been read. That is left as it is.
+
+### Shaped text in memory
+
+A message is laid out natively only below 512 KB of HTML and 64 KB of text; a 2 MB newsletter is over both and is shown as rich text, with no shaped layout at all. Measured with a counting allocator on a newsletter of 300 runs (49 KB of HTML): 1.8 MB of shaped text, 0.25 MB for the page and 0.5 MB for the pointer map. Eight shown messages could be kept, so the worst case was several times that. Now only the three newest keep their shaped text; an older copy shapes again if it is ever laid out again. The pointer map is kept for one message.
+
+### Background pictures, in plain words
+
+When you allow pictures for a message, Bareed now also downloads pictures the message uses as backgrounds (a `background` attribute, or CSS `background` and `background-image`). Earlier versions never downloaded those. They follow the same rules as other pictures: nothing is downloaded before pictures are allowed, nothing over plain `http`, and nothing for junk. This belongs in the release notes, because a message can now make one more kind of request once its pictures are allowed.
+
+### The gate
+
+| | Pages | Comparisons | Failing | Worst edge |
+| --- | --- | --- | --- | --- |
+| Seventh round | 59 | 1,809 | 0 | 3.9 px |
+| Now | 62 | 1,877 | 0 | 3.9 px |
+
+The three new pages add 34 comparisons. The other 34 are link colours on older pages that were excused before and are now compared, because the browser did not draw them in its default colour.
+
+### What a reader cannot do yet
+
+- A drag does not scroll the pane when it reaches its edge. Select all, or Shift and a press after scrolling, reach text that is out of view.
+- A selection is painted as one rectangle a line, at most 4,000 of them. What is copied does not depend on that.
+- A sentence with a link in it under `word-break: break-all` breaks between words, not anywhere, when it is longer than a line.
+- A size set with a keyword (`font-size: medium`) on an ancestor counts as a set size for `<pre>`: the sanitizer turns keywords into pixels before the layout sees them.
+- The address shown under the pointer is cut at the width of the window.
+- A run of text has one link colour. Where one sentence holds a link the author coloured and one left alone, both take the authored colour (`eighth-06-link-colour`, the second footer link). Both stay underlined.
+- A preformatted line longer than the pane wraps.
+
 ## Seventh review of `c2f3505`: selection, a stricter gate and everyday mail
 
 Two reviewers read `c2f3505` and both said fix. Their probes are kept as tests, and nine of the messages one of them wrote are now corpus pages (`seventh-01-gmail` to `seventh-10-legal`) with browser references.

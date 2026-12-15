@@ -132,11 +132,13 @@ fn the_layout_matches_the_browser_on_every_corpus_template() {
         "seventh-08-code",
         "seventh-09-dark",
         "seventh-10-legal",
+        "eighth-01-break-all-link", "eighth-06-link-colour",
+        "eighth-08-pre-size",
     ] {
         let o = outcomes.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("{name} has no reference"));
         assert!(o.total > 0, "{name} compares nothing");
     }
-    assert!(outcomes.len() >= 59, "only {} gate cases were found", outcomes.len());
+    assert!(outcomes.len() >= 62, "only {} gate cases were found", outcomes.len());
     // Every line of text, every picture and every painted box is compared.
     // Fewer comparisons means a reference lost its lines or its boxes.
     let compared: usize = outcomes.iter().map(|o| o.total).sum();
@@ -863,6 +865,7 @@ fn seventh_02_random_markup_always_lays_out_with_finite_geometry() {
         };
         let page = engine::layout(&tree, &leaves, &mut shaper, &sized, [240., 680., 1200.][iteration % 3]);
         assert!(finite(&page), "case {iteration} has a coordinate that is not a number:\n{html}");
+        assert_eq!(page.repaired, 0, "case {iteration} produced a number that had to be repaired:\n{html}");
     }
 }
 
@@ -968,4 +971,234 @@ fn seventh_10_a_right_to_left_list_number_carries_its_direction() {
     let markers: Vec<&str> = laid.page.items.iter().filter(|i| i.kind == Kind::Marker).map(|i| i.marker.as_str()).collect();
     // A right-to-left mark makes the full stop follow the digit on its left.
     assert_eq!(markers, ["\u{200f}1.", "\u{200f}2.", "1."]);
+}
+
+// Eighth review.
+
+#[test]
+fn eighth_01_a_link_inside_a_sentence_that_may_break_anywhere_stays_a_link() {
+    let laid = lay(r#"<div style="word-break:break-all;font-size:16px;line-height:22px">Download <a href="https://files.example.test/invoice">your invoice</a> today</div><div style="word-break:break-all"><a href="https://files.example.test/alone">https://files.example.test/alone</a></div><div style="word-break:break-all;line-height:22px">No link here at all</div>"#);
+    let mixed = laid.leaf("Download");
+    assert!(mixed.text.contains("](https://files.example.test/invoice)"), "{:?}", mixed.text);
+    assert!(!mixed.plain(), "a sentence with a link in it is rich text, so the link can be followed");
+    // A link on its own, and words with no link, are still plain runs that break anywhere.
+    let alone = laid.leaf("https://files.example.test/alone");
+    assert!(alone.plain() && alone.breaks());
+    assert!(laid.leaf("No link here").plain());
+}
+
+/// A message with the place of every character, as the pointer finds it.
+fn pointed(body: &str) -> (Laid, super::select::Map) {
+    let html = format!(r#"<html><body style="margin:0;padding:0;font-family:sans-serif">{body}</body></html>"#);
+    let copy = crate::provider::mime::picture_html(&html);
+    let (tree, leaves) = tree::parse(&copy).expect("the message is laid out");
+    let mut shaper = gate::shaper(&root());
+    let mut shaped = std::collections::HashMap::new();
+    let page = engine::layout_again(&tree, &leaves, &mut shaper, &sized, gate::WIDTH, &mut shaped);
+    let map = super::select::Map::new(&page, &leaves, &mut shaped);
+    (Laid { page, leaves }, map)
+}
+
+#[test]
+fn eighth_03_every_link_says_where_it_leads_under_the_pointer() {
+    let (laid, map) = pointed(
+        r#"<table cellpadding="0" cellspacing="0"><tr><td><a href="https://shop.example.test/go" style="display:block;background:#123456;padding:10px 24px;color:#ffffff;text-decoration:none;line-height:20px">Shop the sale</a></td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">Read <a href="https://shop.example.test/terms">the terms</a> before you order.</td></tr><tr><td><a href="https://shop.example.test/lookbook"><img src="cid:200x100" width="200" height="100" alt="Lookbook" style="display:block"></a></td></tr></table>"#,
+    );
+    // The box of a button is the link, beside its words too.
+    let button = laid.paint(0x123456);
+    assert_eq!(map.link_at(button.x + 3., button.y + 3.), "https://shop.example.test/go");
+    assert_eq!(map.link_at(button.x + button.w - 3., button.y + button.h - 3.), "https://shop.example.test/go");
+    // In a sentence only the words of the link are.
+    let sentence = laid.text("Read");
+    let y = sentence.y + sentence.h / 2.;
+    let under: Vec<(f32, &str)> = (0..300).map(|k| sentence.x + k as f32).map(|x| (x, map.link_at(x, y))).collect();
+    assert_eq!(under[2].1, "");
+    let linked: Vec<f32> = under.iter().filter(|u| !u.1.is_empty()).map(|u| u.0).collect();
+    assert!(linked.len() > 40 && linked.len() < 90, "{} pixels of the line are a link", linked.len());
+    assert!(under.iter().all(|u| u.1.is_empty() || u.1 == "https://shop.example.test/terms"));
+    // The stretch is the words of the link, and nothing else.
+    let (from, to) = (map.place(linked[0] + 1., y).unwrap(), map.place(linked[linked.len() - 1], y).unwrap());
+    assert_eq!(map.text(from, to), "the terms");
+    assert_eq!(map.link_at(linked[linked.len() - 1] + 12., y), "");
+    assert!(map.text_at(sentence.x + 5., y) && !map.text_at(sentence.x + 5., sentence.y + sentence.h + 300.));
+    // A linked picture.
+    let picture = laid.page.items.iter().find(|i| i.kind == Kind::Image).unwrap();
+    assert_eq!(map.link_at(picture.x + 100., picture.y + 50.), "https://shop.example.test/lookbook");
+}
+
+#[test]
+fn eighth_05_one_selection_runs_through_the_whole_message() {
+    let (laid, map) = pointed(
+        r#"<p style="font-size:16px;line-height:22px;margin:0">Your receipt, in full.</p><table cellpadding="4" cellspacing="0" style="font-size:14px;line-height:20px"><tr><td width="200">Blue kettle</td><td width="100">19.00</td></tr><tr><td>Tea towels</td><td>7.50</td></tr></table><p style="font-size:14px;line-height:20px;margin:0">Thank you <b>very</b> much.</p>"#,
+    );
+    let (first, last) = map.all().unwrap();
+    assert_eq!(map.text(first, last), "Your receipt, in full.\nBlue kettle\t19.00\nTea towels\t7.50\nThank you very much.");
+    // Backwards is the same text.
+    assert_eq!(map.text(last, first), map.text(first, last));
+    // From the middle of one run to the middle of another, three rows down.
+    let (kettle, thanks) = (laid.text("Blue kettle"), laid.text("Thank you"));
+    let from = map.place(kettle.x + 34., kettle.y + 10.).unwrap();
+    let to = map.place(thanks.x + 40., thanks.y + 10.).unwrap();
+    let got = map.text(from, to);
+    assert!(got.starts_with("kettle\t19.00\nTea towels\t7.50\nThank") && got.len() < 40, "{got:?}");
+    // One rectangle for each line that has selected text on it.
+    let marks = map.marks(from, to);
+    assert_eq!(marks.len(), 5, "{marks:?}");
+    assert!(marks.iter().all(|m| m[2] > 0. && m[3] >= 20.));
+    assert!(marks[0][0] > kettle.x + 20. && (marks[4][0] - thanks.x).abs() < 1. && marks[4][2] < 60.);
+    // A point under the last line is the end of the message, and one above the first its start.
+    assert_eq!(map.place(300., 5000.), Some(last));
+    assert_eq!(map.place(0., -40.), Some(first));
+    // A second press takes the word.
+    let (a, b) = map.word(kettle.x + 45., kettle.y + 10.).unwrap();
+    assert_eq!(map.text(a, b), "kettle");
+    assert!(map.word(300., 5000.).is_none());
+}
+
+#[test]
+fn eighth_05_text_read_from_the_right_is_selected_from_the_right() {
+    let (laid, map) = pointed(r#"<div dir="rtl" style="font-size:16px;line-height:24px">مرحبا بكم في المتجر</div>"#);
+    let run = laid.text("مرحبا");
+    let y = run.y + 12.;
+    let whole = map.text(map.place(run.x + run.w + 4., y).unwrap(), map.place(run.x - 4., y).unwrap());
+    assert_eq!(whole, "مرحبا بكم في المتجر");
+    // The first word is at the right end of the line.
+    let (a, b) = map.word(run.x + run.w - 12., y).unwrap();
+    assert_eq!(map.text(a, b), "مرحبا");
+}
+
+#[test]
+fn eighth_14_each_line_of_a_long_address_gets_its_own_underline() {
+    let html = std::fs::read_to_string(root().join("docs/design/rendering/corpus/seventh-06-url.html")).unwrap();
+    let copy = crate::provider::mime::picture_html(&html);
+    let (tree, leaves) = tree::parse(&copy).unwrap();
+    let mut shaper = gate::shaper(&root());
+    let mut shaped = std::collections::HashMap::new();
+    let page = engine::layout_again(&tree, &leaves, &mut shaper, &sized, gate::WIDTH, &mut shaped);
+    let item = page.items.iter().find(|i| i.kind == Kind::Text && leaves[i.leaf - 1].breaks()).unwrap();
+    let metrics = shaper.metrics(&engine::font(&item.style));
+    let rules = super::select::Map::rules(item, &leaves[item.leaf - 1], shaped.get_mut(&item.leaf).unwrap(), metrics);
+    let lines = (item.h / 22.).round() as usize;
+    assert!(lines >= 2 && rules.len() == lines, "{} lines, {} underlines", lines, rules.len());
+    for (n, rule) in rules.iter().enumerate() {
+        let top = item.y + n as f32 * 22.;
+        assert!(rule[1] > top + 14. && rule[1] + rule[3] <= top + 22., "line {n} at {top}: {rule:?}");
+        assert!(rule[0] >= item.x - 0.5 && rule[0] + rule[2] <= item.x + item.w + 0.5 && rule[3] >= 1.);
+    }
+    assert!(rules[0][2] > rules[lines - 1][2] + 20., "the last line is shorter: {rules:?}");
+}
+
+#[test]
+fn eighth_06_a_link_coloured_like_the_words_around_it_keeps_that_colour() {
+    let legal = |link: &str| {
+        lay(&format!(
+            r#"<div style="font-size:9px;line-height:12px;color:#777777">All rights reserved. <a {link}href="https://example.test/leave">Unsubscribe</a></div>"#
+        ))
+    };
+    // The author coloured the link, with the same grey as the footer.
+    assert_eq!(legal(r#"style="color:#777777" "#).leaf("Unsubscribe").style.link_fg, Some(0x777777));
+    // What is inside the link coloured it.
+    let inside = lay(r#"<p style="color:#777777"><a href="https://example.test/a"><span style="color:#777777">Inside</span></a></p>"#);
+    assert_eq!(inside.leaf("Inside").style.link_fg, Some(0x777777));
+    // Nobody coloured the link: it only inherits.
+    assert_eq!(legal("").leaf("Unsubscribe").style.link_fg, None);
+}
+
+#[test]
+fn eighth_06_the_gate_excuses_a_link_colour_only_when_the_browser_used_its_own() {
+    let body = r#"<p style="margin:0;font-size:14px;line-height:20px;color:#777777"><a href="https://example.test/a">Leave</a></p>"#;
+    let ink = lay(body).text("Leave").ink;
+    let text = |colour: &str| serde_json::json!({"text": "Leave", "x": ink[0], "y": ink[1], "w": ink[2], "h": ink[3], "size": 14, "color": colour, "link": true});
+    let reference = |colour: &str| serde_json::json!({"height": 20, "images": [], "texts": [text(colour)], "paints": []});
+    // The browser's own link colour against the reader's: the reader's choice.
+    let own = judged(body, reference("#0000ee"));
+    assert_eq!(own.failed, 0, "{:?}", own.notes);
+    // The browser shows the author's grey and the reader does not know it.
+    let grey = judged(body, reference("#777777"));
+    assert!(grey.notes.join("\n").contains("the browser has #777777"), "{:?}", grey.notes);
+}
+
+#[test]
+fn eighth_08_preformatted_text_is_smaller_only_when_nobody_set_a_size() {
+    let size = |html: &str| lay(html).leaf("x = 1").style.size;
+    assert_eq!(size("<pre>x = 1</pre>"), 13.);
+    assert_eq!(size(r#"<div style="font-size:16px"><pre>x = 1</pre></div>"#), 16.);
+    assert_eq!(size(r#"<div style="font-size:20px"><div><pre>x = 1</pre></div></div>"#), 20.);
+    assert_eq!(size(r#"<div style="font-size:150%"><pre>x = 1</pre></div>"#), 24.);
+    assert_eq!(size(r#"<pre style="font-size:11px">x = 1</pre>"#), 11.);
+}
+
+#[test]
+fn eighth_09_small_text_on_the_dark_pane_is_lifted_to_be_read_and_keeps_its_hue() {
+    let laid = lay(r#"<div style="font-size:9px;color:#777777">Small grey</div><div style="font-size:12px;color:#8b0000">Small red</div><div style="font-size:30px;color:#777777">Large grey</div><div style="font-size:12px;color:#cfd8dc">Already light</div>"#);
+    let ink = |needle: &str, paper: u32| laid.leaf(needle).style.ink_on(paper, true);
+    let grey = ink("Small grey", DARK_PAPER);
+    assert!(tree::contrast(grey, DARK_PAPER) >= 4.5, "#{grey:06x}: {}", tree::contrast(grey, DARK_PAPER));
+    assert!(grey < 0xb0b0b0 && grey >> 16 == grey & 0xff, "still a mid grey: #{grey:06x}");
+    let red = ink("Small red", DARK_PAPER);
+    assert!(tree::contrast(red, DARK_PAPER) >= 4.5, "#{red:06x}: {}", tree::contrast(red, DARK_PAPER));
+    let (r, g, b) = (red >> 16, red >> 8 & 0xff, red & 0xff);
+    assert!(r > g + 60 && r > b + 60, "still red: #{red:06x}");
+    // Large text needs less, and what could be read is not touched.
+    assert_eq!(ink("Large grey", DARK_PAPER), 0x777777);
+    assert_eq!(ink("Already light", DARK_PAPER), 0xcfd8dc);
+    // On the light pane the author's colours are the author's.
+    assert_eq!(ink("Small grey", LIGHT_PAPER), 0x777777);
+    assert_eq!(ink("Small red", LIGHT_PAPER), 0x8b0000);
+}
+
+#[test]
+fn eighth_11_a_flood_of_lines_inside_preformatted_text_is_capped_too() {
+    for flood in ["\n".repeat(100_000), "<br>".repeat(100_000), "\r\n".repeat(50_000)] {
+        let laid = lay(&format!("<pre>first{flood}last</pre>"));
+        let label = &laid.leaf("first").label;
+        assert!(label.ends_with("last") && label.len() < 200, "{} characters", label.len());
+        assert!(laid.page.height < 1000., "{} px of empty lines", laid.page.height);
+    }
+    // A few empty lines are the author's.
+    assert_eq!(lay("<pre>a\n\n\nb</pre>").leaf("a").label, "a\n\n\nb");
+}
+
+#[test]
+fn eighth_13_hostile_tables_lay_out_without_tripping_an_assertion() {
+    let mut shaper = gate::shaper(&root());
+    let mut seed: u64 = 0x2545f4914f6cdd1d;
+    let mut rnd = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let sizes = [
+        "1%", "100%", "1000%", "0.0001%", "1e30px", "3.4e38px", "-1e30px", "0", "1e38%", "99999999px", "inf", "nan", "50%", "1px",
+    ];
+    for iteration in 0..1500 {
+        let mut html = String::new();
+        let depth = 1 + rnd(5);
+        for _ in 0..depth {
+            let s = |rnd: &mut dyn FnMut(usize) -> usize| sizes[rnd(sizes.len())];
+            html.push_str(&format!(
+                r#"<table width="{}" cellspacing="{}" cellpadding="{}" style="width:{};max-width:{};min-width:{};border-spacing:{}"><tr>"#,
+                s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd)
+            ));
+            for _ in 0..rnd(3) {
+                html.push_str(&format!(
+                    r#"<td width="{}" colspan="{}" style="padding:{};font-size:{};line-height:{};letter-spacing:{}">side</td>"#,
+                    s(&mut rnd), 1 + rnd(70000), s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd)
+                ));
+            }
+            html.push_str(&format!(r#"<td width="{}" height="{}" style="width:{};height:{};margin:{}">cell "#, s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd), s(&mut rnd)));
+        }
+        html.push_str(r#"<img src="cid:300x200" width="100%" style="max-width:1e30px"><pre>z</pre>"#);
+        for _ in 0..depth {
+            html.push_str("</td></tr></table>");
+        }
+        let copy = crate::provider::mime::picture_html(&html);
+        let Some((tree, leaves)) = tree::parse(&copy) else {
+            continue;
+        };
+        // In a debug build an assertion in the engine would stop here.
+        let page = engine::layout(&tree, &leaves, &mut shaper, &sized, [240., 680., 1200.][iteration % 3]);
+        assert_eq!(page.repaired, 0, "case {iteration} produced a number that had to be repaired:\n{html}");
+    }
 }

@@ -12,6 +12,7 @@ pub(crate) mod css;
 mod engine;
 #[cfg(test)]
 pub(crate) mod gate;
+mod select;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -93,6 +94,8 @@ struct Seen {
 struct Shown {
     doc: Arc<Document>,
     seen: HashMap<usize, Seen>,
+    /// What each link is called: its words. Made once for the message.
+    names: HashMap<String, String>,
     /// The text as shaped for one window scale. Shaping does not depend on
     /// the width, so a pane being resized only breaks the lines again.
     shaped: RefCell<(f32, HashMap<usize, text::Shaped>)>,
@@ -102,16 +105,7 @@ impl Shown {
     /// What a link box or a linked picture is called: the words of the
     /// link, or else where it leads.
     fn named(&self, link: &str) -> String {
-        let words: Vec<&str> = self
-            .doc
-            .leaves
-            .iter()
-            .filter(|leaf| leaf.link == link && leaf.src.is_empty())
-            .map(|leaf| leaf.label.trim())
-            .filter(|label| !label.is_empty())
-            .collect();
-        let name = if words.is_empty() { link.to_owned() } else { words.join(" ") };
-        name.chars().take(160).collect()
+        self.names.get(link).map(String::as_str).unwrap_or(link).chars().take(160).collect()
     }
 
     fn picture(&self, leaf: &tree::Leaf) -> Picture {
@@ -129,10 +123,51 @@ impl Shown {
             _ => match known(&leaf.src).or_else(|| carried(&leaf.src)) {
                 Some((w, h)) if !leaf.style.is_backdrop => Picture::Sized(w, h),
                 _ if self.seen.contains_key(&leaf.style.leaf) && leaf.style.reserve() => Picture::Unknown,
+                // Only its width is said. It keeps room of a likely shape
+                // until its own is known, so that what is under it moves
+                // little when it arrives, and never by more than this.
+                _ if self.seen.contains_key(&leaf.style.leaf) => match provisional(&leaf.style) {
+                    Some((w, h)) => Picture::Sized(w, h),
+                    None => Picture::Absent,
+                },
                 _ => Picture::Absent,
             },
         }
     }
+}
+
+/// Room for a picture that says its width and not its height: twice as
+/// wide as tall, the commonest shape of a picture in mail, and no taller
+/// than `PROVISIONAL`.
+fn provisional(style: &Style) -> Option<(f32, f32)> {
+    let (w, h) = style.declared();
+    (!style.is_backdrop && w >= 32. && h <= 0.).then(|| (w, (w / 2.).min(PROVISIONAL)))
+}
+
+const PROVISIONAL: f32 = 240.;
+
+/// A picture that keeps room on the page before it is loaded.
+pub(crate) fn roomy(style: &Style) -> bool {
+    style.reserve() || provisional(style).is_some()
+}
+
+/// What each link of a message is called: the words of the link.
+fn names(leaves: &[tree::Leaf]) -> HashMap<String, String> {
+    let mut names: HashMap<String, String> = HashMap::new();
+    for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && leaf.src.is_empty()) {
+        let label = leaf.label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let name = names.entry(leaf.link.clone()).or_default();
+        if name.len() < 640 {
+            if !name.is_empty() {
+                name.push(' ');
+            }
+            name.push_str(label);
+        }
+    }
+    names
 }
 
 /// Declared as one pixel or less each way.
@@ -191,7 +226,38 @@ struct Screen {
     pace: Pace,
     /// A width reported while a slow layout was resting.
     waiting: Option<f32>,
+    /// The place of every character of the message the pointer is in, for
+    /// one width and scale, with how much the page was shrunk to fit.
+    map: Option<(i32, f32, f32, f32, Rc<select::Map>)>,
+    chosen: Option<Chosen>,
+    /// The message the pointer last worked in. Zero: none.
+    active: i32,
+    /// The link the menu was opened on.
+    menu_link: String,
 }
+
+/// What the reader has selected in a message, between two places.
+struct Chosen {
+    doc: i32,
+    anchor: select::Place,
+    focus: select::Place,
+    /// Where the button went down, on the page, and the link under it.
+    down: (f32, f32),
+    link: String,
+    /// The pointer moved with the button down, or the press chose text:
+    /// letting go follows no link.
+    dragged: bool,
+    /// A second press chose a word. It stays chosen while the button is down.
+    word: bool,
+    at: std::time::Instant,
+}
+
+/// A press this soon after another in the same spot chooses the word.
+const TWICE: std::time::Duration = std::time::Duration::from_millis(500);
+/// The pointer may shake this far during a click.
+const SLOP: f32 = 4.;
+/// The room the picture bar leaves, and the gap under it.
+const STRIP: f32 = 45.;
 
 /// A layout that takes long is not started again for every pixel of a
 /// drag: the pane rests for a few times what the last one took, and then
@@ -226,6 +292,10 @@ thread_local! {
         offset: 0.,
         pace: Pace::default(),
         waiting: None,
+        map: None,
+        chosen: None,
+        active: 0,
+        menu_link: String::new(),
     });
     static LATER: slint::Timer = slint::Timer::default();
 }
@@ -235,6 +305,8 @@ pub(crate) const DEFAULT_WIDTH: f32 = 680.;
 
 /// Reading pane, compose preview and an interim copy can be alive together.
 const KEPT: usize = 8;
+/// How many of them keep their shaped text.
+const SHAPED_KEPT: usize = 3;
 
 /// Rows for the reading pane. A laid out message is one row: the page for
 /// the pane's current width, and the document to lay out again when the
@@ -267,11 +339,20 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         if screen.shown.len() >= KEPT {
             screen.shown.pop_front();
         }
+        // Shaped text is the heavy part of a message, and only what is on
+        // screen is laid out again: older copies shape theirs again if
+        // they ever are.
+        let old = screen.shown.len().saturating_sub(SHAPED_KEPT - 1);
+        for (_, shown) in screen.shown.iter().take(old) {
+            *shown.shaped.borrow_mut() = (0., HashMap::new());
+        }
+        let names = names(&doc.leaves);
         screen.shown.push_back((
             id,
             Rc::new(Shown {
                 doc,
                 seen,
+                names,
                 shaped: RefCell::new((0., HashMap::new())),
             }),
         ));
@@ -315,6 +396,7 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
             }
         }
     }
+    mark(ui);
     true
 }
 
@@ -397,7 +479,276 @@ pub(crate) fn wire(ui: &crate::Desktop) {
             });
         }
     });
-    ui.on_mail_scrolled(|offset| SCREEN.with(|screen| screen.borrow_mut().offset = offset));
+    let weak = ui.as_weak();
+    ui.on_mail_scrolled(move |offset| {
+        SCREEN.with(|screen| screen.borrow_mut().offset = offset);
+        // The room the picture bar left is given back once the reader has
+        // scrolled past it. The pane scrolls by as much in the same
+        // update, so nothing in view moves.
+        if let Some(ui) = weak.upgrade().filter(|ui| offset > 0. && ui.get_picture_room()) {
+            ui.set_picture_room(false);
+            ui.set_mail_shift(-STRIP);
+            ui.set_mail_shift_tick(ui.get_mail_shift_tick().wrapping_add(1));
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_mail_press(move |doc, x, y, shift| {
+        if let Some(ui) = weak.upgrade() {
+            press(&ui, doc, x, y, shift);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_mail_drag(move |doc, x, y| {
+        if let Some(ui) = weak.upgrade() {
+            drag(&ui, doc, x, y);
+        }
+    });
+    ui.on_mail_release(|doc, x, y| release(doc, x, y).into());
+    ui.on_mail_under(|doc, x, y| {
+        let Some((map, fit)) = mapped(doc) else {
+            return Default::default();
+        };
+        crate::MailUnder {
+            // Where the link leads, as it is. Marks that would show it
+            // in another order than it is written are left out.
+            link: crate::bidi::strip_bidi_controls(map.link_at(x / fit, y / fit)).into(),
+            text: map.text_at(x / fit, y / fit),
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_mail_context(move |doc, x, y| {
+        let mut items: Vec<slint::SharedString> = Vec::new();
+        if let (Some(ui), Some((map, fit))) = (weak.upgrade(), mapped(doc)) {
+            let link = map.link_at(x / fit, y / fit).to_owned();
+            if ui.get_mail_chosen() {
+                items.push("Copy".into());
+            }
+            if !link.is_empty() {
+                items.push("Copy link address".into());
+            }
+            items.push("Select all message text".into());
+            items.push("Copy message text".into());
+            SCREEN.with(|screen| {
+                let mut screen = screen.borrow_mut();
+                screen.active = doc;
+                screen.menu_link = link;
+            });
+            ui.set_mail_active(true);
+        }
+        ModelRc::from(Rc::new(VecModel::from(items)))
+    });
+    let weak = ui.as_weak();
+    ui.on_mail_command(move |name| {
+        if let Some(ui) = weak.upgrade() {
+            command(&ui, &name);
+        }
+    });
+}
+
+/// The place of every character of a shown message at the pane's width,
+/// and how much the page was shrunk to fit. Made when the pointer first
+/// needs it, and kept for one message.
+fn mapped(doc: i32) -> Option<(Rc<select::Map>, f32)> {
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
+        if let Some((_, _, _, fit, map)) = screen.map.as_ref().filter(|m| (m.0, m.1, m.2) == (doc, width, scale)) {
+            return Some((map.clone(), *fit));
+        }
+        let shown = screen.shown.iter().find(|(k, _)| *k == doc).map(|(_, s)| s.clone())?;
+        let page = engine_page(&mut screen, &shown, width, scale);
+        let fit = fit(&page, width);
+        let map = Rc::new(select::Map::new(&page, &shown.doc.leaves, &mut shown.shaped.borrow_mut().1));
+        screen.map = Some((doc, width, scale, fit, map.clone()));
+        Some((map, fit))
+    })
+}
+
+/// Paint what is selected.
+fn mark(ui: &crate::Desktop) {
+    let chosen = SCREEN.with(|screen| screen.borrow().chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)));
+    let mut doc = 0;
+    let mut marks = Vec::new();
+    if let Some((chosen, a, b)) = chosen {
+        if let Some((map, fit)) = mapped(chosen) {
+            doc = chosen;
+            marks = map
+                .marks(a, b)
+                .into_iter()
+                .map(|m| crate::MailMark {
+                    x: m[0] * fit,
+                    y: m[1] * fit,
+                    w: m[2] * fit,
+                    h: m[3] * fit,
+                })
+                .collect();
+        }
+    }
+    if marks.is_empty() && ui.get_mail_marks().row_count() == 0 {
+        ui.set_mail_chosen(false);
+        return;
+    }
+    ui.set_mail_chosen(!marks.is_empty());
+    ui.set_mail_marks_doc(doc);
+    ui.set_mail_marks(ModelRc::from(Rc::new(VecModel::from(marks))));
+}
+
+fn press(ui: &crate::Desktop, doc: i32, x: f32, y: f32, shift: bool) {
+    let Some((map, fit)) = mapped(doc) else { return };
+    let (x, y) = (x / fit, y / fit);
+    let now = std::time::Instant::now();
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        screen.active = doc;
+        let before = screen.chosen.take();
+        let place = map.place(x, y);
+        screen.chosen = match (place, before) {
+            // Shift and a press stretch the selection to the pointer.
+            (Some(place), Some(c)) if shift && c.doc == doc => Some(Chosen {
+                focus: place,
+                dragged: true,
+                word: false,
+                at: now,
+                ..c
+            }),
+            (Some(place), before) => {
+                let again = before.is_some_and(|c| {
+                    c.doc == doc && !c.dragged && now.duration_since(c.at) < TWICE && (c.down.0 - x).hypot(c.down.1 - y) < SLOP
+                });
+                let word = if again { map.word(x, y) } else { None };
+                Some(Chosen {
+                    doc,
+                    anchor: word.map_or(place, |w| w.0),
+                    focus: word.map_or(place, |w| w.1),
+                    down: (x, y),
+                    link: map.link_at(x, y).to_owned(),
+                    dragged: word.is_some(),
+                    word: word.is_some(),
+                    at: now,
+                })
+            }
+            (None, _) => None,
+        };
+    });
+    ui.set_mail_active(true);
+    mark(ui);
+}
+
+fn drag(ui: &crate::Desktop, doc: i32, x: f32, y: f32) {
+    let Some((map, fit)) = mapped(doc) else { return };
+    let (x, y) = (x / fit, y / fit);
+    let changed = SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        let Some(c) = screen.chosen.as_mut().filter(|c| c.doc == doc && !c.word) else {
+            return false;
+        };
+        if !c.dragged && (c.down.0 - x).hypot(c.down.1 - y) < SLOP {
+            return false;
+        }
+        c.dragged = true;
+        match map.place(x, y) {
+            Some(place) if place != c.focus => {
+                c.focus = place;
+                true
+            }
+            _ => false,
+        }
+    });
+    if changed {
+        mark(ui);
+    }
+}
+
+/// The button is let go. The link to follow, when this was a click on one.
+fn release(doc: i32, x: f32, y: f32) -> String {
+    let Some((map, fit)) = mapped(doc) else {
+        return String::new();
+    };
+    let link = map.link_at(x / fit, y / fit);
+    SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        match screen.chosen.as_ref() {
+            Some(c) if c.doc == doc && !c.dragged && !link.is_empty() && c.link == link => link.to_owned(),
+            _ => String::new(),
+        }
+    })
+}
+
+/// What the menu and the keys do with the message.
+fn command(ui: &crate::Desktop, name: &str) {
+    let copy = |text: String| {
+        if !text.is_empty() {
+            ui.invoke_copy_text(text.as_str().into(), text.len() as i32);
+        }
+    };
+    let (active, chosen, link) = SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        (screen.active, screen.chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)), screen.menu_link.clone())
+    });
+    match name {
+        "Copy" => {
+            if let Some((doc, a, b)) = chosen {
+                if let Some((map, _)) = mapped(doc) {
+                    copy(map.text(a, b));
+                }
+            }
+        }
+        "Copy link address" => copy(link),
+        "Select all message text" | "Copy message text" => {
+            let Some((map, _)) = mapped(active) else { return };
+            let Some((a, b)) = map.all() else { return };
+            if name == "Copy message text" {
+                return copy(map.text(a, b));
+            }
+            SCREEN.with(|screen| {
+                screen.borrow_mut().chosen = Some(Chosen {
+                    doc: active,
+                    anchor: a,
+                    focus: b,
+                    down: (0., 0.),
+                    link: String::new(),
+                    dragged: true,
+                    word: false,
+                    at: std::time::Instant::now(),
+                })
+            });
+            mark(ui);
+        }
+        _ => {}
+    }
+}
+
+/// Another message is opened, or none: nothing of the last one is kept.
+/// Not its place in the pane, and not what was selected in it.
+pub(crate) fn forget(ui: &crate::Desktop) {
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        screen.offset = 0.;
+        screen.map = None;
+        screen.chosen = None;
+        screen.active = 0;
+        screen.menu_link.clear();
+    });
+    ui.set_mail_active(false);
+    mark(ui);
+}
+
+/// The open message was laid out again as a new copy, as when its pictures
+/// arrive. What was selected in the old copy is selected in the new one.
+pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
+    let Some(now) = new.iter().find(|row| row.doc > 0).map(|row| row.doc) else {
+        return forget(ui);
+    };
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        if screen.active > 0 {
+            screen.active = now;
+        }
+        if let Some(c) = screen.chosen.as_mut() {
+            c.doc = now;
+        }
+    });
+    mark(ui);
 }
 
 fn color(rgb: u32) -> slint::Color {
@@ -500,6 +851,29 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                     link_dark: color(linked.ink_on(tree::DARK_PAPER, !item.bare)),
                     ..base(item, 1)
                 });
+                // A link painted as plain text so that it breaks where the
+                // layout broke it gets its underline here, line by line.
+                if let Some(leaf) = leaf.filter(|leaf| leaf.breaks() && !s.undecorated) {
+                    let metrics = shaper.metrics(&engine::font(s));
+                    let text = out.last().cloned().unwrap_or_default();
+                    if let Some(shaped) = shown.shaped.borrow_mut().1.get_mut(&item.leaf) {
+                        for [x, y, w, h] in select::Map::rules(item, leaf, shaped, metrics) {
+                            out.push(crate::MailItem {
+                                kind: 5,
+                                x,
+                                y,
+                                w,
+                                h,
+                                light: text.light,
+                                dark: text.dark,
+                                authored: text.authored,
+                                link_light: text.link_light,
+                                link_dark: text.link_dark,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
             }
             Kind::Image => {
                 let leaf = &shown.doc.leaves[item.leaf - 1];
@@ -537,7 +911,13 @@ fn engine_page(screen: &mut Screen, shown: &Shown, width: f32, scale: f32) -> en
     if kept.0 != scale {
         *kept = (scale, HashMap::new());
     }
-    engine::layout_again(&shown.doc.tree, &shown.doc.leaves, shaper, &natural, width, &mut kept.1)
+    let page = engine::layout_again(&shown.doc.tree, &shown.doc.leaves, shaper, &natural, width, &mut kept.1);
+    // Hostile markup must not stop the reader. What had to be repaired is
+    // said on the error stream, with nothing of the message in it.
+    if page.repaired > 0 {
+        eprintln!("mail layout: {} numbers were not finite and were set to zero", page.repaired);
+    }
+    page
 }
 
 /// A message of fixed width that is wider than the pane is shown smaller
@@ -625,10 +1005,12 @@ mod shown {
     fn a_message_opened_again_reserves_the_room_of_its_pictures() {
         i_slint_backend_testing::init_no_event_loop();
         let blocks = layout(PAGE).unwrap();
-        // First time: nothing is known about the picture, and nothing is fetched to find out.
+        // First time: only the width of the picture is known, and nothing
+        // is fetched to find out more. It keeps a likely room.
         let first = rows(blocks.clone());
         let before = below(&first[0]);
-        assert!(!items(&first[0]).iter().any(|i| i.kind == 3 && i.h > 0.));
+        let likely = items(&first[0]).into_iter().find(|i| i.kind == 3).unwrap();
+        assert_eq!((likely.w, likely.h), (600., 240.));
         // The worker brings the pixels.
         let mut loaded = blocks.clone();
         for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
@@ -636,7 +1018,7 @@ mod shown {
         }
         let with = rows(loaded);
         let after = below(&with[0]);
-        assert!((after - before - 300.).abs() < 1., "the picture takes 300 pixels: {before} then {after}");
+        assert!((after - before - 60.).abs() < 1., "the picture takes 300 pixels, 240 were kept: {before} then {after}");
         // Opened again: the text is where it will stay before any pixel is back.
         let again = rows(blocks);
         assert_eq!(below(&again[0]), after);
@@ -760,15 +1142,16 @@ mod shown {
         let before = crate::workspace::model(rows(blocks.clone()));
         let mut loaded = blocks;
         for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
-            block.pixels = Some(png(600, 300));
+            block.pixels = Some(png(600, 400));
         }
         let after = rows(loaded);
         // The top of the message is in view: nothing is above the reader.
         SCREEN.with(|screen| screen.borrow_mut().offset = -40.);
         assert_eq!(anchor(&before, &after), 0.);
-        // Scrolled past the picture's place: what is read moved by its height.
+        // Scrolled past the picture's place: what is read moved by what
+        // the picture needed beyond the room kept for it, 240 less 180.
         SCREEN.with(|screen| screen.borrow_mut().offset = 300.);
-        assert_eq!(anchor(&before, &after), 180.);
+        assert_eq!(anchor(&before, &after), 60.);
         // The same page again moves nothing.
         assert_eq!(anchor(&before, &before.iter().collect::<Vec<_>>()), 0.);
         SCREEN.with(|screen| screen.borrow_mut().offset = 0.);
@@ -786,6 +1169,78 @@ mod shown {
         assert_eq!(run.link.as_str(), run.label.as_str());
         assert!(!run.authored, "the reader's link colour");
         assert_eq!(run.h, 66., "three lines of 22, as in the browser");
+    }
+
+    #[test]
+    fn eighth_01_a_link_in_a_sentence_that_may_break_anywhere_can_still_be_followed() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let row = &rows(layout(r#"<div style="word-break:break-all;font-size:16px;line-height:22px">Download <a href="https://files.example.test/invoice">your invoice</a> today</div>"#).unwrap())[0];
+        let run = texts(row).into_iter().find(|i| i.label.starts_with("Download")).unwrap();
+        assert_eq!(run.kind, 2, "rich text keeps the link");
+        let rich = format!("{:?}", run.text);
+        assert!(rich.contains("https://files.example.test/invoice"), "{rich}");
+    }
+
+    #[test]
+    fn eighth_10_a_picture_that_says_only_its_width_keeps_a_likely_room_until_it_arrives() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let page = |name: &str, img: &str| {
+            format!(r#"<div style="font-size:16px;line-height:22px"><p>Studio news</p><img {img} style="display:block" src="https://room.example.test/{name}.png"><p>Below the picture</p></div>"#)
+        };
+        let place = |name: &str, img: &str| {
+            let row = rows(layout(&page(name, img)).unwrap());
+            items(&row[0]).into_iter().find(|i| i.kind == 3 && i.h > 0.).map(|i| (i.w, i.h, i.picture.size().width))
+        };
+        // Half as tall as wide, and never taller than 240: room, not pixels.
+        assert_eq!(place("narrow", r#"width="360""#), Some((360., 180., 0)));
+        assert_eq!(place("wide", r#"width="600""#), Some((600., 240., 0)));
+        // Both said: as said. Nothing said, or a tracking pixel: no room.
+        assert_eq!(place("both", r#"width="360" height="90""#), Some((360., 90., 0)));
+        assert_eq!(place("neither", ""), None);
+        assert_eq!(place("pixel", r#"width="1""#), None);
+        // A picture of the likely shape arrives, and nothing under it moves.
+        let blocks = layout(&page("arrives", r#"width="360""#)).unwrap();
+        let before = below(&rows(blocks.clone())[0]);
+        let mut loaded = blocks;
+        for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
+            block.pixels = Some(png(600, 300));
+        }
+        assert_eq!(below(&rows(loaded)[0]), before);
+    }
+
+    #[test]
+    fn eighth_12_a_link_is_named_from_a_list_made_once() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let html = r#"<a href="https://named.example.test/go" style="display:block;background:#123456;padding:10px"><span style="color:#ffffff;font-size:18px">Shop</span> <span style="color:#eeeeee;font-size:12px">the sale</span></a><a href="https://named.example.test/bare" style="display:block;background:#654321;height:20px"></a>"#;
+        let row = &rows(layout(html).unwrap())[0];
+        let boxes: Vec<(String, String)> = items(row).into_iter().filter(|i| i.kind == 0 && !i.link.is_empty()).map(|i| (i.label.to_string(), i.link.to_string())).collect();
+        // The words of the link, joined. A link with no words is named by where it leads.
+        assert!(boxes.contains(&("Shop the sale".into(), "https://named.example.test/go".into())), "{boxes:?}");
+        assert!(boxes.iter().any(|b| b.0 == "https://named.example.test/bare"), "{boxes:?}");
+        let names = SCREEN.with(|screen| screen.borrow().shown.back().unwrap().1.names.clone());
+        assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn eighth_14_a_long_address_is_underlined_on_each_of_its_lines() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-06-url.html").unwrap();
+        let row = &rows(layout(&html).unwrap())[0];
+        let run = texts(row).into_iter().find(|i| i.label.starts_with("https://files.example.test/share/")).unwrap();
+        let mut lines: Vec<crate::MailItem> = items(row).into_iter().filter(|i| i.kind == 5).collect();
+        lines.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(lines.len(), 3, "one underline for each line");
+        for (n, line) in lines.iter().enumerate() {
+            let top = run.y + n as f32 * 22.;
+            assert!(line.y > top + 11. && line.y < top + 22., "line {n} is underlined at {} in a row from {top}", line.y);
+            assert!(line.h >= 1. && line.h <= 2. && line.x >= run.x - 0.5 && line.x + line.w <= run.x + run.w + 0.5);
+        }
+        // The first two lines are full, the last one is not.
+        assert!(lines[0].w > 600. && lines[1].w > 600. && lines[2].w < lines[0].w - 100., "{} {} {}", lines[0].w, lines[1].w, lines[2].w);
     }
 
     #[test]

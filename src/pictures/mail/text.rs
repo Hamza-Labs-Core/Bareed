@@ -70,9 +70,6 @@ pub(crate) struct Shaper {
 
 pub(crate) struct Shaped {
     layouts: Vec<parley::Layout<()>>,
-    /// The text of each paragraph, for the browser comparison.
-    #[cfg(test)]
-    texts: Vec<String>,
     scale: f32,
     pub(crate) min: f32,
     pub(crate) max: f32,
@@ -88,23 +85,28 @@ pub(crate) struct Wrapped {
 }
 
 /// A character of broken text: its line and its extent along that line.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Placed {
     pub(crate) c: char,
     pub(crate) line: usize,
     pub(crate) from: f32,
     pub(crate) to: f32,
+    /// Its paragraph, and where it starts in the paragraph's text.
+    pub(crate) para: usize,
+    pub(crate) at: usize,
+    /// It is read from right to left.
+    pub(crate) rtl: bool,
 }
 
 impl Shaped {
     /// Every character in reading order with its place once the text is
-    /// broken at `width`. The gate compares these with a browser's lines.
-    #[cfg(test)]
-    pub(crate) fn placed(&mut self, width: Option<f32>) -> Vec<Placed> {
+    /// broken at `width`. The gate compares these with a browser's lines,
+    /// and the reader's pointer is matched against them. `paragraphs` are
+    /// the ones this was shaped from: their text is not kept twice.
+    pub(crate) fn placed(&mut self, paragraphs: &[StyledTextParagraph], width: Option<f32>) -> Vec<Placed> {
         let mut out = Vec::new();
         let mut base = 0;
-        for (layout, text) in self.layouts.iter_mut().zip(&self.texts) {
+        for (para, (layout, text)) in self.layouts.iter_mut().zip(paragraphs.iter().map(|p| p.text.as_str())).enumerate() {
             layout.break_all_lines(width.map(|w| (w + 0.5) * self.scale));
             let mut found: Vec<(usize, Placed)> = Vec::new();
             let mut lines = 0;
@@ -112,6 +114,7 @@ impl Shaped {
                 lines = k + 1;
                 let mut x = 0f32;
                 for run in line.runs() {
+                    let rtl = run.is_rtl();
                     for cluster in run.visual_clusters() {
                         let range = cluster.text_range();
                         let to = x + cluster.advance();
@@ -123,6 +126,9 @@ impl Shaped {
                                     line: base + k,
                                     from: x / self.scale,
                                     to: to / self.scale,
+                                    para,
+                                    at: range.start + at,
+                                    rtl,
                                 },
                             ));
                         }
@@ -246,8 +252,6 @@ impl Shaper {
         self.shapes += 1;
         let mut shaped = Shaped {
             layouts: Vec::with_capacity(paragraphs.len()),
-            #[cfg(test)]
-            texts: paragraphs.iter().map(|p| p.text.to_string()).collect(),
             scale: self.scale,
             min: 0.,
             max: 0.,

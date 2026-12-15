@@ -14,6 +14,8 @@ use std::path::Path;
 pub(crate) const WIDTH: f32 = 680.;
 
 /// The reader's text colour on its light paper, where a browser has black.
+/// The colour a browser gives a link nobody coloured.
+const BROWSER_LINK: u32 = 0x0000ee;
 const READER_INK: u32 = 0x2c2a31;
 
 /// A rectangle edge may be off by four pixels or two percent.
@@ -100,7 +102,7 @@ struct Run<'a> {
 impl<'a> Run<'a> {
     fn new(item: &'a Item, leaf: &Leaf, shaper: &mut Shaper) -> Self {
         let mut shaped = engine::shape(shaper, leaf);
-        let placed = shaped.placed(if item.nowrap { None } else { Some(item.w) });
+        let placed = shaped.placed(&engine::paragraphs_of(leaf), if item.nowrap { None } else { Some(item.w) });
         let count = placed.iter().map(|p| p.line + 1).max().unwrap_or(1);
         let mut lines = vec![(f32::MAX, f32::MIN); count];
         let mut chars = Vec::new();
@@ -306,8 +308,19 @@ pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Valu
             wrong(&mut out, (ours - size as f32).abs() <= 0.5, format!("text {label:?}: {ours} px, the browser has {size} px"));
         }
         // A link without a colour of its own takes the reader's link colour.
-        let reader_link = theirs["link"].as_bool() == Some(true) && item.style.link_fg.is_none();
-        if let Some(colour) = hex(&theirs["color"]).filter(|_| !reader_link) {
+        // That is only so where the browser used its own link colour too:
+        // any other colour there is the author's, and the reader must show it.
+        let reader_link = theirs["link"].as_bool() == Some(true)
+            && item.style.link_fg.is_none()
+            && hex(&theirs["color"]) == Some(BROWSER_LINK);
+        // A run that is one link, coloured by nobody we know of, is painted
+        // in the reader's link colour. If the browser shows another colour
+        // there, an author's colour was lost.
+        let leaf = &leaves[item.leaf - 1];
+        let ours_is_reader_link = !leaf.link.is_empty() && item.style.link_fg.is_none() && !leaf.native();
+        if let Some(colour) = hex(&theirs["color"]).filter(|c| ours_is_reader_link && *c != BROWSER_LINK) {
+            wrong(&mut out, false, format!("text {label:?}: the reader's link colour, the browser has #{colour:06x}"));
+        } else if let Some(colour) = hex(&theirs["color"]).filter(|_| !reader_link) {
             let ours = item.style.ink_on(tree::LIGHT_PAPER, !item.bare);
             // The reader replaces a colour only where it could not be read,
             // and text nobody coloured is written in the reader's own ink.

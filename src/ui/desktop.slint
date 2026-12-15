@@ -21,7 +21,8 @@ export struct Agenda { time: string, title: string, place: string, tint: color, 
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
 // One positioned piece of a laid out message. Rust computes every
 // rectangle. Nothing here decides where anything goes.
-// kind: 0 painted box, 1 plain text, 2 rich text, 3 picture.
+// kind: 0 painted box, 1 plain text, 2 rich text, 3 picture, 5 the underline
+// of one line of a link.
 export struct MailItem {
     kind:int, x:float, y:float, w:float, h:float,
     background:color, radius:float, border:float, stroke:color, backdrop:image, repeat:int,
@@ -30,6 +31,9 @@ export struct MailItem {
     light:color, dark:color, authored:bool, link-light:color, link-dark:color, picture:image, failed:bool,
 }
 export struct MailPage { items:[MailItem], height:float }
+// One line of selected text, and what is under the pointer.
+export struct MailMark { x:float, y:float, w:float, h:float }
+export struct MailUnder { link:string, text:bool }
 // A laid out message is one block with a page. Other blocks are plain
 // text or a picture, stacked.
 export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
@@ -87,20 +91,48 @@ component ThreadCard inherits Rectangle {
     }
 }
 // A message laid out by Rust: every item is painted where the layout put it.
+// Nothing painted here takes the pointer or the keyboard. One area over the
+// page tells Rust where the pointer is, and Rust knows what is there: which
+// link, and which character of the one selection the message has.
 component MailCanvas inherits Rectangle {
     in property <MailPage> page;
+    in property <[MailMark]> marks;
     in property <bool> junk-message;
     callback open-link(string);
     callback resized(length);
     // Where the page is in the window, so that what is being read can be
     // kept in place when the page above it changes.
     callback moved(length);
+    // The pointer, in the page's own coordinates.
+    callback pressed(length, length, bool);
+    callback dragged(length, length);
+    callback released(length, length) -> string;
+    callback under(length, length) -> MailUnder;
+    callback menu(length, length);
+    property <MailUnder> hover;
+    property <string> target;
+    property <bool> tipped;
     min-width:0px;
     height:page.height * 1px;
     clip:true;
-    init => { root.resized(self.width); }
+    init => { root.resized(self.width); if (self.absolute-position.y > 0) { root.moved(self.absolute-position.y); } }
     changed width => { root.resized(self.width); }
     changed absolute-position => { root.moved(self.absolute-position.y); }
+    function untip() { if (root.tipped) { root.tipped = false; Tips.dismiss(); } }
+    // Where a link leads is shown as soon as the pointer is on it, before any click.
+    function point() {
+        root.hover = root.under(hit.mouse-x, hit.mouse-y);
+        if (root.hover.link == "") {
+            root.untip();
+        } else if (!root.tipped || Tips.message != root.hover.link) {
+            Tips.dismiss();
+            Tips.center = self.absolute-position.x + hit.mouse-x;
+            Tips.top = self.absolute-position.y + hit.mouse-y - 6px;
+            Tips.bottom = Tips.top + 26px;
+            Tips.message = root.hover.link;
+            root.tipped = true;
+        }
+    }
     for item in page.items: Rectangle {
         x:item.x * 1px; y:item.y * 1px; width:item.w * 1px; height:item.h * 1px;
         if item.kind == 0: Rectangle {
@@ -114,31 +146,23 @@ component MailCanvas inherits Rectangle {
                 vertical-tiling:item.repeat == 0 || item.repeat == 2 ? repeat : none;
                 image-fit:preserve; horizontal-alignment:left; vertical-alignment:top;
             }
-            if item.link != "": TouchArea {
-                accessible-role:button; accessible-label:item.label;
-                enabled:!root.junk-message; mouse-cursor:pointer;
+            if item.link != "": Rectangle {
+                accessible-role:button; accessible-label:item.label; accessible-description:item.link;
                 accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
-                clicked => { root.open-link(item.link); }
             }
         }
-        // A run of text that is not a link is read-only text the reader can
-        // select and copy. It follows the line height the layout gave it.
-        if item.kind == 1 && item.link == "": Rectangle {
+        // A run of text follows the line height the layout gave it.
+        if item.kind == 1 && item.link == "": Text {
+            width:parent.width; height:parent.height;
+            text:item.label;
+            color:Colors.dark ? item.dark : item.light;
+            font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
+            font-italic:item.italic; letter-spacing:item.tracking * 1px;
+            line-height-factor:item.factor;
+            wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
+            horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+            vertical-alignment:center;
             accessible-role:text; accessible-label:item.label;
-            TextInput {
-                width:parent.width; height:parent.height;
-                text:item.label; read-only:true; single-line:false;
-                accessible-role:none;
-                color:Colors.dark ? item.dark : item.light;
-                selection-background-color:Colors.accent; selection-foreground-color:Colors.paper;
-                text-cursor-width:0px;
-                font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
-                font-italic:item.italic; letter-spacing:item.tracking * 1px;
-                line-height-factor:item.factor;
-                wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
-                horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
-                vertical-alignment:center;
-            }
         }
         if item.kind == 1 && item.link != "": Text {
             width:parent.width; height:parent.height;
@@ -153,13 +177,8 @@ component MailCanvas inherits Rectangle {
             wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
             horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
             vertical-alignment:center;
-            accessible-role:none;
-            TouchArea {
-                accessible-role:button; accessible-label:item.label;
-                enabled:!root.junk-message; mouse-cursor:pointer;
-                accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
-                clicked => { if (!root.junk-message) { root.open-link(item.link); } }
-            }
+            accessible-role:button; accessible-label:item.label; accessible-description:item.link;
+            accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
         }
         if item.kind == 2: StyledText {
             width:parent.width; height:parent.height;
@@ -169,9 +188,8 @@ component MailCanvas inherits Rectangle {
                 : Colors.dark ? item.link-dark : item.link-light;
             default-font-family:item.family; default-font-size:item.size * 1px;
             horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
-            vertical-alignment:center; selectable:true;
+            vertical-alignment:center;
             accessible-role:text; accessible-label:item.label;
-            link-clicked(url) => { if (!root.junk-message) { root.open-link(url); } }
         }
         if item.kind == 3: Rectangle {
             border-radius:item.radius * 1px; clip:item.radius > 0;
@@ -183,13 +201,40 @@ component MailCanvas inherits Rectangle {
                 text:item.label == "" ? @tr("Image unavailable") : item.label;
                 color:Colors.muted; font-size:11px; horizontal-alignment:center;
             }
-            if item.link != "" && item.picture.width > 0: TouchArea {
-                accessible-role:button; accessible-label:item.label;
-                enabled:!root.junk-message; mouse-cursor:pointer;
+            if item.link != "" && item.picture.width > 0: Rectangle {
+                accessible-role:button; accessible-label:item.label; accessible-description:item.link;
                 accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
-                clicked => { root.open-link(item.link); }
             }
         }
+        if item.kind == 5: Rectangle {
+            background:root.junk-message ? Colors.muted
+                : !item.authored ? Colors.accent
+                : Colors.dark ? item.link-dark : item.link-light;
+        }
+    }
+    for mark in root.marks: Rectangle {
+        x:mark.x * 1px; y:mark.y * 1px; width:mark.w * 1px; height:mark.h * 1px;
+        background:Colors.accent.with-alpha(0.32);
+    }
+    hit := TouchArea {
+        mouse-cursor:root.hover.link != "" && !root.junk-message ? pointer : root.hover.text ? text : default;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.untip();
+                root.pressed(self.mouse-x, self.mouse-y, e.modifiers.shift);
+            } else if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.untip();
+                root.menu(self.mouse-x, self.mouse-y);
+            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.target = root.released(self.mouse-x, self.mouse-y);
+                if (root.target != "" && !root.junk-message) { root.open-link(root.target); }
+            } else if (e.kind == PointerEventKind.move) {
+                if (self.pressed) { root.dragged(self.mouse-x, self.mouse-y); } else { root.point(); }
+            } else if (e.kind == PointerEventKind.cancel) {
+                root.untip();
+            }
+        }
+        changed has-hover => { if (!self.has-hover) { root.untip(); root.hover = { link: "", text: false }; } }
     }
 }
 
@@ -219,10 +264,44 @@ export component Desktop inherits Window {
     callback mail-width(length);
     // How far the top of the open message is above the top of the pane.
     callback mail-scrolled(length);
+    // The pointer in a laid out message: the message, and where on its page.
+    callback mail-press(int, length, length, bool);
+    callback mail-drag(int, length, length);
+    callback mail-release(int, length, length) -> string;
+    callback mail-under(int, length, length) -> MailUnder;
+    // What the menu offers at a place of the message, and what was picked
+    // from it or asked for with the keys.
+    callback mail-context(int, length, length) -> [string];
+    callback mail-command(string);
+    // The lines of selected text, and the message they are in.
+    in property <[MailMark]> mail-marks;
+    in property <int> mail-marks-doc;
+    // Text is selected in the message; the pointer last worked in it.
+    in property <bool> mail-chosen;
+    in property <bool> mail-active;
+    property <[string]> mail-menu;
+    property <length> mail-menu-x;
+    property <length> mail-menu-y;
+    function mail-caption(id: string) -> string {
+        if (id == "Copy") { return @tr("Copy"); }
+        if (id == "Copy link address") { return @tr("Copy link address"); }
+        if (id == "Select all message text") { return @tr("Select all message text"); }
+        return @tr("Copy message text");
+    }
+    // The clipboard is reached through a text input that is never shown
+    // and never takes the focus.
+    public function copy-text(text: string, bytes: int) {
+        clip.text = text;
+        clip.set-selection-offsets(0, bytes);
+        clip.copy();
+        clip.text = "";
+    }
     // The page above what is being read grew or shrank by this much: the
     // pane scrolls with it so that the reader's place stays put.
     in property <length> mail-shift;
     in property <int> mail-shift-tick;
+    // Another message was opened: the pane starts at its top.
+    in property <int> mail-top-tick;
     // Room where the picture bar was, kept while the message stays open so
     // that allowing pictures moves nothing.
     in property <bool> picture-room;
@@ -660,8 +739,16 @@ export component Desktop inherits Window {
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
+    clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
     shortcuts := FocusScope { key-pressed(e) => {
+        if (e.text == Key.Escape && root.mail-menu.length > 0) { root.mail-menu = []; return accept; }
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
+        // One selection covers the whole message, so its keys are here and
+        // not in a text input: every other key still reaches the list.
+        if (e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && root.form == "" && !root.help-open && !root.cat-manage-open) {
+            if (root.mail-chosen && (e.text == "c" || e.text == "C" || e.text == "\u{0624}")) { root.mail-command("Copy"); return accept; }
+            if (root.mail-active && (e.text == "a" || e.text == "A" || e.text == "\u{0634}")) { root.mail-command("Select all message text"); return accept; }
+        }
         if (e.text == Key.Escape) { Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
@@ -1536,6 +1623,8 @@ export component Desktop inherits Window {
                     reading := ScrollView{content-width:self.width;vertical-stretch:1;
                         property <int> shift-tick: root.mail-shift-tick;
                         changed shift-tick => { self.content-y = min(0px, self.content-y - root.mail-shift); }
+                        property <int> top-tick: root.mail-top-tick;
+                        changed top-tick => { self.content-y = 0px; }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
@@ -1685,9 +1774,20 @@ export component Desktop inherits Window {
                                 for block in root.body-blocks: VerticalLayout {
                                     if block.doc > 0: MailCanvas {
                                         page:block.page; junk-message:root.junk-message;
+                                        marks:root.mail-marks-doc == block.doc ? root.mail-marks : [];
                                         open-link(url) => { root.open-link(url); }
                                         resized(width) => { root.mail-width(width); }
                                         moved(y) => { root.mail-scrolled(reading.absolute-position.y - y); }
+                                        pressed(x, y, shift) => { shortcuts.focus(); root.mail-menu = []; root.mail-press(block.doc, x, y, shift); }
+                                        dragged(x, y) => { root.mail-drag(block.doc, x, y); }
+                                        released(x, y) => { return root.mail-release(block.doc, x, y); }
+                                        under(x, y) => { return root.mail-under(block.doc, x, y); }
+                                        menu(x, y) => {
+                                            shortcuts.focus();
+                                            root.mail-menu-x = self.absolute-position.x + x;
+                                            root.mail-menu-y = self.absolute-position.y + y;
+                                            root.mail-menu = root.mail-context(block.doc, x, y);
+                                        }
                                     }
                                     if block.doc == 0 && block.has-text: StyledText {
                                         text:block.text; default-color:Colors.body;
@@ -1927,6 +2027,27 @@ export component Desktop inherits Window {
         FocusScope {
             changed has-focus => {
                 if (self.has-focus) { root.flyout = []; shortcuts.focus(); }
+            }
+        }
+    }
+    // The menu of a laid out message, where the right button was pressed.
+    if root.mail-menu.length > 0 && root.mode == "Mail" && root.form == "": Rectangle {
+        TouchArea {
+            clicked => { root.mail-menu = []; }
+            pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.mail-menu = []; } }
+        }
+        Rectangle {
+            x: clamp(root.mail-menu-x, 6px, parent.width - self.width - 6px);
+            y: clamp(root.mail-menu-y, 6px, parent.height - self.height - 6px);
+            width: 250px; height: mail-items.preferred-height;
+            background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
+            drop-shadow-blur: 12px; drop-shadow-color: #0003;
+            TouchArea {}
+            mail-items := VerticalLayout { padding: 6px; spacing: 2px;
+                for item in root.mail-menu: Action {
+                    text: root.mail-caption(item); height: 32px;
+                    trigger => { root.mail-menu = []; root.mail-command(item); }
+                }
             }
         }
     }

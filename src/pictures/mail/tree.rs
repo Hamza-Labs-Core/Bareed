@@ -137,6 +137,10 @@ pub(crate) struct Style {
     pub row_rtl: bool,
     pub button: bool,
     pub(crate) link_fg: Option<u32>,
+    /// This element's own style or attributes set a colour.
+    pub(crate) colored: bool,
+    /// A font size was set somewhere above, or here.
+    pub(crate) sized: bool,
     pub(crate) space_before: bool,
     pub(crate) space_after: bool,
 }
@@ -200,6 +204,8 @@ impl Default for Style {
             row_rtl: false,
             button: false,
             link_fg: None,
+            colored: false,
+            sized: false,
             space_before: false,
             space_after: false,
         }
@@ -222,6 +228,48 @@ fn luminance(rgb: u32) -> f64 {
         }
     };
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// `fg` if it can be read on dark `paper`, or else the same hue lighter.
+/// A dark colour becomes as light as it was dark, so that what the author
+/// made quieter stays quieter; then it is lightened until it can be read.
+fn readable(fg: u32, paper: u32, wanted: f64) -> u32 {
+    if contrast(fg, paper) >= wanted {
+        return fg;
+    }
+    let [r, g, b] = [16, 8, 0].map(|shift| f64::from((fg >> shift) & 255) / 255.);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let light = (max + min) / 2.;
+    let spread = max - min;
+    let saturation = if spread == 0. { 0. } else { spread / (1. - (2. * light - 1.).abs()) };
+    let hue = if spread == 0. {
+        0.
+    } else if max == r {
+        ((g - b) / spread).rem_euclid(6.)
+    } else if max == g {
+        (b - r) / spread + 2.
+    } else {
+        (r - g) / spread + 4.
+    };
+    let colour = |light: f64| {
+        let chroma = (1. - (2. * light - 1.).abs()) * saturation;
+        let x = chroma * (1. - (hue.rem_euclid(2.) - 1.).abs());
+        let (r, g, b) = match hue as u32 {
+            0 => (chroma, x, 0.),
+            1 => (x, chroma, 0.),
+            2 => (0., chroma, x),
+            3 => (0., x, chroma),
+            4 => (x, 0., chroma),
+            _ => (chroma, 0., x),
+        };
+        let m = light - chroma / 2.;
+        [r, g, b].iter().fold(0u32, |rgb, v| rgb << 8 | ((v + m).clamp(0., 1.) * 255.).round() as u32)
+    };
+    let mut light = light.max(1. - light);
+    while contrast(colour(light), paper) < wanted && light < 1. {
+        light = (light + 0.02).min(1.);
+    }
+    colour(light)
 }
 
 pub(crate) fn contrast(a: u32, b: u32) -> f64 {
@@ -256,8 +304,22 @@ impl Style {
                 }
             }
             (None, _) => match style.fg {
-                Some(fg) if contrast(fg, paper) >= 3. => fg,
-                _ => themed,
+                // On the light pane a colour that can be read is the author's.
+                Some(fg) if paper == LIGHT_PAPER => {
+                    if contrast(fg, paper) >= 3. {
+                        fg
+                    } else {
+                        themed
+                    }
+                }
+                // The author chose it for white paper. On the dark pane
+                // it is kept if it can be read there, and otherwise made
+                // light enough: ordinary text needs 4.5 to 1, large text 3.
+                Some(fg) => {
+                    let large = style.size >= 24. || style.size >= 18.66 && style.bold();
+                    readable(fg, paper, if large { 3. } else { 4.5 })
+                }
+                None => themed,
             },
         }
     }
@@ -419,7 +481,12 @@ impl Style {
                     self.dir = Some(if self.rtl { HtmlDir::Rtl } else { HtmlDir::Ltr });
                 }
             }
-            "color" | "text" => self.fg = color(value).or(self.fg),
+            "color" | "text" => {
+                if let Some(rgb) = color(value) {
+                    self.fg = Some(rgb);
+                    self.colored = true;
+                }
+            }
             "background-color" | "bgcolor" | "background" => {
                 if value == "none" {
                     self.own_bg = None;
@@ -604,6 +671,7 @@ impl Style {
             row_rtl: parent.row_rtl,
             button: parent.button,
             link_fg: parent.link_fg,
+            sized: parent.sized,
             hidden: parent.hidden,
             cell_pad: parent.cell_pad,
             ..Self::default()
@@ -618,15 +686,25 @@ impl Style {
                 "h6" => 0.67,
                 "small" | "sub" | "sup" => 0.83,
                 // A browser's fixed-pitch default is 13 px beside 16 px text.
-                "pre" if !parent.pre => 0.8125,
+                // It gives way as soon as an author sets a size in a length.
+                "pre" if !parent.pre && !parent.sized => 0.8125,
                 _ => 1.,
             };
         dirs.explicit = false;
         // A relative length needs the element's own font size first.
-        let font = |style: &mut Self, value: &str| match unit(value) {
-            Some(Unit::Px(n)) => style.size = n,
-            Some(Unit::Em(n)) => style.size = parent.size * n,
-            _ => {}
+        let font = |style: &mut Self, value: &str| {
+            let length = value.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+            match unit(value) {
+                Some(Unit::Px(n)) => {
+                    style.size = n;
+                    style.sized |= length;
+                }
+                Some(Unit::Em(n)) => {
+                    style.size = parent.size * n;
+                    style.sized |= length;
+                }
+                _ => {}
+            }
         };
         if name == "font" {
             if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "size") {
@@ -823,7 +901,7 @@ impl Leaf {
     /// can follow an authored line height exactly.
     pub(crate) fn plain(&self) -> bool {
         let unformatted = self.text == self.label || self.strong();
-        self.native() || self.style.break_all || !self.is_markdown || self.style.leading != Leading::Normal && unformatted
+        self.native() || self.breaks() || self.style.break_all && self.text == self.label || !self.is_markdown || self.style.leading != Leading::Normal && unformatted
     }
 
     /// A link that may break anywhere. Only a plain run breaks where the
@@ -866,8 +944,6 @@ struct Flow {
     active_link: String,
     link: String,
     link_fg: Option<u32>,
-    /// The text colour around the link that is open.
-    link_base: Option<u32>,
     /// The run is preformatted: `raw` holds it as written.
     verbatim: bool,
     raw: String,
@@ -903,11 +979,15 @@ fn preformatted(raw: &str) -> String {
     // The line break after `<pre>` is markup, as are those before `</pre>`.
     let raw = raw.strip_prefix('\n').unwrap_or(&raw).trim_end_matches('\n');
     let mut out = String::with_capacity(raw.len());
-    let mut column = 0;
+    let (mut column, mut empty) = (0, 0);
     for c in raw.chars() {
         match c {
+            // A flood of empty lines is not kept: it would be a page of nothing.
             '\n' => {
-                out.push(c);
+                empty += 1;
+                if empty <= MAX_BREAKS {
+                    out.push(c);
+                }
                 column = 0;
             }
             '\t' => {
@@ -919,6 +999,7 @@ fn preformatted(raw: &str) -> String {
             _ => {
                 out.push(c);
                 column += 1;
+                empty = 0;
             }
         }
     }
@@ -1124,10 +1205,14 @@ impl Flow {
                     } else if self.link != self.active_link {
                         self.link.clear();
                     }
-                    // A link has a colour of its own only if it does not
-                    // merely inherit the colour of the text around it.
-                    if !self.active_link.is_empty() && self.link_fg.is_none() && style.fg != self.link_base {
-                        self.link_fg = style.fg;
+                    // A link has a colour of its own when the link, or
+                    // something inside it, set one. The same colour as the
+                    // words around it is still the author's choice.
+                    if !self.active_link.is_empty() && self.link_fg.is_none() {
+                        let inside = self.stack.iter().rposition(|open| open.name == "a").unwrap_or(self.stack.len());
+                        if self.stack[inside..].iter().any(|open| open.style.colored) {
+                            self.link_fg = style.fg;
+                        }
                     }
                     self.inked = true;
                     self.trail = 0;
@@ -1257,7 +1342,6 @@ impl Flow {
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
                         link = crate::rich::url(&a.value).unwrap_or_default();
                         self.active_link = link.clone();
-                        self.link_base = self.current().fg;
                         if !boxed {
                             open = format!(
                                 "<a href=\"{}\">",

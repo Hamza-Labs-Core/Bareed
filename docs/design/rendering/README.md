@@ -11,7 +11,7 @@ cargo test --release --locked -j 4 render_reader_fixtures
 Remove-Item Env:BAREED_RENDER_DIR, Env:BAREED_RENDER_WIDTH
 ```
 
-The directory receives every fixture and every corpus page, and the pages of the seventh review in the dark theme as well. The fixtures in [after](after/) are copied from it. The pairs in [side](side/) put the reader's pane beside the browser's screenshot of the same page.
+The directory receives every fixture and every corpus page, and the pages of the seventh and eighth reviews in the dark theme as well. The fixtures in [after](after/) are copied from it. The pairs in [side](side/) put the reader's pane beside the browser's screenshot of the same page.
 
 The test opens a fresh temporary RocksDB data directory per message, passes both sanitized copies through the mailbox view, resolves local images only, and snapshots the Slint software window. It never launches the installed app or opens the default profile.
 

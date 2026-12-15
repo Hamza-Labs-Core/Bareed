@@ -96,6 +96,9 @@ pub(crate) fn data_size(src: &str) -> Option<(f32, f32)> {
 pub(crate) struct Page {
     pub(crate) items: Vec<Item>,
     pub(crate) height: f32,
+    /// Numbers that were not finite and were set to zero. Always zero,
+    /// unless the engine has a mistake that a test should find.
+    pub(crate) repaired: usize,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -171,7 +174,7 @@ pub(crate) struct Engine<'a> {
     items: Vec<Item>,
 }
 
-fn font(s: &Style) -> Font {
+pub(crate) fn font(s: &Style) -> Font {
     Font {
         family: s.family().to_string(),
         size: s.size,
@@ -183,14 +186,21 @@ fn font(s: &Style) -> Font {
 }
 
 /// A run of text as it will be painted.
-pub(crate) fn shape(shaper: &mut Shaper, leaf: &Leaf) -> Shaped {
-    // A plain run is painted from its label with one weight.
-    // Rich text carries its own bold spans.
+/// The paragraphs a run of text is shaped from and painted as. A plain run
+/// is painted from its label with one weight. Rich text carries its own
+/// bold spans.
+pub(crate) fn paragraphs_of(leaf: &Leaf) -> Vec<i_slint_common::styled_text::StyledTextParagraph> {
     let rich = !leaf.plain();
-    let text = if rich { &leaf.text } else { &leaf.label };
-    let paragraphs = paragraphs(text, rich);
+    paragraphs(if rich { &leaf.text } else { &leaf.label }, rich)
+}
+
+pub(crate) fn shape(shaper: &mut Shaper, leaf: &Leaf) -> Shaped {
+    let rich = !leaf.plain();
+    let paragraphs = paragraphs_of(leaf);
     let mut f = font(&leaf.style);
     f.weight = if rich { 400 } else { leaf.weight() };
+    // Rich text is painted by Slint, which breaks it at words.
+    f.break_all &= !rich;
     shaper.shape(&paragraphs, &f)
 }
 
@@ -270,12 +280,15 @@ impl<'a> Engine<'a> {
                 self.items[k].bare = !painted;
             }
         }
-        // Every number that reaches the screen is a number.
+        // Every number that reaches the screen is a number. Hostile markup
+        // must not stop the reader, so nothing is asserted here: the count
+        // is, by the tests that feed the engine random markup.
         let mut height = height;
-        let sound = |v: &mut f32| {
-            debug_assert!(v.is_finite(), "the layout produced {v}");
+        let mut repaired = 0;
+        let mut sound = |v: &mut f32| {
             if !v.is_finite() {
                 *v = 0.;
+                repaired += 1;
             }
         };
         sound(&mut height);
@@ -283,13 +296,14 @@ impl<'a> Engine<'a> {
             for v in [&mut item.x, &mut item.y, &mut item.w, &mut item.h, &mut item.factor] {
                 sound(v);
             }
-            item.ink.iter_mut().for_each(sound);
-            item.border.iter_mut().for_each(sound);
+            item.ink.iter_mut().for_each(&mut sound);
+            item.border.iter_mut().for_each(&mut sound);
         }
         (
             Page {
                 items: self.items,
                 height,
+                repaired,
             },
             self.shaped,
         )

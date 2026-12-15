@@ -3462,3 +3462,15 @@ msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
 
 msgid "Version {}"
 msgstr "الإصدار {}"
+
+msgid "Copy"
+msgstr "نسخ"
+
+msgid "Copy link address"
+msgstr "نسخ عنوان الرابط"
+
+msgid "Select all message text"
+msgstr "تحديد كل نص الرسالة"
+
+msgid "Copy message text"
+msgstr "نسخ نص الرسالة"
