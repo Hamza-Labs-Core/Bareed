@@ -812,6 +812,18 @@ impl<'a> Engine<'a> {
     fn image(&mut self, leaf: &Leaf, cw: f32) -> (f32, f32, f32) {
         let s = &leaf.style;
         if (self.natural)(leaf) == Picture::Absent {
+            // A picture that is not shown takes no room. The link around
+            // it is still there to be told: a box of no size that carries
+            // it. Not for a tracking pixel, which is nothing to follow.
+            let (w, h) = s.declared();
+            let pixel = (w > 0. || h > 0.) && w <= 1. && h <= 1.;
+            if !leaf.link.is_empty() && !s.is_backdrop && !pixel {
+                self.items.push(Item {
+                    kind: Kind::Paint,
+                    link: leaf.link.clone(),
+                    ..Default::default()
+                });
+            }
             return (0., 0., 0.);
         }
         let b = s.border();

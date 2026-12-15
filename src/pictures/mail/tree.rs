@@ -313,10 +313,12 @@ impl Style {
                     } else {
                         0
                     }
-                } else if dark {
-                    // On the author's own dark surface text has to be read
-                    // as well as on the dark pane. A colour short of that
-                    // keeps its hue and is made lighter.
+                } else if dark && paper == DARK_PAPER {
+                    // In the dark theme text on the author's own dark
+                    // surface has to be read as well as text on the dark
+                    // pane. A colour short of that keeps its hue and is
+                    // made lighter. In the light theme the author's
+                    // colours are the author's, as in the browser.
                     readable(fg, bg, style.wanted())
                 } else {
                     fg

@@ -660,6 +660,7 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "unicode-casefold",
+ "unicode-segmentation",
  "ureq",
  "url",
  "uuid",

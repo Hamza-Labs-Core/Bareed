@@ -737,7 +737,11 @@ fn colours_are_the_same_in_both_themes_wherever_the_author_painted() {
         let s = &leaf.style;
         if s.bg.is_some() || s.over_image {
             authored += 1;
-            assert_eq!(s.ink(LIGHT_PAPER), s.ink(DARK_PAPER), "{:?}", leaf.label);
+            // The same, unless the dark theme had to lighten text that was
+            // too dim to read on the author's dark surface.
+            let (light, dark) = (s.ink(LIGHT_PAPER), s.ink(DARK_PAPER));
+            let lifted = s.bg.is_some_and(|bg| tree::contrast(light, bg) < s.wanted() && tree::contrast(dark, bg) >= tree::contrast(light, bg));
+            assert!(light == dark || lifted, "{:?}: #{light:06x} and #{dark:06x}", leaf.label);
         }
     }
     assert!(authored > 10);
@@ -1243,18 +1247,26 @@ fn ninth_02_a_long_address_in_a_sentence_that_breaks_anywhere_does_not_widen_the
     assert!(plain.page.items.iter().map(|i| i.x + i.w).fold(0f32, f32::max) <= 600.5);
 }
 
-#[test]
-fn ninth_07_a_paragraph_of_many_links_is_mapped_in_a_bounded_time() {
-    let links: String = (0..1000).map(|n| format!(r#"<a href="https://x.test/{n}">l{n}</a> "#)).collect();
+/// A paragraph of `count` links, mapped: the map, and how many link ranges
+/// were looked at to give every character its link.
+fn many_links(count: usize) -> (super::select::Map, usize) {
+    let links: String = (0..count).map(|n| format!(r#"<a href="https://x.test/{n}">l{n}</a> "#)).collect();
     let html = format!(r#"<html><body style="margin:0"><p style="font-size:14px;line-height:20px">{links}</p></body></html>"#);
     let copy = crate::provider::mime::picture_html(&html);
     let (tree, leaves) = tree::parse(&copy).expect("the message is laid out");
     let mut shaper = gate::shaper(&root());
     let mut shaped = std::collections::HashMap::new();
     let page = engine::layout_again(&tree, &leaves, &mut shaper, &sized, gate::WIDTH, &mut shaped);
-    let start = std::time::Instant::now();
+    super::select::PROBES.with(|probes| probes.set(0));
     let map = super::select::Map::new(&page, &leaves, &mut shaped);
-    let took = start.elapsed();
+    (map, super::select::PROBES.with(|probes| probes.get()))
+}
+
+#[test]
+fn ninth_07_twice_the_links_cost_about_twice_the_work() {
+    let (map, probes) = many_links(500);
+    assert_eq!(map.stops().len(), 500);
+    let (map, twice) = many_links(1000);
     let stops = map.stops();
     assert_eq!(stops.len(), 1000);
     assert_eq!((stops[0].link.as_str(), stops[0].label.as_str()), ("https://x.test/0", "l0"));
@@ -1262,26 +1274,53 @@ fn ninth_07_a_paragraph_of_many_links_is_mapped_in_a_bounded_time() {
     // Every link is found where it is painted.
     let last = &stops[999];
     assert_eq!(map.link_at(last.rect[0] + last.rect[2] / 2., last.rect[1] + last.rect[3] / 2.), "https://x.test/999");
-    assert!(took < std::time::Duration::from_secs(5), "{took:?} for a thousand links");
+    // Counted, not timed: a walk over every link for every character would be four times the work.
+    assert!(probes > 0 && twice < probes * 3, "{probes} lookups for 500 links and {twice} for 1000");
+}
+
+#[test]
+fn ninth_07_a_character_finds_its_link_among_twenty_thousand_by_halves() {
+    // More links than a laid out message can hold: the search itself.
+    let count = 20_000;
+    let ranges: Vec<(usize, usize, u32)> = (0..count).map(|n| (n * 10, n * 10 + 6, n as u32 + 1)).collect();
+    super::select::PROBES.with(|probes| probes.set(0));
+    for at in 0..count * 10 {
+        let link = super::select::link_of(&ranges, at);
+        let wanted = if at % 10 < 6 { (at / 10) as u32 + 1 } else { 0 };
+        assert_eq!(link, wanted, "character {at}");
+    }
+    let probes = super::select::PROBES.with(|probes| probes.get());
+    assert!(probes <= count * 10 * 16, "{probes} lookups for {} characters", count * 10);
+    // Twice the links and twice the characters: a little over twice the lookups.
+    let double: Vec<(usize, usize, u32)> = (0..count * 2).map(|n| (n * 10, n * 10 + 6, n as u32 + 1)).collect();
+    super::select::PROBES.with(|probes| probes.set(0));
+    for at in 0..count * 20 {
+        super::select::link_of(&double, at);
+    }
+    let twice = super::select::PROBES.with(|probes| probes.get());
+    assert!(twice < probes * 3, "{probes} lookups, then {twice} for twice as many");
 }
 
 #[test]
 fn ninth_08_text_on_the_authors_own_dark_surface_is_made_readable_too() {
     let laid = lay(r##"<div style="background:#1b1b1b;font-size:12px;color:#555555">Dim grey</div><div style="background:#1b1b1b;font-size:12px;color:#8b0000">Dim red</div><div style="background:#1b1b1b;font-size:30px;color:#777777">Large grey</div><div style="background:#1b1b1b;font-size:12px;color:#eeeeee">Light</div><div style="background:#f4f4f4;font-size:12px;color:#999999">Grey on light</div>"##);
+    let ink = |needle: &str, paper: u32| laid.leaf(needle).style.ink_on(paper, true);
+    // In the dark theme dim text on the author's dark surface is lifted.
+    let grey = ink("Dim grey", DARK_PAPER);
+    assert!(tree::contrast(grey, 0x1b1b1b) >= 4.5, "#{grey:06x}: {}", tree::contrast(grey, 0x1b1b1b));
+    assert!(grey >> 16 == grey & 0xff && grey < 0xd0d0d0, "still a grey: #{grey:06x}");
+    let red = ink("Dim red", DARK_PAPER);
+    assert!(tree::contrast(red, 0x1b1b1b) >= 4.5, "#{red:06x}");
+    let (r, g, b) = (red >> 16, red >> 8 & 0xff, red & 0xff);
+    assert!(r > g + 60 && r > b + 60, "still red: #{red:06x}");
+    // In the light theme the author's colours are the author's, as the browser shows them.
+    assert_eq!((ink("Dim grey", LIGHT_PAPER), ink("Dim red", LIGHT_PAPER)), (0x555555, 0x8b0000));
     for paper in [LIGHT_PAPER, DARK_PAPER] {
-        let ink = |needle: &str| laid.leaf(needle).style.ink_on(paper, true);
-        let grey = ink("Dim grey");
-        assert!(tree::contrast(grey, 0x1b1b1b) >= 4.5, "#{grey:06x}: {}", tree::contrast(grey, 0x1b1b1b));
-        assert!(grey >> 16 == grey & 0xff && grey < 0xd0d0d0, "still a grey: #{grey:06x}");
-        let red = ink("Dim red");
-        assert!(tree::contrast(red, 0x1b1b1b) >= 4.5, "#{red:06x}");
-        let (r, g, b) = (red >> 16, red >> 8 & 0xff, red & 0xff);
-        assert!(r > g + 60 && r > b + 60, "still red: #{red:06x}");
         // Large text needs less, and what could be read is the author's.
-        assert_eq!(ink("Large grey"), 0x777777);
-        assert_eq!(ink("Light"), 0xeeeeee);
+        assert_eq!(ink("Large grey", paper), 0x777777);
+        assert_eq!(ink("Light", paper), 0xeeeeee);
         // A light surface of the author's is left to the author.
-        assert_eq!(ink("Grey on light"), 0x999999);
+        assert_eq!(ink("Grey on light", paper), 0x999999);
     }
 }
 
@@ -1431,4 +1470,26 @@ fn ninth_16_a_long_selection_is_painted_where_it_is_in_view() {
     let text = map.text(first, last);
     assert!(text.starts_with("L0\nL1\n") && text.ends_with("L4499\nend"), "{} characters", text.len());
     assert!(!map.empty(first, last) && map.empty(first, first));
+}
+
+// Tenth review.
+
+#[test]
+fn tenth_10_a_second_press_takes_a_word_as_unicode_tells_words_apart() {
+    let (laid, map) = pointed(r#"<p style="font-size:16px;line-height:22px;margin:0">The kettle's price is 19.00 for naïve buyers</p>"#);
+    let run = laid.text("kettle");
+    let y = run.y + 11.;
+    let mut words = std::collections::BTreeSet::new();
+    let mut x = run.x + 1.;
+    while x < run.x + run.w {
+        if let Some((a, b)) = map.word(x, y) {
+            words.insert(map.text(a, b));
+        }
+        x += 2.;
+    }
+    // An apostrophe inside a word, a number with its point and a letter with an accent are one word each.
+    for word in ["The", "kettle's", "price", "19.00", "naïve", "buyers"] {
+        assert!(words.contains(word), "{word:?} is not among {words:?}");
+    }
+    assert!(!words.contains("kettle") && !words.contains("19") && !words.contains("na"), "{words:?}");
 }

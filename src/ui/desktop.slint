@@ -33,9 +33,9 @@ export struct MailItem {
 export struct MailPage { items:[MailItem], height:float }
 // One line of selected text, and what is under the pointer.
 export struct MailMark { x:float, y:float, w:float, h:float }
-// `tip` is what is shown for the link: its address, or for a long one the
-// host it leads to and then the address with its middle left out.
-export struct MailUnder { link:string, tip:string, text:bool }
+// What is shown for the link: `host` is the host it leads to, as a browser
+// resolves it, and `tip` its address, with the middle left out when long.
+export struct MailUnder { link:string, host:string, tip:string, text:bool }
 // A laid out message is one block with a page. Other blocks are plain
 // text or a picture, stacked.
 export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
@@ -53,14 +53,17 @@ component Section inherits VerticalLayout {
 component Tooltip inherits Rectangle {
     in property <length> bounds-width; in property <length> bounds-height;
     visible: Tips.message != "";
-    width: min(bounds-width - 8px, 460px, caption.preferred-width + 20px);
+    // The lead takes the room it needs first. Only the message is cut short.
+    property <length> lead-width: Tips.lead == "" ? 0px : min(lead.preferred-width, 330px) + 8px;
+    width: min(bounds-width - 8px, 460px, self.lead-width + caption.preferred-width + 20px);
     height: 30px;
     x: clamp(Tips.center - self.width / 2, 4px, bounds-width - self.width - 4px);
     y: clamp(Tips.bottom + self.height + 10px <= bounds-height ? Tips.bottom + 6px : Tips.top - self.height - 6px,
              4px, bounds-height - self.height - 4px);
     background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 5px;
     drop-shadow-color: #0003; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
-    caption := Label { text: Tips.message; width: parent.width - 20px; font-size: 12px; }
+    lead := Label { x: 10px; text: Tips.lead; width: max(0px, root.lead-width - 8px); font-size: 12px; font-weight: 600; horizontal-alignment: left; }
+    caption := Label { x: 10px + root.lead-width; text: Tips.message; width: max(0px, parent.width - 20px - root.lead-width); font-size: 12px; horizontal-alignment: left; }
 }
 // Measure with the visible button's typeface and spacing. Keeping the prefix
 // independent of the window width avoids layout feedback when labels collapse.
@@ -126,18 +129,19 @@ component MailCanvas inherits Rectangle {
     // is another page.
     changed absolute-position => { root.moved(self.absolute-position.y); root.unpoint(); }
     changed page => { root.unpoint(); }
-    function unpoint() { root.untip(); root.hover = { link: "", tip: "", text: false }; }
+    function unpoint() { root.untip(); root.hover = { link: "", host: "", tip: "", text: false }; }
     function untip() { if (root.tipped) { root.tipped = false; Tips.dismiss(); } }
     // Where a link leads is shown as soon as the pointer is on it, before any click.
     function point() {
         root.hover = root.under(hit.mouse-x, hit.mouse-y);
         if (root.hover.link == "") {
             root.untip();
-        } else if (!root.tipped || Tips.message != root.hover.tip) {
+        } else if (!root.tipped || Tips.message != root.hover.tip || Tips.lead != root.hover.host) {
             Tips.dismiss();
             Tips.center = self.absolute-position.x + hit.mouse-x;
             Tips.top = self.absolute-position.y + hit.mouse-y - 6px;
             Tips.bottom = Tips.top + 26px;
+            Tips.lead = root.hover.host;
             Tips.message = root.hover.tip;
             root.tipped = true;
         }
@@ -289,8 +293,28 @@ export component Desktop inherits Window {
     in property <MailMark> mail-ring;
     in property <int> mail-ring-doc;
     in property <string> mail-ring-link;
+    // Where the ringed link leads, shown beside it as for the pointer.
+    in property <string> mail-ring-host;
+    in property <string> mail-ring-tip;
+    property <bool> mail-ring-tipped;
+    // Tab has been through the links and went on to the rest of the window.
+    in-out property <bool> mail-toured;
+    // The pane is this tall now.
+    callback mail-viewed(length);
     property <length> mail-origin-x;
     property <length> mail-origin-y;
+    public function mail-ring-show() {
+        Tips.dismiss();
+        Tips.center = root.mail-origin-x + (root.mail-ring.x + root.mail-ring.w / 2) * 1px;
+        Tips.top = root.mail-origin-y + root.mail-ring.y * 1px - 6px;
+        Tips.bottom = root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px + 2px;
+        Tips.lead = root.mail-ring-host;
+        Tips.message = root.mail-ring-tip;
+        root.mail-ring-tipped = true;
+    }
+    public function mail-ring-hide() {
+        if (root.mail-ring-tipped) { root.mail-ring-tipped = false; Tips.dismiss(); }
+    }
     // The pointer in a laid out message: the message, and where on its page.
     callback mail-press(int, length, length, bool);
     callback mail-drag(int, length, length);
@@ -307,6 +331,9 @@ export component Desktop inherits Window {
     in property <bool> mail-chosen;
     in property <bool> mail-active;
     property <[string]> mail-menu;
+    // The item of the menu the keys are on.
+    property <int> mail-menu-at;
+    property <string> mail-menu-pick;
     property <length> mail-menu-x;
     property <length> mail-menu-y;
     function mail-caption(id: string) -> string {
@@ -768,17 +795,43 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
-    shortcuts := FocusScope { key-pressed(e) => {
-        if (e.text == Key.Escape && root.mail-menu.length > 0) { root.mail-menu = []; return accept; }
+    shortcuts := FocusScope {
+      // The links of a message are left when the focus goes elsewhere. When
+      // it comes back, Tab may go through them again.
+      changed has-focus => {
+        if (self.has-focus) { root.mail-toured = false; }
+        else if (root.mail-ring-doc > 0) { root.mail-command("Leave links"); }
+      }
+      key-pressed(e) => {
+        // While the menu of the message is open the keys are the menu's:
+        // Enter takes the item they are on, and never the link behind it.
+        if (root.mail-menu.length > 0) {
+            if (e.text == Key.Escape) { root.mail-menu = []; return accept; }
+            if (e.text == Key.DownArrow || e.text == Key.Tab) {
+                root.mail-menu-at = Math.mod(root.mail-menu-at + 1, root.mail-menu.length);
+            } else if (e.text == Key.UpArrow || e.text == Key.Backtab) {
+                root.mail-menu-at = Math.mod(root.mail-menu-at + root.mail-menu.length - 1, root.mail-menu.length);
+            } else if (e.text == Key.Return || e.text == " ") {
+                root.mail-menu-pick = root.mail-menu[Math.mod(root.mail-menu-at, root.mail-menu.length)];
+                root.mail-menu = [];
+                root.mail-command(root.mail-menu-pick);
+            }
+            return accept;
+        }
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
         // The links of the open message are reached with Tab, opened with
         // Enter, and their menu with Shift+F10 or the Menu key. Text that is
-        // not a link is not a stop.
-        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open && root.flyout.length == 0
-            && !e.modifiers.control && !e.modifiers.alt && !search-input.has-focus) {
-            if (e.text == Key.Tab && !e.modifiers.shift && root.mail-step(1)) { return accept; }
-            if ((e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) && root.mail-ring-doc > 0) {
+        // not a link is not a stop. Only while the keys are with the list
+        // and the message: a Tab another control passed on is not taken, and
+        // after the last link Tab goes on to the rest of the window.
+        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
+            && !e.modifiers.control && !e.modifiers.alt && self.has-focus) {
+            if (!root.mail-toured && e.text == Key.Tab && !e.modifiers.shift) {
+                if (root.mail-step(1)) { return accept; }
+                root.mail-toured = true;
+            } else if (!root.mail-toured && (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift))) {
                 if (root.mail-step(-1)) { return accept; }
+                root.mail-toured = true;
             }
             if (root.mail-ring-doc > 0) {
                 if (e.text == Key.Return) {
@@ -786,6 +839,7 @@ export component Desktop inherits Window {
                     return accept;
                 }
                 if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) {
+                    root.mail-menu-at = 0;
                     root.mail-menu-x = root.mail-origin-x + root.mail-ring.x * 1px;
                     root.mail-menu-y = root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px;
                     // No place: the menu is for the link the keyboard is on.
@@ -1677,6 +1731,7 @@ export component Desktop inherits Window {
                         changed shift-tick => { self.content-y = min(0px, self.content-y - root.mail-shift); root.mail-shift = 0px; }
                         property <int> top-tick: root.mail-top-tick;
                         changed top-tick => { self.content-y = 0px; }
+                        changed visible-height => { root.mail-viewed(self.visible-height); }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
@@ -1834,13 +1889,15 @@ export component Desktop inherits Window {
                                             root.mail-origin-x = self.absolute-position.x;
                                             root.mail-origin-y = y;
                                             root.mail-scrolled(reading.absolute-position.y - y, reading.visible-height);
+                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc) { root.mail-ring-show(); }
                                         }
-                                        pressed(x, y, shift) => { shortcuts.focus(); root.mail-menu = []; root.mail-press(block.doc, x, y, shift); }
+                                        pressed(x, y, shift) => { shortcuts.focus(); root.mail-toured = false; root.mail-menu = []; root.mail-press(block.doc, x, y, shift); }
                                         dragged(x, y) => { root.mail-drag(block.doc, x, y); }
                                         released(x, y) => { return root.mail-release(block.doc, x, y); }
                                         under(x, y) => { return root.mail-under(block.doc, x, y); }
                                         menu(x, y) => {
                                             shortcuts.focus();
+                                            root.mail-menu-at = 0;
                                             root.mail-menu-x = self.absolute-position.x + x;
                                             root.mail-menu-y = self.absolute-position.y + y;
                                             root.mail-menu = root.mail-context(block.doc, x, y);
@@ -2101,8 +2158,8 @@ export component Desktop inherits Window {
             drop-shadow-blur: 12px; drop-shadow-color: #0003;
             TouchArea {}
             mail-items := VerticalLayout { padding: 6px; spacing: 2px;
-                for item in root.mail-menu: Action {
-                    text: root.mail-caption(item); height: 32px;
+                for item[at] in root.mail-menu: Action {
+                    text: root.mail-caption(item); height: 32px; selected: at == root.mail-menu-at;
                     trigger => { root.mail-menu = []; root.mail-command(item); }
                 }
             }

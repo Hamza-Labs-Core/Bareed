@@ -73,6 +73,24 @@ impl Links {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many link ranges were looked at to find the links of characters.
+    pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The link a character of a paragraph is in: `ranges` are the links of
+/// the paragraph in the order written, each from, to and its name. Zero:
+/// none. A paragraph of many links is searched by halves, not walked.
+pub(crate) fn link_of(ranges: &[(usize, usize, u32)], at: usize) -> u32 {
+    let k = ranges.partition_point(|range| {
+        #[cfg(test)]
+        PROBES.with(|probes| probes.set(probes.get() + 1));
+        range.1 <= at
+    });
+    ranges.get(k).filter(|range| range.0 <= at).map_or(0, |range| range.2)
+}
+
 /// Something a link covers on the page: where the keyboard stops, and what
 /// a screen reader is told.
 pub(crate) struct Stop {
@@ -145,13 +163,7 @@ impl Run {
             let link = if whole > 0 {
                 whole
             } else {
-                ranges
-                    .get(p.para)
-                    .and_then(|ranges| {
-                        let k = ranges.partition_point(|range| range.1 <= p.at);
-                        ranges.get(k).filter(|range| range.0 <= p.at).map(|range| range.2)
-                    })
-                    .unwrap_or(0)
+                ranges.get(p.para).map_or(0, |ranges| link_of(ranges, p.at))
             };
             chars.push(Char {
                 c: p.c,
@@ -413,19 +425,26 @@ impl Map {
         Some(self.logical((run, self.runs[run].place(x, y))))
     }
 
-    /// The word under a point, as two places. Marks written on a letter
-    /// belong to its word.
+    /// The word under a point, as two places. Words are told apart as
+    /// Unicode tells them, so marks written on a letter belong to its word
+    /// and a word of any script is one word.
     pub(crate) fn word(&self, x: f32, y: f32) -> Option<(Place, Place)> {
-        let run = (0..self.runs.len()).rev().find(|k| self.runs[*k].holds(x, y))?;
-        let chars = &self.runs[run].chars;
-        let at = self.runs[run].before(self.runs[run].char_at(x, y)?);
-        let word = |c: &Char| c.c.is_alphanumeric() || c.c == '_' || c.c == '\'' || !c.start;
-        if !word(&chars[at]) {
-            return Some((self.logical((run, at)), self.logical((run, self.runs[run].after(at + 1)))));
+        use unicode_segmentation::UnicodeSegmentation;
+        let k = (0..self.runs.len()).rev().find(|k| self.runs[*k].holds(x, y))?;
+        let run = &self.runs[k];
+        let at = run.before(run.char_at(x, y)?);
+        // Where each character starts in the text of the run.
+        let mut starts = Vec::with_capacity(run.chars.len() + 1);
+        let mut text = String::with_capacity(run.chars.len());
+        for c in &run.chars {
+            starts.push(text.len());
+            text.push(c.c);
         }
-        let from = (0..at).rev().find(|k| !word(&chars[*k])).map_or(0, |k| k + 1);
-        let to = (at..chars.len()).find(|k| !word(&chars[*k])).unwrap_or(chars.len());
-        Some((self.logical((run, from)), self.logical((run, to))))
+        starts.push(text.len());
+        let (from, word) = text.split_word_bound_indices().find(|(from, word)| *from <= starts[at] && starts[at] < from + word.len())?;
+        let first = starts.partition_point(|start| *start < from);
+        let last = starts.partition_point(|start| *start < from + word.len());
+        Some((self.logical((k, run.before(first))), self.logical((k, run.after(last)))))
     }
 
     /// The first and the last place of the message.

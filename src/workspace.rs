@@ -6894,6 +6894,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};
     use crate::store::Store;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -8115,6 +8116,16 @@ mod view_tests {
         assert_eq!(OPENED.with(|o| o.borrow().len()), 2, "a drag opened {:?}", OPENED.with(|o| o.borrow().clone()));
     }
 
+    /// Press a key, and say which link the keyboard is on afterwards.
+    fn keyed(v: &View, key: slint::platform::Key) -> Option<String> {
+        press_keys(v, &[key.into()]);
+        (v.ui.get_mail_ring_doc() > 0).then(|| v.ui.get_mail_ring_link().to_string())
+    }
+
+    fn menu_is_open(v: &View) -> bool {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Copy message text").next().is_some()
+    }
+
     #[test]
     fn ninth_03_the_keyboard_reaches_every_link_and_only_links() {
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -8130,40 +8141,177 @@ mod view_tests {
         assert!(told, "the link in the sentence says where it leads");
         // The reader is in the message.
         let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
-        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        let in_message = pointer(&v, origin, plain.x + 20., plain.y + 10.);
+        click(&v, in_message);
         assert_eq!(v.ui.get_mail_ring_doc(), 0);
-        let tab = |v: &View, key: Key| {
-            press_keys(v, &[key.into()]);
-            (v.ui.get_mail_ring_doc() > 0).then(|| v.ui.get_mail_ring_link().to_string())
-        };
-        assert_eq!(tab(&v, Key::Tab).as_deref(), Some("https://shop.example.test/go"));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/go"));
         let ring = v.ui.get_mail_ring();
         assert!(ring.w > 20. && ring.h > 10., "the ring is around the link: {} by {}", ring.w, ring.h);
-        assert_eq!(tab(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
         shot(&v, "ninth-link-ring");
         // Enter opens the link the keyboard is on.
         press_keys(&v, &[Key::Return.into()]);
         assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
-        // The Menu key offers its address, and copies it without opening it.
-        press_keys(&v, &[Key::Menu.into()]);
-        COPIED.with(|copied| copied.borrow_mut().clear());
-        ElementHandle::find_by_accessible_label(&v.ui, "Copy link address").next().expect("the menu offers the address").invoke_accessible_default_action();
-        assert_eq!(COPIED.with(|copied| copied.borrow().clone()), "https://shop.example.test/terms");
-        assert_eq!(OPENED.with(|o| o.borrow().len()), 1);
         // Back with Shift+Tab, and Escape leaves the links.
-        assert_eq!(tab(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/go"));
-        assert_eq!(tab(&v, Key::Escape), None);
-        // From the first link to the last, and then Tab goes on to the rest of the window.
+        assert_eq!(keyed(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/go"));
+        assert_eq!(keyed(&v, Key::Escape), None);
+        // From the first link to the last.
         let mut seen = vec![];
         for _ in 0..8 {
-            match tab(&v, Key::Tab) {
+            match keyed(&v, Key::Tab) {
                 Some(link) => seen.push(link),
                 None => break,
             }
         }
         seen.dedup();
         assert_eq!(seen, ["https://shop.example.test/go", "https://shop.example.test/terms", "https://shop.example.test/lookbook"]);
+        // After the last link Tab goes on to the rest of the window, and
+        // does not come round to the first link again.
         assert_eq!(v.ui.get_mail_ring_doc(), 0);
+        assert_eq!(keyed(&v, Key::Tab), None);
+        assert_eq!(keyed(&v, Key::Tab), None);
+        assert_eq!(OPENED.with(|o| o.borrow().len()), 1);
+        // Back in the message, Shift+Tab comes in at the last link.
+        click(&v, in_message);
+        assert_eq!(keyed(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/lookbook"));
+    }
+
+    #[test]
+    fn tenth_02_enter_in_the_menu_of_a_link_takes_the_menu_item_and_never_opens_the_link() {
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        keyed(&v, Key::Tab);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        // Shift+F10 opens the menu of the link. Every key is the menu's now.
+        COPIED.with(|copied| copied.borrow_mut().clear());
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        assert!(menu_is_open(&v), "Shift+F10 opens the menu");
+        shot(&v, "tenth-link-menu");
+        // Enter takes the first item, Copy link address. The link is not opened.
+        press_keys(&v, &[Key::Return.into()]);
+        assert!(!menu_is_open(&v), "the menu closes");
+        assert_eq!(COPIED.with(|copied| copied.borrow().clone()), "https://shop.example.test/terms");
+        assert!(OPENED.with(|o| o.borrow().is_empty()), "Enter in the menu opened {:?}", OPENED.with(|o| o.borrow().clone()));
+        // The Menu key does the same, the arrows move in it, and Escape closes it.
+        press_keys(&v, &[Key::Menu.into()]);
+        assert!(menu_is_open(&v), "the Menu key opens the menu");
+        COPIED.with(|copied| copied.borrow_mut().clear());
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[Key::Return.into()]);
+        let all = COPIED.with(|copied| copied.borrow().clone());
+        assert!(all.contains("Shop the sale") && all.contains("No link in this line."), "the third item copies the message: {all:?}");
+        press_keys(&v, &[Key::Menu.into()]);
+        press_keys(&v, &[Key::Escape.into()]);
+        assert!(!menu_is_open(&v));
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        // With the menu closed, Enter is the link's again.
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn tenth_05_the_ring_follows_its_link_and_the_keyboard_stays_on_it() {
+        use slint::platform::Key;
+        let html = r#"<div style="text-align:center;font-size:14px;line-height:20px;padding:16px"><img src="https://img.example.test/hero.png" width="360" style="display:block"><p>Read <a href="https://shop.example.test/terms">the terms</a> first.</p></div>"#;
+        let mut v = reading(html, (1200, 800));
+        wired(&v);
+        let job = v.picture_job.take().unwrap();
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.label.starts_with("Read")).unwrap();
+        click(&v, pointer(&v, origin, run.x + 1., run.y + run.h / 2.));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        let link = |v: &View| {
+            let row = v.ui.get_body_blocks().row_data(0).unwrap();
+            crate::pictures::mail::items(&row).into_iter().find(|i| i.kind == 6).expect("the link is on the page")
+        };
+        let around = |v: &View| {
+            let (ring, link) = (v.ui.get_mail_ring(), link(v));
+            assert!(
+                (ring.x - link.x).abs() < 0.5 && (ring.y - link.y).abs() < 0.5 && (ring.w - link.w).abs() < 0.5 && (ring.h - link.h).abs() < 0.5,
+                "the ring is at {}, {} and the link at {}, {}",
+                ring.x, ring.y, link.x, link.y
+            );
+            (ring.x, ring.y)
+        };
+        let first = around(&v);
+        // A narrower pane moves the centred line: the ring goes with the link.
+        assert!(crate::pictures::mail::resize(&v.ui, 500.));
+        let narrow = around(&v);
+        assert!(narrow.0 < first.0 - 20., "the link moved from {} to {}", first.0, narrow.0);
+        // The picture arrives above the link. The keyboard is still on the link, where it is now.
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
+        assert_eq!(v.ui.get_mail_ring_doc(), v.ui.get_body_blocks().row_data(0).unwrap().doc);
+        let below = around(&v);
+        assert!(below.1 > narrow.1 + 100., "the link went down from {} to {}", narrow.1, below.1);
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn tenth_07_a_blocked_linked_picture_without_a_size_is_told_to_a_screen_reader() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        let html = r#"<div style="font-size:14px;padding:16px"><p>Hello</p><a href="https://x.test/go"><img src="https://img.example.test/sale.png" alt="Spring sale"></a></div>"#;
+        let v = reading(html, (1200, 800));
+        assert!(v.ui.get_blocked_pictures());
+        let told = ElementHandle::find_by_accessible_label(&v.ui, "Spring sale")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .filter_map(|e| e.accessible_description())
+            .any(|d| d == "https://x.test/go");
+        assert!(told, "the link around the blocked picture is not told");
+    }
+
+    #[test]
+    fn tenth_08_the_keyboard_is_shown_where_a_link_leads() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        let tips = v.ui.global::<crate::Tips>();
+        assert_eq!(tips.get_message(), "");
+        keyed(&v, Key::Tab);
+        assert_eq!((tips.get_lead().as_str(), tips.get_message().as_str()), ("shop.example.test", "https://shop.example.test/go"));
+        keyed(&v, Key::Tab);
+        assert_eq!(tips.get_message(), "https://shop.example.test/terms");
+        // It is on screen beside the link, not only kept.
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        shot(&v, "tenth-ring-tip");
+        let host = ElementHandle::find_by_accessible_label(&v.ui, "shop.example.test").find(|e| e.size().width > 30. && e.size().height > 0.);
+        assert!(host.is_some(), "the host is not shown");
+        // Leaving the links takes it away.
+        keyed(&v, Key::Escape);
+        assert_eq!((tips.get_lead().as_str(), tips.get_message().as_str()), ("", ""));
+    }
+
+    #[test]
+    fn tenth_11_a_taller_pane_paints_more_of_what_is_selected() {
+        let rows: String = (1..=90).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(r#"<div style="font-size:16px;line-height:22px;padding:16px"><p>A long letter</p><table>{rows}</table></div>"#);
+        let v = reading(&html, (1200, 600));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let first = items.iter().find(|i| i.label == "A long letter").unwrap();
+        click(&v, pointer(&v, origin, first.x + 5., first.y + 8.));
+        press_keys(&v, &[slint::platform::Key::Control.into(), "a".into()]);
+        place_of(&v, "Row number 1");
+        let short = v.ui.get_mail_marks().row_count();
+        assert!(short >= 10 && short < 80, "{short} lines are painted in a pane 600 high");
+        // Only the height changes.
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 1100));
+        place_of(&v, "Row number 1");
+        place_of(&v, "Row number 1");
+        let tall = v.ui.get_mail_marks().row_count();
+        assert!(tall >= short + 8, "{short} lines were painted, and {tall} in a taller pane");
     }
 
     #[test]
@@ -8171,7 +8319,7 @@ mod view_tests {
         use i_slint_backend_testing::ElementHandle;
         use slint::platform::WindowEvent;
         use slint::ComponentHandle;
-        let host = format!("{}.evil.test", "a".repeat(290));
+        let host = format!("{}.evil.test", vec!["a".repeat(50); 6].join("."));
         let html = format!(r#"<table><tr><td style="padding:12px 0;font-size:14px;line-height:20px">Visit <a href="https://{host}/login?next=home">your account</a> now.</td></tr></table>"#);
         let v = reading(&html, (1200, 800));
         wired(&v);
@@ -8180,13 +8328,20 @@ mod view_tests {
         assert_eq!(link.label, "your account");
         v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer(&v, origin, link.x + link.w / 2., link.y + link.h / 2.) });
         slint::platform::update_timers_and_animations();
-        let tip = v.ui.global::<crate::Tips>().get_message().to_string();
-        assert!(tip.contains("evil.test"), "the tip hides where the link leads: {tip:?}");
-        assert!(tip.chars().count() <= 72, "{} characters", tip.chars().count());
+        let tips = v.ui.global::<crate::Tips>();
+        let (lead, tip) = (tips.get_lead().to_string(), tips.get_message().to_string());
+        assert!(lead.ends_with(".evil.test"), "the tip hides where the link leads: {lead:?} {tip:?}");
+        assert!(tip.starts_with("https://") && lead.chars().count() + tip.chars().count() <= 70, "{lead:?} {tip:?}");
         shot(&v, "ninth-long-tip");
         v.ui.window().take_snapshot().unwrap();
-        let widest = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").map(|e| e.size().width).fold(0f32, f32::max);
-        assert!(widest > 40. && widest <= 460.5, "the tip is {widest} wide");
+        // What is on screen: the tip is no wider than 460, and the host is
+        // inside it at its full width, not cut short by the address.
+        let tooltip = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").find(|e| e.size().width > 40.).expect("the tip is shown");
+        assert!(tooltip.size().width <= 460.5, "the tip is {} wide", tooltip.size().width);
+        let host = ElementHandle::find_by_accessible_label(&v.ui, &lead).find(|e| e.size().width > 0.).expect("the host is shown");
+        let (left, right) = (host.absolute_position().x, host.absolute_position().x + host.size().width);
+        assert!(host.size().width >= lead.chars().count() as f32 * 4., "the host has {} px for {} letters", host.size().width, lead.chars().count());
+        assert!(left >= tooltip.absolute_position().x && right <= tooltip.absolute_position().x + tooltip.size().width + 0.5, "the host runs from {left} to {right}");
     }
 
     #[test]

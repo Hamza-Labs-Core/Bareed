@@ -6,6 +6,26 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Tenth review of `0d1cf22`: the menu's keys, Tab that goes on, and the host a link leads to
+
+Two reviewers read `0d1cf22` and both said fix. Thirteen items came out of it. Like the ninth round, this one was written without building or running anything on the author's machine, and Desktop CI is the only place its tests have run. The test build of `0d1cf22` did not compile, so no ninth-round test had run before this round either.
+
+| # | Finding | Test | Now |
+| --- | --- | --- | --- |
+| 1 | The tests did not compile: one used the window without importing `ComponentHandle` | The whole suite | Imported once for the window tests |
+| 2 | With the menu of a link open, Enter opened the link behind it | `tenth_02_enter_in_the_menu_of_a_link_takes_the_menu_item_and_never_opens_the_link`, with key events only | While the menu is open every key is the menu's: the arrows and Tab move in it, Enter or Space takes the item, Escape closes it |
+| 3 | Tab could go round the links again after every control that passed it on | `ninth_03_the_keyboard_reaches_every_link_and_only_links` | Tab enters the links only while the keys are with the list and the message, not when another control passed the key on. After the last link it goes on and does not come back until the focus has been elsewhere or the reader presses in the message. Shift+Tab comes in at the last link. Enter opens a link only while the keys are with the message, and the ring goes when the focus leaves |
+| 4 | Wide letters could push the real host out of the tip, an IPv6 host was cut, and a host was shown as written | `ninth_04_a_link_is_shown_by_the_host_it_leads_to_and_then_its_address`, `ninth_04_the_tip_of_a_long_address_shows_the_host_it_leads_to` | The tip is two texts. First the host, as a browser resolves it: mapped and in ASCII, so full-width and look-alike letters are seen for what they are, and an IPv6 address whole in its brackets. It is its own element, never cut by the address and not turned around by it. Then the address, with its middle left out. Wide letters count double |
+| 5 | The ring stayed where the link had been after a resize, and a picture arriving took the keyboard off its link | `tenth_05_the_ring_follows_its_link_and_the_keyboard_stays_on_it` | The ring is placed again from the link's place after every layout, and the link is found again in the new copy of the message |
+| 6 | Room was decided for the whole message: a blocked picture got the room of a size learned earlier, and a picture carried in a blocked message got none | `tenth_06_room_is_decided_for_each_picture`, `ninth_05_…` | Room is decided for each picture. One carried in the message (`cid:` or `data:`) always keeps its room. A remote one keeps room, likely or learned, only while remote pictures are expected |
+| 7 | A blocked linked picture with no size had no accessible element | `tenth_07_a_link_around_a_picture_that_is_not_shown_is_still_told`, `tenth_07_a_blocked_linked_picture_without_a_size_is_told_to_a_screen_reader` | The link is a button of no size, named as the picture is, or by its address. Not for a tracking pixel. It has no place to put a ring on, so Tab does not stop at it |
+| 8 | The keyboard was not shown where a link leads | `tenth_08_the_keyboard_is_shown_where_a_link_leads` | The tip of the pointer is shown beside the ringed link, and goes with the ring |
+| 9 | Dim text on the author's dark background was lightened in the light theme too | `ninth_08_text_on_the_authors_own_dark_surface_is_made_readable_too`, `colours_are_the_same_in_both_themes_wherever_the_author_painted` | Only in the dark theme. In the light theme the author's colours are the author's, and the gate is as strict as before: 1.35 to 1 |
+| 10 | Words were told apart by a rule written here | `tenth_10_a_second_press_takes_a_word_as_unicode_tells_words_apart`, `ninth_10_…` | Unicode word boundaries (`unicode-segmentation`, which Slint already brought in), then widened to whole clusters |
+| 11 | A pane that only grew taller kept painting the selection for its old height | `tenth_11_a_taller_pane_paints_more_of_what_is_selected` | The pane reports its height when it changes |
+| 12 | Tests that proved little | `ninth_07_twice_the_links_cost_about_twice_the_work`, `ninth_07_a_character_finds_its_link_among_twenty_thousand_by_halves`, `tenth_02_…` | Lookups are counted, not timed. A laid out message cannot hold 20,000 links, so the search itself is tested at that size. The menu is driven by keys. No browser references were added: capturing them is not allowed in these rounds |
+| 13 | The links of a rich run were found again on every paint | `tenth_13_the_links_of_a_run_are_found_once_for_a_width` | Kept for each run and width |
+
 ## Ninth review of `7a7bc4a`: clicks without text, links for the keyboard, and room only for pictures that come
 
 Two reviewers read `7a7bc4a` and both said fix. Eighteen items came out of it. This round was written without building or running anything on the author's machine: the tests below were written with their fixes and first ran on Desktop CI. No browser references and no side-by-side pictures were captured for it, so items 2 and 11 are held by engine tests and have no gate page yet.
@@ -19,7 +39,7 @@ Two reviewers read `7a7bc4a` and both said fix. Eighteen items came out of it. T
 | 5 | A blocked picture that says only its width left a hole up to 240 px tall | `ninth_05_a_blocked_picture_of_unknown_height_leaves_no_hole`, `ninth_05_a_blocked_picture_that_says_only_its_width_leaves_no_hole` | The likely room is kept only while the pictures of the message are expected: allowed, or not yet decided. Blocked, the room is given back; allowed again, it returns. The reader's place is kept when it does |
 | 6 | A click made every later layout cost twice | `ninth_06_the_pointer_uses_the_page_that_was_laid_out_to_be_painted`, `ninth_06_a_click_in_the_message_lays_nothing_out_again` | The pointer's map is made from the page that was laid out to be painted. A press that selects nothing paints nothing and asks for no map |
 | 7 | Naming the links of a paragraph scanned a list for every character | `ninth_07_a_paragraph_of_many_links_is_mapped_in_a_bounded_time` | Links are named through a hash map, and each character finds its link by a binary search of the paragraph's links |
-| 8 | Dim text on the author's own dark background was left at as little as 1.35 to 1 | `ninth_08_text_on_the_authors_own_dark_surface_is_made_readable_too` | On a dark background of the author's, text needs what it needs on the dark pane: 4.5 to 1, or 3 to 1 when large. It keeps its hue. Text over a painted picture is still left alone |
+| 8 | Dim text on the author's own dark background was left at as little as 1.35 to 1 | `ninth_08_text_on_the_authors_own_dark_surface_is_made_readable_too` | In the dark theme, on a dark background of the author's, text needs what it needs on the dark pane: 4.5 to 1, or 3 to 1 when large. It keeps its hue. Text over a painted picture is still left alone. The tenth round limited this to the dark theme |
 | 9 | A click beside the short last line of a wrapped link opened it | `ninth_09_the_empty_end_of_a_links_last_line_is_not_the_link` | The words of a link are the link, on their lines and no wider. Only a button or a linked picture is a link all over its box |
 | 10 | A selection could end between an Arabic letter and the mark written on it | `ninth_10_marks_written_on_a_letter_are_never_parted_from_it`, `ninth_10_a_link_of_arabic_and_latin_words_is_one_link` | A selection ends only where the shaping starts a cluster, and a second press takes the word with its marks |
 | 11 | `em` and percent sizes counted as a set size for `<pre>` | `ninth_11_a_relative_size_on_preformatted_text_is_of_its_smaller_default`, `eighth_08_…` | Only a length sets the size. A relative size on `<pre>` is of its 13 px default |
@@ -33,7 +53,7 @@ Two reviewers read `7a7bc4a` and both said fix. Eighteen items came out of it. T
 
 Corrections to the pane's place that are asked for in one update now add up. Before, the second replaced the first.
 
-What is still open: Tab enters the links of a message from the window's shortcuts, not from a search field. A cluster is the unit of selection, which is a letter with its marks; no word list is used for languages written without spaces.
+What is still open: a cluster is the unit of selection, which is a letter with its marks; no word list is used for languages written without spaces.
 
 ## Eighth review of `0a5d6bf`: links, one selection and the keys
 
