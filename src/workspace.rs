@@ -8749,7 +8749,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_rule_preview_open(), "scrollable results card must open");
         assert_eq!(v.ui.get_rule_preview_items().row_count(), 15, "all 15 matched emails must be listed");
         assert!(v.ui.get_rule_preview_summary().contains("Matched 15 of 20"));
-        assert!(v.ui.get_rule_preview_note().contains("Checked the 20 most recent messages"));
+        assert!(v.ui.get_rule_preview_note().contains("Checked a local sample of 20 recent messages"));
         assert!(v.ui.get_rule_preview_note().contains("Can't tell here"));
         if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
             use slint::ComponentHandle;
@@ -9611,12 +9611,15 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "Details must carry both delete and reload errors: {}",
             v.ui.get_status_details()
         );
+        let refresh_req = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        assert_eq!(refresh_req["change"]["kind"], "list");
+        // Dismiss the recovery dialog so Lane::List presents the refreshed Rules list.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
         assert!(
             !v.ui.get_rows().iter().any(|r| r.title == "main"),
             "account rule cache must be cleared after failed reload"
         );
-        let refresh_req = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
-        assert_eq!(refresh_req["change"]["kind"], "list");
 
         // Part B: Err timeout on toggle(enabled: false) clears cache, persists warning, and offers recovery.
         let mut v2 = View::new(false, &[]);
@@ -9636,14 +9639,15 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v2.command("Toggle").unwrap();
         let _ = v2.w.submit_server("Turn off", &v2.ui).unwrap().unwrap();
         v2.w.server_result("a", Err("ManageSieve operation timed out".into()), &v2.ui);
+        assert!(!v2.ui.get_form().is_empty(), "timed-out deactivation must warn user");
+        let actions2: Vec<String> = v2.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions2.iter().any(|a| a == "Refresh"), "must offer Refresh: {actions2:?}");
+        v2.w.submit("Cancel", &v2.ui).unwrap();
         v2.run(Lane::List);
         assert!(
             !v2.ui.get_rows().iter().any(|r| r.title == "main"),
             "cache must be cleared after timed-out set_enabled(false)"
         );
-        assert!(!v2.ui.get_form().is_empty(), "timed-out deactivation must warn user");
-        let actions2: Vec<String> = v2.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
-        assert!(actions2.iter().any(|a| a == "Refresh"), "must offer Refresh: {actions2:?}");
     }
     #[test]
     fn r8_cancel_or_escape_during_destructive_op_preserves_warning_and_locks_dismiss() {
@@ -9710,6 +9714,9 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             !v.ui.get_form().is_empty(),
             "partial delete warning must still surface even when dialog closed (same_context=false)"
         );
+        // Dismiss the recovery dialog and verify the persistent account-level warning remains in Rules.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
         let hdr = v
             .ui
             .get_rows()
@@ -9725,6 +9732,9 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     #[test]
     fn r8_outlook_empty_whitespace_or_semicolon_condition_blocked_while_removed_allowed() {
         let mut v = View::new(false, &[]);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
         v.w.accounts[0].provider = "outlook".into();
         v.command("Rules").unwrap();
         v.run(Lane::List);

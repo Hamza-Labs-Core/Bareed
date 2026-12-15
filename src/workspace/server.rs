@@ -613,7 +613,7 @@ impl Workspace {
             let evaluated = total.saturating_sub(undecidable);
             let matched = items.len() as u64;
             let matched_str = matched.to_string();
-            let eval_str = evaluated.to_string();
+            let total_str = total.to_string();
             let summary_line = if total == 0 {
                 tr(ui, "No recent messages to check")
             } else if evaluated == 0 {
@@ -627,7 +627,7 @@ impl Workspace {
                     "Matched {0} of {1}",
                     "Matched {0} of {1}",
                     matched as i64,
-                    &[&matched_str, &eval_str],
+                    &[&matched_str, &total_str],
                 )
             };
             let mut notes = Vec::new();

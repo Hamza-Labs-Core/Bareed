@@ -3900,14 +3900,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         mail["ruleFolders"]=config["folders"].clone();
                         match evaluator.outcome(&mail) {
                             Ok(true)=>matches.push(row.title.clone()),
-                            Err("body") => needs_body += 1,
-                            Err("unsupported") => unsupported += 1,
+                            Err(reason) if reason == "body" => needs_body += 1,
+                            Err(reason) if reason == "unsupported" => unsupported += 1,
                             Err(_)=>server_only+=1,
                             Ok(false)=>{}
                         }
                     }
                 }
-                Err("unsupported") => unsupported = total,
+                Err(reason) if reason == "unsupported" => unsupported = total,
                 Err(_) => server_only = total,
             }
             let mut out = json!({
