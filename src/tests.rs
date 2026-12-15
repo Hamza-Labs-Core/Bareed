@@ -15104,6 +15104,7 @@ mod toolbar {
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
+            in property <bool> wrap;
             out property <length> bar-h: bar.bar-height;
             out property <length> icon-x: bar.icon-x;
             out property <length> icon-w: bar.icon-width;
@@ -15122,6 +15123,7 @@ mod toolbar {
                 y: 0px;
                 width: root.bar-w;
                 rtl: root.rtl;
+                wrap: root.wrap;
                 message: root.warning;
                 action1-text: @tr("Download pictures");
                 action1-hint: @tr("Download pictures for this message");
@@ -15220,9 +15222,15 @@ mod toolbar {
         let ui = InfoBarProbe::new().unwrap();
         let desktop = crate::Desktop::new().unwrap();
         let policy = PolicyInput {
-            sender: "x@rj.com".into(),
-            html: r#"<a href="https://click.esp-tracker.test/abc">rj.com</a>
-                <a href="https://click.esp-tracker.test/def">paypal.com</a>"#.into(),
+            sender: "x@airline-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![pictures::AuthHeader {
+                kind: pictures::AuthHeaderKind::Auth,
+                value: "mx.test; dkim=pass header.d=airline-example.test".into(),
+                above_boundary: true,
+            }],
+            html: r#"<a href="https://click.tracker-example.test/abc">airline-example.test</a>
+                <a href="https://click.tracker-example.test/def">payments-example.test</a>"#.into(),
             ..Default::default()
         };
         let (decision, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
@@ -15231,6 +15239,7 @@ mod toolbar {
         pictures::set_picture_reason(&desktop, Some(reason), link);
         assert_eq!(desktop.get_picture_block_reason(), "suspicious");
         ui.set_warning(desktop.get_suspicious_picture_message());
+        ui.set_wrap(true);
         ui.set_a2_text("".into());
         ui
     }
@@ -15255,9 +15264,9 @@ mod toolbar {
     fn suspicious_reasons_hosts() {
         let ui = link_warning();
         let label = ui.get_bar_label();
-        assert!(label.contains("paypal.com") && label.contains("click.esp-tracker.test"), "{label}");
-        assert!(label.contains(&crate::bidi::safe_address("paypal.com")));
-        assert!(label.contains(&crate::bidi::safe_address("click.esp-tracker.test")));
+        assert!(label.contains("payments-example.test") && label.contains("click.tracker-example.test"), "{label}");
+        assert!(label.contains(&crate::bidi::safe_address("payments-example.test")));
+        assert!(label.contains(&crate::bidi::safe_address("click.tracker-example.test")));
         assert!(!label.contains('…') && !label.contains("..."));
     }
 
@@ -15267,12 +15276,12 @@ mod toolbar {
         i_slint_backend_testing::init_no_event_loop();
         let desktop = crate::Desktop::new().unwrap();
         let policy = PolicyInput {
-            html: r#"<a href="https://evil.test">bank.com</a>"#.into(),
+            html: r#"<a href="https://evil.test">bank-example.test</a>"#.into(),
             ..Default::default()
         };
         let (_, link) = pictures::decide_pictures_with_link(&policy, |_, _| false);
         pictures::set_picture_reason(&desktop, Some(BlockReason::LinkDomainMismatch), link);
-        assert!(desktop.get_suspicious_picture_message().contains("bank.com"));
+        assert!(desktop.get_suspicious_picture_message().contains("bank-example.test"));
         for (reason, text) in [
             (BlockReason::AuthFailure, "failed authentication"),
             (BlockReason::DisplayNameImpersonation, "different email address"),
@@ -15283,6 +15292,71 @@ mod toolbar {
             assert!(desktop.get_suspicious_picture_message().contains(text));
             assert!(desktop.get_picture_warning().shown.is_empty());
             assert!(desktop.get_picture_warning().target.is_empty());
+        }
+    }
+
+    #[test]
+    fn suspicious_reasons_name_the_unrelated_organization() {
+        use crate::pictures::{self, AuthHeader, AuthHeaderKind, BlockReason, Decision, PathHints, PolicyInput};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&desktop);
+        for (entities, text) in [
+            (vec![], "Sent by an unrelated Microsoft 365 organization"),
+            (vec!["HybridOnPrem".to_owned()], "relayed this message as if it came from"),
+        ] {
+            let policy = PolicyInput {
+                sender: "noreply@harbor-example.test".into(),
+                trusted_auth_host: "mx.test".into(),
+                auth_headers: vec![AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test".into(),
+                    above_boundary: true,
+                }],
+                path_hints: PathHints {
+                    orgs: vec!["relay-example.onmicrosoft.com".into()],
+                    entities,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let verdict = pictures::judge_pictures(&policy, |_, _| false);
+            let Decision::Block(reason) = verdict.decision else { panic!("expected a warning") };
+            assert_eq!(reason, BlockReason::ForeignTenant);
+            pictures::set_picture_reason(&desktop, Some(reason), verdict.detail);
+            assert_eq!(desktop.get_picture_block_reason(), "suspicious");
+            let message = desktop.get_suspicious_picture_message();
+            assert!(message.contains(text), "{message}");
+            assert!(message.contains(&crate::bidi::safe_address("relay-example.onmicrosoft.com")), "{message}");
+            assert!(message.contains(&crate::bidi::safe_address("harbor-example.test")), "{message}");
+        }
+    }
+
+    #[test]
+    fn path_only_mail_shows_a_neutral_note_and_never_a_verified_one() {
+        use crate::pictures::{self, Authorship};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let desktop = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&desktop);
+        let sender = "noreply@harbor-example.test";
+        let domain = crate::bidi::safe_address("harbor-example.test");
+        pictures::set_authorship_note(&desktop, &Authorship::PathOnly { relay: "outlook.com".into() }, sender);
+        let note = desktop.get_authorship_message();
+        assert!(note.starts_with("Sent through ") && note.contains("servers; not signed by"), "{note}");
+        assert!(note.contains(&crate::bidi::safe_address("outlook.com")) && note.contains(&domain), "{note}");
+        pictures::set_authorship_note(&desktop, &Authorship::PathOnly { relay: String::new() }, sender);
+        let note = desktop.get_authorship_message();
+        assert!(note.starts_with("Not signed by ") && note.contains(&domain), "{note}");
+        for quiet in [
+            Authorship::Signed("harbor-example.test".into()),
+            Authorship::ForeignTenant { org: "relay-example.onmicrosoft.com".into(), relayed: true },
+            Authorship::Failed,
+            Authorship::Unknown,
+        ] {
+            pictures::set_authorship_note(&desktop, &quiet, sender);
+            assert_eq!(desktop.get_authorship_message(), "", "{quiet:?}");
         }
     }
 

@@ -6041,6 +6041,18 @@ impl Store {
         let cfg = self.unpack(&raw)?;
         Ok(crate::pictures::ReceivingProvider::from_account_config(&cfg))
     }
+    /// Registrable domain of the account's own address, or `None` when the
+    /// account has no usable address.
+    pub fn account_domain(&self, account: &str) -> Result<Option<String>> {
+        if account.is_empty() {
+            return Ok(None);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(None);
+        };
+        let cfg = self.unpack(&raw)?;
+        Ok(crate::pictures::address_domain(&val(&cfg, "/email")))
+    }
     /// Returns the account's normalized IMAP server hostname for matching
     /// `Authentication-Results` `authserv-id` on Generic IMAP accounts.
     pub fn trusted_auth_host(&self, account: &str) -> Result<Option<String>> {
@@ -8145,6 +8157,7 @@ impl Store {
                 "authResults",
                 "spamFlag",
                 "exchangeScl",
+                "pathHints",
                 "policyEvidenceVersion",
             ] {
                 if let Some(value) = patch.get(field) {
@@ -8159,7 +8172,7 @@ impl Store {
         })
     }
     /// Persists bounded picture-policy evidence (`authHeaders`, `spamFlag`,
-    /// `exchangeScl`, `policyEvidenceVersion`) fetched on demand for a message,
+    /// `exchangeScl`, `pathHints`, `policyEvidenceVersion`) fetched on demand for a message,
     /// without replaying rules or touching pending actions.
     pub fn cache_policy_headers(
         &self,
@@ -8178,7 +8191,7 @@ impl Store {
                 return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
-            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
+            for field in crate::pictures::POLICY_EVIDENCE_FIELDS {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -10633,6 +10646,7 @@ impl Store {
             "authResults",
             "spamFlag",
             "exchangeScl",
+            "pathHints",
             "policyEvidenceVersion",
         ];
         let invalidate_proton_draft =

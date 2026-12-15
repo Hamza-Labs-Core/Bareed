@@ -58,6 +58,7 @@ component RibbonMeasure inherits Label {
         max(0px, Toolbar.button-width(self.preferred-width, Toolbar.dropdown(command), false) - 43px));
 }
 export struct PictureWarning { kind: string, shown: string, target: string }
+export struct AuthorshipNote { kind: string, relay: string, domain: string }
 
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
@@ -111,7 +112,14 @@ export component Desktop inherits Window {
         : root.picture-warning.kind == "display-name" ? @tr("Pictures blocked. The display name shows a different email address.")
         : root.picture-warning.kind == "link" ? @tr("Pictures blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
         : root.picture-warning.kind == "spam" ? @tr("Pictures blocked. Your email provider marked this message as spam.")
+        : root.picture-warning.kind == "tenant" ? @tr("Pictures blocked. Sent by an unrelated Microsoft 365 organization ({}), not by {}.", root.picture-warning.shown, root.picture-warning.target)
+        : root.picture-warning.kind == "tenant-relay" ? @tr("Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}.", root.picture-warning.shown, root.picture-warning.target)
         : @tr("This message may be suspicious. Pictures were blocked to help protect your privacy.");
+    in property <AuthorshipNote> authorship-note;
+    out property <string> authorship-message:
+        root.authorship-note.kind == "relay" ? @tr("Sent through {} servers; not signed by {}.", root.authorship-note.relay, root.authorship-note.domain)
+        : root.authorship-note.kind == "path" ? @tr("Not signed by {}; only its delivery path was checked.", root.authorship-note.domain)
+        : "";
     in property <bool> junk-message;
     in property <bool> ask-before-pictures;
     callback toggle-ask-pictures(bool);
@@ -624,7 +632,7 @@ export component Desktop inherits Window {
                     trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); } }
             }
         }
-        if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { height: 32px; background: Colors.chip;
+        if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { min-height: 32px; background: Colors.chip;
             VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 1px; padding-bottom: 1px;
                 InfoBar {
                     icon: @image-url("icons/autoreply.svg");
@@ -1505,11 +1513,18 @@ export component Desktop inherits Window {
                             }
                             if root.focus-open && !root.junk-message && root.blocked-pictures && root.picture-block-reason == "suspicious": InfoBar {
                                 emphasized: true;
+                                wrap: true;
                                 message: root.suspicious-picture-message;
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
                                 action1 => { root.cmd("Download pictures"); }
+                            }
+                            if root.focus-open && !root.junk-message && root.authorship-message != ""
+                                && !(root.blocked-pictures && root.picture-block-reason == "suspicious"): InfoBar {
+                                wrap: true;
+                                message: root.authorship-message;
+                                rtl: root.rtl;
                             }
                             if root.focus-open && !root.junk-message && root.blocked-pictures
                                 && root.picture-block-reason != "junk"

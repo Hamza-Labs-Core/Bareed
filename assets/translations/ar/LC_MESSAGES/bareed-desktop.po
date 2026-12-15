@@ -3359,6 +3359,18 @@ msgstr "حُظرت الصور. يظهر في أحد الروابط {} لكنه �
 msgid "Pictures blocked. Your email provider marked this message as spam."
 msgstr "حُظرت الصور. صنّف مزوّد بريدك الإلكتروني هذه الرسالة ضمن البريد العشوائي."
 
+msgid "Pictures blocked. Sent by an unrelated Microsoft 365 organization ({}), not by {}."
+msgstr "حُظرت الصور. أرسلتها مؤسسة Microsoft 365 لا علاقة لها بالمرسِل ({})، وليس {}."
+
+msgid "Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}."
+msgstr "حُظرت الصور. مرّرت مؤسسة Microsoft 365 لا علاقة لها بالمرسِل ({}) هذه الرسالة كأنها واردة من {}."
+
+msgid "Sent through {} servers; not signed by {}."
+msgstr "أُرسلت عبر خوادم {}؛ غير موقَّعة من {}."
+
+msgid "Not signed by {}; only its delivery path was checked."
+msgstr "غير موقَّعة من {}؛ جرى التحقق من مسار تسليمها فقط."
+
 msgid "This message may be suspicious. Pictures were blocked to help protect your privacy."
 msgstr "قد تكون هذه الرسالة مريبة. حُظرت الصور للمساعدة في حماية خصوصيتك."
 

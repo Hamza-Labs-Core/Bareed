@@ -298,6 +298,9 @@ export component InfoBar inherits Rectangle {
     in property <string> action2-hint: action2-text;
     in property <bool> emphasized;
     in property <bool> rtl;
+    // Lets a long message grow the bar over several lines. Off by default,
+    // because most bars sit in rows of a fixed height.
+    in property <bool> wrap;
     callback action1;
     callback action2;
     property <bool> has-a1: root.action1-text != "";
@@ -332,7 +335,7 @@ export component InfoBar inherits Rectangle {
     property <length> a1-pos-x: root.rtl
         ? root.pad + root.a2-w + root.pair-gap
         : root.width - root.pad - root.a2-w - root.pair-gap - root.a1-w;
-    height: max(30px, msg.preferred-height + 10px);
+    height: root.wrap ? max(30px, msg.preferred-height + 10px) : 30px;
     clip: true;
     border-radius: 5px;
     border-width: 1px;
@@ -376,8 +379,8 @@ export component InfoBar inherits Rectangle {
         font-weight: root.emphasized ? 600 : 400;
         color: root.emphasized ? Colors.chip-ink : Colors.body;
         horizontal-alignment: root.rtl ? right : left;
-        wrap: word-wrap;
-        overflow: clip;
+        wrap: root.wrap ? word-wrap : no-wrap;
+        overflow: root.wrap ? clip : elide;
     }
     property <int> msg-tip-request: -1;
     function schedule-msg-tip() {

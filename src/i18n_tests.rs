@@ -1670,6 +1670,34 @@ fn no_untranslated_user_visible_literals_in_slint() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn auto_reply_bar_stays_inside_its_fixed_row() {
+    use i_slint_backend_testing::ElementHandle;
+    i_slint_backend_testing::init_no_event_loop();
+    for (lang, note) in [
+        (i18n::Lang::En, "Automatic replies are on for me@sender-example.test until Thursday, 31 December 2026 at 11:59 PM, for everyone inside and outside the organization"),
+        (i18n::Lang::Ar, "الردود التلقائية مفعّلة للحساب me@sender-example.test حتى يوم الخميس 31 ديسمبر 2026 الساعة 11:59 مساءً، لجميع المرسِلين داخل المؤسسة وخارجها"),
+    ] {
+        let _guard = i18n::test_support::ScopedLang::new(lang);
+        i18n::register_bundled_fonts();
+        let ui = Desktop::new().unwrap();
+        i18n::apply_ui_lang(&ui);
+        ui.set_mode("Mail".into());
+        ui.set_has_account(true);
+        ui.set_auto_reply_note(note.into());
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(870., 600.));
+        let tallest = ElementHandle::find_by_accessible_label(&ui, note)
+            .map(|bar| bar.size().height)
+            .fold(0f32, f32::max);
+        assert!(tallest > 0., "{lang:?}: the automatic-replies bar is not shown");
+        assert!(
+            tallest <= 30.5,
+            "{lang:?}: the automatic-replies bar is {tallest}px tall inside its 32px row"
+        );
+    }
+}
+
+#[test]
 fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settings() {
     use i_slint_backend_testing::ElementHandle;
 
