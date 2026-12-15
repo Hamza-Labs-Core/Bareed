@@ -610,3 +610,82 @@ fn neon_body() {
 fn neon_refresh() {
     neon_protocol("refresh").unwrap();
 }
+
+/// A pre-RFC 5804 server (no VERSION capability) has no CHECKSCRIPT.
+/// PUTSCRIPT validates by itself (RFC 5804 2.6), so a save must still work.
+#[test]
+fn repro_no_version_server_can_save() {
+    let cert = cert();
+    let puts = Arc::new(Mutex::new(0));
+    let seen = puts.clone();
+    let script = "keep;";
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() {
+            return;
+        }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"SIEVE\" \"fileinto\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            match line.split_whitespace().next().unwrap() {
+                "AUTHENTICATE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    c.say("\"main\" ACTIVE");
+                    c.say("OK")
+                }
+                "GETSCRIPT" => {
+                    c.say(&format!("{{{}}}", script.len()));
+                    c.say(script);
+                    c.say("OK")
+                }
+                "CHECKSCRIPT" => {
+                    c.line();
+                    c.say("NO \"Unknown command\"")
+                }
+                "PUTSCRIPT" => {
+                    c.line();
+                    *seen.lock().unwrap() += 1;
+                    c.say("OK")
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut config = proton(&cert, port, port);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["testEnv"] = json!({"sievePort":port});
+    let result = run_with(
+        json!({"op":"server-rules","config":config,"change":{"kind":"update","before":{"id":"main","script":script,"enabled":true},"patch":{"script":"discard;"}}}),
+        &[],
+    ).1;
+    assert!(result.is_ok(), "save refused: {result:?}");
+    assert_eq!(*puts.lock().unwrap(), 1);
+}
+
+fn eval(test: &str, m: Value) -> std::result::Result<bool, &'static str> {
+    crate::server_rules::outcome(&json!({"script":format!("if {test} {{ keep; }}")}), &m)
+}
+/// The same class as the fixed `header` finding: a legacy record with no
+/// raw headers cannot prove a custom date header is absent.
+#[test]
+fn repro_date_on_legacy_record() {
+    assert_eq!(
+        eval(r#"date :is "X-Sent" "year" "2026""#, json!({"subject":"a"})),
+        Err("server")
+    );
+}
+/// The envelope sender is not the From header. Without Return-Path the
+/// preview must not decide from From.
+#[test]
+fn repro_envelope_from_without_return_path() {
+    let m = json!({"ruleHeaders":[["From","boss@example.org"],["Subject","x"]]});
+    assert_eq!(
+        eval(r#"envelope :is "from" "boss@example.org""#, m),
+        Err("server")
+    );
+}

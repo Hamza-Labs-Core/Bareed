@@ -345,7 +345,7 @@ fn neon_percent() {
             r#"spamtest :percent :is "100""#,
             read_review("X-Spam-Score: 10")
         ),
-        Ok(true)
+        Err("server")
     )
 }
 #[test]
@@ -384,4 +384,17 @@ fn neon_graph_absent() {
         })
         .collect::<Vec<_>>();
     assert!(bad.is_empty(), "{bad:?}")
+}
+
+#[test]fn repro_partial(){
+ let m=json!({"ruleHeaders":[["X-Tag","first"]],"ruleHeadersPartial":true});
+ for t in [r#"header :is "X-Tag" "second""#,r#"header :count "eq" "X-Tag" "1""#]{assert_eq!(check_rule(t,m.clone()),Err("server"),"{t}")}
+}
+#[test]fn repro_received(){
+ assert_eq!(check_rule(r#"date :is "Received" "year" "2026""#,read_review("Received: Tue, 01 Dec 2026 12:34:56 +0000")),Err("server"))
+}
+#[test]fn repro_graph_missing(){
+ for c in [json!({"hasAttachments":true}),json!({"messageActionFlag":"followUp"})]{
+    assert_eq!(crate::server_rules::outcome(&json!({"conditions":c}),&json!({})),Err("server"),"{c}");
+ }
 }

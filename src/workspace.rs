@@ -7662,7 +7662,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     #[test]
     fn neon_last() {
         let src = neon_edit(r#"if header "From" "x" {keep;}"#, "Last", "On").unwrap();
-        assert!(src.contains("require \"index\""), "{src}");
+        assert!(src.contains("require \"index\"") && src.contains(":index 1"), "{src}");
     }
     #[test]
     fn neon_seed() {
@@ -7695,6 +7695,89 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.command("Duplicate").unwrap();
         let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
         assert_eq!(req["change"]["patch"]["sequence"], 11);
+    }
+    #[test]
+    fn repro_double_escape_on_reedit(){
+        let src=neon_edit(r#"require "variables"; if header :is "Subject" "old" {keep;}"#,"Value","Cost ${x}").unwrap();
+        let v=completion_editor(&src);
+        assert!(v.w.fields.iter().any(|f|f.value=="Cost ${x}"),"{src}");
+        let next=neon_edit(&src,"Value","New cost ${x}").unwrap();
+        assert_eq!(next.matches("set \"bareed_dollar").count(),1,"{next}");
+        assert_eq!(crate::server_rules::outcome(&json!({"script":next}),&json!({"ruleHeaders":[["Subject","New cost ${x}"]]})),Ok(true));
+    }
+    #[test]
+    fn repro_destroys_existing_variable_reference(){
+        let src=r#"require ["variables","fileinto"]; fileinto "Orders/${1}";"#;
+        let out=neon_edit(src,"Folder","Shop/${1}").unwrap();
+        assert_eq!(out,src.replace("Orders","Shop"));
+    }
+    #[test]
+    fn repro_variable_mode(){
+        let v=completion_editor(r#"require "variables"; if header :is "Subject" "${name}" {keep;}"#);
+        assert!(v.w.fields.iter().any(|f|f.value=="Uses variables" && f.choices.iter().any(|s|s=="Literal text")));
+    }
+    #[test]
+    fn repro_no_version_autocheck(){
+        let mut v=completion_editor("keep;");
+        let rev=v.w.rule_edited(0,&v.ui).unwrap();
+        assert!(v.w.rule_check(rev,&v.ui).is_none(),"CHECKSCRIPT scheduled");
+        assert!(!v.ui.get_form_actions().iter().any(|s|s=="Check"));
+    }
+    #[test]
+    fn repro_exclusive_quoting(){
+        let src=neon_edit(r#"require ["variables","regex"]; set :quotewildcard "x" "a";"#,"Escape regular expression","On").unwrap();
+        assert!(!src.contains(":quotewildcard"),"{src}");
+    }
+    #[test]
+    fn repro_line_resync(){
+        let src=include_str!("ui/desktop.slint");
+        assert!(src.contains("changed shown-value => { self.text = self.shown-value; }"),"LineEdit has no resync");
+    }
+    #[test]
+    fn repro_stale_dialog(){
+        let mail=message("Briefing","Ada","2026-12-09T09:00:00Z","<a@x>","");
+        let mut v=View::new(false,&[("a",mail)]);
+        v.command("Create rule from this message").unwrap();v.run(Lane::List);
+        v.w.dialog(&v.ui,"Other",vec![],None,&["Cancel"]);v.w.close_form(&v.ui);
+        v.w.server_result("a",Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),&v.ui);
+        assert!(v.ui.get_form().is_empty(),"stale seed reopened editor");
+    }
+    #[test]
+    fn repro_conflict(){
+        let mut v=completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f|f.value=="old").unwrap().value="mine".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        let remote=r#"if header :is "Subject" "old" { stop; }"#;
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),&v.ui);
+        assert!(v.w.fields.iter().any(|f|f.value=="mine"),"draft lost");
+        assert!(v.ui.get_form_actions().iter().any(|s|s=="Reapply my changes"));
+        assert!(v.ui.get_status().contains("stop")||v.ui.get_rule_error().contains("stop"));
+        v.w.submit_server("Reapply my changes",&v.ui).unwrap();
+        assert_eq!(review_save(&mut v),remote.replace("old","mine"));
+    }
+    #[test]
+    fn repro_operands(){
+        let v=completion_editor(r#"if address :is ["From","To"] ["a@x","b@x"] {keep;}"#);
+        for s in ["a@x","b@x"]{let f=v.w.fields.iter().find(|f|f.value==s).unwrap();assert_eq!(f.label.trim(),"Address");}
+    }
+    #[test]
+    fn repro_uppercase(){
+        let v=completion_editor("if size :OVER 10K {keep;}");
+        assert!(v.w.fields.iter().any(|f|f.choices.iter().any(|s|s==":under" || s=="Under")),"missing size picker");
+    }
+    #[test]
+    fn repro_vacation_convert(){
+        let src=neon_edit(r#"vacation :days 7 "out";"#,"Interval unit","Seconds").unwrap();
+        assert!(src.contains(":seconds 604800"),"{src}");
+    }
+    #[test]
+    fn repro_ar_catalog(){
+        let _lang=crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let v=completion_editor("if true {discard;}");
+        assert!(v.ui.get_rtl());
+        for key in ["Edit server rule","Add condition or action","Reapply my changes","Uses variables","Discard"]{
+           assert_ne!(crate::i18n::tr_str(key),key,"{key}");
+        }
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,_rtl:bool)->View {
@@ -7729,7 +7812,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             v.w.fields.iter_mut().find(|f|f.label.trim()==label).unwrap_or_else(||panic!("missing {label}")).value=value.into();
         }
         let result=preview(&mut v);
-        for item in ["# preserve","/* destination */",":create",":copy",":seconds 3",":subject \"Out\"",":addresses [\"a@b.com\", \"c@d.com\"]",":comparator \"i;octet\"","require \"copy\"","require \"mailbox\"","require \"vacation-seconds\""]{assert!(result.contains(item),"missing {item} in {result}")}
+        for item in ["# preserve","/* destination */",":create",":copy",":seconds 259200",":subject \"Out\"",":addresses [\"a@b.com\", \"c@d.com\"]",":comparator \"i;octet\"","require \"copy\"","require \"mailbox\"","require \"vacation-seconds\""]{assert!(result.contains(item),"missing {item} in {result}")}
         assert_eq!(preview(&mut completion_editor(&result)),result);
     }
     #[test]

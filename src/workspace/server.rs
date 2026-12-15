@@ -10,8 +10,8 @@ pub(super) struct State {
     pub(super) editor: Option<Editor>,
     seed: Option<(String, Value)>,
 }
-fn tr(ui: &Desktop, key: &str) -> String {
-    ui.invoke_rule_tr(key.into()).to_string()
+fn tr(_ui: &Desktop, key: &str) -> String {
+    crate::i18n::tr_str(key)
 }
 fn gmail(a: &Account) -> bool {
     a.gmail

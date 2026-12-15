@@ -562,3 +562,47 @@ fn neon_prefill() {
         "{updated}"
     );
 }
+
+#[cfg(test)]
+#[test]
+fn repro_action_added_to_condition_group_stays_conditional() {
+    // "Add to" lists allof/anyof groups. Adding an action there must not
+    // produce an unconditional top-level action.
+    let src = "if allof (header :contains \"Subject\" \"spam\", true) { keep; }";
+    let ast = Script::parse(src).unwrap();
+    let group = ast.nodes.iter().position(|n| n.key == "allof").unwrap();
+    let out = insert(src, group, "discard", "").unwrap();
+    let parsed = Script::parse(&out).unwrap();
+    let unconditional = parsed
+        .roots
+        .iter()
+        .any(|i| parsed.nodes[*i].key == "discard");
+    assert!(!unconditional, "discard became unconditional:\n{out}");
+}
+
+#[cfg(test)]
+mod repro_insert {
+use super::*;
+#[test]fn repro_groups(){
+ for group in ["allof","anyof"]{for key in ["discard","redirect","fileinto"]{
+    let s=format!("if {group} (exists \"Subject\", true) {{keep;}}");
+    let result=insert(&s,1,key,"fileinto").unwrap();
+    let ast=Script::parse(&result).unwrap();
+    assert!(!ast.roots.iter().any(|i|ast.nodes[*i].key==key),"{result}");
+ }}
+}
+#[test]fn repro_invalid_branch(){
+ for src in ["else {stop;}","keep; elsif true {keep;}","if true {keep;} else {stop;} else {keep;}","if true {else {keep;}}"]{
+    assert!(Script::parse(src).is_err(),"accepted {src}")
+ }
+}
+#[test]fn repro_insert_branch(){
+ for k in ["else","elsif"]{for (s,i) in [("keep;",usize::MAX),("keep;",0),("if true {keep;} else {stop;}",0)]{
+    assert!(insert(s,i,k,"").is_err(),"{k} accepted at {i}");
+ }}
+}
+#[test]fn repro_escaped_variable(){
+ let result=insert(r#"if header :is "Subject" "Cost $\{x}" {keep;}"#,0,"set","variables").unwrap();
+ assert_eq!(outcome(&json!({"script":result}),&json!({"ruleHeaders":[["Subject","Cost ${x}"]]})),Ok(true),"{result}");
+}
+}

@@ -578,272 +578,7 @@ export component Desktop inherits Window {
     in property <bool> ribbon-junk;
     in property <bool> ribbon-virtual;
     in property <bool> can-create-rule;
-    public pure function rule-tr(key:string) -> string {
-        if key == "Keep at least one condition in this group" { return @tr("Keep at least one condition in this group"); }
-        if key == "Invalid number" { return @tr("Invalid number"); }
-        if key == "Escape regular expression" { return @tr("Escape regular expression"); }
-        if key == "Unexpected data before STARTTLS" { return @tr("Unexpected data before STARTTLS"); }
-        if key == "ManageSieve authentication failed" { return @tr("ManageSieve authentication failed"); }
-        if key == "Missing refresh token" { return @tr("Missing refresh token"); }
-        if key == "Missing OAuth token endpoint" { return @tr("Missing OAuth token endpoint"); }
-        if key == "Missing client ID" { return @tr("Missing client ID"); }
-        if key == "Reconnect this account" { return @tr("Reconnect this account"); }
-        if key == "Inbox missing" { return @tr("Inbox missing"); }
-        if key == "Missing condition group" { return @tr("Missing condition group"); }
-        if key == "Proton did not return this filter's Sieve source." { return @tr("Proton did not return this filter's Sieve source."); }
-        if key == "Add header" { return @tr("Add header"); }
-        if key == "Contains" { return @tr("Contains"); }
-        if key == "Current date" { return @tr("Current date"); }
-        if key == "Date part" { return @tr("Date part"); }
-        if key == "Detail" { return @tr("Detail"); }
-        if key == "Domain" { return @tr("Domain"); }
-        if key == "Equals" { return @tr("Equals"); }
-        if key == "Folder exists" { return @tr("Folder exists"); }
-        if key == "Full address" { return @tr("Full address"); }
-        if key == "Has flag" { return @tr("Has flag"); }
-        if key == "In list" { return @tr("In list"); }
-        if key == "KB" { return @tr("KB"); }
-        if key == "Local part" { return @tr("Local part"); }
-        if key == "Notification capability" { return @tr("Notification capability"); }
-        if key == "Personal" { return @tr("Personal"); }
-        if key == "Raw content" { return @tr("Raw content"); }
-        if key == "Regular expression" { return @tr("Regular expression"); }
-        if key == "Reject during delivery" { return @tr("Reject during delivery"); }
-        if key == "Remove header" { return @tr("Remove header"); }
-        if key == "Set variable" { return @tr("Set variable"); }
-        if key == "Spam score" { return @tr("Spam score"); }
-        if key == "Text" { return @tr("Text"); }
-        if key == "User" { return @tr("User"); }
-        if key == "Valid external list" { return @tr("Valid external list"); }
-        if key == "Valid notification method" { return @tr("Valid notification method"); }
-        if key == "Variable" { return @tr("Variable"); }
-        if key == "Virus score" { return @tr("Virus score"); }
-        if key == "Wildcard" { return @tr("Wildcard"); }
-        if key == "Address part" { return @tr("Address part"); }
-        if key == "Addresses" { return @tr("Addresses"); }
-        if key == "Body format" { return @tr("Body format"); }
-        if key == "Comparator" { return @tr("Comparator"); }
-        if key == "Content types" { return @tr("Content types"); }
-        if key == "Days" { return @tr("Days"); }
-        if key == "Environment" { return @tr("Environment"); }
-        if key == "Escape wildcards" { return @tr("Escape wildcards"); }
-        if key == "Expire" { return @tr("Expire"); }
-        if key == "Global" { return @tr("Global"); }
-        if key == "Handle" { return @tr("Handle"); }
-        if key == "Index" { return @tr("Index"); }
-        if key == "Interval" { return @tr("Interval"); }
-        if key == "Interval unit" { return @tr("Interval unit"); }
-        if key == "Invalid option" { return @tr("Invalid option"); }
-        if key == "Last" { return @tr("Last"); }
-        if key == "Length" { return @tr("Length"); }
-        if key == "Location" { return @tr("Location"); }
-        if key == "Lowercase" { return @tr("Lowercase"); }
-        if key == "Lowercase first" { return @tr("Lowercase first"); }
-        if key == "MIME" { return @tr("MIME"); }
-        if key == "Notify_method_capability" { return @tr("Notify_method_capability"); }
-        if key == "Once" { return @tr("Once"); }
-        if key == "Optional" { return @tr("Optional"); }
-        if key == "Original zone" { return @tr("Original zone"); }
-        if key == "Percent" { return @tr("Percent"); }
-        if key == "Seconds" { return @tr("Seconds"); }
-        if key == "Subject" { return @tr("Subject"); }
-        if key == "Time zone" { return @tr("Time zone"); }
-        if key == "Unexpire" { return @tr("Unexpire"); }
-        if key == "Unique ID" { return @tr("Unique ID"); }
-        if key == "Uppercase" { return @tr("Uppercase"); }
-        if key == "Uppercase first" { return @tr("Uppercase first"); }
-        if key == "Valid_ext_list" { return @tr("Valid_ext_list"); }
-        if key == "Valid_notify_method" { return @tr("Valid_notify_method"); }
-        if key == "needs message body" { return @tr("needs message body"); }
-        if key == "requires server data" { return @tr("requires server data"); }
-        if key == "Reconnect" { return @tr("Reconnect"); }
-        if key == "Account missing" { return @tr("Account missing"); }
-        if key == "Actions" { return @tr("Actions"); }
-        if key == "Add" { return @tr("Add"); }
-        if key == "Add an If group first" { return @tr("Add an If group first"); }
-        if key == "Add condition or action" { return @tr("Add condition or action"); }
-        if key == "Add condition, exception or action" { return @tr("Add condition, exception or action"); }
-        if key == "Add flag" { return @tr("Add flag"); }
-        if key == "Add to" { return @tr("Add to"); }
-        if key == "Addflag" { return @tr("Addflag"); }
-        if key == "Addheader" { return @tr("Addheader"); }
-        if key == "Address" { return @tr("Address"); }
-        if key == "Advanced" { return @tr("Advanced"); }
-        if key == "All of" { return @tr("All of"); }
-        if key == "Allof" { return @tr("Allof"); }
-        if key == "Any of" { return @tr("Any of"); }
-        if key == "Anyof" { return @tr("Anyof"); }
-        if key == "Assign categories" { return @tr("Assign categories"); }
-        if key == "Auto-reply" { return @tr("Auto-reply"); }
-        if key == "Bareed rules" { return @tr("Bareed rules"); }
-        if key == "Body" { return @tr("Body"); }
-        if key == "Body contains" { return @tr("Body contains"); }
-        if key == "Body or subject contains" { return @tr("Body or subject contains"); }
-        if key == "Cancel" { return @tr("Cancel"); }
-        if key == "Categories" { return @tr("Categories"); }
-        if key == "Changed elsewhere, reloaded" { return @tr("Changed elsewhere, reloaded"); }
-        if key == "Check" { return @tr("Check"); }
-        if key == "Check the email address" { return @tr("Check the email address"); }
-        if key == "Check the size range" { return @tr("Check the size range"); }
-        if key == "Choose a folder" { return @tr("Choose a folder"); }
-        if key == "Choose a folder or redirect action" { return @tr("Choose a folder or redirect action"); }
-        if key == "Choose an action" { return @tr("Choose an action"); }
-        if key == "Conditions" { return @tr("Conditions"); }
-        if key == "Copy" { return @tr("Copy"); }
-        if key == "Copy a message" { return @tr("Copy a message"); }
-        if key == "Copy to folder" { return @tr("Copy to folder"); }
-        if key == "Create missing folder" { return @tr("Create missing folder"); }
-        if key == "Create rule from this message" { return @tr("Create rule from this message"); }
-        if key == "Currentdate" { return @tr("Currentdate"); }
-        if key == "Date" { return @tr("Date"); }
-        if key == "Delete" { return @tr("Delete"); }
-        if key == "Delete server rule?" { return @tr("Delete server rule?"); }
-        if key == "Deleteheader" { return @tr("Deleteheader"); }
-        if key == "Disabled" { return @tr("Disabled"); }
-        if key == "Discard" { return @tr("Discard"); }
-        if key == "Duplicate" { return @tr("Duplicate"); }
-        if key == "Edit in Outlook on the web" { return @tr("Edit in Outlook on the web"); }
-        if key == "Edit server rule" { return @tr("Edit server rule"); }
-        if key == "Editor closed" { return @tr("Editor closed"); }
-        if key == "Else" { return @tr("Else"); }
-        if key == "Enabled" { return @tr("Enabled"); }
-        if key == "End of script" { return @tr("End of script"); }
-        if key == "Enter a rule name" { return @tr("Enter a rule name"); }
-        if key == "Enter a value" { return @tr("Enter a value"); }
-        if key == "Enter minimum–maximum in KB" { return @tr("Enter minimum–maximum in KB"); }
-        if key == "Envelope" { return @tr("Envelope"); }
-        if key == "Ereject" { return @tr("Ereject"); }
-        if key == "Exceptions" { return @tr("Exceptions"); }
-        if key == "Exists" { return @tr("Exists"); }
-        if key == "Expected Sieve string" { return @tr("Expected Sieve string"); }
-        if key == "Expected a Sieve command or test" { return @tr("Expected a Sieve command or test"); }
-        if key == "False" { return @tr("False"); }
-        if key == "Fileinto" { return @tr("Fileinto"); }
-        if key == "Flag" { return @tr("Flag"); }
-        if key == "Folder" { return @tr("Folder"); }
-        if key == "Forward as attachment to" { return @tr("Forward as attachment to"); }
-        if key == "Forward to" { return @tr("Forward to"); }
-        if key == "From" { return @tr("From"); }
-        if key == "From addresses" { return @tr("From addresses"); }
-        if key == "Gmail filters: coming soon" { return @tr("Gmail filters: coming soon"); }
-        if key == "Group" { return @tr("Group"); }
-        if key == "Has attachments" { return @tr("Has attachments"); }
-        if key == "Hasflag" { return @tr("Hasflag"); }
-        if key == "Header" { return @tr("Header"); }
-        if key == "Header contains" { return @tr("Header contains"); }
-        if key == "If" { return @tr("If"); }
-        if key == "Importance" { return @tr("Importance"); }
-        if key == "Include" { return @tr("Include"); }
-        if key == "Incomplete ManageSieve response" { return @tr("Incomplete ManageSieve response"); }
-        if key == "Incomplete Sieve string" { return @tr("Incomplete Sieve string"); }
-        if key == "Invalid position" { return @tr("Invalid position"); }
-        if key == "Invalid rule" { return @tr("Invalid rule"); }
-        if key == "Invalid rule field" { return @tr("Invalid rule field"); }
-        if key == "Invalid script name" { return @tr("Invalid script name"); }
-        if key == "Is approval request" { return @tr("Is approval request"); }
-        if key == "Is automatic forward" { return @tr("Is automatic forward"); }
-        if key == "Is automatic reply" { return @tr("Is automatic reply"); }
-        if key == "Is encrypted" { return @tr("Is encrypted"); }
-        if key == "Is meeting request" { return @tr("Is meeting request"); }
-        if key == "Is meeting response" { return @tr("Is meeting response"); }
-        if key == "Is non delivery report" { return @tr("Is non delivery report"); }
-        if key == "Is permission controlled" { return @tr("Is permission controlled"); }
-        if key == "Is read receipt" { return @tr("Is read receipt"); }
-        if key == "Is signed" { return @tr("Is signed"); }
-        if key == "Is voicemail" { return @tr("Is voicemail"); }
-        if key == "Keep" { return @tr("Keep"); }
-        if key == "Mailboxexists" { return @tr("Mailboxexists"); }
-        if key == "Manage filters in Proton" { return @tr("Manage filters in Proton"); }
-        if key == "ManageSieve response too large" { return @tr("ManageSieve response too large"); }
-        if key == "Mark as read" { return @tr("Mark as read"); }
-        if key == "Mark importance" { return @tr("Mark importance"); }
-        if key == "Match type" { return @tr("Match type"); }
-        if key == "Message" { return @tr("Message"); }
-        if key == "Message action flag" { return @tr("Message action flag"); }
-        if key == "Message size" { return @tr("Message size"); }
-        if key == "Missing dot after text" { return @tr("Missing dot after text"); }
-        if key == "Missing rule ID" { return @tr("Missing rule ID"); }
-        if key == "Missing rules" { return @tr("Missing rules"); }
-        if key == "Missing script" { return @tr("Missing script"); }
-        if key == "Missing state" { return @tr("Missing state"); }
-        if key == "Missing string in list" { return @tr("Missing string in list"); }
-        if key == "Missing test" { return @tr("Missing test"); }
-        if key == "Missing text body" { return @tr("Missing text body"); }
-        if key == "Move down" { return @tr("Move down"); }
-        if key == "Move to folder" { return @tr("Move to folder"); }
-        if key == "Move up" { return @tr("Move up"); }
-        if key == "New server rule" { return @tr("New server rule"); }
-        if key == "No compatible ManageSieve sign-in method" { return @tr("No compatible ManageSieve sign-in method"); }
-        if key == "Not" { return @tr("Not"); }
-        if key == "Not sent to me" { return @tr("Not sent to me"); }
-        if key == "Notify" { return @tr("Notify"); }
-        if key == "Off" { return @tr("Off"); }
-        if key == "On" { return @tr("On"); }
-        if key == "Only one Sieve script can be active." { return @tr("Only one Sieve script can be active."); }
-        if key == "Open Server rules first" { return @tr("Open Server rules first"); }
-        if key == "Options" { return @tr("Options"); }
-        if key == "Otherwise if" { return @tr("Otherwise if"); }
-        if key == "Outlook reported a rule error. Edit in Outlook on the web." { return @tr("Outlook reported a rule error. Edit in Outlook on the web."); }
-        if key == "Permanent delete" { return @tr("Permanent delete"); }
-        if key == "Recipient contains" { return @tr("Recipient contains"); }
-        if key == "Reconnect this account to allow Bareed to manage server rules." { return @tr("Reconnect this account to allow Bareed to manage server rules."); }
-        if key == "Redirect" { return @tr("Redirect"); }
-        if key == "Redirect to" { return @tr("Redirect to"); }
-        if key == "Reject" { return @tr("Reject"); }
-        if key == "Remove flag" { return @tr("Remove flag"); }
-        if key == "Removeflag" { return @tr("Removeflag"); }
-        if key == "Return" { return @tr("Return"); }
-        if key == "Rule contains an error" { return @tr("Rule contains an error"); }
-        if key == "Rule name" { return @tr("Rule name"); }
-        if key == "Run in Bareed while it's open, on all accounts." { return @tr("Run in Bareed while it's open, on all accounts."); }
-        if key == "Run on %1's servers, even when Bareed is closed." { return @tr("Run on %1's servers, even when Bareed is closed."); }
-        if key == "Save" { return @tr("Save"); }
-        if key == "Script is valid" { return @tr("Script is valid"); }
-        if key == "Script too large" { return @tr("Script too large"); }
-        if key == "Select a condition group" { return @tr("Select a condition group"); }
-        if key == "Select a condition or action" { return @tr("Select a condition or action"); }
-        if key == "Sender contains" { return @tr("Sender contains"); }
-        if key == "Sensitivity" { return @tr("Sensitivity"); }
-        if key == "Sent cc me" { return @tr("Sent cc me"); }
-        if key == "Sent only to me" { return @tr("Sent only to me"); }
-        if key == "Sent to" { return @tr("Sent to"); }
-        if key == "Sent to addresses" { return @tr("Sent to addresses"); }
-        if key == "Sent to me" { return @tr("Sent to me"); }
-        if key == "Sent to or cc me" { return @tr("Sent to or cc me"); }
-        if key == "Server rules" { return @tr("Server rules"); }
-        if key == "Server rules not supported" { return @tr("Server rules not supported"); }
-        if key == "Set" { return @tr("Set"); }
-        if key == "Set flags" { return @tr("Set flags"); }
-        if key == "Setflag" { return @tr("Setflag"); }
-        if key == "Sieve nesting too deep" { return @tr("Sieve nesting too deep"); }
-        if key == "Size" { return @tr("Size"); }
-        if key == "Spamtest" { return @tr("Spamtest"); }
-        if key == "Stop" { return @tr("Stop"); }
-        if key == "Stop processing rules" { return @tr("Stop processing rules"); }
-        if key == "String" { return @tr("String"); }
-        if key == "Subject contains" { return @tr("Subject contains"); }
-        if key == "Test rule" { return @tr("Test rule"); }
-        if key == "This rule is read-only. Edit in Outlook on the web." { return @tr("This rule is read-only. Edit in Outlook on the web."); }
-        if key == "Too many Sieve tokens" { return @tr("Too many Sieve tokens"); }
-        if key == "True" { return @tr("True"); }
-        if key == "Unclosed comment" { return @tr("Unclosed comment"); }
-        if key == "Unclosed quoted string" { return @tr("Unclosed quoted string"); }
-        if key == "Unexpected Sieve character" { return @tr("Unexpected Sieve character"); }
-        if key == "Unknown rule field" { return @tr("Unknown rule field"); }
-        if key == "Unknown rule operation" { return @tr("Unknown rule operation"); }
-        if key == "Unknown rule property" { return @tr("Unknown rule property"); }
-        if key == "Unsupported extension" { return @tr("Unsupported extension"); }
-        if key == "Vacation" { return @tr("Vacation"); }
-        if key == "Value" { return @tr("Value"); }
-        if key == "Virustest" { return @tr("Virustest"); }
-        if key == "Within size range" { return @tr("Within size range"); }
-        if key == "addresses" { return @tr("addresses"); }
-        if key == "could not be evaluated" { return @tr("could not be evaluated"); }
-        if key == "days" { return @tr("days"); }
-        if key == "from" { return @tr("from"); }
-        if key == "subject" { return @tr("subject"); }
-        return key;
-    }
+
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
@@ -1234,6 +969,15 @@ export component Desktop inherits Window {
         if (id == "System") { return @tr("Follow system"); }
         if (id == "Light") { return @tr("Light"); }
         if (id == "Dark") { return @tr("Dark"); }
+        if (id == "Reapply my changes") { return @tr("Reapply my changes"); }
+        if (id == "Check") { return @tr("Check"); }
+        if (id == "Test rule") { return @tr("Test rule"); }
+        if (id == "Add") { return @tr("Add"); }
+        if (id == "Reconnect") { return @tr("Reconnect"); }
+        if (id == "Duplicate") { return @tr("Duplicate"); }
+        if (id == "Move up") { return @tr("Move up"); }
+        if (id == "Move down") { return @tr("Move down"); }
+        if (id == "Server rules") { return @tr("Server rules"); }
         return id;
     }
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
@@ -2764,7 +2508,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.rule-tr(root.tr-action(action));primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }
