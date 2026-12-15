@@ -6,6 +6,7 @@ use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 type Decision = std::result::Result<bool, &'static str>;
 const SERVER: &str = "server";
+const UNSUPPORTED: &str = "unsupported";
 const MAX_VARS: usize = 128;
 const MAX_VAR_BYTES: usize = 64 * 1024;
 const MAX_STEPS: usize = 10_000;
@@ -282,7 +283,7 @@ impl Args {
     fn check_tags(&self, allowed: &[&str], extra: &[&str]) -> std::result::Result<(), &'static str> {
         for tag in self.tags.keys() {
             if !allowed.iter().any(|k| *k == tag) && !extra.iter().any(|k| *k == tag) {
-                return Err(SERVER);
+                return Err(UNSUPPORTED);
             }
         }
         Ok(())
@@ -305,7 +306,7 @@ impl Args {
     }
     fn matches(&self, mut hay: Vec<String>, ctx: &mut Context<'_>) -> Decision {
         if self.has(":list") {
-            return Err(SERVER);
+            return Err(UNSUPPORTED);
         }
         if self.has(":comparator") {
             let cmp = self.tag(":comparator");
@@ -313,7 +314,7 @@ impl Args {
                 && !cmp.eq_ignore_ascii_case("i;octet")
                 && !cmp.eq_ignore_ascii_case("i;ascii-numeric")
             {
-                return Err(SERVER);
+                return Err(UNSUPPORTED);
             }
         }
         let op = if self.has(":count") {
@@ -324,7 +325,7 @@ impl Args {
             ""
         };
         if !op.is_empty() && !matches!(op, "gt" | "ge" | "lt" | "le" | "eq" | "ne") {
-            return Err(SERVER);
+            return Err(UNSUPPORTED);
         }
         if self.has(":count") {
             hay = vec![hay.len().to_string()]
@@ -389,7 +390,7 @@ impl Args {
                     ctx.regex_cache.insert(key.clone(), compiled);
                 }
                 if ctx.regex_cache.get(key).and_then(Option::as_ref).is_none() {
-                    return Err(SERVER);
+                    return Err(UNSUPPORTED);
                 }
             }
             for text in &hay {
@@ -590,10 +591,10 @@ impl Context<'_> {
             "size" => {
                 a.check_tags(&[], &[":over", ":under"])?;
                 if a.has(":over") == a.has(":under") {
-                    return Err(SERVER);
+                    return Err(UNSUPPORTED);
                 }
                 let q = a.scalar(0);
-                let limit = number(q).ok_or(SERVER)?;
+                let limit = number(q).ok_or(UNSUPPORTED)?;
                 let size = m["size"].as_u64().ok_or(SERVER)?;
                 return Ok(if a.has(":over") {
                     size > limit
@@ -647,7 +648,7 @@ impl Context<'_> {
                     let mut values = if n.key == "envelope" {
                         let key = name.to_ascii_lowercase();
                         if !matches!(key.as_str(), "from" | "to") {
-                            return Err(SERVER);
+                            return Err(UNSUPPORTED);
                         }
                         if let Some(v) = m["envelope"][&key].as_str() {
                             vec![v.to_owned()]
@@ -763,7 +764,7 @@ impl Context<'_> {
                 a.check_tags(&[], &[":handle", ":header", ":uniqueid", ":seconds", ":last"])?;
                 return m["duplicate"].as_bool().ok_or(SERVER);
             }
-            _ => return Err(SERVER),
+            _ => return Err(UNSUPPORTED),
         };
         let result = a.matches(hay, self)?;
         if incomplete && (!result || a.has(":count")) {
@@ -850,9 +851,9 @@ impl Context<'_> {
                     }
                     self.set_var(a.scalar(0).to_ascii_lowercase(), v)?;
                 }
-                "include" => return Err(SERVER),
+                "include" => return Err(UNSUPPORTED),
                 "return" => return Ok(false),
-                _ if n.advanced => return Err(SERVER),
+                _ if n.advanced => return Err(UNSUPPORTED),
                 _ => return Ok(true),
             }
         }
@@ -871,7 +872,7 @@ pub enum Evaluator {
 impl Evaluator {
     pub fn prepare(rule: &Value) -> std::result::Result<Self, &'static str> {
         if let Some(s) = rule["script"].as_str().or_else(|| rule["Sieve"].as_str()) {
-            let ast = Script::parse(s).map_err(|_| SERVER)?;
+            let ast = Script::parse(s).map_err(|_| UNSUPPORTED)?;
             let req = ast.required();
             let variables = req.iter().any(|r| r.eq_ignore_ascii_case("variables"));
             let encoded_char = req
@@ -939,5 +940,8 @@ impl Evaluator {
 }
 #[cfg(test)]
 pub fn outcome(rule: &Value, m: &Value) -> Decision {
-    Evaluator::prepare(rule)?.outcome(m)
+    match Evaluator::prepare(rule).and_then(|mut ev| ev.outcome(m)) {
+        Err(UNSUPPORTED) => Err(SERVER),
+        other => other,
+    }
 }

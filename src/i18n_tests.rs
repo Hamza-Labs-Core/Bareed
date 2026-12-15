@@ -688,6 +688,7 @@ fn extract_rust_tr_keys_with_consts(
         ("i18n::tr2(", false),
         ("i18n::tr_fmt(", false),
         ("i18n::tr_n(", true),
+        ("i18n::tr_n_fmt(", true),
         ("i18n::tr_str(", false),
     ] {
         let mut pos = 0;

@@ -406,10 +406,23 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
 }
 pub(super) fn append_rule(existing: &str, addition: &str, caps: &str) -> Result<String> {
     let sep = if existing.contains("\r\n") { "\r\n" } else { "\n" };
-    let added = addition.trim_matches(['\r', '\n']);
+    let added_raw = addition.trim_matches(['\r', '\n']);
+    let added = if sep == "\r\n" {
+        added_raw.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        added_raw.replace("\r\n", "\n")
+    };
     if let Ok(ast) = Script::parse(existing) {
-        if let Some(&stop_idx) = ast.roots.iter().rev().find(|&&i| ast.nodes[i].key == "stop") {
-            let at = ast.nodes[stop_idx].span.start;
+        if let Some(&stop_idx) = ast.roots.iter().find(|&&i| ast.nodes[i].key == "stop") {
+            let mut at = ast.nodes[stop_idx].span.start;
+            let bytes = existing.as_bytes();
+            let mut scan = at;
+            while scan > 0 && matches!(bytes[scan - 1], b' ' | b'\t') {
+                scan -= 1;
+            }
+            if scan == 0 || bytes[scan - 1] == b'\n' {
+                at = scan;
+            }
             let mut out = existing.to_owned();
             let prefix = if at > 0 && !existing[..at].ends_with('\n') {
                 sep
@@ -424,7 +437,7 @@ pub(super) fn append_rule(existing: &str, addition: &str, caps: &str) -> Result<
     if !out.is_empty() && !out.ends_with('\n') {
         out.push_str(sep);
     }
-    out.push_str(added);
+    out.push_str(&added);
     if existing.ends_with('\n') {
         out.push_str(sep);
     }

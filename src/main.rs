@@ -173,6 +173,7 @@ fn chrome(ui: &Desktop, action: &str) {
 thread_local! {
     static SYSTEM_DARK: Cell<bool> = const {Cell::new(false)};
     static STATE: RefCell<Option<Workspace>>=const {RefCell::new(None)};
+    static RULE_CHECKER: RefCell<Option<(Rc<Timer>, WorkQueues)>> = const { RefCell::new(None) };
 }
 fn with_state(f: impl FnOnce(&mut Workspace)) {
     STATE.with(|cell| {
@@ -248,6 +249,61 @@ impl WorkQueues {
             .is_ok()
     }
 }
+fn schedule_rule_check(
+    timer: Rc<Timer>,
+    weak: slint::Weak<Desktop>,
+    queue: WorkQueues,
+    form: u64,
+    delay: Duration,
+) {
+    let timer_next = timer.clone();
+    timer.start(TimerMode::SingleShot, delay, move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut retry_delay = None;
+            with_state(|w| {
+                if form != w.form_version {
+                    return;
+                }
+                if ui.get_busy() {
+                    w.mark_pending_live_check();
+                    retry_delay = Some(Duration::from_millis(500));
+                    return;
+                }
+                let revision = w.rule_revision();
+                match w.rule_check_step(revision, &ui) {
+                    workspace::LiveCheck::Request(request) => {
+                        let account = store::val(&request, "/account");
+                        queue.submit(
+                            Work {
+                                account,
+                                request,
+                                view: w.view_version,
+                                form,
+                                sign_in: None,
+                                category_toggle: None,
+                                _files: vec![],
+                            },
+                            "imap",
+                        );
+                    }
+                    workspace::LiveCheck::RetryAfter(wait) => {
+                        retry_delay = Some(wait);
+                    }
+                    workspace::LiveCheck::Skip => {}
+                }
+            });
+            if let Some(wait) = retry_delay {
+                schedule_rule_check(timer_next.clone(), weak.clone(), queue.clone(), form, wait);
+            }
+        }
+    });
+}
+fn reschedule_rule_check(ui: &Desktop, form: u64, delay: Duration) {
+    let checker = RULE_CHECKER.with(|c| c.borrow().clone());
+    if let Some((timer, queue)) = checker {
+        schedule_rule_check(timer, ui.as_weak(), queue, form, delay);
+    }
+}
 fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
     if ui.get_sign_in_status().is_empty() {
         ui.set_status(i18n::tr(editor).into());
@@ -303,6 +359,11 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
                 .then(|| work.account.clone());
             let (sync_account, syncs) = (work.account.clone(), work.request["op"] == "sync");
+            let lock_dismiss = work.request["op"] == "server-rules"
+                && matches!(
+                    work.request["change"]["kind"].as_str(),
+                    Some("deactivate-and-delete" | "delete" | "toggle")
+                );
             if !sender.submit(work, &w.current().provider) {
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
@@ -336,6 +397,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
                 {
                     ui.set_busy(true);
+                    if lock_dismiss && !ui.get_form().is_empty() {
+                        ui.set_form_lock_dismiss(true);
+                    }
                 }
                 if !browser {
                     ui.set_status(i18n::tr("Working...").into());
@@ -510,6 +574,12 @@ fn workers(
             let Ok(mut work) = work else { break };
             let op = store::val(&work.request, "/op");
             let check_revision = work.request["revision"].as_u64();
+            let server_op = (op == "server-rules").then(|| workspace::ServerRuleOp {
+                kind: store::val(&work.request, "/change/kind"),
+                enabled: work.request["change"]["enabled"].as_bool(),
+                id: store::val(&work.request, "/change/before/id"),
+                token: work.request["token"].as_u64(),
+            });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
@@ -552,10 +622,13 @@ fn workers(
                 if op == "due" {
                     due_finished(&account);
                 }
+                let mut resume_check: Option<(u64, Duration)> = None;
                 with_state(|w| {
                     if op == "rule-check" {
                         if w.form_version == form && w.view_version == view {
-                            w.rule_checked(check_revision, result, &ui);
+                            if w.rule_checked(check_revision, result, &ui) {
+                                resume_check = Some((form, Duration::from_millis(500)));
+                            }
                         }
                         return;
                     }
@@ -652,21 +725,43 @@ fn workers(
                     if !finish_category_op(w, &ui, &account, &op, result.is_err()) {
                         return;
                     }
+                    if op == "server-rules" {
+                        let same_context = w.view_version == view && w.form_version == form;
+                        if same_context && !ui.get_cat_manage_open() {
+                            ui.set_busy(false);
+                        }
+                        w.finish_server_rule(&account, server_op.as_ref(), same_context, result, &ui);
+                        if !ui.get_busy() {
+                            if let Some((_, f)) = w.take_pending_live_check() {
+                                resume_check = Some((f, Duration::from_millis(250)));
+                            }
+                        }
+                        return;
+                    }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "server-rules" | "rule-preview" | "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "rule-preview" | "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
                     {
-                        if op=="server-rules" && w.form_version!=form{w.discard_rule_seed(&account)}
                         return;
                     }
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
                     }
-                    if matches!(op.as_str(),"server-rules"|"rule-preview") {
+                    if op == "rule-preview" {
                         w.server_result(&account, result, &ui);
+                        if !ui.get_busy() {
+                            if let Some((_, f)) = w.take_pending_live_check() {
+                                resume_check = Some((f, Duration::from_millis(250)));
+                            }
+                        }
                         return;
+                    }
+                    if !ui.get_busy() {
+                        if let Some((_, f)) = w.take_pending_live_check() {
+                            resume_check = Some((f, Duration::from_millis(250)));
+                        }
                     }
                     if op == "schedule-change" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
@@ -807,7 +902,10 @@ fn workers(
                             );
                         }
                     }
-                })
+                });
+                if let Some((f, delay)) = resume_check {
+                    reschedule_rule_check(&ui, f, delay);
+                }
             });
             if let Some(resume_account) = resume_account {
                 let _ = renames.send(resume_account);
@@ -1556,75 +1654,24 @@ fn start() -> Result<()> {
             }
         }
     });
-    fn schedule_rule_check(
-        timer: std::rc::Rc<Timer>,
-        weak: slint::Weak<Desktop>,
-        queue: WorkQueues,
-        revision: u64,
-        form: u64,
-        delay: Duration,
-    ) {
-        let timer_next = timer.clone();
-        timer.start(TimerMode::SingleShot, delay, move || {
-            if let Some(ui) = weak.upgrade() {
-                let mut retry_delay = None;
-                with_state(|w| {
-                    if form != w.form_version || ui.get_busy() {
-                        return;
-                    }
-                    match w.rule_check_step(revision, &ui) {
-                        workspace::LiveCheck::Request(request) => {
-                            let account = store::val(&request, "/account");
-                            queue.submit(
-                                Work {
-                                    account,
-                                    request,
-                                    view: w.view_version,
-                                    form,
-                                    sign_in: None,
-                                    category_toggle: None,
-                                    _files: vec![],
-                                },
-                                "imap",
-                            );
-                        }
-                        workspace::LiveCheck::RetryAfter(wait) => {
-                            retry_delay = Some(wait);
-                        }
-                        workspace::LiveCheck::Skip => {}
-                    }
-                });
-                if let Some(wait) = retry_delay {
-                    schedule_rule_check(
-                        timer_next.clone(),
-                        weak.clone(),
-                        queue.clone(),
-                        revision,
-                        form,
-                        wait,
-                    );
-                }
-            }
-        });
-    }
-    let fields_ui = ui.as_weak();
+                let fields_ui = ui.as_weak();
     let rule_timer = std::rc::Rc::new(Timer::default());
     let check_queue = send.clone();
+    RULE_CHECKER.with(|c| *c.borrow_mut() = Some((rule_timer.clone(), check_queue.clone())));
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
             let mut next = None;
             with_state(|w| {
                 w.edit_field(i as usize, v, &ui);
-                if let Some(revision) = w.rule_edited(i, &ui) {
-                    next = Some((revision, w.form_version));
+                if w.rule_edited(i, &ui).is_some() {
+                    next = Some(w.form_version);
                 }
             });
-            if let Some((revision, form)) = next {
+            if let Some(form) = next {
                 schedule_rule_check(
                     rule_timer.clone(),
                     ui.as_weak(),
                     check_queue.clone(),
-                    revision,
                     form,
                     Duration::from_millis(3500),
                 );
@@ -1818,7 +1865,7 @@ fn start() -> Result<()> {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
-                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel" || retry) {
+                    if !ui.get_cat_manage_open() && (!ui.get_busy() || (s == "Cancel" && !ui.get_form_lock_dismiss()) || retry) {
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }

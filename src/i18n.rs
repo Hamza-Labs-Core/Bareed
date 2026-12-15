@@ -348,9 +348,23 @@ pub fn arabic_plural_index(n: i64) -> usize {
 
 /// Translates a pluralized message (using `{}` or `{n}` for the count `n`).
 pub fn tr_n(singular: &'static str, plural: &'static str, n: i64) -> String {
+    tr_n_fmt(singular, plural, n, &[&n])
+}
+
+/// Translates a pluralized message with explicit formatting arguments (`{0}`, `{1}`, ...).
+pub fn tr_n_fmt(
+    singular: &'static str,
+    plural: &'static str,
+    n: i64,
+    args: &[&dyn Display],
+) -> String {
     let template = match current_lang() {
         Lang::En => {
-            if n == 1 { singular } else { plural }
+            if n == 1 {
+                singular
+            } else {
+                plural
+            }
         }
         Lang::Ar => {
             let idx = arabic_plural_index(n);
@@ -358,7 +372,7 @@ pub fn tr_n(singular: &'static str, plural: &'static str, n: i64) -> String {
                 .unwrap_or(if n == 1 { singular } else { plural })
         }
     };
-    format_template(template, &[&n])
+    format_template(template, args)
 }
 
 fn format_template(template: &str, args: &[&dyn Display]) -> String {

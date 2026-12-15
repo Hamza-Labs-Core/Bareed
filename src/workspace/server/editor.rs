@@ -7,6 +7,35 @@ struct CheckedSnapshot {
     spans: Vec<Option<Range<usize>>>,
 }
 #[derive(Clone)]
+pub(super) enum ReenableState {
+    OffCanRestore {
+        rule: Value,
+        details: String,
+    },
+    OffOriginalGone {
+        id: String,
+        details: String,
+    },
+    ReplacedByOther {
+        id: String,
+        other: String,
+        orig_present: bool,
+        details: String,
+    },
+    StillActive {
+        id: String,
+        details: String,
+    },
+    ReloadFailed {
+        id: String,
+        details: String,
+    },
+    Unconfirmed {
+        id: String,
+        details: String,
+    },
+}
+#[derive(Clone)]
 pub(in crate::workspace) struct Editor {
     account: String,
     before: Value,
@@ -21,7 +50,7 @@ pub(in crate::workspace) struct Editor {
     last_error_field: Option<usize>,
     deactivate_name: Option<String>,
     inactive_notice: Option<String>,
-    delete_error: Option<String>,
+    reenable: Option<ReenableState>,
 }
 #[derive(Clone)]
 enum Binding {
@@ -229,12 +258,17 @@ fn graph_value(k: &str, s: &str, a: &Account) -> Result<Value> {
         let (min, max) = s
             .split_once(['–', '-'])
             .ok_or("Enter minimum–maximum in KB")?;
+        let min = min.trim();
+        let max = max.trim();
         let mut range = json!({});
         if !min.is_empty() {
             range["minimumSize"] = json!(min.parse::<u32>()?)
         }
         if !max.is_empty() {
             range["maximumSize"] = json!(max.parse::<u32>()?)
+        }
+        if range.as_object().is_some_and(|o| o.is_empty()) {
+            return Err("Enter minimum–maximum in KB".into());
         }
         if range["minimumSize"].as_u64() > range["maximumSize"].as_u64()
             && range["maximumSize"].is_number()
@@ -652,7 +686,16 @@ impl Editor {
                         }
                     } else if s != graph_text(k, old, a) {
                         match graph_value(k, s, a) {
-                            Ok(val) => self.draft[g][k] = val,
+                            Ok(val) => {
+                                // Keep an actively present field that normalized to empty
+                                // distinct from an explicitly removed condition (`[]`), so
+                                // it never vanishes on Add and is caught by Save validation.
+                                self.draft[g][k] = if val.as_array().is_some_and(Vec::is_empty) {
+                                    json!([""])
+                                } else {
+                                    val
+                                };
+                            }
                             Err(err) => {
                                 self.last_error_field = Some(i);
                                 return Err(err);
@@ -1061,6 +1104,18 @@ fn token_hunks<'a>(
     }
     Ok(out)
 }
+fn has_top_level_stop(src: &str) -> bool {
+    Script::parse(src)
+        .is_ok_and(|ast| ast.roots.iter().any(|&i| ast.nodes[i].key == "stop"))
+}
+fn first_top_level_stop_end(src: &str) -> Option<usize> {
+    Script::parse(src).ok().and_then(|ast| {
+        ast.roots
+            .iter()
+            .find(|&&i| ast.nodes[i].key == "stop")
+            .map(|&i| ast.nodes[i].span.end)
+    })
+}
 fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
     let conflict =
         || Err("The same part changed on the server. Review both versions before saving.".into());
@@ -1074,6 +1129,7 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
         return conflict();
     };
     let mut out = String::with_capacity(server.len().max(mine.len()));
+    let mut local_ranges: Vec<(Range<usize>, Range<usize>)> = Vec::new();
     let mut pos = 0usize;
     let (mut li, mut ri) = (0usize, 0usize);
     while li < local.len() || ri < remote.len() {
@@ -1090,18 +1146,38 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                         && Script::parse(lt).is_ok()
                     {
                         // Two whole-rule/command insertions at the same token boundary: keep both.
+                        // Keep a server-inserted top-level `stop;` after the local rule so the local rule remains reachable.
                         let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
                         out.push_str(seg);
                         if rt.trim().is_empty() && lt.starts_with(['\r', '\n']) {
+                            let s0 = out.len();
                             out.push_str(lt);
+                            if !lt.trim().is_empty() {
+                                local_ranges.push((ls.clone(), s0..out.len()));
+                            }
                         } else if lt.trim().is_empty() && rt.starts_with(['\r', '\n']) {
+                            out.push_str(rt);
+                        } else if has_top_level_stop(rt) && !has_top_level_stop(lt) {
+                            let s0 = out.len();
+                            out.push_str(lt);
+                            let s1 = out.len();
+                            if !lt.trim().is_empty() {
+                                local_ranges.push((ls.clone(), s0..s1));
+                            }
+                            if !lt.ends_with('\n') && !rt.starts_with(['\r', '\n']) {
+                                out.push('\n');
+                            }
                             out.push_str(rt);
                         } else {
                             out.push_str(rt);
                             if !rt.ends_with('\n') && !lt.starts_with(['\r', '\n']) {
                                 out.push('\n');
                             }
+                            let s0 = out.len();
                             out.push_str(lt);
+                            if !lt.trim().is_empty() {
+                                local_ranges.push((ls.clone(), s0..out.len()));
+                            }
                         }
                         pos = ls.end;
                     } else {
@@ -1112,7 +1188,11 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                 } else if ls.end <= rs.start && !(ls.start == rs.start && ls.start == ls.end) {
                     let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
                     out.push_str(seg);
+                    let s0 = out.len();
                     out.push_str(lt);
+                    if !lt.trim().is_empty() {
+                        local_ranges.push((ls.clone(), s0..out.len()));
+                    }
                     pos = ls.end;
                     li += 1;
                 } else if rs.end <= ls.start && !(rs.start == ls.start && rs.start == rs.end) {
@@ -1124,7 +1204,11 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                 } else if ls.start == ls.end && ls.start == rs.start {
                     let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
                     out.push_str(seg);
+                    let s0 = out.len();
                     out.push_str(lt);
+                    if !lt.trim().is_empty() {
+                        local_ranges.push((ls.clone(), s0..out.len()));
+                    }
                     pos = ls.start;
                     li += 1;
                 } else if rs.start == rs.end && rs.start == ls.start {
@@ -1140,7 +1224,11 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
             (Some((ls, lt)), None) => {
                 let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
                 out.push_str(seg);
+                let s0 = out.len();
                 out.push_str(lt);
+                if !lt.trim().is_empty() {
+                    local_ranges.push((ls.clone(), s0..out.len()));
+                }
                 pos = ls.end;
                 li += 1;
             }
@@ -1156,7 +1244,31 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
     }
     let Some(tail) = base.get(pos..) else { return conflict(); };
     out.push_str(tail);
-    Script::parse(&out)?;
+    let merged_ast = Script::parse(&out)?;
+    // Verify reachability after merge: if a server edit placed an unconditional
+    // top-level `stop;` ahead of any newly added or edited local rule, conflict.
+    if let Some(stop_end) = merged_ast
+        .roots
+        .iter()
+        .find(|&&i| merged_ast.nodes[i].key == "stop")
+        .map(|&i| merged_ast.nodes[i].span.end)
+    {
+        let base_stop_end = first_top_level_stop_end(base);
+        for (bs, os) in &local_ranges {
+            let was_unreachable = base_stop_end.is_some_and(|be| bs.start >= be);
+            if !was_unreachable
+                && os.start >= stop_end
+                && merged_ast.nodes.iter().any(|n| {
+                    n.key != "require"
+                        && n.span.start >= stop_end
+                        && n.span.start < os.end
+                        && os.start < n.span.end
+                })
+            {
+                return conflict();
+            }
+        }
+    }
     Ok(out)
 }
 fn conflict_lines(mine: &str, server: &str) -> (Vec<ConflictLine>, Vec<ConflictLine>) {
@@ -1296,7 +1408,24 @@ fn extract_error_hints(error: &str) -> Vec<String> {
     }
     hints
 }
-fn empty_sieve_match_value(ast: &Script) -> Option<(Range<usize>, &str)> {
+fn empty_sieve_match_value<'a>(
+    ast: &'a Script,
+    before_src: &str,
+) -> Option<(Range<usize>, &'a str)> {
+    let changed_next: Vec<Range<usize>> = if before_src.is_empty() {
+        Vec::new()
+    } else {
+        differences_spans(before_src, &ast.source)
+            .into_iter()
+            .map(|(_, ns)| ns)
+            .collect()
+    };
+    let is_new_or_edited = |span: &Range<usize>| {
+        before_src.is_empty()
+            || changed_next
+                .iter()
+                .any(|ns| ns.start < span.end && span.start < ns.end)
+    };
     for n in &ast.nodes {
         if !matches!(
             n.key.as_str(),
@@ -1304,13 +1433,10 @@ fn empty_sieve_match_value(ast: &Script) -> Option<(Range<usize>, &str)> {
                 | "address"
                 | "envelope"
                 | "body"
-                | "string"
                 | "exists"
                 | "date"
                 | "currentdate"
                 | "mailboxexists"
-                | "hasflag"
-                | "environment"
                 | "spamtest"
                 | "virustest"
                 | "valid_notify_method"
@@ -1342,6 +1468,9 @@ fn empty_sieve_match_value(ast: &Script) -> Option<(Range<usize>, &str)> {
                     if is_null_envelope && is_key {
                         continue;
                     }
+                    if !is_new_or_edited(span) {
+                        continue;
+                    }
                     return Some((span.clone(), n.key.as_str()));
                 }
             }
@@ -1350,9 +1479,9 @@ fn empty_sieve_match_value(ast: &Script) -> Option<(Range<usize>, &str)> {
     None
 }
 fn confirm_dialog_height(message: &str, has_details: bool) -> f32 {
-    let lines = (message.chars().count() as f32 / 54.0).ceil().max(1.0);
+    let lines = (message.chars().count() as f32 / 48.0).ceil().max(1.0);
     let extra = if has_details { 48.0 } else { 0.0 };
-    (138.0 + lines * 22.0 + extra).clamp(170.0, 420.0)
+    (156.0 + lines * 22.0 + extra).clamp(190.0, 420.0)
 }
 fn strip_sieve_response(raw: &str) -> String {
     let s = raw.trim();
@@ -1522,6 +1651,9 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
 }
 impl Workspace {
     pub(crate) fn rule_edited(&mut self, index: i32, ui: &Desktop) -> Option<u64> {
+        if self.server.editor.as_ref().is_some_and(|e| e.remote.is_some()) {
+            return None;
+        }
         let i = index as usize;
         self.server
             .editor
@@ -1780,6 +1912,10 @@ impl Workspace {
         if e.remote.is_some() {
             return LiveCheck::Skip;
         }
+        if ui.get_busy() {
+            self.server.pending_live_check = true;
+            return LiveCheck::RetryAfter(std::time::Duration::from_millis(500));
+        }
         let Some(a) = self.accounts.iter().find(|a| a.id == e.account).cloned() else {
             return LiveCheck::Skip;
         };
@@ -1822,6 +1958,14 @@ impl Workspace {
         if self.server.last_live_checked.as_deref() == Some(script.as_str()) {
             return LiveCheck::Skip;
         }
+        if self
+            .server
+            .in_flight_live_check
+            .as_ref()
+            .is_some_and(|(r, s)| *r == revision && s == &script)
+        {
+            return LiveCheck::Skip;
+        }
         let now = std::time::Instant::now();
         while self
             .server
@@ -1851,7 +1995,7 @@ impl Workspace {
             return LiveCheck::RetryAfter(delay.max(std::time::Duration::from_millis(250)));
         }
         self.server.live_check_times.push_back(now);
-        self.server.last_live_checked = Some(script);
+        self.server.in_flight_live_check = Some((revision, script));
         if let Some(ed) = self.server.editor.as_mut() {
             ed.last_checked = snapshot;
         }
@@ -1861,25 +2005,41 @@ impl Workspace {
         )
     }
     pub(crate) fn rule_checked(
-        &self,
+        &mut self,
         revision: Option<u64>,
         result: std::result::Result<Value, String>,
         ui: &Desktop,
-    ) {
-        if revision != Some(self.server.revision) || self.server.editor.is_none() || ui.get_busy() {
-            return;
+    ) -> bool {
+        let in_flight = self
+            .server
+            .in_flight_live_check
+            .as_ref()
+            .is_some_and(|(r, _)| Some(*r) == revision)
+            .then(|| self.server.in_flight_live_check.take())
+            .flatten();
+        if revision != Some(self.server.revision) || self.server.editor.is_none() {
+            return false;
+        }
+        if ui.get_busy() {
+            // Do not mark this script checked; reschedule once busy clears.
+            self.server.pending_live_check = true;
+            return true;
+        }
+        if let Some((_, checked_script)) = in_flight {
+            self.server.last_live_checked = Some(checked_script);
         }
         let error = result.err().unwrap_or_default();
         if error.is_empty() {
             ui.set_rule_error("".into());
             ui.set_rule_error_index(-1);
             ui.set_rule_error_rule_index(-1);
-            return;
+            return false;
         }
         if !self.show_rule_line_error(&error, ui) {
             let (friendly_msg, _) = friendly_server_error(&error, ui);
             ui.set_rule_error(friendly_msg.into());
         }
+        false
     }
     pub(in crate::workspace::server) fn edit_server(
         &mut self,
@@ -1985,7 +2145,7 @@ impl Workspace {
             last_error_field: None,
             deactivate_name: None,
             inactive_notice,
-            delete_error: None,
+            reenable: None,
             draft,
             before,
             kind: if create {
@@ -2029,7 +2189,7 @@ impl Workspace {
             last_error_field: None,
             deactivate_name: other_active,
             inactive_notice: None,
-            delete_error: None,
+            reenable: None,
             draft: before.clone(),
             before,
             kind: if turning_on { "activate" } else { "deactivate" }.into(),
@@ -2042,8 +2202,7 @@ impl Workspace {
     pub(in crate::workspace::server) fn confirm_server_reenable(
         &mut self,
         id: &str,
-        rule: Value,
-        delete_err: String,
+        state: ReenableState,
         ui: &Desktop,
     ) -> Result<()> {
         let caps = self
@@ -2052,6 +2211,14 @@ impl Workspace {
             .get(id)
             .map(|(_, d)| d["capabilities"].clone())
             .unwrap_or(Value::Null);
+        let rule = match &state {
+            ReenableState::OffCanRestore { rule, .. } => rule.clone(),
+            ReenableState::OffOriginalGone { id, .. }
+            | ReenableState::ReplacedByOther { id, .. }
+            | ReenableState::StillActive { id, .. }
+            | ReenableState::ReloadFailed { id, .. }
+            | ReenableState::Unconfirmed { id, .. } => json!({"id": id, "enabled": false}),
+        };
         let e = Editor {
             account: id.into(),
             remote: None,
@@ -2060,7 +2227,7 @@ impl Workspace {
             last_error_field: None,
             deactivate_name: None,
             inactive_notice: None,
-            delete_error: Some(delete_err),
+            reenable: Some(state),
             draft: rule.clone(),
             before: rule,
             kind: "re-enable".into(),
@@ -2250,6 +2417,7 @@ impl Workspace {
         e.remote = Some(fresh);
         ui.set_rule_conflict(banner_msg.into());
         ui.set_rule_conflict_active(true);
+        ui.set_rule_picker_open_index(-1);
         ui.set_status(footer_msg.into());
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
@@ -2268,33 +2436,34 @@ impl Workspace {
         let mut custom_height: Option<f32> = None;
         if e.kind == "delete" {
             let active_single = e.caps["singleActive"] == true && enabled(&e.before);
-            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
+            let name = crate::bidi::isolate_auto(&label(&e.before));
             if active_single {
                 self.dialog(
                     ui,
-                    &format!("{} {}", tr(ui, "Delete active server rule?"), name),
+                    &tr(ui, "Delete active server rule?"),
                     fields,
                     None,
                     &["Cancel", "Turn off and delete"],
                 );
                 form_message = crate::i18n::tr_fmt(
-                    "\"{}\" is currently active. Turn it off before deleting it, or choose \"Turn off and delete\" to turn off all server rules and delete it.",
+                    "Deleting \"{}\" will turn off server filtering until you activate another script.",
                     &[&name],
                 );
                 custom_height = Some(confirm_dialog_height(&form_message, false));
             } else {
                 self.dialog(
                     ui,
-                    &format!("{} {}", tr(ui, "Delete server rule?"), name),
+                    &tr(ui, "Delete server rule?"),
                     fields,
                     None,
                     &["Cancel", "Delete"],
                 );
-                custom_height = Some(160.0);
+                form_message = crate::i18n::tr_fmt("Delete \"{}\" from this server?", &[&name]);
+                custom_height = Some(confirm_dialog_height(&form_message, false));
             }
         } else if e.kind == "activate" {
-            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
-            let other = crate::bidi::strip_bidi_controls(
+            let name = crate::bidi::isolate_auto(&label(&e.before));
+            let other = crate::bidi::isolate_auto(
                 e.deactivate_name.as_deref().unwrap_or_default(),
             );
             self.dialog(
@@ -2310,7 +2479,7 @@ impl Workspace {
             );
             custom_height = Some(confirm_dialog_height(&form_message, false));
         } else if e.kind == "deactivate" {
-            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
+            let name = crate::bidi::isolate_auto(&label(&e.before));
             self.dialog(
                 ui,
                 &tr(ui, "Turn off all server rules?"),
@@ -2324,19 +2493,86 @@ impl Workspace {
             );
             custom_height = Some(confirm_dialog_height(&form_message, false));
         } else if e.kind == "re-enable" {
-            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
-            self.dialog(
-                ui,
-                &tr(ui, "Filtering is now off"),
-                fields,
-                None,
-                &["Cancel", "Turn back on"],
-            );
-            form_message = crate::i18n::tr_fmt(
-                "\"{}\" was turned off, but deleting it failed. No server rules are currently running. Turn \"{}\" back on?",
-                &[&name, &name],
-            );
-            details_text = e.delete_error.clone().unwrap_or_default();
+            let state = e.reenable.clone().unwrap_or_else(|| ReenableState::OffCanRestore {
+                rule: e.before.clone(),
+                details: String::new(),
+            });
+            let (title, actions): (String, &[&str]) = match &state {
+                ReenableState::OffCanRestore { rule, details } => {
+                    let name = crate::bidi::isolate_auto(&label(rule));
+                    form_message = crate::i18n::tr_fmt(
+                        "\"{}\" was turned off, but deleting it failed. No server rules are currently running. Turn \"{}\" back on?",
+                        &[&name, &name],
+                    );
+                    details_text = details.clone();
+                    (tr(ui, "Filtering is now off"), &["Cancel", "Turn back on"])
+                }
+                ReenableState::OffOriginalGone { id, details } => {
+                    let name = crate::bidi::isolate_auto(id);
+                    form_message = crate::i18n::tr_fmt(
+                        "\"{}\" was turned off and is no longer on the server, though deleting it returned an error. No server rules are currently running.",
+                        &[&name],
+                    );
+                    details_text = details.clone();
+                    (tr(ui, "Filtering is now off"), &["Cancel"])
+                }
+                ReenableState::ReplacedByOther {
+                    id,
+                    other,
+                    orig_present,
+                    details,
+                } => {
+                    let name = crate::bidi::isolate_auto(id);
+                    let other_iso = crate::bidi::isolate_auto(other);
+                    form_message = if *orig_present {
+                        crate::i18n::tr_fmt(
+                            "\"{}\" was turned off, but deleting it failed. \"{}\" is now active on this server.",
+                            &[&name, &other_iso],
+                        )
+                    } else {
+                        crate::i18n::tr_fmt(
+                            "Deleting \"{}\" returned an error, and it is no longer on the server. \"{}\" is now active on this server.",
+                            &[&name, &other_iso],
+                        )
+                    };
+                    details_text = details.clone();
+                    (tr(ui, "Delete failed"), &["Cancel"])
+                }
+                ReenableState::StillActive { id, details } => {
+                    let name = crate::bidi::isolate_auto(id);
+                    form_message = crate::i18n::tr_fmt(
+                        "Deleting \"{}\" failed. \"{}\" is still active on this server.",
+                        &[&name, &name],
+                    );
+                    details_text = details.clone();
+                    (tr(ui, "Delete failed"), &["Cancel"])
+                }
+                ReenableState::ReloadFailed { id, details } => {
+                    let name = crate::bidi::isolate_auto(id);
+                    form_message = crate::i18n::tr_fmt(
+                        "\"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover.",
+                        &[&name],
+                    );
+                    details_text = details.clone();
+                    (tr(ui, "Filtering may be off"), &["Cancel", "Refresh"])
+                }
+                ReenableState::Unconfirmed { id, details } => {
+                    form_message = if id.is_empty() {
+                        tr(
+                            ui,
+                            "Server filtering may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                        )
+                    } else {
+                        crate::i18n::tr_fmt(
+                            "\"{}\" may have been turned off and the server state couldn't be confirmed. Server filtering may now be off. Reconnect or refresh Server rules to recover.",
+                            &[&crate::bidi::isolate_auto(id)],
+                        )
+                    };
+                    details_text = details.clone();
+                    (tr(ui, "Filtering may be off"), &["Cancel", "Refresh"])
+                }
+            };
+            self.dialog(ui, &title, fields, None, actions);
             custom_height = Some(confirm_dialog_height(&form_message, !details_text.is_empty()));
         } else {
             if e.kind == "create" || matches!(a.provider.as_str(), "outlook" | "proton-native") {
@@ -2396,6 +2632,8 @@ impl Workspace {
         ui.set_status_details(details_text.into());
         ui.set_status_details_open(false);
         self.server.last_live_checked = None;
+        self.server.in_flight_live_check = None;
+        self.server.pending_live_check = false;
         self.server.editor = Some(e);
         Ok(())
     }
@@ -2416,27 +2654,39 @@ impl Workspace {
                 return Ok(None);
             }
             let expected = e.deactivate_name.clone().unwrap_or_default();
-            return Ok(Some(job(
+            let token = self.next_server_token();
+            self.server.pending_activate =
+                Some((e.account.clone(), rid(&e.before).to_owned(), token));
+            return Ok(Some(self.track_server_job(
                 &e.account,
                 json!({"kind":"toggle","enabled":true,"before":e.before,"expectedActive":expected}),
+                Some(token),
             )));
         }
         if e.kind == "re-enable" {
+            if action == "Refresh" {
+                return Ok(Some(job(&e.account, json!({"kind":"list"}))));
+            }
             if action != "Turn back on" {
                 return Ok(None);
             }
-            return Ok(Some(job(
+            let token = self.next_server_token();
+            self.server.pending_activate =
+                Some((e.account.clone(), rid(&e.before).to_owned(), token));
+            return Ok(Some(self.track_server_job(
                 &e.account,
                 json!({"kind":"toggle","enabled":true,"before":e.before,"expectedActive":""}),
+                Some(token),
             )));
         }
         if e.kind == "deactivate" {
             if action != "Turn off" {
                 return Ok(None);
             }
-            return Ok(Some(job(
+            return Ok(Some(self.track_server_job(
                 &e.account,
                 json!({"kind":"toggle","enabled":false,"before":e.before}),
+                None,
             )));
         }
         if e.kind == "delete" {
@@ -2445,9 +2695,10 @@ impl Workspace {
                 "Turn off and delete" => "deactivate-and-delete",
                 _ => return Ok(None),
             };
-            return Ok(Some(job(
+            return Ok(Some(self.track_server_job(
                 &e.account,
                 json!({"kind":kind,"before":e.before,"patch":e.draft}),
+                None,
             )));
         }
         // Handle conflict actions BEFORE validating/collecting the draft so an
@@ -2584,7 +2835,18 @@ impl Workspace {
             return Ok(None);
         }
         if label(&e.draft).trim().is_empty() {
-            return Err(tr(ui, "Enter a rule name").into());
+            let msg = tr(ui, "Enter a rule name");
+            if let Some(fi) = e
+                .bindings
+                .iter()
+                .position(|b| matches!(b, Binding::Name))
+            {
+                ui.set_rule_error_index(fi as i32);
+                ui.set_rule_error_rule_index(-1);
+                ui.set_rule_error(msg.clone().into());
+                ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+            }
+            return Err(msg.into());
         }
         if a.provider == "outlook" {
             if !e.draft["actions"].as_object().is_some_and(|o| {
@@ -2594,20 +2856,38 @@ impl Workspace {
             }) {
                 return Err(tr(ui, "Choose an action").into());
             }
-            for group in ["conditions", "exceptions", "actions"] {
-                for (k, v) in e.draft[group].as_object().into_iter().flatten() {
-                    if v == &json!([""]) || v == "" {
-                        return Err(format!(
-                            "{} · {}",
-                            tr(ui, "Enter a value"),
-                            tr(ui, &friendly(k))
-                        )
-                        .into());
-                    }
+            // Validate normalized values for every active (non-removed) field in the form,
+            // distinguishing explicitly removed conditions from empty/whitespace/semicolon ones.
+            for (fi, binding) in e.bindings.iter().enumerate() {
+                let Binding::Graph(group, k) = binding else {
+                    continue;
+                };
+                let v = &e.draft[group][k];
+                let empty = v.is_null()
+                    || v.as_str().is_some_and(|s| s.trim().is_empty())
+                    || v.as_array().is_some_and(|xs| {
+                        xs.is_empty()
+                            || xs
+                                .iter()
+                                .all(|x| x.as_str().is_some_and(|s| s.trim().is_empty()))
+                    })
+                    || v.as_object().is_some_and(|o| o.is_empty());
+                if empty {
+                    let msg = format!("{} · {}", tr(ui, "Enter a value"), tr(ui, &friendly(k)));
+                    ui.set_rule_error_index(fi as i32);
+                    ui.set_rule_error_rule_index(-1);
+                    ui.set_rule_error(msg.clone().into());
+                    ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    return Err(msg.into());
                 }
             }
         } else if let Ok(ast) = Script::parse(source(&e.draft)) {
-            if let Some((span, key)) = empty_sieve_match_value(&ast) {
+            let before_src = if e.kind == "create" {
+                ""
+            } else {
+                source(&e.before)
+            };
+            if let Some((span, key)) = empty_sieve_match_value(&ast, before_src) {
                 let msg = format!("{} · {}", tr(ui, "Enter a value"), tr(ui, &friendly(key)));
                 if let Some(fi) = snapshot.as_ref().and_then(|snap| {
                     snap.spans
@@ -2799,5 +3079,105 @@ mod r4_editor {
             "unexpected single-line merged script: {out1:?}"
         );
         Script::parse(out1).expect("single-line merged script must parse");
+    }
+    #[test]
+    fn r8_append_rule_before_first_stop_and_reapply_keeps_local_reachable() {
+        // 1. Two unconditional top-level stops: append_rule must insert before the FIRST stop.
+        let existing = "if header :is \"Subject\" \"a\" { keep; }\nstop;\nstop;\n";
+        let added = r#"if header :is "Subject" "new" { keep; }"#;
+        let out = sieve::append_rule(existing, added, "fileinto").unwrap();
+        let ast = Script::parse(&out).unwrap();
+        let first_stop = ast.roots.iter().position(|&i| ast.nodes[i].key == "stop").unwrap();
+        let new_pos = ast
+            .roots
+            .iter()
+            .position(|&i| out[ast.nodes[i].span.clone()].contains("\"new\""))
+            .unwrap();
+        assert!(
+            new_pos < first_stop,
+            "new rule must be inserted before the FIRST top-level stop: {out:?}"
+        );
+
+        // 2. Concurrent reapply at same boundary: server appended `stop;`, local appended a rule.
+        // Server's `stop;` must stay AFTER the local rule so the local rule remains reachable.
+        let base = "keep;\n";
+        let mine = "keep;\nif header :is \"Subject\" \"vip\" { keep; }\n";
+        let server = "keep;\nstop;\n";
+        let merged = reapply(
+            &json!({"script": base}),
+            &json!({"script": mine}),
+            &json!({"script": server}),
+        )
+        .expect("same-boundary local rule + server stop must merge with stop after local rule");
+        let m_src = merged["script"].as_str().unwrap();
+        let m_ast = Script::parse(m_src).unwrap();
+        let m_stop = m_ast.roots.iter().position(|&i| m_ast.nodes[i].key == "stop").unwrap();
+        let m_vip = m_ast
+            .roots
+            .iter()
+            .position(|&i| m_src[m_ast.nodes[i].span.clone()].contains("\"vip\""))
+            .unwrap();
+        assert!(
+            m_vip < m_stop,
+            "local rule must precede server stop in merged script: {m_src:?}"
+        );
+
+        // 3. Server inserted top-level `stop;` ahead of local rule in a different hunk -> must conflict.
+        let base2 = "if header :is \"Subject\" \"a\" { keep; }\n";
+        let mine2 = "if header :is \"Subject\" \"a\" { keep; }\nif header :is \"Subject\" \"b\" { keep; }\n";
+        let server2 = "stop;\nif header :is \"Subject\" \"a\" { keep; }\n";
+        assert!(
+            reapply(
+                &json!({"script": base2}),
+                &json!({"script": mine2}),
+                &json!({"script": server2}),
+            )
+            .is_err(),
+            "post-merge reachability check must conflict when server stop precedes local rule"
+        );
+    }
+    #[test]
+    fn r8_append_rule_preserves_stop_indentation_ignores_comments_text_and_handles_crlf() {
+        let added = r#"if header :is "Subject" "new" { keep; }"#;
+        // 1. Indented stop with spaces and tabs keeps its indentation.
+        let spaced = "keep;\n    stop;\n";
+        let out_spaced = sieve::append_rule(spaced, added, "").unwrap();
+        assert_eq!(
+            out_spaced,
+            format!("keep;\n{added}\n    stop;\n"),
+            "4-space indentation on stop; must be preserved"
+        );
+        let tabbed = "\tstop;\n";
+        let out_tabbed = sieve::append_rule(tabbed, added, "").unwrap();
+        assert_eq!(
+            out_tabbed,
+            format!("{added}\n\tstop;\n"),
+            "tab indentation on stop; must be preserved"
+        );
+        // 2. stop; inside # comment, /* */ comment, and text: string is ignored.
+        let comments_and_text = concat!(
+            "require \"vacation\";\n",
+            "# stop;\n",
+            "/* stop; */\n",
+            "vacation text:\n",
+            "stop;\n",
+            ".\n",
+            ";\n",
+        );
+        let out_ct = sieve::append_rule(comments_and_text, added, "vacation").unwrap();
+        assert!(
+            out_ct.ends_with(&format!("{added}\n")),
+            "stop; inside comments or text: must not trigger early insertion: {out_ct:?}"
+        );
+        Script::parse(&out_ct).expect("appended comment/text script must parse");
+
+        // 3. CRLF script preserves CRLF and indentation.
+        let crlf = "keep;\r\n  stop;\r\n";
+        let out_crlf = sieve::append_rule(crlf, added, "").unwrap();
+        assert_eq!(
+            out_crlf,
+            format!("keep;\r\n{added}\r\n  stop;\r\n"),
+            "CRLF script must preserve CRLF line endings and indentation"
+        );
     }
 }

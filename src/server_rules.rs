@@ -714,8 +714,12 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
             "hasAttachments" if m["attachments"].is_array() => {
                 m["attachments"].as_array().is_some_and(|a| !a.is_empty())
             }
-            _ => {
+            "hasAttachments" => {
                 pending = Err("server");
+                continue;
+            }
+            _ => {
+                pending = Err("unsupported");
                 continue;
             }
         };

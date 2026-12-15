@@ -8,13 +8,25 @@ pub(crate) enum LiveCheck {
     RetryAfter(std::time::Duration),
     Skip,
 }
+#[derive(Clone, Debug)]
+pub(crate) struct ServerRuleOp {
+    pub(crate) kind: String,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) id: String,
+    pub(crate) token: Option<u64>,
+}
 #[derive(Default)]
 pub(super) struct State {
     revision: u64,
+    next_token: u64,
     cache: HashMap<String, (std::time::Instant, Value)>,
     live_check_times: VecDeque<std::time::Instant>,
     last_live_checked: Option<String>,
-    pending_activate: Option<(String, String)>,
+    in_flight_live_check: Option<(u64, String)>,
+    pending_live_check: bool,
+    pending_activate: Option<(String, String, u64)>,
+    in_flight_op: HashMap<String, ServerRuleOp>,
+    filtering_off_warning: HashMap<String, String>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
 }
@@ -94,7 +106,9 @@ impl Workspace {
             let active_name = data["rules"]
                 .as_array()
                 .and_then(|rs| rs.iter().find(|r| enabled(r)).map(label));
-            let note = if gmail(a) {
+            let note = if let Some(warn) = self.server.filtering_off_warning.get(&a.id) {
+                warn.clone()
+            } else if gmail(a) {
                 tr(ui, "Gmail filters: coming soon")
             } else if unavailable {
                 tr(
@@ -238,6 +252,45 @@ impl Workspace {
         sync_tools(ui, &tools);
         Ok(())
     }
+    pub(crate) fn rule_revision(&self) -> u64 {
+        self.server.revision
+    }
+    pub(crate) fn mark_pending_live_check(&mut self) {
+        if self.server.editor.is_some() {
+            self.server.pending_live_check = true;
+        }
+    }
+    pub(crate) fn take_pending_live_check(&mut self) -> Option<(u64, u64)> {
+        if self.server.pending_live_check && self.server.editor.is_some() {
+            self.server.pending_live_check = false;
+            Some((self.server.revision, self.form_version))
+        } else {
+            None
+        }
+    }
+    fn next_server_token(&mut self) -> u64 {
+        self.server.next_token = self.server.next_token.wrapping_add(1).max(1);
+        self.server.next_token
+    }
+    fn track_server_job(&mut self, account: &str, change: Value, token: Option<u64>) -> Value {
+        let kind = val(&change, "/kind");
+        if matches!(kind.as_str(), "deactivate-and-delete" | "toggle" | "delete") {
+            self.server.in_flight_op.insert(
+                account.to_owned(),
+                ServerRuleOp {
+                    kind,
+                    enabled: change["enabled"].as_bool(),
+                    id: rid(&change["before"]).to_owned(),
+                    token,
+                },
+            );
+        }
+        let mut req = job(account, change);
+        if let Some(t) = token {
+            req["token"] = json!(t);
+        }
+        req
+    }
     pub(crate) fn discard_rule_seed(&mut self, account: &str) {
         if self
             .server
@@ -320,14 +373,20 @@ impl Workspace {
                         self.confirm_server_toggle(account, before, true, other_active, ui)?;
                         return Ok(None);
                     }
+                    let token = self.next_server_token();
                     self.server.pending_activate =
-                        Some((account.to_owned(), rid(&before).to_owned()));
-                    return Ok(Some(job(
+                        Some((account.to_owned(), rid(&before).to_owned(), token));
+                    return Ok(Some(self.track_server_job(
                         account,
                         json!({"kind":"toggle","enabled":true,"before":before,"expectedActive":""}),
+                        Some(token),
                     )));
                 }
-                json!({"kind":"toggle","enabled":turning_on,"before":before})
+                return Ok(Some(self.track_server_job(
+                    account,
+                    json!({"kind":"toggle","enabled":turning_on,"before":before}),
+                    None,
+                )));
             }
             "Move up" | "Move down" => {
                 return self.move_rule(&row, if action == "Move up" { -1 } else { 1 })
@@ -381,6 +440,37 @@ impl Workspace {
         result: std::result::Result<Value, String>,
         ui: &Desktop,
     ) {
+        self.finish_server_rule(account, None, true, result, ui);
+    }
+    pub(crate) fn finish_server_rule(
+        &mut self,
+        account: &str,
+        op: Option<&ServerRuleOp>,
+        same_context: bool,
+        result: std::result::Result<Value, String>,
+        ui: &Desktop,
+    ) {
+        if same_context {
+            ui.set_form_lock_dismiss(false);
+        } else {
+            self.discard_rule_seed(account);
+        }
+        let tracked = if op.is_none() {
+            self.server.in_flight_op.remove(account)
+        } else {
+            if let Some(o) = op {
+                if self
+                    .server
+                    .in_flight_op
+                    .get(account)
+                    .is_some_and(|t| t.kind == o.kind && t.token == o.token)
+                {
+                    self.server.in_flight_op.remove(account);
+                }
+            }
+            None
+        };
+        let op_ref = op.or(tracked.as_ref());
         let data = match result {
             Err(e) => {
                 if self
@@ -395,9 +485,71 @@ impl Workspace {
                     .server
                     .pending_activate
                     .as_ref()
-                    .is_some_and(|(id, _)| id == account)
+                    .is_some_and(|(id, _, tok)| {
+                        id == account
+                            && op_ref
+                                .is_some_and(|o| o.kind == "toggle" && o.token == Some(*tok))
+                    })
                 {
                     self.server.pending_activate = None;
+                }
+                let lower_e = e.to_ascii_lowercase();
+                let active_refusal = lower_e.contains("(active)")
+                    || (lower_e.contains("active") && lower_e.contains("delete"));
+                let is_deactivate_delete_err = op_ref
+                    .is_some_and(|o| o.kind == "deactivate-and-delete")
+                    && !active_refusal;
+                let is_timeout_or_drop = lower_e.contains("timed out")
+                    || lower_e.contains("timeout")
+                    || lower_e.contains("10060")
+                    || lower_e.contains("connection reset")
+                    || lower_e.contains("broken pipe")
+                    || lower_e.contains("unexpected eof")
+                    || lower_e.contains("dropped");
+                let is_deactivate_timeout = op_ref
+                    .is_some_and(|o| o.kind == "toggle" && o.enabled == Some(false))
+                    && is_timeout_or_drop;
+                if is_deactivate_delete_err || is_deactivate_timeout {
+                    let name = op_ref.map(|o| o.id.clone()).unwrap_or_default();
+                    let warn = if name.is_empty() {
+                        tr(
+                            ui,
+                            "Server filtering may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                        )
+                    } else {
+                        crate::i18n::tr_fmt(
+                            "\"{}\" may have been turned off and the server state couldn't be confirmed. Server filtering may now be off. Reconnect or refresh Server rules to recover.",
+                            &[&crate::bidi::isolate_auto(&name)],
+                        )
+                    };
+                    self.server.cache.remove(account);
+                    self.server
+                        .filtering_off_warning
+                        .insert(account.into(), warn.clone());
+                    if same_context && self.server.editor.is_some() {
+                        self.close_form(ui);
+                    }
+                    let _ = self.refresh(ui);
+                    if same_context || ui.get_form().is_empty() {
+                        if let Err(err) = self.confirm_server_reenable(
+                            account,
+                            editor::ReenableState::Unconfirmed {
+                                id: name,
+                                details: e.clone(),
+                            },
+                            ui,
+                        ) {
+                            ui.set_status(err.to_string().into());
+                        }
+                    } else {
+                        ui.set_status(warn.into());
+                        ui.set_status_details(e.into());
+                        ui.set_status_details_open(false);
+                    }
+                    return;
+                }
+                if !same_context {
+                    return;
                 }
                 if e == CONSENT && ui.get_form().is_empty() {
                     if let Some(a) = self
@@ -430,9 +582,14 @@ impl Workspace {
             }
             Ok(v) => v,
         };
-        ui.set_status_details("".into());
-        ui.set_status_details_open(false);
+        if same_context {
+            ui.set_status_details("".into());
+            ui.set_status_details_open(false);
+        }
         if let Some(list) = data["preview"].as_array() {
+            if !same_context {
+                return;
+            }
             if !ui.get_form().is_empty() {
                 if let Some(rev) = data["revision"].as_u64() {
                     if rev != self.server.revision {
@@ -448,35 +605,63 @@ impl Workspace {
             let total = data["total"].as_u64().unwrap_or(items.len() as u64);
             let needs_body = data["needsBody"].as_u64().unwrap_or(0);
             let server_only = data["serverOnly"].as_u64().unwrap_or(0);
-            let matched_str = items.len().to_string();
-            let total_str = total.to_string();
+            let unsupported = data["unsupported"].as_u64().unwrap_or(0);
+            let undecidable = needs_body
+                .saturating_add(server_only)
+                .saturating_add(unsupported)
+                .min(total);
+            let evaluated = total.saturating_sub(undecidable);
+            let matched = items.len() as u64;
+            let matched_str = matched.to_string();
+            let eval_str = evaluated.to_string();
             let summary_line = if total == 0 {
                 tr(ui, "No recent messages to check")
+            } else if evaluated == 0 {
+                if unsupported > 0 && server_only == 0 && needs_body == 0 {
+                    tr(ui, "Unsupported rule for local preview")
+                } else {
+                    tr(ui, "Couldn't evaluate locally")
+                }
             } else {
-                crate::i18n::tr_fmt("Matched {} of {}", &[&matched_str, &total_str])
+                crate::i18n::tr_n_fmt(
+                    "Matched {0} of {1}",
+                    "Matched {0} of {1}",
+                    matched as i64,
+                    &[&matched_str, &eval_str],
+                )
             };
             let mut notes = Vec::new();
             if total > 0 {
-                notes.push(crate::i18n::tr_fmt(
-                    "Checked the {} most recent messages.",
-                    &[&total_str],
+                notes.push(crate::i18n::tr_n(
+                    "Checked a local sample of {} recent message.",
+                    "Checked a local sample of {} recent messages.",
+                    total as i64,
                 ));
             }
             if needs_body > 0 {
                 notes.push(format!("{needs_body} {}", tr(ui, "needs message body")));
             }
+            if unsupported > 0 {
+                notes.push(crate::i18n::tr_n(
+                    "Unsupported rule for local preview ({} message).",
+                    "Unsupported rule for local preview ({} messages).",
+                    unsupported as i64,
+                ));
+            }
             if server_only > 0 {
-                let s_str = server_only.to_string();
-                notes.push(crate::i18n::tr_fmt(
-                    "Can't tell here for {} (depends on server-only data).",
-                    &[&s_str],
+                notes.push(crate::i18n::tr_n(
+                    "Can't tell here for {} message (required data unavailable locally).",
+                    "Can't tell here for {} messages (required data unavailable locally).",
+                    server_only as i64,
                 ));
             }
             let empty_line = if total == 0 {
-                tr(ui, "No recent messages in this inbox to check.")
-            } else if server_only.saturating_add(needs_body) >= total {
-                tr(ui, "Can't tell here for any of the checked messages.")
-            } else if server_only.saturating_add(needs_body) > 0 {
+                tr(ui, "No recent messages in this local sample to check.")
+            } else if evaluated == 0 && unsupported > 0 && server_only == 0 && needs_body == 0 {
+                tr(ui, "This rule uses features that local preview cannot evaluate.")
+            } else if evaluated == 0 {
+                tr(ui, "Can't tell here for any of the sampled messages.")
+            } else if undecidable > 0 {
                 tr(ui, "None of the messages that could be checked here matched.")
             } else {
                 tr(ui, "None of the checked recent messages matched.")
@@ -511,39 +696,134 @@ impl Workspace {
             return;
         }
         if data["checked"] == true {
+            if !same_context {
+                return;
+            }
             ui.set_rule_error("".into());
             ui.set_rule_error_index(-1);
             ui.set_rule_error_rule_index(-1);
             ui.set_status(tr(ui, "Script is valid").into());
             return;
         }
+        let reply_kind = op_ref
+            .map(|o| o.kind.as_str())
+            .or_else(|| data["opKind"].as_str());
+        let reply_token = op_ref
+            .and_then(|o| o.token)
+            .or_else(|| data["token"].as_u64());
         let pending_act = if self
             .server
             .pending_activate
             .as_ref()
-            .is_some_and(|(id, _)| id == account)
+            .is_some_and(|(id, _, tok)| {
+                id == account && reply_kind == Some("toggle") && reply_token == Some(*tok)
+            })
         {
-            self.server.pending_activate.take().map(|(_, s)| s)
+            self.server.pending_activate.take().map(|(_, s, _)| s)
         } else {
             None
         };
+        if data["rules"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(enabled))
+        {
+            self.server.filtering_off_warning.remove(account);
+        }
         if data["deactivatedButDeleteFailed"] == true {
             let deact_id = val(&data, "/deactivatedId");
             let delete_err = val(&data, "/deleteError");
-            let rule = data["rules"]
-                .as_array()
-                .and_then(|rs| rs.iter().find(|r| rid(r) == deact_id))
-                .cloned()
-                .unwrap_or_else(|| json!({"id": deact_id, "enabled": false}));
-            if self.server.editor.is_some() {
+            let reload_err = val(&data, "/reloadError");
+            let reload_failed = data["reloadFailed"] == true || !data["rules"].is_array();
+            let state = if reload_failed {
+                let details = if reload_err.is_empty() {
+                    delete_err
+                } else {
+                    format!("{delete_err}\n{reload_err}")
+                };
+                self.server.cache.remove(account);
+                let warn = crate::i18n::tr_fmt(
+                    "\"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover.",
+                    &[&crate::bidi::isolate_auto(&deact_id)],
+                );
+                self.server
+                    .filtering_off_warning
+                    .insert(account.into(), warn);
+                editor::ReenableState::ReloadFailed {
+                    id: deact_id,
+                    details,
+                }
+            } else {
+                let rules = data["rules"].as_array().unwrap();
+                let orig = rules.iter().find(|r| rid(r) == deact_id).cloned();
+                let active_other = rules
+                    .iter()
+                    .find(|r| enabled(r) && rid(r) != deact_id)
+                    .map(label);
+                let orig_still_active = orig.as_ref().is_some_and(enabled);
+                self.server
+                    .cache
+                    .insert(account.into(), (std::time::Instant::now(), data));
+                if orig_still_active {
+                    self.server.filtering_off_warning.remove(account);
+                    editor::ReenableState::StillActive {
+                        id: deact_id,
+                        details: delete_err,
+                    }
+                } else if let Some(other) = active_other {
+                    self.server.filtering_off_warning.remove(account);
+                    editor::ReenableState::ReplacedByOther {
+                        id: deact_id,
+                        other,
+                        orig_present: orig.is_some(),
+                        details: delete_err,
+                    }
+                } else if let Some(rule) = orig {
+                    let warn = tr(
+                        ui,
+                        "No server script is active. Filtering is off until you activate one.",
+                    );
+                    self.server
+                        .filtering_off_warning
+                        .insert(account.into(), warn);
+                    editor::ReenableState::OffCanRestore {
+                        rule,
+                        details: delete_err,
+                    }
+                } else {
+                    let warn = tr(
+                        ui,
+                        "No server script is active. Filtering is off until you activate one.",
+                    );
+                    self.server
+                        .filtering_off_warning
+                        .insert(account.into(), warn);
+                    editor::ReenableState::OffOriginalGone {
+                        id: deact_id,
+                        details: delete_err,
+                    }
+                }
+            };
+            if same_context && self.server.editor.is_some() {
                 self.close_form(ui);
             }
-            self.server
-                .cache
-                .insert(account.into(), (std::time::Instant::now(), data));
             let _ = self.refresh(ui);
-            if let Err(e) = self.confirm_server_reenable(account, rule, delete_err, ui) {
-                ui.set_status(e.to_string().into());
+            if same_context || ui.get_form().is_empty() {
+                if let Err(e) = self.confirm_server_reenable(account, state, ui) {
+                    ui.set_status(e.to_string().into());
+                }
+            } else if let Some(warn) = self.server.filtering_off_warning.get(account) {
+                ui.set_status(warn.as_str().into());
+            }
+            return;
+        }
+        if !same_context {
+            if data["rules"].is_array() {
+                self.server
+                    .cache
+                    .insert(account.into(), (std::time::Instant::now(), data));
+                if self.section == "Rules" && ui.get_form().is_empty() {
+                    let _ = self.refresh(ui);
+                }
             }
             return;
         }

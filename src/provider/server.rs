@@ -83,7 +83,15 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
             Ok(_) => {
                 p.set_enabled(id, false)?;
                 if let Err(err) = p.delete(id) {
-                    let mut out = reload(p, false)?;
+                    let mut out = match reload(p, false) {
+                        Ok(v) => v,
+                        Err(reload_err) => json!({
+                            "capabilities": p.capabilities(),
+                            "conflict": false,
+                            "reloadFailed": true,
+                            "reloadError": reload_err.to_string(),
+                        }),
+                    };
                     out["deactivatedButDeleteFailed"] = json!(true);
                     out["deactivatedId"] = json!(id);
                     out["deleteError"] = json!(err.to_string());
@@ -256,12 +264,17 @@ mod tests {
         scripts: Vec<(String, bool, String)>,
         set_active_calls: Vec<(String, bool)>,
         fail_delete: bool,
+        fail_list_after_delete: bool,
+        deleted_attempted: bool,
     }
     impl ServerRules for FakeSingleActive {
         fn capabilities(&self) -> Value {
             json!({"sieve":"fileinto","singleActive":true})
         }
         fn list(&mut self) -> Result<Vec<Value>> {
+            if self.fail_list_after_delete && self.deleted_attempted {
+                return Err("connection dropped".into());
+            }
             Ok(self
                 .scripts
                 .iter()
@@ -275,6 +288,7 @@ mod tests {
             Ok(())
         }
         fn delete(&mut self, id: &str) -> Result<()> {
+            self.deleted_attempted = true;
             if self.fail_delete {
                 return Err(r#"NO "Delete denied by server""#.into());
             }
@@ -309,6 +323,8 @@ mod tests {
             ],
             set_active_calls: vec![],
             fail_delete: false,
+            fail_list_after_delete: false,
+            deleted_attempted: false,
         };
         let change = json!({
             "kind": "toggle",
@@ -330,6 +346,8 @@ mod tests {
             scripts: vec![("main".into(), true, "keep;".into())],
             set_active_calls: vec![],
             fail_delete: true,
+            fail_list_after_delete: false,
+            deleted_attempted: false,
         };
         let change = json!({
             "kind": "deactivate-and-delete",
@@ -340,6 +358,28 @@ mod tests {
         assert_eq!(res["deactivatedId"], "main");
         assert!(res["deleteError"].as_str().unwrap().contains("Delete denied"));
         assert_eq!(res["rules"][0]["enabled"], false, "reloaded rules must show script is now off");
+        assert_eq!(fake.active_id().unwrap(), None);
+    }
+    #[test]
+    fn r8_deactivate_and_delete_failed_reload_still_flags_filtering_off() {
+        let mut fake = FakeSingleActive {
+            scripts: vec![("main".into(), true, "keep;".into())],
+            set_active_calls: vec![],
+            fail_delete: true,
+            fail_list_after_delete: true,
+            deleted_attempted: false,
+        };
+        let change = json!({
+            "kind": "deactivate-and-delete",
+            "before": {"id":"main","enabled":true,"script":"keep;"}
+        });
+        let res = execute(&mut fake, &change)
+            .expect("failed reload after partial delete must still return Ok with deactivatedButDeleteFailed");
+        assert_eq!(res["deactivatedButDeleteFailed"], true);
+        assert_eq!(res["deactivatedId"], "main");
+        assert!(res["deleteError"].as_str().unwrap().contains("Delete denied"));
+        assert_eq!(res["reloadFailed"], true);
+        assert!(res.get("rules").is_none(), "failed reload must leave out rules");
         assert_eq!(fake.active_id().unwrap(), None);
     }
 }

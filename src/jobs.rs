@@ -3875,6 +3875,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 let people = s.items(account,"people","",0,&||false)?;
                 result["contacts"] = json!(people.iter().map(|e|&e.subtitle).filter(|v|!v.is_empty()).collect::<Vec<_>>());
             }
+            if req["token"].is_u64() {
+                result["token"] = req["token"].clone();
+            }
+            if req["change"]["kind"].is_string() {
+                result["opKind"] = req["change"]["kind"].clone();
+            }
             return Ok(result);
         }
         "rule-preview" => {
@@ -3883,7 +3889,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let recent = s.mail_from(account,&inbox,"",0.into(),false,false,None,&||false)?;
             let mut matches = vec![];
             let mut needs_body = 0;
-            let mut server_only=0;
+            let mut server_only = 0;
+            let mut unsupported = 0;
             let total = recent.len().min(50);
             match crate::server_rules::Evaluator::prepare(b) {
                 Ok(mut evaluator) => {
@@ -3893,18 +3900,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         mail["ruleFolders"]=config["folders"].clone();
                         match evaluator.outcome(&mail) {
                             Ok(true)=>matches.push(row.title.clone()),
-                            Err(reason) if reason == "body" => needs_body += 1,
+                            Err("body") => needs_body += 1,
+                            Err("unsupported") => unsupported += 1,
                             Err(_)=>server_only+=1,
                             Ok(false)=>{}
                         }
                     }
                 }
+                Err("unsupported") => unsupported = total,
                 Err(_) => server_only = total,
             }
             let mut out = json!({
                 "preview": matches,
                 "needsBody": needs_body,
                 "serverOnly": server_only,
+                "unsupported": unsupported,
                 "total": total,
                 "sampleLimit": 50
             });

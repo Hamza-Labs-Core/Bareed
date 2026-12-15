@@ -449,7 +449,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
-pub(crate) use server::LiveCheck;
+pub(crate) use server::{LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 enum SyncNote {
     Synced(String),
@@ -2891,6 +2891,7 @@ impl Workspace {
         self.server.seed=None;
         self.server.editor=None;
         ui.set_form_message("".into());
+        ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
@@ -2939,11 +2940,13 @@ impl Workspace {
         ui.set_preview_blocks(model(vec![]));
         ui.set_has_quote(false);
         ui.set_busy(false);
+        ui.set_form_lock_dismiss(false);
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
         self.server.editor = None;
         self.server.seed=None;
         ui.set_form_message("".into());
+        ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
@@ -2996,6 +2999,12 @@ impl Workspace {
     pub fn edit_field(&mut self, i: usize, value: SharedString, ui: &Desktop) {
         use slint::Model;
         let model = ui.get_fields();
+        if ui.get_rule_conflict_active() {
+            if let Some(f) = self.fields.get(i) {
+                model.set_row_data(i, f.clone());
+            }
+            return;
+        }
         change_field(&mut self.fields, i, value, model.clone());
         let form = ui.get_form();
         if matches!(form.as_str(), "New rule" | "Edit rule") && i == 4 && self.fields.len() > 5 {
@@ -3967,6 +3976,9 @@ impl Workspace {
             ui.set_sign_in_status("".into());
         }
         if action == "Cancel" {
+            if ui.get_busy() && ui.get_form_lock_dismiss() {
+                return Ok(None);
+            }
             self.close_form(ui);
             ui.set_status("".into());
             self.refresh(ui)?;
@@ -8471,6 +8483,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "Turn off",
             "Turn off and delete",
             "Turn back on",
+            "Refresh",
         ] {
             assert!(
                 tr_action_body.contains(&format!("if (id == \"{action}\")")),
@@ -9547,6 +9560,679 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 assert!(wait.as_millis() >= 250, "retry delay should reflect remaining cooldown: {wait:?}");
             }
             _ => panic!("rate-limited live check must return LiveCheck::RetryAfter"),
+        }
+    }
+    #[test]
+    fn r8_partial_delete_failed_reload_and_err_timeout_clear_cache_and_warn() {
+        // Part A: deactivatedButDeleteFailed with reloadFailed: true and no rules clears cache,
+        // records persistent warning, and opens recovery dialog offering Refresh.
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "reloadFailed": true,
+                "reloadError": "connection dropped",
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(!v.ui.get_form().is_empty(), "failed reload partial delete must open recovery warning");
+        let msg = v.ui.get_form_message().to_string();
+        assert!(
+            msg.contains("main") && msg.to_lowercase().contains("confirmed"),
+            "warning must name script and state server state couldn't be confirmed: {msg}"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions.iter().any(|a| a == "Refresh"), "must offer Refresh recovery: {actions:?}");
+        assert!(!actions.iter().any(|a| a == "Turn back on"), "must not offer Turn back on when unconfirmed");
+        assert!(
+            v.ui.get_status_details().contains("Delete denied")
+                && v.ui.get_status_details().contains("connection dropped"),
+            "Details must carry both delete and reload errors: {}",
+            v.ui.get_status_details()
+        );
+        assert!(
+            !v.ui.get_rows().iter().any(|r| r.title == "main"),
+            "account rule cache must be cleared after failed reload"
+        );
+        let refresh_req = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        assert_eq!(refresh_req["change"]["kind"], "list");
+
+        // Part B: Err timeout on toggle(enabled: false) clears cache, persists warning, and offers recovery.
+        let mut v2 = View::new(false, &[]);
+        v2.command("Rules").unwrap();
+        v2.run(Lane::List);
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v2.ui,
+        );
+        v2.run(Lane::List);
+        let idx2 = v2.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v2.w.pick(idx2, &v2.ui).unwrap();
+        v2.command("Toggle").unwrap();
+        let _ = v2.w.submit_server("Turn off", &v2.ui).unwrap().unwrap();
+        v2.w.server_result("a", Err("ManageSieve operation timed out".into()), &v2.ui);
+        v2.run(Lane::List);
+        assert!(
+            !v2.ui.get_rows().iter().any(|r| r.title == "main"),
+            "cache must be cleared after timed-out set_enabled(false)"
+        );
+        assert!(!v2.ui.get_form().is_empty(), "timed-out deactivation must warn user");
+        let actions2: Vec<String> = v2.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions2.iter().any(|a| a == "Refresh"), "must offer Refresh: {actions2:?}");
+    }
+    #[test]
+    fn r8_cancel_or_escape_during_destructive_op_preserves_warning_and_locks_dismiss() {
+        let slint = include_str!("ui/desktop.slint");
+        let main_rs = include_str!("main.rs");
+        assert!(
+            slint.contains("form-lock-dismiss"),
+            "desktop.slint must support form-lock-dismiss during destructive operations"
+        );
+        assert!(
+            main_rs.contains("w.finish_server_rule("),
+            "main.rs must deliver server-rules replies independently of form_version"
+        );
+
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+        // While busy + dismiss-locked, Cancel must not close the dialog.
+        v.ui.set_busy(true);
+        v.ui.set_form_lock_dismiss(true);
+        let _ = v.w.submit("Cancel", &v.ui).unwrap();
+        assert!(!v.ui.get_form().is_empty(), "Cancel must be blocked while destructive op runs");
+
+        // Even if the dialog was closed (same_context = false), the arriving partial-delete result
+        // must STILL open the warning dialog and persist the account-level filtering-off notice.
+        v.ui.set_busy(false);
+        v.ui.set_form_lock_dismiss(false);
+        v.w.close_form(&v.ui);
+        assert!(v.ui.get_form().is_empty());
+        let op = ServerRuleOp {
+            kind: "deactivate-and-delete".into(),
+            enabled: None,
+            id: "main".into(),
+            token: None,
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&op),
+            false,
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(
+            !v.ui.get_form().is_empty(),
+            "partial delete warning must still surface even when dialog closed (same_context=false)"
+        );
+        let hdr = v
+            .ui
+            .get_rows()
+            .iter()
+            .find(|r| r.title.starts_with("Server rules"))
+            .unwrap();
+        assert!(
+            hdr.subtitle.to_lowercase().contains("filtering is off"),
+            "persistent account-level status line must warn filtering is off: {}",
+            hdr.subtitle
+        );
+    }
+    #[test]
+    fn r8_outlook_empty_whitespace_or_semicolon_condition_blocked_while_removed_allowed() {
+        let mut v = View::new(false, &[]);
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"reorder": true},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["old"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "Invoices").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let subj_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        // Set subjectContains to whitespace + semicolons only -> must NOT save as [].
+        v.w.edit_field(subj_idx, "   ; ;  ".into(), &v.ui);
+        let err = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect_err("whitespace/semicolon Outlook condition must be rejected on Save");
+        assert!(err.to_string().contains("Enter a value"), "unexpected error: {err}");
+        assert_eq!(
+            v.ui.get_rule_error_index() as usize,
+            subj_idx,
+            "incomplete Outlook condition field must be highlighted inline"
+        );
+        // Explicitly removing the condition via Remove must still allow Save cleanly.
+        assert!(v.w.submit_server(&format!("Remove {subj_idx}"), &v.ui).unwrap().is_none());
+        let saved = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect("explicitly removed Outlook condition must save cleanly")
+            .unwrap();
+        assert_eq!(saved["change"]["patch"]["conditions"]["subjectContains"], json!([]));
+    }
+    #[test]
+    fn r8_empty_sieve_check_ignores_existing_and_string_environment_hasflag() {
+        let script = concat!(
+            "require [\"variables\",\"environment\",\"imap4flags\"];\n",
+            "if string :is \"${x}\" \"\" { keep; }\n",
+            "if environment :is \"name\" \"\" { keep; }\n",
+            "if hasflag :is \"\" { keep; }\n",
+            "if header :is \"Subject\" \"\" { keep; }\n",
+            "if header :is \"From\" \"old@example.test\" { keep; }\n",
+        );
+        let mut v = completion_editor(script);
+        // Edit an unrelated field ("old@example.test" -> "new@example.test") -> must save cleanly!
+        let from_idx = v
+            .w
+            .fields
+            .iter()
+            .position(|f| f.value == "old@example.test")
+            .unwrap();
+        v.w.edit_field(from_idx, "new@example.test".into(), &v.ui);
+        let saved = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect("editing an unrelated field must not be blocked by pre-existing empty values or string/environment/hasflag")
+            .unwrap();
+        assert!(saved["change"]["patch"]["script"]
+            .as_str()
+            .unwrap()
+            .contains("new@example.test"));
+
+        // Clearing a previously non-empty header value to "" IS edited and must still be blocked.
+        let mut v2 = completion_editor(script);
+        let from_idx2 = v2
+            .w
+            .fields
+            .iter()
+            .position(|f| f.value == "old@example.test")
+            .unwrap();
+        v2.w.edit_field(from_idx2, "".into(), &v2.ui);
+        assert!(
+            v2.w.submit_server("Save", &v2.ui).is_err(),
+            "newly emptied header value must still be flagged"
+        );
+    }
+    #[test]
+    fn r8_locked_conflict_disables_inputs_pickers_combos_and_blocks_edits() {
+        let slint = include_str!("ui/desktop.slint");
+        assert!(
+            slint.contains("read-only: form-modal.conflict-locked;")
+                && slint.contains("accessible-enabled: !form-modal.conflict-locked;"),
+            "LineEdit/TextEdit in desktop.slint must be read-only (keeping select/copy) and expose disabled a11y state during conflict"
+        );
+        assert!(
+            slint.contains("locked: form-modal.conflict-locked;"),
+            "HeaderPicker must receive locked: form-modal.conflict-locked"
+        );
+        assert!(
+            slint.contains("if input.has-focus && !form-modal.conflict-locked:"),
+            "suggestions must be disabled/hidden during conflict lock"
+        );
+        assert!(
+            slint.contains("enabled: !form-modal.conflict-locked;"),
+            "ComboBox must be disabled during conflict lock"
+        );
+
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "mine".into(), &v.ui);
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "conflict": true,
+                "capabilities": {"sieve": "fileinto"},
+                "rules": [{"id": "main", "enabled": true, "script": r#"if header :is "Subject" "theirs" { keep; }"#}]
+            })),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_conflict_active());
+        assert_eq!(v.ui.get_rule_picker_open_index(), -1);
+        // Attempting to edit while conflict-locked must be rejected and preserve field value.
+        v.w.edit_field(val_idx, "tampered".into(), &v.ui);
+        assert_eq!(v.w.fields[val_idx].value.as_str(), "mine");
+        assert!(v.w.rule_edited(val_idx as i32, &v.ui).is_none());
+    }
+    #[test]
+    fn r8_recovery_dialog_matches_refreshed_state_and_omits_restore_when_gone() {
+        // Case 1: Refreshed state shows another script ("other_active") is now active.
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "main", "enabled": false, "script": "keep;", "structured": true},
+                    {"id": "other_active", "enabled": true, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        let msg = v.ui.get_form_message().to_string();
+        assert!(msg.contains("other_active"), "must name replacement active script: {msg}");
+        assert!(
+            !msg.to_lowercase().contains("no server rules"),
+            "must not claim filtering is off when another script is active: {msg}"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(!actions.iter().any(|a| a == "Turn back on"), "must not offer restore when another script is active: {actions:?}");
+
+        // Case 2: Refreshed state shows original script is GONE and no script is active.
+        let mut v2 = View::new(false, &[]);
+        v2.command("Rules").unwrap();
+        v2.run(Lane::List);
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete error""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": []
+            })),
+            &v2.ui,
+        );
+        let msg2 = v2.ui.get_form_message().to_string();
+        assert!(
+            msg2.to_lowercase().contains("no longer on the server")
+                && msg2.to_lowercase().contains("no server rules"),
+            "must report original gone and filtering off: {msg2}"
+        );
+        let actions2: Vec<String> = v2.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            !actions2.iter().any(|a| a == "Turn back on"),
+            "must NOT offer Turn back on when original script is gone: {actions2:?}"
+        );
+    }
+    #[test]
+    fn r8_preview_describes_local_sample_splits_unsupported_and_never_zero_of_n() {
+        // Evaluator distinguishes unsupported rule from unavailable data.
+        let mut ev_unsup = crate::server_rules::Evaluator::prepare(&json!({
+            "script": r#"if header :mime :is "Subject" "x" { keep; }"#
+        }))
+        .unwrap();
+        assert_eq!(
+            ev_unsup.outcome(&json!({"ruleHeaders":[["Subject","x"]]})),
+            Err("unsupported"),
+            "unknown :mime tag must report unsupported"
+        );
+        let mut ev_unavail = crate::server_rules::Evaluator::prepare(&json!({
+            "script": r#"if header :is "X-Custom" "x" { keep; }"#
+        }))
+        .unwrap();
+        assert_eq!(
+            ev_unavail.outcome(&json!({})),
+            Err("server"),
+            "missing headers must report server/data-unavailable"
+        );
+
+        // UI summary never says "Matched 0 of 50" when nothing could be evaluated, says local sample,
+        // and reports unsupported rule separately from unavailable data in EN and AR.
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            // All 50 unsupported:
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 0, "unsupported": 50, "needsBody": 0})),
+                &v.ui,
+            );
+            let sum_u = v.ui.get_rule_preview_summary().to_string();
+            let note_u = v.ui.get_rule_preview_note().to_string();
+            assert!(!sum_u.contains("0 of 50") && !sum_u.contains("0 من أصل 50"), "rtl={rtl} must not show 0 of 50: {sum_u}");
+            // All 50 data-unavailable:
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 50, "unsupported": 0, "needsBody": 0})),
+                &v.ui,
+            );
+            let sum_d = v.ui.get_rule_preview_summary().to_string();
+            let note_d = v.ui.get_rule_preview_note().to_string();
+            assert!(!sum_d.contains("0 of 50") && !sum_d.contains("0 من أصل 50"), "rtl={rtl} must not show 0 of 50: {sum_d}");
+            assert_ne!(sum_u, sum_d, "rtl={rtl} unsupported rule vs data unavailable summaries must be distinct");
+            assert_ne!(note_u, note_d, "rtl={rtl} unsupported rule vs data unavailable notes must be distinct");
+            if !rtl {
+                assert!(note_d.to_lowercase().contains("local sample"), "EN note must say local sample: {note_d}");
+                assert!(note_u.to_lowercase().contains("unsupported"), "EN unsupported note must say unsupported: {note_u}");
+                assert!(note_d.to_lowercase().contains("unavailable"), "EN data-unavailable note must say unavailable: {note_d}");
+            } else {
+                assert!(note_d.contains("عيّنة محلية"), "AR note must say local sample: {note_d}");
+                assert!(note_u.contains("غير مدعومة"), "AR unsupported note must say unsupported: {note_u}");
+            }
+        }
+    }
+    #[test]
+    fn r8_details_grows_recovery_dialog_without_collapsing_message() {
+        let slint = include_str!("ui/desktop.slint");
+        assert!(
+            slint.contains("root.form-height + (root.status-details != \"\" && root.status-details-open ? 84px : 0px)"),
+            "desktop.slint must grow dialog height when Details expands so form-message never collapses"
+        );
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied by server""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        assert!(v.ui.get_form_height() >= 190.0, "base confirmation height must leave room for message + details toggle");
+        assert!(!v.ui.get_form_message().is_empty());
+        assert!(!v.ui.get_status_details().is_empty());
+        v.ui.set_status_details_open(true);
+        assert!(v.ui.get_status_details_open());
+    }
+    #[test]
+    fn r8_live_validation_reschedules_after_busy_and_only_marks_checked_on_accept() {
+        let src = r#"if header :is "Subject" "old" { keep; }"#;
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "first".into(), &v.ui);
+        let rev1 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+
+        // 1. If busy when timer fires, rule_check_step must return RetryAfter and mark pending.
+        v.ui.set_busy(true);
+        assert!(
+            matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::RetryAfter(_)),
+            "busy UI must trigger RetryAfter instead of silently skipping"
+        );
+        assert!(v.w.take_pending_live_check().is_some(), "busy retry must record pending live check");
+
+        // 2. Once busy clears, request fires — but script is NOT marked checked until accepted.
+        v.ui.set_busy(false);
+        assert!(matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::Request(_)));
+
+        // 3. If result arrives while UI became busy again, rule_checked rejects it, requests retry,
+        //    and does NOT mark the script as checked.
+        v.ui.set_busy(true);
+        let needs_retry = v.w.rule_checked(Some(rev1), Ok(json!({"checked": true})), &v.ui);
+        assert!(needs_retry, "result dropped due to busy must request reschedule");
+        assert!(v.w.take_pending_live_check().is_some());
+
+        // 4. After busy clears, the same script is NOT skipped (it was never accepted) — wait/retry is returned.
+        v.ui.set_busy(false);
+        assert!(
+            matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::RetryAfter(_)),
+            "unaccepted script must not be skipped as already checked"
+        );
+
+        // 5. Simulate an edit and accepted check: only after accept does the script skip re-checking.
+        v.w.edit_field(val_idx, "second".into(), &v.ui);
+        let rev2 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        // Reset rate-limit by testing accept directly on rev2 after busy clears:
+        assert!(matches!(v.w.rule_check_step(rev2, &v.ui), LiveCheck::RetryAfter(_)));
+        let _ = v.w.rule_checked(Some(rev2), Ok(json!({"checked": true})), &v.ui);
+    }
+    #[test]
+    fn r8_pending_activate_only_cleared_by_matching_toggle_token() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let req = v.command("Toggle").unwrap().unwrap();
+        let tok = req["token"].as_u64().expect("Toggle activation must carry a request token");
+
+        // An unrelated successful `list` reply arrives first -> must NOT clear pending_activate!
+        let list_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            token: None,
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&list_op),
+            true,
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+
+        // Now the matching toggle conflict arrives with `tok` -> pending_activate must still be intact
+        // and open the activation confirmation naming "z_other".
+        let toggle_op = ServerRuleOp {
+            kind: "toggle".into(),
+            enabled: Some(true),
+            id: "extra".into(),
+            token: Some(tok),
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&toggle_op),
+            true,
+            Ok(json!({
+                "conflict": true,
+                "token": tok,
+                "opKind": "toggle",
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true},
+                    {"id": "z_other", "enabled": true, "script": "keep;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        assert!(
+            !v.ui.get_form().is_empty() && v.ui.get_form_message().contains("z_other"),
+            "matching toggle token conflict must still re-prompt naming z_other: {}",
+            v.ui.get_form_message()
+        );
+    }
+    #[test]
+    fn r8_delete_confirmation_short_title_isolated_name_and_arabic_copy() {
+        let script_name = "roundcube_very_long_production_filters_2026";
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": script_name, "enabled": true, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let idx = v.ui.get_rows().iter().position(|r| r.title == script_name).unwrap();
+            v.w.pick(idx, &v.ui).unwrap();
+            v.command("Delete").unwrap();
+            let title = v.ui.get_form_title().to_string();
+            let body = v.ui.get_form_message().to_string();
+            assert!(
+                !title.contains(script_name),
+                "rtl={rtl} delete dialog title must be short without full script name: {title}"
+            );
+            let isolated = format!("{}{script_name}{}", crate::bidi::FSI, crate::bidi::PDI);
+            assert!(
+                body.contains(&isolated),
+                "rtl={rtl} delete body must contain bidi-isolated script name: {body:?}"
+            );
+            if rtl {
+                assert!(
+                    body.contains("سيؤدي حذف البرنامج النصي")
+                        && body.contains("إلى إيقاف التصفية على الخادم حتى تفعّل برنامجًا آخر."),
+                    "Arabic delete confirmation copy mismatch: {body}"
+                );
+                assert!(
+                    !body.contains("جميع قواعد الخادم"),
+                    "Arabic delete confirmation must avoid 'جميع قواعد الخادم': {body}"
+                );
+            } else {
+                assert!(
+                    body.contains("will turn off server filtering"),
+                    "EN delete confirmation copy mismatch: {body}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r8_preview_plurals_en_and_ar() {
+        // English singular/plural for sample size.
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, false);
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One"], "total": 1, "serverOnly": 0})),
+                &v.ui,
+            );
+            let note1 = v.ui.get_rule_preview_note().to_string();
+            assert!(
+                note1.contains("1 recent message.") && !note1.contains("1 recent messages"),
+                "EN singular sample failed: {note1}"
+            );
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One", "Two"], "total": 5, "serverOnly": 0})),
+                &v.ui,
+            );
+            let note5 = v.ui.get_rule_preview_note().to_string();
+            assert!(note5.contains("5 recent messages."), "EN plural sample failed: {note5}");
+        }
+        // Arabic plural forms for matched count (1, 2, 3, 15) and sample count (1, 2, 3).
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+            for (count, expected) in [
+                (1usize, "تطابقت رسالة واحدة من أصل 20"),
+                (2usize, "تطابقت رسالتان من أصل 20"),
+                (3usize, "تطابقت 3 رسائل من أصل 20"),
+                (15usize, "تطابقت 15 رسالة من أصل 20"),
+            ] {
+                let items: Vec<String> = (1..=count).map(|i| format!("رسالة {i}")).collect();
+                v.w.server_result(
+                    "a",
+                    Ok(json!({"preview": items, "total": 20, "serverOnly": 0})),
+                    &v.ui,
+                );
+                assert_eq!(
+                    v.ui.get_rule_preview_summary().as_str(),
+                    expected,
+                    "Arabic plural mismatch for count={count}"
+                );
+            }
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": ["واحدة"], "total": 1, "serverOnly": 0})),
+                &v.ui,
+            );
+            assert!(
+                v.ui.get_rule_preview_note().contains("رسالة حديثة واحدة"),
+                "AR singular sample mismatch: {}",
+                v.ui.get_rule_preview_note()
+            );
         }
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
