@@ -29,26 +29,47 @@ pub fn system_dark() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn system_tool(name: &str, dirs: &[&std::path::Path]) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.contains('/') { return None; }
+    dirs.iter().map(|dir| dir.join(name)).find(|path| {
+        path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn probe(program: &str, args: &[&str]) -> Option<String> {
-    if !std::path::Path::new(program).is_absolute() { return None; }
-    let out = std::process::Command::new("/usr/bin/timeout")
-        .args(["0.5s", program]).args(args).output().ok()?;
+    use std::path::Path;
+    let dirs = [Path::new("/usr/bin"), Path::new("/bin")];
+    let out = std::process::Command::new(system_tool("timeout", &dirs)?)
+        .arg("2s").arg(system_tool(program, &dirs)?).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn theme_probe_rejects_path_lookup_and_bounds_wait() {
-    assert!(probe("gsettings", &[]).is_none());
-    assert!(probe("/usr/bin/true", &[]).is_some());
+fn theme_probe_uses_fixed_directories_and_bounds_wait() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = [temp.path().join("usr/bin"), temp.path().join("bin")];
+    let search = [dirs[0].as_path(), dirs[1].as_path()];
+    for dir in search.into_iter().rev() {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("gsettings");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(system_tool("gsettings", &search), Some(path));
+    }
+    assert!(system_tool("../gsettings", &search).is_none());
+    assert!(probe("true", &[]).is_some());
     let start = std::time::Instant::now();
-    assert!(probe("/usr/bin/sleep", &["10"]).is_none());
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(probe("sleep", &["10"]).is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(6));
 }
 
 #[cfg(target_os = "linux")]
 pub fn system_dark() -> bool {
-    if let Some(reply) = probe("/usr/bin/gdbus", &[
+    if let Some(reply) = probe("gdbus", &[
         "call", "--session", "--timeout", "1", "--dest", "org.freedesktop.portal.Desktop",
         "--object-path", "/org/freedesktop/portal/desktop", "--method",
         "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"
@@ -57,7 +78,7 @@ pub fn system_dark() -> bool {
         if reply.contains("uint32 2>") { return false; }
     }
     std::env::var("GTK_THEME").is_ok_and(|s| s.to_ascii_lowercase().contains("dark"))
-        || probe("/usr/bin/gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"])
+        || probe("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"])
             .is_some_and(|s| s.contains("prefer-dark"))
 }
 

@@ -397,7 +397,8 @@ mod tests {
         const CASE:&str = "BAREED_TEST_SWAP_ROOT";
         if let Some(root) = std::env::var_os(CASE) {
             let root = PathBuf::from(root);
-            assert!(root.starts_with(std::env::temp_dir()));
+            let temp = std::env::temp_dir().canonicalize().unwrap();
+            assert!(root.canonicalize().unwrap().starts_with(&temp));
             let current = root.join("current");
             let next = root.join("next");
             switch(&current,&next,|| Ok(()),&mut |_,_,tries| {

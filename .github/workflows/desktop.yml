@@ -101,7 +101,7 @@ jobs:
           $env:BAREED_TEST_SETUP = $setup[0].FullName
           $env:BAREED_TEST_DESKTOP = (Resolve-Path target/release/bareed-desktop.exe).Path
           $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
-          foreach ($case in 'legacy-0.6.33','upgrade','downgrade','fast','locked') {
+          foreach ($case in 'legacy-0.6.33','legacy-failure','upgrade','downgrade','fast','locked') {
             & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
           }
           $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"
@@ -115,6 +115,10 @@ jobs:
             $install = Start-Process $env:BAREED_TEST_SETUP -ArgumentList '--quiet' -WindowStyle Hidden -PassThru -Wait
             if ($install.ExitCode -ne 0) { throw 'Recovery fixture installation failed' }
             $env:BAREED_PAYLOAD = (Resolve-Path dist/windows-x64.tgz).Path
+            # Use the same isolated root for GetTempPath2W, Rust and the
+            # interrupted worker, independent of the runner's TMP defaults.
+            $env:TMP = $homeDir
+            $env:TEMP = $homeDir
             $env:BAREED_TEST_INTERRUPTED_UPDATE = '1'
             cargo test --release --locked -j 2 --features installer --bin bareed-setup -- interrupted_update_relaunches_managed_desktop --exact --nocapture
             if ($LASTEXITCODE) { throw 'Interrupted setup integration failed' }

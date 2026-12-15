@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.33")][string]$Case,
+  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.33","legacy-failure")][string]$Case,
   [Parameter(Mandatory)][string]$Setup
 )
 $ErrorActionPreference = "Stop"
@@ -40,16 +40,31 @@ if ($Case -in "fast","locked" -and [version]$version -lt [version]"0.6.34") {
 }
 try {
 switch ($Case) {
-  "legacy-0.6.33" {
-    [IO.File]::WriteAllText("$App\.bareed-version", "0.6.33")
+  { $_ -in "legacy-0.6.33","legacy-failure" } {
+    $failure = $Case -eq "legacy-failure"
+    $installed = if ($failure) { "999.0.0" } else { "0.6.33" }
+    [IO.File]::WriteAllText("$App\.bareed-version", $installed)
     [IO.File]::WriteAllText("$App\old-install", "legacy")
+    $old = Start-Iso "$App\Bareed.exe" ""
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path "$H\Local\Bareed\Desktop\theme.txt")) {
+      if ($old.HasExited -or $timer.Elapsed.TotalSeconds -gt 20) {throw "legacy client did not open its mailbox"}
+      Start-Sleep -Milliseconds 100
+    }
+    if ($old.HasExited) {throw "legacy client exited before setup"}
     $p = Start-Iso $Setup "--update"
-    if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0) {throw "legacy one-click update failed"}
+    if (!$old.WaitForExit(15000)) {throw "original client did not close"}
+    if (!$p.WaitForExit(30000) -or $p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result"}
     $b = Wait-Bareed 10000
-    if (!$b -or $b.CommandLine -match "update-failed" -or (Test-Path "$App\old-install") -or
-        (Get-Content "$App\.bareed-version").Trim() -ne $version) {throw "legacy setup did not replace and launch"}
-    "legacy --update installed $version and launched $($b.CommandLine)"
+    if (!$b -or $b.ProcessId -eq $old.Id -or $b.CommandLine -match "update-failed") {
+      throw "legacy client was not relaunched with compatible arguments"
+    }
+    $wanted = if ($failure) { $installed } else { $version }
+    if ((Test-Path "$App\old-install") -ne $failure -or
+        (Get-Content "$App\.bareed-version").Trim() -ne $wanted) {throw "wrong legacy installation after update"}
     Start-Sleep 3
+    if (!(Get-Bareed | Where-Object ProcessId -eq $b.ProcessId)) { throw "relaunched client exited" }
+    "legacy --update exit=$($p.ExitCode) closed $($old.Id) and relaunched $($b.ProcessId)"
   }
   "upgrade" {
     [IO.File]::WriteAllText("$App\.bareed-version", "0.1.0`n")

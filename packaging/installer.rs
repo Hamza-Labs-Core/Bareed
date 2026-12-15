@@ -33,13 +33,14 @@ fn legacy_desktop_relaunch_uses_no_unknown_flags() {
 struct Relaunch {
     dir: std::path::PathBuf,
     armed: bool,
+    legacy: bool,
 }
 impl Relaunch {
     fn launch(&mut self, failure: Option<&str>) -> Result<()> {
         install::recover(&self.dir)?;
         let mut command = Command::new(paths::executable(&self.dir));
         if let Some(reason) = failure {
-            if accepts_failure_flag(&install::version(&self.dir)?) {
+            if !self.legacy && accepts_failure_flag(&install::version(&self.dir)?) {
                 let _ = paths::write_failure(&self.dir, reason);
                 command.arg(paths::UPDATE_FAILED);
             }
@@ -96,42 +97,42 @@ fn image_digest(file: &mut std::fs::File) -> Result<String> {
 
 fn with_worker_image<T>(
     exe: &std::path::Path,
-    expected: Option<&str>,
+    expected: &str,
     spawn: impl FnOnce(&std::path::Path) -> Result<T>,
 ) -> Result<T> {
     #[cfg(windows)]
     let (_directory, mut file, exe) = paths::open_image(exe)?;
     #[cfg(unix)]
     let mut file = std::fs::File::open(exe)?;
-    if let Some(expected) = expected {
-        if image_digest(&mut file)? != expected {
-            return Err("Installer verification failed".into());
-        }
+    if image_digest(&mut file)? != expected {
+        return Err("Installer verification failed".into());
     }
     spawn(exe.as_ref())
 }
 
-fn supervise() -> Result<()> {
+fn supervise(dir: &std::path::Path) -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(2).collect();
+    // Legacy clients unlink their verified setup as soon as it starts.
+    // Use the running image without looking it up or spawning it again.
+    let Some(expected) = update_digest(&args)? else {
+        return apply_update(dir);
+    };
     // /proc/self/exe still names the sealed image after staging is unlinked.
     #[cfg(target_os = "linux")]
     let exe = std::path::PathBuf::from("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let exe = env::current_exe()?;
-    let args: Vec<_> = env::args_os().skip(2).collect();
-    let child = update_digest(&args).and_then(|expected| {
-        with_worker_image(&exe, expected, |image| {
-            Ok(Command::new(image).arg("--apply-update")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()).spawn()?)
-        })
+    let child = with_worker_image(&exe, expected, |image| {
+        Ok(Command::new(image).arg("--apply-update")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).spawn()?)
     });
     #[cfg(target_os = "macos")]
     remove_private_image(&exe, &env::temp_dir());
     worker_result(child?)
 }
 
-// 0.6.33 verified the download and passed only --update. Still pin its
-// image, but never treat an incomplete modern invocation as legacy.
+// Only bare --update is legacy. Reject partial modern invocations.
 fn update_digest(args: &[std::ffi::OsString]) -> Result<Option<&str>> {
     match args {
         [] => Ok(None),
@@ -146,11 +147,7 @@ fn bare_update_is_the_only_legacy_invocation() {
     assert_eq!(update_digest(&[]).unwrap(), None);
     assert!(update_digest(&["en".into(), "Dark".into()]).is_err());
     assert!(update_digest(&["en".into(), "Dark".into(), "".into()]).is_err());
-    let exe = env::current_exe().unwrap();
-    with_worker_image(&exe, update_digest(&[]).unwrap(), |path| {
-        assert_eq!(path.canonicalize()?, exe.canonicalize()?);
-        Ok(())
-    }).unwrap();
+    assert_eq!(update_digest(&["en".into(), "Dark".into(), "abc:1".into()]).unwrap(), Some("abc:1"));
 }
 
 #[cfg(target_os = "macos")]
@@ -224,7 +221,7 @@ fn start() -> Result<()> {
         // the swap, the worker is the only process left to bring Bareed back.
         if !supervisor_present(std::io::stdout().lock()) {
             let reason = result.as_ref().err().map(ToString::to_string);
-            Relaunch { dir, armed: true }.launch(reason.as_deref())?;
+            Relaunch { dir, armed: true, legacy: false }.launch(reason.as_deref())?;
         }
         return result;
     }
@@ -232,6 +229,7 @@ fn start() -> Result<()> {
     let mut guard = Relaunch {
         dir: dir.clone(),
         armed: automatic,
+        legacy: automatic && env::args_os().nth(2).is_none(),
     };
     let dark = if automatic {
         match env::args_os().nth(3).as_deref().and_then(|s| s.to_str()) {
@@ -260,8 +258,9 @@ fn start() -> Result<()> {
         center(&ui);
         ui.show()?;
         let (tx, rx) = std::sync::mpsc::channel();
+        let target = dir.clone();
         std::thread::Builder::new().spawn(move || {
-            let result = std::panic::catch_unwind(|| supervise().map_err(|e| e.to_string()))
+            let result = std::panic::catch_unwind(|| supervise(&target).map_err(|e| e.to_string()))
                 .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
             let _ = tx.send(result);
             // A direct quit before run_event_loop starts targets the previous
@@ -479,7 +478,7 @@ fn worker_rejects_replaced_setup_before_spawn() {
     let marker = temp.path().join("started");
     std::fs::rename(&exe, temp.path().join("original")).unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-    let result = with_worker_image(&exe, Some(&expected), |image| {
+    let result = with_worker_image(&exe, &expected, |image| {
         Ok(Command::new(image)
             .args(["--exact", "worker_rejects_replaced_setup_before_spawn"])
             .env("BAREED_STUB_MARKER", &marker).status()?)
@@ -501,7 +500,8 @@ fn interrupted_update_relaunches_managed_desktop() {
     // worker at the rename checkpoint. No shipping interrupt switch.
     if env::var_os("BAREED_TEST_INTERRUPTED_UPDATE").is_none() { return; }
     let dir = paths::destination().unwrap();
-    assert!(dir.starts_with(env::temp_dir()));
+    let temp = env::temp_dir().canonicalize().unwrap();
+    assert!(dir.canonicalize().unwrap().starts_with(&temp));
     let root = dir.parent().unwrap();
     let next = root.join("next");
     std::fs::create_dir(&next).unwrap();
@@ -514,5 +514,5 @@ fn interrupted_update_relaunches_managed_desktop() {
     let reason = worker_result(child).unwrap_err().to_string();
     assert_eq!(reason, "Setup stopped unexpectedly.");
     assert!(!dir.exists());
-    Relaunch { dir, armed: true }.launch(Some(&reason)).unwrap();
+    Relaunch { dir, armed: true, legacy: false }.launch(Some(&reason)).unwrap();
 }

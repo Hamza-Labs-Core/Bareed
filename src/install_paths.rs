@@ -159,11 +159,28 @@ pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
 #[cfg(unix)]
 #[allow(dead_code)]
 pub fn launch_managed(dir: &Path) -> crate::Result<()> {
+    launch_with_timeout(dir, std::time::Duration::from_secs(10))
+}
+
+#[cfg(unix)]
+fn launch_with_timeout(dir: &Path, limit: std::time::Duration) -> crate::Result<()> {
     // Normal launches coexist with an open mailbox. Only the rename needs
     // exclusive access. Recheck after changing lock mode in case setup won.
     let guard = lock(dir)?;
+    let start = std::time::Instant::now();
+    let wait = || {
+        let remaining = limit.saturating_sub(start.elapsed());
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
+    };
     loop {
-        guard.lock_shared()?;
+        if start.elapsed() >= limit {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out waiting for Bareed Setup").into());
+        }
+        match guard.try_lock_shared() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => { wait(); continue; }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
         if dir.try_exists()? { break; }
         guard.unlock()?;
         match guard.try_lock() {
@@ -175,7 +192,7 @@ pub fn launch_managed(dir: &Path) -> crate::Result<()> {
                 }
                 guard.unlock()?;
             }
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(fs::TryLockError::WouldBlock) => wait(),
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
@@ -196,4 +213,18 @@ pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
     let value = fs::read_to_string(marker)
         .map_err(|_| "Existing folder is not managed by Bareed Setup")?;
     Ok(value.trim().parse()?)
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_deadline_covers_setup_and_recovery_contention() {
+    let temp = tempfile::tempdir().unwrap();
+    let current = temp.path().join("current");
+    let holder = lock(&current).unwrap();
+    for exclusive in [true, false] {
+        if exclusive { holder.lock().unwrap(); } else { holder.lock_shared().unwrap(); }
+        let error = launch_with_timeout(&current, std::time::Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+        holder.unlock().unwrap();
+    }
 }

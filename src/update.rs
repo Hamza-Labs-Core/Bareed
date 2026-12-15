@@ -139,7 +139,12 @@ fn remember_release(cache: &std::path::Path, version: &Version, published: u64) 
         crate::security::nofollow(&mut options, &path)?;
         let file = options.open(&path)?;
         crate::security::private_file(&file)?;
-        let (_, time): (String, u64) = serde_json::from_reader(file.take(512))?;
+        let (last, time): (String, u64) = serde_json::from_reader(file.take(512))?;
+        // Verification precedes download. Retrying the same signed release
+        // must remain possible after a failed transfer or an app restart.
+        if published == time && last == version.to_string() {
+            return Ok(());
+        }
         if published <= time {
             return Err(crate::i18n::tr("Outdated release information").into());
         }
@@ -676,7 +681,7 @@ mod tests {
         assert!(now > 0);
         assert!(remember("9.0.0", now - 1).is_err());
         remember("1.2.0", now).unwrap();
-        assert!(remember("1.2.0", now).is_err());
+        remember("1.2.0", now).unwrap(); // retry after a failed download or a restart
         assert!(remember("1.3.0", now).is_err());
         remember("1.1.9", now + 2).unwrap();
         assert!(remember("1.4.0", now + 1).is_err());
@@ -906,7 +911,12 @@ mod tests {
             .unwrap()
             .replace("0.4.0", "0.5.0");
         assert!(verify_at(tampered.as_bytes(), "0.3.0").is_err());
-        let asset = verify_at(&data, "0.3.0").unwrap().unwrap().asset;
+        let cache = tempfile::tempdir().unwrap();
+        let retry = || verify(&data, &key.verifying_key(), "0.3.0", cache.path()).unwrap().unwrap();
+        let first = retry();
+        assert!(stage(&b"bad"[..], &first.asset, cache.path()).is_err());
+        let asset = retry().asset;
+        assert_eq!(asset.sha256, first.asset.sha256);
         let dir = tempfile::tempdir().unwrap();
         for invalid in ["tes", "fake", "test!"] {
             assert!(stage(invalid.as_bytes(), &asset, dir.path()).is_err());
