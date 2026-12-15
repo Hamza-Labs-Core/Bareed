@@ -28,7 +28,11 @@ function Wait-Bareed([int]$ms) {
 }
 function Close-Fixture { Get-Bareed | ForEach-Object { $owned = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($owned -and $owned.Path -eq "$App\Bareed.exe") { [void]$owned.CloseMainWindow() } } }
 
-$p = Start-Iso $Setup "--quiet"
+$initial = $Setup
+if ($Case -eq "legacy-0.6.33") {
+  $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP).Path
+}
+$p = Start-Iso $initial "--quiet"
 if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0) {throw "fixture installation failed"}
 $version = (Get-Content "$App\.bareed-version").Trim()
 "install --quiet exit=$($p.ExitCode) marker=$((Get-Content "$App\.bareed-version").Trim())"
@@ -43,27 +47,44 @@ switch ($Case) {
   { $_ -in "legacy-0.6.33","legacy-failure" } {
     $failure = $Case -eq "legacy-failure"
     $installed = if ($failure) { "999.0.0" } else { "0.6.33" }
-    [IO.File]::WriteAllText("$App\.bareed-version", $installed)
+    if ($failure) {
+      [IO.File]::WriteAllText("$App\.bareed-version", $installed)
+    } elseif ($version -ne "0.6.33") {
+      throw "Expected the released 0.6.33 client"
+    }
     [IO.File]::WriteAllText("$App\old-install", "legacy")
     $old = Start-Iso "$App\Bareed.exe" ""
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    while (!(Test-Path "$H\Local\Bareed\Desktop\theme.txt")) {
+    while (!(Test-Path "$H\Local\Bareed\Desktop\mail.rocks\CURRENT")) {
       if ($old.HasExited -or $timer.Elapsed.TotalSeconds -gt 20) {throw "legacy client did not open its mailbox"}
       Start-Sleep -Milliseconds 100
     }
     if ($old.HasExited) {throw "legacy client exited before setup"}
+    $reasonDir = "$H\Local\Programs\Bareed"
+    $reason = ".bareed-update-failed"
+    $watch = [IO.FileSystemWatcher]::new($reasonDir, $reason)
+    $eventId = "consumed-$([guid]::NewGuid())"
+    Register-ObjectEvent -InputObject $watch -EventName Deleted -SourceIdentifier $eventId | Out-Null
+    $watch.EnableRaisingEvents = $true
     $p = Start-Iso $Setup "--update"
     if (!$old.WaitForExit(15000)) {throw "original client did not close"}
     if (!$p.WaitForExit(30000) -or $p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result"}
     $b = Wait-Bareed 10000
-    if (!$b -or $b.ProcessId -eq $old.Id -or $b.CommandLine -match "update-failed") {
+    if (!$b -or $b.ProcessId -eq $old.Id -or (($b.CommandLine -match "--update-failed") -ne $failure)) {
       throw "legacy client was not relaunched with compatible arguments"
     }
-    $wanted = if ($failure) { $installed } else { $version }
+    $wanted = if ($failure) { $installed } else { $env:BAREED_TEST_VERSION }
+    if ($failure -and !(Wait-Event -SourceIdentifier $eventId -Timeout 10)) {
+      throw "relaunched desktop did not consume the failure reason"
+    }
     if ((Test-Path "$App\old-install") -ne $failure -or
         (Get-Content "$App\.bareed-version").Trim() -ne $wanted) {throw "wrong legacy installation after update"}
     Start-Sleep 3
     if (!(Get-Bareed | Where-Object ProcessId -eq $b.ProcessId)) { throw "relaunched client exited" }
+    if ((Test-Path (Join-Path $reasonDir $reason)) -or
+        (!$failure -and (Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue))) {
+      throw "failure reason file disagrees with the legacy update outcome"
+    }
     "legacy --update exit=$($p.ExitCode) closed $($old.Id) and relaunched $($b.ProcessId)"
   }
   "upgrade" {
@@ -153,4 +174,10 @@ public class RequestGate {
     "failure consumed and mailbox reopened"
   }
 }
-} finally { Close-Fixture }
+} finally {
+  if ($watch) {
+    Unregister-Event -SourceIdentifier $eventId
+    $watch.Dispose()
+  }
+  Close-Fixture
+}

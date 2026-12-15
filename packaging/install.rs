@@ -1,4 +1,4 @@
-#[cfg(any(windows, test))]
+#[cfg(test)]
 use std::path::PathBuf;
 use crate::{paths::*, Result, VERSION};
 use flate2::read::GzDecoder;
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub fn marker(dir: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     return dir.join("Contents/Resources/.bareed-version");
@@ -27,18 +27,8 @@ pub fn recover(dir:&Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 pub use crate::paths::managed_version as version;
 
-#[cfg(windows)]
-pub fn version(dir: &Path) -> Result<semver::Version> {
-    if !plain(dir,true) || !plain(&executable(dir),false) || !plain(&marker(dir),false) {
-        return Err("Unexpected installation directory".into());
-    }
-    let value = fs::read_to_string(marker(dir))
-        .map_err(|_| "Existing folder is not managed by Bareed Setup")?;
-    Ok(value.trim().parse()?)
-}
 /// Windows keeps a folder busy for a moment after Bareed, its helper
 /// processes or a virus scan let go of a file in it. Retry sharing and
 /// access errors for a while before giving up. `hold` hears about each retry

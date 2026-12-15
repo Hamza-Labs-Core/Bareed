@@ -402,7 +402,7 @@ fi
                 }
                 if let Some(status) = child.try_wait()? {
                     if status.code() != Some(1) { return Err(format!("Unexpected setup status {status}").into()); }
-                    let expected_arg = if legacy { "no-args" } else { "--update-failed" };
+                    let expected_arg = "--update-failed";
                     if fs::read_to_string(&relaunched).as_deref().ok() == Some(expected_arg) {
                         break;
                     }
@@ -414,15 +414,80 @@ fi
             if !fs::read_to_string(&log)?.contains("A newer version is already installed.") {
                 return Err(format!("Setup stopped before downgrade validation (legacy={legacy})").into());
             }
-            if !legacy && fs::read_to_string(&reason)? != "A newer version is already installed." {
+            if fs::read_to_string(&reason)? != "A newer version is already installed." {
                 return Err("Automatic setup did not reach the version check".into());
             }
-            if legacy && reason.exists() {
-                return Err("Legacy relaunch left an unreadable failure flag".into());
-            }
         }
+        legacy_upgrade(&setup, target, &version)?;
     }
     println!("setup installed {version} twice");
+    Ok(())
+}
+
+/// Reproduce the 0.6.33 client dropping its staged setup immediately after
+/// spawn. CI supplies the official release installer for the initial install.
+#[cfg(unix)]
+fn legacy_upgrade(setup: &Path, target: &str, version: &str) -> Result {
+    let home = tempfile::tempdir()?;
+    let h = home.path();
+    let data = h.join(".local/share");
+    let mac = target == "macos-arm64";
+    let base = if mac { h.join("Applications") } else { h.join(".local/opt/Bareed") };
+    let current = base.join(if mac { "Bareed.app" } else { "current" });
+    let marker = current.join(if mac { "Contents/Resources/.bareed-version" } else { ".bareed-version" });
+    let profile = if mac { h.join("Library/Application Support") } else { data.clone() };
+    fs::create_dir_all(&profile)?;
+    let legacy = env::var_os("BAREED_LEGACY_SETUP");
+    let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
+    install.arg("--quiet").env("HOME", h).env("XDG_DATA_HOME", &data);
+    status(install)?;
+    if legacy.is_none() {
+        fs::write(&marker, "0.6.33")?;
+    }
+    if fs::read_to_string(&marker)?.trim() != "0.6.33" {
+        return Err("Expected a 0.6.33 installation".into());
+    }
+    let staged = h.join("BareedSetup");
+    fs::copy(setup, &staged)?;
+    let mut update = Command::new(&staged).arg("--update")
+        .env("HOME", h).env("XDG_DATA_HOME", &data).spawn()?;
+    fs::remove_file(staged)?;
+    let start = Instant::now();
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
+    let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
+    loop {
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err("Legacy update did not relaunch a working desktop".into());
+        }
+        if let Some(status) = update.try_wait()? {
+            if !status.success() { return Err(format!("Legacy setup failed with {status}").into()); }
+            if fs::read_to_string(&marker)?.trim() != version || !base.join(".bareed-previous").is_dir() {
+                return Err("Legacy setup did not replace the installation".into());
+            }
+            if database.is_file() {
+                match lock.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                    Ok(()) => lock.unlock()?,
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Close only this isolated installation through its normal setup request.
+    let request = fs::OpenOptions::new().create(true).truncate(false)
+        .read(true).write(true).open(base.join(".bareed-quit"))?;
+    request.try_lock()?;
+    let closing = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if closing.elapsed() < Duration::from_secs(20) =>
+                thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    println!("legacy 0.6.33 -> {version} opened the mailbox after setup was unlinked");
     Ok(())
 }
 

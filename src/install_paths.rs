@@ -159,11 +159,19 @@ pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
 #[cfg(unix)]
 #[allow(dead_code)]
 pub fn launch_managed(dir: &Path) -> crate::Result<()> {
-    launch_with_timeout(dir, std::time::Duration::from_secs(10))
+    let _guard = launch_guard(dir, LAUNCH_WAIT)?;
+    managed_version(dir)?;
+    std::process::Command::new(executable(dir)).spawn()?;
+    Ok(())
 }
 
-#[cfg(unix)]
-fn launch_with_timeout(dir: &Path, limit: std::time::Duration) -> crate::Result<()> {
+#[allow(dead_code)]
+pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// The returned shared lock must outlive validation and process creation.
+/// Never restore a backup while another installer owns the swap.
+#[allow(dead_code)]
+pub fn launch_guard(dir: &Path, limit: std::time::Duration) -> crate::Result<fs::File> {
     // Normal launches coexist with an open mailbox. Only the rename needs
     // exclusive access. Recheck after changing lock mode in case setup won.
     let guard = lock(dir)?;
@@ -181,14 +189,17 @@ fn launch_with_timeout(dir: &Path, limit: std::time::Duration) -> crate::Result<
             Err(fs::TryLockError::WouldBlock) => { wait(); continue; }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        if dir.try_exists()? { break; }
+        if dir.try_exists()? { return Ok(guard); }
         guard.unlock()?;
         match guard.try_lock() {
             Ok(()) => {
                 if !dir.try_exists()? {
                     let previous = dir.parent().unwrap().join(".bareed-previous");
                     managed_version(&previous)?;
-                    fs::rename(previous, dir)?;
+                    match fs::rename(previous, dir) {
+                        Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => wait(),
+                        other => other?,
+                    }
                 }
                 guard.unlock()?;
             }
@@ -196,16 +207,12 @@ fn launch_with_timeout(dir: &Path, limit: std::time::Duration) -> crate::Result<
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    managed_version(dir)?;
-    std::process::Command::new(executable(dir)).spawn()?;
-    Ok(())
 }
 
-#[cfg(unix)]
 pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
     #[cfg(target_os = "macos")]
     let marker = dir.join("Contents/Resources/.bareed-version");
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     let marker = dir.join(".bareed-version");
     if !plain(dir, true) || !plain(&executable(dir), false) || !plain(&marker, false) {
         return Err("Unexpected installation directory".into());
@@ -215,16 +222,57 @@ pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
     Ok(value.trim().parse()?)
 }
 
-#[cfg(unix)]
 #[test]
 fn launch_deadline_covers_setup_and_recovery_contention() {
     let temp = tempfile::tempdir().unwrap();
+    assert!(LAUNCH_WAIT >= std::time::Duration::from_secs(90));
     let current = temp.path().join("current");
     let holder = lock(&current).unwrap();
     for exclusive in [true, false] {
         if exclusive { holder.lock().unwrap(); } else { holder.lock_shared().unwrap(); }
-        let error = launch_with_timeout(&current, std::time::Duration::from_millis(50)).unwrap_err();
+        let error = launch_guard(&current, std::time::Duration::from_millis(50)).unwrap_err();
         assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
         holder.unlock().unwrap();
     }
+}
+
+#[test]
+fn launch_waits_for_swap_and_keeps_shared_lock_through_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let current = temp.path().join("current");
+    let previous = temp.path().join(".bareed-previous");
+    let marker = |path: &Path| {
+        if cfg!(target_os = "macos") { path.join("Contents/Resources/.bareed-version") }
+        else { path.join(".bareed-version") }
+    };
+    let fixture = |dir: &Path, version: &str| {
+        fs::create_dir_all(executable(dir).parent().unwrap()).unwrap();
+        fs::create_dir_all(marker(dir).parent().unwrap()).unwrap();
+        fs::write(executable(dir), b"fixture").unwrap();
+        fs::write(marker(dir), version).unwrap();
+    };
+    let swap = lock(&current).unwrap();
+    swap.lock().unwrap();
+    fixture(&previous, "0.6.33");
+    let pending = current.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let launch = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        launch_guard(&pending, LAUNCH_WAIT).unwrap()
+    });
+    rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!current.exists() && !launch.is_finished());
+    fixture(&current, "0.6.34");
+    swap.unlock().unwrap();
+    let guard = launch.join().unwrap();
+    assert!(matches!(swap.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    assert_eq!(managed_version(&current).unwrap().to_string(), "0.6.34");
+    drop(guard);
+    swap.try_lock().unwrap();
+    fs::rename(&current, temp.path().join("abandoned")).unwrap();
+    swap.unlock().unwrap();
+    let _guard = launch_guard(&current, LAUNCH_WAIT).unwrap();
+    assert_eq!(managed_version(&current).unwrap().to_string(), "0.6.33");
+    assert!(!previous.exists());
 }

@@ -86,8 +86,32 @@ jobs:
           cargo xtask smoke
       - run: cargo xtask package ${{ matrix.platform }}
       - run: cargo xtask setup ${{ matrix.platform }} --test
+      - name: Fetch pinned Bareed 0.6.33 installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $digests = @{
+            'windows-x64' = '3d020f7cc433e96bc8466e6815f15bf50e134092de1a6cdbab0bdb437a81e61f'
+            'macos-arm64' = '8e5d50c3d6d7ee24a43bb339fbf4ab419f17a369969ee3f6eb474622c0ce279a'
+            'linux-x64' = '99a0b7e96cad0d7dadc3da021549b09819c31d650319cbbbd40908e92a49a458'
+          }
+          $asset = "BareedSetup-0.6.33-$env:PLATFORM"
+          if ($IsWindows) { $asset += '.exe' }
+          $legacy = Join-Path $env:RUNNER_TEMP $asset
+          gh release download v0.6.33 --repo Hamza-Labs-Core/Bareed --pattern $asset --dir $env:RUNNER_TEMP --clobber
+          if ($LASTEXITCODE -or (Get-FileHash $legacy).Hash -ne $digests[$env:PLATFORM]) {
+            throw 'Could not verify the released 0.6.33 installer'
+          }
+          if (!$IsWindows) { chmod 700 $legacy }
+          "BAREED_LEGACY_SETUP=$legacy" >> $env:GITHUB_ENV
       - if: runner.os == 'Linux'
-        run: xvfb-run -a cargo xtask test-setup ${{ matrix.platform }}
+        run: |
+          dbus-run-session -- bash -ec '
+            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+            xvfb-run -a cargo xtask test-setup ${{ matrix.platform }}
+          '
       - if: runner.os != 'Linux'
         run: cargo xtask test-setup ${{ matrix.platform }}
       - name: Windows one-click updates and recovery
