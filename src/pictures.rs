@@ -3331,7 +3331,7 @@ fn effective_href_host(href: &str) -> Option<String> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkMismatch {
     shown: String,
     target: String,
@@ -3371,13 +3371,30 @@ fn link_text_mismatch(
     None
 }
 
-pub(crate) fn has_link_domain_mismatch(html: &str) -> bool {
-    first_link_mismatch(html, None).is_some()
+/// Returns true if a message's JSON `flags` array contains a junk flag
+/// (ignoring read/unread `\Seen` or starred `\Flagged` transitions).
+pub(crate) fn is_junk_flag_list(flags: Option<&Value>) -> bool {
+    flags
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_junk_label))
+}
+
+/// Returns true iff updating a message's HTML changes its link-mismatch
+/// assessment (checked both without and with the sender's own-domain exception),
+/// so harmless HTML/read-state updates do not flicker cached BIMI logos.
+pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str) -> bool {
+    if old_html == new_html {
+        return false;
+    }
+    let sender_dom = address_domain(sender).filter(|d| !is_shared_mailbox_domain(d));
+    let own = sender_dom.as_deref();
+    first_link_mismatch(old_html, None) != first_link_mismatch(new_html, None)
+        || first_link_mismatch(old_html, own) != first_link_mismatch(new_html, own)
 }
 
 #[cfg(test)]
 fn link_domain_mismatch(html: &str) -> bool {
-    has_link_domain_mismatch(html)
+    first_link_mismatch(html, None).is_some()
 }
 
 /// Keep the first deceptive pair so the warning describes exactly what blocked pictures.

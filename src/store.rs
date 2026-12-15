@@ -450,6 +450,10 @@ pub struct Entry {
     pub tab: String,
     /// The message's folder, in a search of all folders; empty otherwise.
     pub folder: String,
+    /// True on a conversation summary row whose messages come from more than one
+    /// distinct sender (so a single verified checkmark never implies every
+    /// participant in the thread is verified).
+    pub mixed_senders: bool,
     /// Where the next page starts when this row ends one (ungrouped lists
     /// and searches); None otherwise.
     pub cursor: Option<Cursor>,
@@ -805,14 +809,17 @@ pub struct Store {
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
     picture_policy_epoch: AtomicU64,
-    /// Monotonic epoch bumped ONLY for global BIMI policy changes (blocked senders
-    /// list or show-sender-logos toggle), never for unrelated message updates.
+    /// Monotonic epoch bumped ONLY for global BIMI policy changes (such as the
+    /// show-sender-logos toggle), never for unrelated message or single-sender updates.
     bimi_policy_epoch: AtomicU64,
     /// Per-message BIMI metadata stamps bumped only for the specific `(account, id)`
     /// whose BIMI-relevant fields changed, so updating one message never invalidates
     /// another row's cached logo.
     bimi_message_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
-    /// Monotonic sequence source for `bimi_message_stamps`.
+    /// Per-sender/domain BIMI stamps bumped when a single sender or domain is blocked,
+    /// unblocked, or has picture permission changed — keeping unrelated senders cached.
+    bimi_sender_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
+    /// Monotonic sequence source for `bimi_message_stamps` and `bimi_sender_stamps`.
     bimi_stamp_seq: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
@@ -1279,6 +1286,7 @@ impl Store {
             picture_policy_epoch: AtomicU64::new(0),
             bimi_policy_epoch: AtomicU64::new(0),
             bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_sender_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_stamp_seq: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
@@ -1350,6 +1358,7 @@ impl Store {
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
+                bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
                 _fd_lease,
@@ -1412,6 +1421,7 @@ impl Store {
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
+                bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
                 _fd_lease,
@@ -4495,6 +4505,7 @@ impl Store {
                 row.pinned |= split_key(&k)[tag_index - 1].first().is_some_and(|b| *b < b'c');
             }
             row.members = ids;
+            row.mixed_senders = senders.len() > 1;
             if senders.len() > 1 {
                 let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
                 if senders.len() > 3 {
@@ -4915,7 +4926,7 @@ impl Store {
             None => msg,
         };
         if let Some(old) = old {
-            if [
+            let meta_changed = [
                 "folder",
                 "isJunk",
                 "junk",
@@ -4930,14 +4941,30 @@ impl Store {
                 "bimiSelectorDkimSignatures",
                 "labels",
                 "gmailLabels",
-                "flags",
                 "from",
-                "html",
-                "pictureHtml",
             ]
             .iter()
-            .any(|f| old.get(*f) != msg.get(*f))
-            {
+            .any(|f| old.get(*f) != msg.get(*f));
+            let junk_flag_changed = crate::pictures::is_junk_flag_list(old.get("flags"))
+                != crate::pictures::is_junk_flag_list(msg.get("flags"));
+            let html_link_changed = {
+                let old_html = old
+                    .get("pictureHtml")
+                    .or_else(|| old.get("html"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let new_html = msg
+                    .get("pictureHtml")
+                    .or_else(|| msg.get("html"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let sender = msg
+                    .pointer("/from/emailAddress/address")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                crate::pictures::link_mismatch_changed(old_html, new_html, sender)
+            };
+            if meta_changed || junk_flag_changed || html_link_changed {
                 self.bump_bimi_message_stamp(account, id);
             }
             if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
@@ -5978,6 +6005,30 @@ impl Store {
             .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
             .unwrap_or(0)
     }
+    pub(crate) fn bimi_effective_stamp(&self, account: &str, id: &str, sender: &str) -> u64 {
+        let msg = self.bimi_message_stamp(account, id);
+        let norm = sender.trim().to_ascii_lowercase();
+        let (addr_stamp, dom_stamp) = if norm.is_empty() {
+            (0, 0)
+        } else if let Ok(m) = self.bimi_sender_stamps.read() {
+            let a = m.get(&(account.to_owned(), norm.clone())).copied().unwrap_or(0);
+            let d = norm
+                .rsplit_once('@')
+                .map(|(_, dom)| dom.trim_start_matches('@').to_owned())
+                .and_then(|dom| m.get(&(account.to_owned(), dom)).copied())
+                .unwrap_or(0);
+            (a, d)
+        } else {
+            (0, 0)
+        };
+        if msg == 0 && addr_stamp == 0 && dom_stamp == 0 {
+            return 0;
+        }
+        let mut h = msg.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= addr_stamp.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= dom_stamp.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^ (h >> 30)
+    }
     pub(crate) fn bump_bimi_message_stamp(&self, account: &str, id: &str) {
         let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut m) = self.bimi_message_stamps.write() {
@@ -5987,6 +6038,36 @@ impl Store {
                 self.bump_bimi_policy_epoch();
             }
             m.insert(key, next);
+        }
+    }
+    pub(crate) fn bump_bimi_sender_stamp(&self, account: &str, sender_or_domain: &str) {
+        let norm = sender_or_domain
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut m) = self.bimi_sender_stamps.write() {
+            let key = (account.to_owned(), norm);
+            if m.len() >= 4_096 && !m.contains_key(&key) {
+                m.clear();
+                self.bump_bimi_policy_epoch();
+            }
+            m.insert(key, next);
+        }
+    }
+    fn bump_bimi_blocked_diff(&self, account: &str, old_blocked: &[String], new_blocked: &[String]) {
+        for entry in old_blocked {
+            if !new_blocked.iter().any(|n| n.eq_ignore_ascii_case(entry)) {
+                self.bump_bimi_sender_stamp(account, entry);
+            }
+        }
+        for entry in new_blocked {
+            if !old_blocked.iter().any(|o| o.eq_ignore_ascii_case(entry)) {
+                self.bump_bimi_sender_stamp(account, entry);
+            }
         }
     }
     /// Publishes the Privacy toggle synchronously to shared state on the UI
@@ -6104,54 +6185,6 @@ impl Store {
         self.db
             .put(self.bimi_cache_key("crl", crl_url), self.pack(value))?;
         Ok(())
-    }
-    /// Atomically claims a daily per-organizational-domain subdomain lookup slot
-    /// (HMAC-keyed, encrypted at rest) to block per-recipient subdomain tracking beacons.
-    /// Returns `Ok(true)` if `from_domain` is already recorded or within `max_per_day`,
-    /// or `Ok(false)` once `max_per_day` distinct subdomains have been queried in the
-    /// current 24-hour window.
-    pub fn claim_bimi_subdomain_slot(
-        &self,
-        org_domain: &str,
-        from_domain: &str,
-        now_secs: i64,
-        max_per_day: usize,
-    ) -> Result<bool> {
-        let k = self.bimi_cache_key("subbudget", org_domain);
-        self.retrying(|| {
-            let tx = self.tx();
-            let mut window_start = now_secs;
-            let mut subdomains: Vec<String> = Vec::new();
-            if let Some(raw) = tx.get_for_update(&k, true)? {
-                if let Ok(v) = self.unpack(&raw) {
-                    let ws = v["window_start"].as_i64().unwrap_or(now_secs);
-                    if now_secs >= ws && now_secs.saturating_sub(ws) < 86_400 {
-                        window_start = ws;
-                        if let Some(arr) = v["subdomains"].as_array() {
-                            for item in arr {
-                                if let Some(s) = item.as_str() {
-                                    subdomains.push(s.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if subdomains.iter().any(|s| s == from_domain) {
-                return Ok(true);
-            }
-            if subdomains.len() >= max_per_day {
-                return Ok(false);
-            }
-            subdomains.push(from_domain.to_owned());
-            let payload = json!({
-                "window_start": window_start,
-                "subdomains": subdomains,
-            });
-            tx.put(&k, self.pack(&payload))?;
-            tx.commit()?;
-            Ok(true)
-        })
     }
     #[cfg(test)]
     pub fn debug_bimi_raw_keys(&self) -> Vec<Vec<u8>> {
@@ -6796,6 +6829,7 @@ impl Store {
             Ok(blocked)
         })?;
         self.bump_picture_policy_epoch();
+        self.bump_bimi_sender_stamp(account, &sender);
         Ok(out)
     }
     /// True if the user explicitly chose "Block pictures" for `sender`.
@@ -6910,6 +6944,7 @@ impl Store {
             tx.put(&k_block, self.pack(&json!(blocked)))?;
             self.commit(tx)?;
             self.bump_picture_policy_epoch();
+            self.bump_bimi_sender_stamp(account, &sender);
             Ok(allow)
         })
     }
@@ -7008,7 +7043,7 @@ impl Store {
         expected: Option<u64>,
     ) -> Result<u64> {
         let encoded = serde_json::to_value(senders)?;
-        let next = self.retrying(|| {
+        let (next, old_blocked) = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
@@ -7016,7 +7051,10 @@ impl Store {
             let pk = key(&["pictures", account]);
             let pictures_raw = tx.get_for_update(&pk, true)?;
             let k = key(&["junk-senders", account]);
-            let _ = tx.get_for_update(&k, true)?;
+            let old_senders: crate::junk::Senders = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Default::default(),
+            };
             let vk = key(&["junk-version", account]);
             let current = tx
                 .get_for_update(&vk, true)?
@@ -7039,10 +7077,10 @@ impl Store {
             tx.put(&k, self.pack(&encoded))?;
             tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok(next)
+            Ok((next, old_senders.blocked))
         })?;
         self.bump_picture_policy_epoch();
-        self.bump_bimi_policy_epoch();
+        self.bump_bimi_blocked_diff(account, &old_blocked, &senders.blocked);
         Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
@@ -7055,7 +7093,7 @@ impl Store {
         account: &str,
         change: impl Fn(&mut crate::junk::Senders) -> std::result::Result<(), &'static str>,
     ) -> Result<(crate::junk::Senders, u64)> {
-        let out = self.retrying(|| {
+        let (out, old_blocked) = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
@@ -7067,6 +7105,7 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
             };
+            let old_blocked = senders.blocked.clone();
             let vk = key(&["junk-version", account]);
             let current = tx
                 .get_for_update(&vk, true)?
@@ -7076,7 +7115,6 @@ impl Store {
             if let Err(err) = change(&mut senders) {
                 if err == crate::junk::BLOCKED_FULL {
                     self.bump_picture_policy_epoch();
-                    self.bump_bimi_policy_epoch();
                 }
                 return Err(err.into());
             }
@@ -7093,10 +7131,10 @@ impl Store {
             tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
             tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok((senders, next))
+            Ok(((senders, next), old_blocked))
         })?;
         self.bump_picture_policy_epoch();
-        self.bump_bimi_policy_epoch();
+        self.bump_bimi_blocked_diff(account, &old_blocked, &out.0.blocked);
         Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
