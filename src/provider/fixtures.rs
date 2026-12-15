@@ -98,6 +98,20 @@ impl Conn {
             }
         }
     }
+    /// Sends a clean TLS close_notify and closes the socket (triggers clean EOF).
+    pub fn close_tls(&mut self) {
+        if let Some(r) = self.r.take() {
+            match r.into_inner() {
+                Stream::Plain(s) => drop(s.shutdown(std::net::Shutdown::Both)),
+                Stream::Tls(mut s) => {
+                    s.conn.send_close_notify();
+                    let _ = s.conn.write_tls(&mut s.sock);
+                    let _ = s.sock.flush();
+                    drop(s.sock.shutdown(std::net::Shutdown::Both));
+                }
+            }
+        }
+    }
 }
 /// Serves each accepted connection on its own thread; returns the port.
 pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Send + Sync + 'static) -> u16 {

@@ -4663,12 +4663,12 @@ msgstr[5] "القاعدة غير مدعومة في المعاينة المحلي
 
 msgid "Can't tell here for {} message (required data unavailable locally)."
 msgid_plural "Can't tell here for {} messages (required data unavailable locally)."
-msgstr[0] "لا يمكن التحقق هنا (البيانات المطلوبة متوفرة على الخادم فقط)."
-msgstr[1] "لا يمكن التحقق هنا لرسالة واحدة (البيانات المطلوبة متوفرة على الخادم فقط)."
-msgstr[2] "لا يمكن التحقق هنا لرسالتين (البيانات المطلوبة متوفرة على الخادم فقط)."
-msgstr[3] "لا يمكن التحقق هنا لـ {} رسائل (البيانات المطلوبة متوفرة على الخادم فقط)."
-msgstr[4] "لا يمكن التحقق هنا لـ {} رسالة (البيانات المطلوبة متوفرة على الخادم فقط)."
-msgstr[5] "لا يمكن التحقق هنا لـ {} رسالة (البيانات المطلوبة متوفرة على الخادم فقط)."
+msgstr[0] "لا يمكن التحقق هنا (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[1] "لا يمكن التحقق هنا لرسالة واحدة (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[2] "لا يمكن التحقق هنا لرسالتين (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[3] "لا يمكن التحقق هنا لـ {} رسائل (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[4] "لا يمكن التحقق هنا لـ {} رسالة (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[5] "لا يمكن التحقق هنا لـ {} رسالة (البيانات المطلوبة غير متاحة محليًا)."
 
 msgid "No recent messages in this local sample to check."
 msgstr "لا توجد رسائل حديثة في هذه العيّنة المحلية للفحص."
@@ -4714,3 +4714,27 @@ msgstr "ربما تم إيقاف «{}» وتعذّر تأكيد حالة الخ�
 
 msgid "Server filtering may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover."
 msgstr "ربما تم إيقاف التصفية على الخادم وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "{} message needs message body."
+msgid_plural "{} messages need message body."
+msgstr[0] "لا توجد رسائل تحتاج إلى نص الرسالة."
+msgstr[1] "رسالة واحدة تحتاج إلى نص الرسالة."
+msgstr[2] "رسالتان تحتاجان إلى نص الرسالة."
+msgstr[3] "{} رسائل تحتاج إلى نص الرسالة."
+msgstr[4] "{} رسالة تحتاج إلى نص الرسالة."
+msgstr[5] "{} رسالة تحتاج إلى نص الرسالة."
+
+msgid "Filtering is off"
+msgstr "التصفية متوقفة"
+
+msgid "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover."
+msgstr "قد تكون التصفية متوقفة. تعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover."
+msgstr "قد تكون التصفية متوقفة. ربما تم إيقاف «{}» وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "Filtering may be off. \"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover."
+msgstr "قد تكون التصفية متوقفة. تم إيقاف «{}»، لكن فشل حذفه وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق والاستعادة."
+
+msgid "Couldn't update rule \"{}\". Check your connection and refresh Server rules."
+msgstr "تعذّر تحديث القاعدة «{}». تحقق من اتصالك وحدّث قواعد الخادم."

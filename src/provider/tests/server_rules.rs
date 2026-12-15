@@ -796,14 +796,14 @@ fn round4_repro_preview_correctness() {
         eval(r#"envelope :is "from" """#, json!({"ruleHeaders":[["Return-Path","<>"]]})),
         Ok(true)
     );
-    // Unknown tags (:mime, :type, :param) on known tests must give Err("server")
+    // Unknown tags (:mime, :type, :param) on known tests must give Err("unsupported")
     assert_eq!(
         eval(r#"header :mime :type "Content-Type" "text""#, json!({"ruleHeaders":[["Content-Type","text/plain"]]})),
-        Err("server")
+        Err("unsupported")
     );
     assert_eq!(
         eval(r#"header :mime :param "charset" "Content-Type" "utf-8""#, json!({"ruleHeaders":[["Content-Type","text/plain; charset=utf-8"]]})),
-        Err("server")
+        Err("unsupported")
     );
     // :last / :index on partial headers must give Err("server") even when present header matches
     assert_eq!(
@@ -814,10 +814,10 @@ fn round4_repro_preview_correctness() {
         eval(r#"header :index 1 :contains "Received" "mx1""#, json!({"ruleHeaders":[["Received","from mx1"]],"ruleHeadersPartial":true})),
         Err("server")
     );
-    // envelope parts other than from/to must give Err("server")
+    // envelope parts other than from/to must give Err("unsupported")
     assert_eq!(
         eval(r#"envelope :is "auth" "alice@example.org""#, json!({"ruleHeaders":[["Return-Path","<alice@example.org>"]]})),
-        Err("server")
+        Err("unsupported")
     );
     // Graph: messageActionFlag "any" matches any flag present
     assert_eq!(
@@ -921,4 +921,144 @@ fn round4_repro_managesieve_list_total_bytes_cap() {
     config["testEnv"] = json!({"sievePort":port});
     let err = request(config, json!({"kind":"list"})).unwrap_err();
     assert!(err.to_string().to_lowercase().contains("large"), "{err}");
+}
+
+#[test]
+fn r9_managesieve_turn_off_unknown_outcome_cases() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        EofCloseNotify,
+        Bye,
+        DropReset,
+        ReloadFailAfterToggle,
+        ReloadFailAfterDeactivateDelete,
+        ExplicitNo,
+    }
+    let cases = [
+        ("eof", Fault::EofCloseNotify, "toggle"),
+        ("bye", Fault::Bye, "toggle"),
+        ("reset", Fault::DropReset, "toggle"),
+        ("reload_toggle", Fault::ReloadFailAfterToggle, "toggle"),
+        (
+            "reload_deactivate_delete",
+            Fault::ReloadFailAfterDeactivateDelete,
+            "deactivate-and-delete",
+        ),
+        ("explicit_no", Fault::ExplicitNo, "toggle"),
+    ];
+    for (label, fault, kind) in cases {
+        let cert = cert();
+        let deactivated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deactivated_s = deactivated.clone();
+        let port = serve(cert.server.clone(), false, move |mut c| {
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"STARTTLS\"");
+            c.say("OK");
+            if c.line().is_none() {
+                return;
+            }
+            c.say("OK");
+            c.secure();
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"SASL\" \"PLAIN\"");
+            c.say("OK");
+            while let Some(line) = c.line() {
+                let cmd = line.split_whitespace().next().unwrap_or("");
+                match cmd {
+                    "AUTHENTICATE" => c.say("OK"),
+                    "LISTSCRIPTS" => {
+                        if deactivated_s.load(std::sync::atomic::Ordering::SeqCst)
+                            && matches!(
+                                fault,
+                                Fault::ReloadFailAfterToggle
+                                    | Fault::ReloadFailAfterDeactivateDelete
+                            )
+                        {
+                            c.say("BYE \"reload connection lost\"");
+                            return;
+                        }
+                        c.say("\"main\" ACTIVE");
+                        c.say("OK");
+                    }
+                    "GETSCRIPT" => {
+                        let script = "keep;";
+                        c.say(&format!("{{{}}}", script.len()));
+                        c.say(script);
+                        c.say("OK");
+                    }
+                    "SETACTIVE" => {
+                        deactivated_s.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match fault {
+                            Fault::EofCloseNotify => {
+                                c.close_tls();
+                                return;
+                            }
+                            Fault::Bye => {
+                                c.say("BYE \"server shutting down\"");
+                                return;
+                            }
+                            Fault::DropReset => {
+                                c.drop_connection();
+                                return;
+                            }
+                            Fault::ReloadFailAfterToggle
+                            | Fault::ReloadFailAfterDeactivateDelete => {
+                                c.say("OK");
+                            }
+                            Fault::ExplicitNo => {
+                                c.say("NO \"Refused by server\"");
+                            }
+                        }
+                    }
+                    "DELETESCRIPT" => {
+                        c.say("OK");
+                    }
+                    _ => {
+                        c.say("OK");
+                    }
+                }
+            }
+        });
+        let mut config = proton(&cert, port, port);
+        config["testEnv"] = json!({"sievePort": port});
+        let before = json!({"id": "main", "enabled": true, "script": "keep;"});
+        let change = if kind == "deactivate-and-delete" {
+            json!({"kind": "deactivate-and-delete", "before": before})
+        } else {
+            json!({"kind": "toggle", "before": before, "enabled": false})
+        };
+        let res = request(config, change);
+        match fault {
+            Fault::ExplicitNo => {
+                let err = res.expect_err("explicit NO must remain an Err, not outcomeUnknown");
+                assert!(
+                    err.to_string().contains("NO"),
+                    "{label}: expected NO error, got: {err}"
+                );
+            }
+            _ => {
+                let val = res.unwrap_or_else(|e| {
+                    panic!("{label}: expected Ok(outcomeUnknown), got Err({e})")
+                });
+                assert_eq!(
+                    val["outcomeUnknown"], true,
+                    "{label}: expected outcomeUnknown=true, got: {val}"
+                );
+                assert_eq!(
+                    val["singleActive"], true,
+                    "{label}: expected singleActive=true, got: {val}"
+                );
+                assert_eq!(
+                    val["deactivatedId"], "main",
+                    "{label}: expected deactivatedId=main, got: {val}"
+                );
+                assert!(
+                    !val["error"].as_str().unwrap_or("").is_empty(),
+                    "{label}: expected non-empty error detail, got: {val}"
+                );
+            }
+        }
+    }
 }

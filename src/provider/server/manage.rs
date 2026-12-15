@@ -311,7 +311,8 @@ impl Session {
             built.push_str(&cur);
             match status.as_str() {
                 "OK" => return Ok(lines),
-                "NO" | "BYE" => return Err(built.into()),
+                "NO" => return Err(ExplicitNo(built).into()),
+                "BYE" => return Err(built.into()),
                 _ => {}
             }
             if auth {
@@ -431,11 +432,25 @@ impl ServerRules for Session {
             if !is_active {
                 return Ok(());
             }
+            let w = self.io.get_mut();
+            if let Err(e) = write!(w, "SETACTIVE \"\"\r\n").and_then(|_| w.flush()) {
+                return Err(OutcomeUnknown {
+                    id: id.to_owned(),
+                    error: e.to_string(),
+                }
+                .into());
+            }
+            return match self.responses_capped(false, LIMIT) {
+                Ok(_) => Ok(()),
+                Err(e) if e.is::<ExplicitNo>() => Err(e),
+                Err(e) => Err(OutcomeUnknown {
+                    id: id.to_owned(),
+                    error: e.to_string(),
+                }
+                .into()),
+            };
         }
-        self.command(&format!(
-            "SETACTIVE {}",
-            if on { quoted(id)? } else { "\"\"".into() }
-        ))?;
+        self.command(&format!("SETACTIVE {}", quoted(id)?))?;
         Ok(())
     }
     fn active_id(&mut self) -> Result<Option<String>> {

@@ -590,11 +590,25 @@ fn workers(
             let Ok(mut work) = work else { break };
             let op = store::val(&work.request, "/op");
             let check_revision = work.request["revision"].as_u64();
-            let server_op = (op == "server-rules").then(|| workspace::ServerRuleOp {
-                kind: store::val(&work.request, "/change/kind"),
-                enabled: work.request["change"]["enabled"].as_bool(),
-                id: store::val(&work.request, "/change/before/id"),
-                token: work.request["token"].as_u64(),
+            let server_op = (op == "server-rules").then(|| {
+                let before = &work.request["change"]["before"];
+                let label = ["displayName", "Name", "id"]
+                    .iter()
+                    .find_map(|k| before[*k].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                workspace::ServerRuleOp {
+                    kind: store::val(&work.request, "/change/kind"),
+                    enabled: work.request["change"]["enabled"].as_bool(),
+                    id: before["id"]
+                        .as_str()
+                        .or_else(|| before["ID"].as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    label,
+                    single_active: work.request["singleActive"] == true,
+                    token: work.request["token"].as_u64(),
+                }
             });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
@@ -1683,7 +1697,7 @@ fn start() -> Result<()> {
             }
         }
     });
-                let fields_ui = ui.as_weak();
+    let fields_ui = ui.as_weak();
     let rule_timer = std::rc::Rc::new(Timer::default());
     let check_queue = send.clone();
     RULE_CHECKER.with(|c| *c.borrow_mut() = Some((rule_timer.clone(), check_queue.clone())));

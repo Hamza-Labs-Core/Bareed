@@ -13,7 +13,14 @@ pub(crate) struct ServerRuleOp {
     pub(crate) kind: String,
     pub(crate) enabled: Option<bool>,
     pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) single_active: bool,
     pub(crate) token: Option<u64>,
+}
+#[derive(Clone, Debug)]
+struct FilteringWarning {
+    short: String,
+    detail: String,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -26,7 +33,7 @@ pub(super) struct State {
     pending_live_check: bool,
     pending_activate: Option<(String, String, u64)>,
     in_flight_op: HashMap<String, ServerRuleOp>,
-    filtering_off_warning: HashMap<String, String>,
+    filtering_off_warning: HashMap<String, FilteringWarning>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
 }
@@ -107,7 +114,7 @@ impl Workspace {
                 .as_array()
                 .and_then(|rs| rs.iter().find(|r| enabled(r)).map(label));
             let note = if let Some(warn) = self.server.filtering_off_warning.get(&a.id) {
-                warn.clone()
+                warn.short.clone()
             } else if gmail(a) {
                 tr(ui, "Gmail filters: coming soon")
             } else if unavailable {
@@ -204,7 +211,9 @@ impl Workspace {
         let row = &self.entries[i];
         ui.set_picked(i as i32);
         ui.set_subject(row.title.as_str().into());
+        ui.set_subject_rtl(crate::i18n::is_rtl());
         ui.set_sender(row.subtitle.as_str().into());
+        ui.set_body_rtl(crate::i18n::is_rtl());
         if row.folder.is_empty() {
             sync_tools(ui, &["New"]);
             return Ok(());
@@ -247,6 +256,8 @@ impl Workspace {
                         .ok_or("Account missing")?;
                     ui.set_body(editor::summary(&r, account, ui).into());
                 }
+            } else if let Some(warn) = self.server.filtering_off_warning.get(&row.folder) {
+                ui.set_body(warn.detail.as_str().into());
             }
         }
         sync_tools(ui, &tools);
@@ -274,6 +285,12 @@ impl Workspace {
     }
     fn track_server_job(&mut self, account: &str, change: Value, token: Option<u64>) -> Value {
         let kind = val(&change, "/kind");
+        let single_active = self
+            .server
+            .cache
+            .get(account)
+            .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
+        let rule_label = label(&change["before"]);
         if matches!(kind.as_str(), "deactivate-and-delete" | "toggle" | "delete") {
             self.server.in_flight_op.insert(
                 account.to_owned(),
@@ -281,11 +298,16 @@ impl Workspace {
                     kind,
                     enabled: change["enabled"].as_bool(),
                     id: rid(&change["before"]).to_owned(),
+                    label: rule_label,
+                    single_active,
                     token,
                 },
             );
         }
         let mut req = job(account, change);
+        if single_active {
+            req["singleActive"] = json!(true);
+        }
         if let Some(t) = token {
             req["token"] = json!(t);
         }
@@ -493,39 +515,39 @@ impl Workspace {
                 {
                     self.server.pending_activate = None;
                 }
-                let lower_e = e.to_ascii_lowercase();
-                let active_refusal = lower_e.contains("(active)")
-                    || (lower_e.contains("active") && lower_e.contains("delete"));
-                let is_deactivate_delete_err = op_ref
-                    .is_some_and(|o| o.kind == "deactivate-and-delete")
-                    && !active_refusal;
-                let is_timeout_or_drop = lower_e.contains("timed out")
-                    || lower_e.contains("timeout")
-                    || lower_e.contains("10060")
-                    || lower_e.contains("connection reset")
-                    || lower_e.contains("broken pipe")
-                    || lower_e.contains("unexpected eof")
-                    || lower_e.contains("dropped");
-                let is_deactivate_timeout = op_ref
-                    .is_some_and(|o| o.kind == "toggle" && o.enabled == Some(false))
-                    && is_timeout_or_drop;
-                if is_deactivate_delete_err || is_deactivate_timeout {
+                let is_single_active = op_ref.is_some_and(|o| o.single_active)
+                    || self
+                        .server
+                        .cache
+                        .get(account)
+                        .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
+                let explicit_no = e.starts_with("NO ") || e == "NO";
+                let is_turn_off_op = op_ref.is_some_and(|o| {
+                    o.kind == "deactivate-and-delete"
+                        || (o.kind == "toggle" && o.enabled == Some(false))
+                });
+                if is_single_active && is_turn_off_op && !explicit_no {
                     let name = op_ref.map(|o| o.id.clone()).unwrap_or_default();
-                    let warn = if name.is_empty() {
+                    let short = tr(ui, "Filtering may be off");
+                    let detail = if name.is_empty() {
                         tr(
                             ui,
-                            "Server filtering may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                            "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
                         )
                     } else {
                         crate::i18n::tr_fmt(
-                            "\"{}\" may have been turned off and the server state couldn't be confirmed. Server filtering may now be off. Reconnect or refresh Server rules to recover.",
+                            "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
                             &[&crate::bidi::isolate_auto(&name)],
                         )
                     };
                     self.server.cache.remove(account);
-                    self.server
-                        .filtering_off_warning
-                        .insert(account.into(), warn.clone());
+                    self.server.filtering_off_warning.insert(
+                        account.into(),
+                        FilteringWarning {
+                            short: short.clone(),
+                            detail: detail.clone(),
+                        },
+                    );
                     if same_context && self.server.editor.is_some() {
                         self.close_form(ui);
                     }
@@ -542,11 +564,36 @@ impl Workspace {
                             ui.set_status(err.to_string().into());
                         }
                     } else {
-                        ui.set_status(warn.into());
+                        ui.set_status(short.into());
                         ui.set_status_details(e.into());
                         ui.set_status_details_open(false);
                     }
                     return;
+                }
+                if !is_single_active
+                    && op_ref.is_some_and(|o| matches!(o.kind.as_str(), "toggle" | "delete"))
+                {
+                    let rule_name = op_ref
+                        .map(|o| {
+                            if !o.label.is_empty() {
+                                o.label.as_str()
+                            } else {
+                                o.id.as_str()
+                            }
+                        })
+                        .unwrap_or("");
+                    if !rule_name.is_empty() {
+                        let msg = crate::i18n::tr_fmt(
+                            "Couldn't update rule \"{}\". Check your connection and refresh Server rules.",
+                            &[&crate::bidi::isolate_auto(rule_name)],
+                        );
+                        if same_context || ui.get_form().is_empty() {
+                            ui.set_status(msg.into());
+                            ui.set_status_details(e.into());
+                            ui.set_status_details_open(false);
+                        }
+                        return;
+                    }
                 }
                 if !same_context {
                     return;
@@ -613,7 +660,7 @@ impl Workspace {
             let evaluated = total.saturating_sub(undecidable);
             let matched = items.len() as u64;
             let matched_str = matched.to_string();
-            let total_str = total.to_string();
+            let eval_str = evaluated.to_string();
             let summary_line = if total == 0 {
                 tr(ui, "No recent messages to check")
             } else if evaluated == 0 {
@@ -627,7 +674,7 @@ impl Workspace {
                     "Matched {0} of {1}",
                     "Matched {0} of {1}",
                     matched as i64,
-                    &[&matched_str, &total_str],
+                    &[&matched_str, &eval_str],
                 )
             };
             let mut notes = Vec::new();
@@ -639,7 +686,11 @@ impl Workspace {
                 ));
             }
             if needs_body > 0 {
-                notes.push(format!("{needs_body} {}", tr(ui, "needs message body")));
+                notes.push(crate::i18n::tr_n(
+                    "{} message needs message body.",
+                    "{} messages need message body.",
+                    needs_body as i64,
+                ));
             }
             if unsupported > 0 {
                 notes.push(crate::i18n::tr_n(
@@ -723,11 +774,66 @@ impl Workspace {
         } else {
             None
         };
-        if data["rules"]
-            .as_array()
-            .is_some_and(|rs| rs.iter().any(enabled))
-        {
-            self.server.filtering_off_warning.remove(account);
+        if data["outcomeUnknown"] == true {
+            let name = val(&data, "/deactivatedId");
+            let details = val(&data, "/error");
+            let short = tr(ui, "Filtering may be off");
+            let detail = if name.is_empty() {
+                tr(
+                    ui,
+                    "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                )
+            } else {
+                crate::i18n::tr_fmt(
+                    "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                    &[&crate::bidi::isolate_auto(&name)],
+                )
+            };
+            self.server.cache.remove(account);
+            self.server.filtering_off_warning.insert(
+                account.into(),
+                FilteringWarning {
+                    short: short.clone(),
+                    detail,
+                },
+            );
+            if same_context && self.server.editor.is_some() {
+                self.close_form(ui);
+            }
+            let _ = self.refresh(ui);
+            if same_context || ui.get_form().is_empty() {
+                if let Err(err) = self.confirm_server_reenable(
+                    account,
+                    editor::ReenableState::Unconfirmed { id: name, details },
+                    ui,
+                ) {
+                    ui.set_status(err.to_string().into());
+                }
+            } else {
+                ui.set_status(short.into());
+                ui.set_status_details(details.into());
+                ui.set_status_details_open(false);
+            }
+            return;
+        }
+        // Reconcile the persistent warning on every authoritative rules list.
+        if data["reloadFailed"] != true {
+            if let Some(rs) = data["rules"].as_array() {
+                if rs.iter().any(enabled) || data["capabilities"]["singleActive"] != true {
+                    self.server.filtering_off_warning.remove(account);
+                } else if self.server.filtering_off_warning.contains_key(account) {
+                    self.server.filtering_off_warning.insert(
+                        account.into(),
+                        FilteringWarning {
+                            short: tr(ui, "Filtering is off"),
+                            detail: tr(
+                                ui,
+                                "No server script is active. Filtering is off until you activate one.",
+                            ),
+                        },
+                    );
+                }
+            }
         }
         if data["deactivatedButDeleteFailed"] == true {
             let deact_id = val(&data, "/deactivatedId");
@@ -741,13 +847,17 @@ impl Workspace {
                     format!("{delete_err}\n{reload_err}")
                 };
                 self.server.cache.remove(account);
-                let warn = crate::i18n::tr_fmt(
-                    "\"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover.",
+                let detail = crate::i18n::tr_fmt(
+                    "Filtering may be off. \"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover.",
                     &[&crate::bidi::isolate_auto(&deact_id)],
                 );
-                self.server
-                    .filtering_off_warning
-                    .insert(account.into(), warn);
+                self.server.filtering_off_warning.insert(
+                    account.into(),
+                    FilteringWarning {
+                        short: tr(ui, "Filtering may be off"),
+                        detail,
+                    },
+                );
                 editor::ReenableState::ReloadFailed {
                     id: deact_id,
                     details,
@@ -778,25 +888,31 @@ impl Workspace {
                         details: delete_err,
                     }
                 } else if let Some(rule) = orig {
-                    let warn = tr(
-                        ui,
-                        "No server script is active. Filtering is off until you activate one.",
+                    self.server.filtering_off_warning.insert(
+                        account.into(),
+                        FilteringWarning {
+                            short: tr(ui, "Filtering is off"),
+                            detail: tr(
+                                ui,
+                                "No server script is active. Filtering is off until you activate one.",
+                            ),
+                        },
                     );
-                    self.server
-                        .filtering_off_warning
-                        .insert(account.into(), warn);
                     editor::ReenableState::OffCanRestore {
                         rule,
                         details: delete_err,
                     }
                 } else {
-                    let warn = tr(
-                        ui,
-                        "No server script is active. Filtering is off until you activate one.",
+                    self.server.filtering_off_warning.insert(
+                        account.into(),
+                        FilteringWarning {
+                            short: tr(ui, "Filtering is off"),
+                            detail: tr(
+                                ui,
+                                "No server script is active. Filtering is off until you activate one.",
+                            ),
+                        },
                     );
-                    self.server
-                        .filtering_off_warning
-                        .insert(account.into(), warn);
                     editor::ReenableState::OffOriginalGone {
                         id: deact_id,
                         details: delete_err,
@@ -812,7 +928,7 @@ impl Workspace {
                     ui.set_status(e.to_string().into());
                 }
             } else if let Some(warn) = self.server.filtering_off_warning.get(account) {
-                ui.set_status(warn.as_str().into());
+                ui.set_status(warn.short.as_str().into());
             }
             return;
         }

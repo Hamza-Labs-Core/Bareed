@@ -2550,7 +2550,7 @@ impl Workspace {
                 ReenableState::ReloadFailed { id, details } => {
                     let name = crate::bidi::isolate_auto(id);
                     form_message = crate::i18n::tr_fmt(
-                        "\"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover.",
+                        "Filtering may be off. \"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover.",
                         &[&name],
                     );
                     details_text = details.clone();
@@ -2560,11 +2560,11 @@ impl Workspace {
                     form_message = if id.is_empty() {
                         tr(
                             ui,
-                            "Server filtering may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                            "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
                         )
                     } else {
                         crate::i18n::tr_fmt(
-                            "\"{}\" may have been turned off and the server state couldn't be confirmed. Server filtering may now be off. Reconnect or refresh Server rules to recover.",
+                            "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
                             &[&crate::bidi::isolate_auto(id)],
                         )
                     };

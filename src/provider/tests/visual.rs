@@ -268,7 +268,7 @@ fn neon_number() {
     for n in ["10KK", "+100"] {
         assert_eq!(
             check_rule(&format!("size :over {n}"), json!({"size":20000})),
-            Err("server"),
+            Err("unsupported"),
             "{n}"
         )
     }
@@ -345,7 +345,7 @@ fn neon_percent() {
             r#"spamtest :percent :is "100""#,
             read_review("X-Spam-Score: 10")
         ),
-        Err("server")
+        Err("unsupported")
     )
 }
 #[test]

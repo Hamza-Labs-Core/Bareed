@@ -2110,7 +2110,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;}
+                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
                             if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px;selectable:true;
                                 horizontal-alignment:root.body-rtl ? right : left;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
@@ -2574,12 +2574,12 @@ export component Desktop inherits Window {
             return reject;
         }
         Rectangle {background:#0006; TouchArea {}
-        Rectangle { width:min(root.rule-conflict-server != "" ? 760px : 580px,parent.width - 60px);height:min(root.form-height + (root.status-details != "" && root.status-details-open ? 84px : 0px),parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+        formcard := Rectangle { width:min(root.rule-conflict-server != "" ? 760px : 580px,parent.width - 60px);height:min(root.form-height + (root.status-details != "" && root.status-details-open ? 84px : 0px),parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
-                        if root.form-message!="": Text {text:root.form-message;color:Colors.body;font-size:13.5px;wrap:word-wrap;horizontal-alignment:Dir.start;}
+                        if root.form-message!="": formmsg := Text {text:root.form-message;color:Colors.body;font-size:13.5px;wrap:word-wrap;horizontal-alignment:Dir.start;accessible-role:text;accessible-label:root.form-message;}
                         if root.rule-conflict!="": Label {text:root.rule-conflict;color:Colors.accent;wrap:word-wrap;horizontal-alignment:Dir.start;}
                         if root.rule-conflict-server!="": FlexboxLayout {
                             flex-direction: Dir.row;
@@ -2872,7 +2872,7 @@ export component Desktop inherits Window {
                             trigger => { root.status-details-open = !root.status-details-open; }
                         }
                     }
-                    if root.status-details != "" && root.status-details-open: TextEdit {
+                    if root.status-details != "" && root.status-details-open: formdetails := TextEdit {
                         height: 76px;
                         text: root.status-details;
                         read-only: true;
@@ -2880,7 +2880,7 @@ export component Desktop inherits Window {
                         accessible-label: @tr("Details");
                     }
                 }
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

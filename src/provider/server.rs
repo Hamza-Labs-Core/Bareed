@@ -38,6 +38,42 @@ impl std::fmt::Display for Changed {
     }
 }
 impl std::error::Error for Changed {}
+/// An explicit ManageSieve `NO` refusal — the server rejected the command and
+/// did not apply the requested turn-off.
+#[derive(Debug)]
+pub(super) struct ExplicitNo(pub(super) String);
+impl std::fmt::Display for ExplicitNo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ExplicitNo {}
+/// Returned when a single-active turn-off (`SETACTIVE ""`) has been written to
+/// the connection and the outcome could not be confirmed (EOF, BYE, reset, TLS
+/// close_notify, timeout, or post-write reload failure).
+#[derive(Debug)]
+pub(super) struct OutcomeUnknown {
+    pub(super) id: String,
+    pub(super) error: String,
+}
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+impl std::error::Error for OutcomeUnknown {}
+fn outcome_unknown_json(p: &dyn ServerRules, id: &str, error: &str) -> Value {
+    let caps = p.capabilities();
+    let single_active = caps["singleActive"] == true;
+    json!({
+        "outcomeUnknown": true,
+        "singleActive": single_active,
+        "deactivatedId": id,
+        "error": error,
+        "capabilities": caps,
+        "conflict": false,
+    })
+}
 fn is_conflict_err(e: &(dyn std::error::Error + 'static), kind: &str) -> bool {
     e.is::<Changed>()
         || e.is::<super::proton::FilterConflict>()
@@ -81,7 +117,12 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
         }
         match verify_current(p, old, id) {
             Ok(_) => {
-                p.set_enabled(id, false)?;
+                if let Err(e) = p.set_enabled(id, false) {
+                    if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
+                        return Ok(outcome_unknown_json(p, &unk.id, &unk.error));
+                    }
+                    return Err(e);
+                }
                 if let Err(err) = p.delete(id) {
                     let mut out = match reload(p, false) {
                         Ok(v) => v,
@@ -97,14 +138,43 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
                     out["deleteError"] = json!(err.to_string());
                     return Ok(out);
                 }
-                return reload(p, false);
+                return match reload(p, false) {
+                    Ok(v) => Ok(v),
+                    Err(reload_err) if p.capabilities()["singleActive"] == true => {
+                        Ok(outcome_unknown_json(p, id, &reload_err.to_string()))
+                    }
+                    Err(e) => Err(e),
+                };
             }
             Err(e) if is_conflict_err(e.as_ref(), &kind) => return reload(p, true),
             Err(e) => return Err(e),
         }
     }
-    let conflict = mutate(p, c)?;
-    reload(p, conflict)
+    let conflict = match mutate(p, c) {
+        Ok(conflict) => conflict,
+        Err(e) => {
+            if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
+                return Ok(outcome_unknown_json(p, &unk.id, &unk.error));
+            }
+            return Err(e);
+        }
+    };
+    match reload(p, conflict) {
+        Ok(v) => Ok(v),
+        Err(reload_err)
+            if kind == "toggle"
+                && c["enabled"] == false
+                && !conflict
+                && p.capabilities()["singleActive"] == true =>
+        {
+            Ok(outcome_unknown_json(
+                p,
+                identity(&c["before"]),
+                &reload_err.to_string(),
+            ))
+        }
+        Err(e) => Err(e),
+    }
 }
 // Keep post-write reads out of the authorization retry boundary.
 pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
@@ -139,8 +209,10 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
                             return Err(Changed.into());
                         }
                     }
+                    p.set_enabled(id, true)
+                } else {
+                    p.set_enabled(id, false)
                 }
-                p.set_enabled(id, on)
             }
             "reorder" => p.reorder(
                 id,

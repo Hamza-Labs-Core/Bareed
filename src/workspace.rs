@@ -8553,7 +8553,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
             let st = v.ui.get_status().to_string();
             assert!(!st.contains("requires server data") && !st.contains("Can't tell here"), "untranslated AR copy: {st}");
-            assert!(st.contains("الخادم"), "missing natural Arabic copy: {st}");
+            assert!(st.contains("غير متاحة محليًا"), "missing natural Arabic copy: {st}");
         }
     }
     #[test]
@@ -8850,7 +8850,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         );
         assert!(v.ui.get_rule_preview_open(), "scrollable results card must open");
         assert_eq!(v.ui.get_rule_preview_items().row_count(), 15, "all 15 matched emails must be listed");
-        assert!(v.ui.get_rule_preview_summary().contains("Matched 15 of 20"));
+        assert!(v.ui.get_rule_preview_summary().contains("Matched 15 of 17"));
         assert!(v.ui.get_rule_preview_note().contains("Checked a local sample of 20 recent messages"));
         assert!(v.ui.get_rule_preview_note().contains("Can't tell here"));
         if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
@@ -9753,18 +9753,14 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     }
     #[test]
     fn r8_cancel_or_escape_during_destructive_op_preserves_warning_and_locks_dismiss() {
-        let slint = include_str!("ui/desktop.slint");
-        let main_rs = include_str!("main.rs");
-        assert!(
-            slint.contains("form-lock-dismiss"),
-            "desktop.slint must support form-lock-dismiss during destructive operations"
-        );
-        assert!(
-            main_rs.contains("w.finish_server_rule("),
-            "main.rs must deliver server-rules replies independently of form_version"
-        );
-
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle,
+            platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
         let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
         v.command("Rules").unwrap();
         v.run(Lane::List);
         v.w.server_result(
@@ -9780,22 +9776,70 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.w.pick(idx, &v.ui).unwrap();
         v.command("Delete").unwrap();
         let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
-        // While busy + dismiss-locked, Cancel must not close the dialog.
+
+        let submits = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let submits_cb = submits.clone();
+        v.ui.on_submit(move |a| submits_cb.borrow_mut().push(a.to_string()));
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
         v.ui.set_busy(true);
         v.ui.set_form_lock_dismiss(true);
+        update_timers_and_animations();
+
+        // Real widget accessibility + pointer click + default action + real Escape key while locked.
+        let cancel_btn = ElementHandle::find_by_accessible_label(&v.ui, "Cancel")
+            .next()
+            .expect("Cancel button must exist in confirmation dialog");
+        assert_eq!(
+            cancel_btn.accessible_enabled(),
+            Some(false),
+            "Cancel button must expose disabled accessibility state while destructive op runs"
+        );
+        cancel_btn.mock_single_click(PointerEventButton::Left);
+        cancel_btn.invoke_accessible_default_action();
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert!(
+            submits.borrow().is_empty(),
+            "neither Cancel click/a11y nor Escape may submit while dismiss-locked: {:?}",
+            submits.borrow()
+        );
+        assert!(
+            !v.ui.get_form().is_empty(),
+            "dialog must stay open while destructive op runs"
+        );
         let _ = v.w.submit("Cancel", &v.ui).unwrap();
-        assert!(!v.ui.get_form().is_empty(), "Cancel must be blocked while destructive op runs");
+        assert!(!v.ui.get_form().is_empty(), "backend Cancel must also be blocked while locked");
+
+        // Once unlocked, Cancel re-enables and real Escape triggers Cancel.
+        v.ui.set_busy(false);
+        v.ui.set_form_lock_dismiss(false);
+        update_timers_and_animations();
+        let cancel_unlocked = ElementHandle::find_by_accessible_label(&v.ui, "Cancel")
+            .next()
+            .expect("Cancel button must remain present");
+        assert_eq!(cancel_unlocked.accessible_enabled(), Some(true));
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert_eq!(
+            submits.borrow().as_slice(),
+            ["Cancel"],
+            "real Escape key must trigger Cancel once unlocked"
+        );
+        v.ui.hide().unwrap();
 
         // Even if the dialog was closed (same_context = false), the arriving partial-delete result
         // must STILL open the warning dialog and persist the account-level filtering-off notice.
-        v.ui.set_busy(false);
-        v.ui.set_form_lock_dismiss(false);
         v.w.close_form(&v.ui);
         assert!(v.ui.get_form().is_empty());
         let op = ServerRuleOp {
             kind: "deactivate-and-delete".into(),
             enabled: None,
             id: "main".into(),
+            label: "main".into(),
+            single_active: true,
             token: None,
         };
         v.w.finish_server_rule(
@@ -9926,27 +9970,24 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     }
     #[test]
     fn r8_locked_conflict_disables_inputs_pickers_combos_and_blocks_edits() {
-        let slint = include_str!("ui/desktop.slint");
-        assert!(
-            slint.contains("read-only: form-modal.conflict-locked;")
-                && slint.contains("accessible-enabled: !form-modal.conflict-locked;"),
-            "LineEdit/TextEdit in desktop.slint must be read-only (keeping select/copy) and expose disabled a11y state during conflict"
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let script = concat!(
+            "if header :is \"Subject\" \"old\" { keep; }\n",
+            "if header :is \"From\" \"boss@example.test\" { stop; }\n",
         );
-        assert!(
-            slint.contains("locked: form-modal.conflict-locked;"),
-            "HeaderPicker must receive locked: form-modal.conflict-locked"
-        );
-        assert!(
-            slint.contains("if input.has-focus && !form-modal.conflict-locked:"),
-            "suggestions must be disabled/hidden during conflict lock"
-        );
-        assert!(
-            slint.contains("enabled: !form-modal.conflict-locked;"),
-            "ComboBox must be disabled during conflict lock"
-        );
-
-        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let mut v = completion_editor(script);
         let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
+        let match_idx = v.w.fields.iter().position(|f| f.value == ":is").unwrap();
+        let val_label = v.w.fields[val_idx].label.to_string();
+        let hdr_label = v.w.fields[hdr_idx].label.to_string();
+        let match_label = v.w.fields[match_idx].label.to_string();
+
         v.w.edit_field(val_idx, "mine".into(), &v.ui);
         let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
         v.w.server_result(
@@ -9954,13 +9995,108 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             Ok(json!({
                 "conflict": true,
                 "capabilities": {"sieve": "fileinto"},
-                "rules": [{"id": "main", "enabled": true, "script": r#"if header :is "Subject" "theirs" { keep; }"#}]
+                "rules": [{
+                    "id": "main",
+                    "enabled": true,
+                    "script": concat!(
+                        "if header :is \"Subject\" \"theirs\" { keep; }\n",
+                        "if header :is \"From\" \"boss@example.test\" { stop; }\n",
+                    )
+                }]
             })),
             &v.ui,
         );
         assert!(v.ui.get_rule_conflict_active());
         assert_eq!(v.ui.get_rule_picker_open_index(), -1);
-        // Attempting to edit while conflict-locked must be rejected and preserve field value.
+
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let changes_cb = changes.clone();
+        v.ui.on_change_field(move |_, _| changes_cb.set(changes_cb.get() + 1));
+        let submits = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let submits_cb = submits.clone();
+        v.ui.on_submit(move |a| submits_cb.borrow_mut().push(a.to_string()));
+
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 900));
+        v.ui.show().unwrap();
+        update_timers_and_animations();
+
+        // 1. LineEdit: disabled a11y, read-only (blocks typing), yet allows selection + copy.
+        let val_el = ElementHandle::find_by_accessible_label(&v.ui, &val_label)
+            .find(|e| e.accessible_value().as_deref() == Some("mine"))
+            .expect("value LineEdit must exist");
+        assert_eq!(val_el.accessible_enabled(), Some(false));
+        assert_eq!(val_el.accessible_read_only(), Some(true));
+        val_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Z".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "Z".into() });
+        update_timers_and_animations();
+        assert_eq!(changes.get(), 0, "typing into read-only LineEdit during conflict must not emit change-field");
+        assert_eq!(val_el.accessible_value().as_deref(), Some("mine"));
+
+        // Real Select-All + Copy on the read-only LineEdit must populate clipboard.
+        TEST_CLIPBOARD.with(|c| c.borrow_mut().clear());
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "c".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "c".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        update_timers_and_animations();
+        let copied = TEST_CLIPBOARD.with(|c| c.borrow().clone());
+        assert_eq!(copied, "mine", "read-only conflict LineEdit must still allow select-all + copy");
+
+        // 2. HeaderPicker input (read-only + disabled a11y + copyable) & dropdown button (disabled).
+        let hdr_el = ElementHandle::find_by_accessible_label(&v.ui, &hdr_label)
+            .find(|e| e.accessible_value().as_deref() == Some("Subject"))
+            .expect("HeaderPicker LineEdit must exist");
+        assert_eq!(hdr_el.accessible_enabled(), Some(false));
+        assert_eq!(hdr_el.accessible_read_only(), Some(true));
+        let picker_btn = ElementHandle::find_by_accessible_label(&v.ui, "Choose a header")
+            .next()
+            .expect("HeaderPicker dropdown button must exist");
+        assert_eq!(picker_btn.accessible_enabled(), Some(false));
+        picker_btn.mock_single_click(PointerEventButton::Left);
+        picker_btn.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert_eq!(
+            v.ui.get_rule_picker_open_index(),
+            -1,
+            "HeaderPicker dropdown must not open while conflict-locked"
+        );
+
+        // 3. ComboBox (Match) exposes disabled accessibility state.
+        let combo_el = ElementHandle::find_by_accessible_label(&v.ui, &match_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+            .expect("Match ComboBox must exist");
+        assert_eq!(combo_el.accessible_enabled(), Some(false));
+
+        // 4. RuleGrip and Remove buttons expose disabled a11y and ignore pointer/key/default events.
+        let grip = ElementHandle::find_by_accessible_label(
+            &v.ui,
+            "Drag to reorder or use the arrow keys",
+        )
+        .next()
+        .expect("RuleGrip must exist for 2-rule script");
+        assert_eq!(grip.accessible_enabled(), Some(false));
+        grip.mock_single_click(PointerEventButton::Left);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::DownArrow.into() });
+        let rem = ElementHandle::find_by_accessible_label(&v.ui, "Remove")
+            .next()
+            .expect("Remove button must exist");
+        assert_eq!(rem.accessible_enabled(), Some(false));
+        rem.mock_single_click(PointerEventButton::Left);
+        rem.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert!(
+            submits.borrow().is_empty(),
+            "locked reorder/remove controls must not submit actions: {:?}",
+            submits.borrow()
+        );
+        v.ui.hide().unwrap();
+
+        // 5. Backend guard rejects edits while conflict-locked.
         v.w.edit_field(val_idx, "tampered".into(), &v.ui);
         assert_eq!(v.w.fields[val_idx].value.as_str(), "mine");
         assert!(v.w.rule_edited(val_idx as i32, &v.ui).is_none());
@@ -10084,30 +10220,129 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     }
     #[test]
     fn r8_details_grows_recovery_dialog_without_collapsing_message() {
-        let slint = include_str!("ui/desktop.slint");
-        assert!(
-            slint.contains("root.form-height + (root.status-details != \"\" && root.status-details-open ? 84px : 0px)"),
-            "desktop.slint must grow dialog height when Details expands so form-message never collapses"
-        );
-        let mut v = View::new(false, &[]);
-        v.command("Rules").unwrap();
-        v.run(Lane::List);
-        v.w.server_result(
-            "a",
-            Ok(json!({
-                "deactivatedButDeleteFailed": true,
-                "deactivatedId": "main",
-                "deleteError": r#"NO "Delete denied by server""#,
-                "capabilities": {"sieve": "fileinto", "singleActive": true},
-                "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
-            })),
-            &v.ui,
-        );
-        assert!(v.ui.get_form_height() >= 190.0, "base confirmation height must leave room for message + details toggle");
-        assert!(!v.ui.get_form_message().is_empty());
-        assert!(!v.ui.get_status_details().is_empty());
-        v.ui.set_status_details_open(true);
-        assert!(v.ui.get_status_details_open());
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, update_timers_and_animations},
+        };
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "deactivatedButDeleteFailed": true,
+                    "deactivatedId": "main",
+                    "deleteError": r#"NO "Delete denied by server""#,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            // Render at minimum supported window size (870x510) in both LTR and RTL.
+            v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
+            v.ui.show().unwrap();
+            update_timers_and_animations();
+
+            let card_closed = ElementHandle::find_by_element_id(&v.ui, "Desktop::formcard")
+                .next()
+                .expect("dialog card must be rendered");
+            let msg_closed = ElementHandle::find_by_element_id(&v.ui, "Desktop::formmsg")
+                .next()
+                .expect("recovery message must be rendered");
+            assert_eq!(
+                msg_closed.accessible_label().as_deref(),
+                Some(v.ui.get_form_message().as_str()),
+                "rtl={rtl} recovery message must be exposed to accessibility"
+            );
+            assert!(
+                card_closed.size().height >= 190.0
+                    && card_closed.absolute_position().y + card_closed.size().height <= 510.5,
+                "rtl={rtl} closed card out of 510px bounds: pos={:?} size={:?}",
+                card_closed.absolute_position(),
+                card_closed.size()
+            );
+            assert!(
+                msg_closed.size().height >= 30.0,
+                "rtl={rtl} recovery message collapsed before expanding Details: {:?}",
+                msg_closed.size()
+            );
+            let card_h_before = card_closed.size().height;
+            let msg_h_before = msg_closed.size().height;
+
+            // Click the real Details button (not direct property mutation).
+            let details_lbl = crate::i18n::tr_str("Details");
+            let details_btn = ElementHandle::find_by_accessible_label(&v.ui, &details_lbl)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .unwrap_or_else(|| panic!("rtl={rtl} missing Details button ({details_lbl})"));
+            details_btn.mock_single_click(PointerEventButton::Left);
+            update_timers_and_animations();
+            assert!(v.ui.get_status_details_open(), "rtl={rtl} clicking Details must expand details");
+
+            let card_open = ElementHandle::find_by_element_id(&v.ui, "Desktop::formcard")
+                .next()
+                .unwrap();
+            let msg_open = ElementHandle::find_by_element_id(&v.ui, "Desktop::formmsg")
+                .next()
+                .unwrap();
+            let details_box = ElementHandle::find_by_element_id(&v.ui, "Desktop::formdetails")
+                .next()
+                .expect("expanded Details TextEdit must be rendered");
+            let card_top = card_open.absolute_position().y;
+            let card_bottom = card_top + card_open.size().height;
+            let card_left = card_open.absolute_position().x;
+            let card_right = card_left + card_open.size().width;
+
+            assert!(
+                card_open.size().height > card_h_before + 40.0,
+                "rtl={rtl} dialog must grow when Details opens: before={card_h_before} after={}",
+                card_open.size().height
+            );
+            assert!(
+                card_bottom <= 510.5,
+                "rtl={rtl} expanded dialog must stay within 510px min window height: bottom={card_bottom}"
+            );
+            assert!(
+                msg_open.size().height >= msg_h_before - 1.0 && msg_open.size().height >= 30.0,
+                "rtl={rtl} recovery message must not collapse when Details opens: before={msg_h_before} after={}",
+                msg_open.size().height
+            );
+            assert!(
+                details_box.size().height >= 70.0
+                    && details_box.absolute_position().y >= msg_open.absolute_position().y + 10.0,
+                "rtl={rtl} Details box must render cleanly below message: msg={:?}/{:?} details={:?}/{:?}",
+                msg_open.absolute_position(),
+                msg_open.size(),
+                details_box.absolute_position(),
+                details_box.size()
+            );
+
+            // Both action buttons must stay fully inside the dialog bounds and below Details.
+            for action in ["Cancel", "Turn back on"] {
+                let lbl = crate::i18n::tr_str(action);
+                let btn = ElementHandle::find_by_accessible_label(&v.ui, &lbl)
+                    .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                    .unwrap_or_else(|| panic!("rtl={rtl} missing button {lbl}"));
+                let p = btn.absolute_position();
+                let s = btn.size();
+                assert!(
+                    p.x >= card_left - 0.5
+                        && p.x + s.width <= card_right + 0.5
+                        && p.y >= details_box.absolute_position().y + details_box.size().height - 0.5
+                        && p.y + s.height <= card_bottom + 0.5,
+                    "rtl={rtl} button {action} clipped or overlapping: btn={p:?}/{s:?} card=({card_left}..{card_right}, {card_top}..{card_bottom}) details_bottom={}",
+                    details_box.absolute_position().y + details_box.size().height
+                );
+            }
+            v.ui.hide().unwrap();
+        }
     }
     #[test]
     fn r8_live_validation_reschedules_after_busy_and_only_marks_checked_on_accept() {
@@ -10190,6 +10425,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             kind: "list".into(),
             enabled: None,
             id: String::new(),
+            label: String::new(),
+            single_active: true,
             token: None,
         };
         v.w.finish_server_rule(
@@ -10211,6 +10448,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             kind: "toggle".into(),
             enabled: Some(true),
             id: "extra".into(),
+            label: "extra".into(),
+            single_active: true,
             token: Some(tok),
         };
         v.w.finish_server_rule(
@@ -10345,6 +10584,407 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 "AR singular sample mismatch: {}",
                 v.ui.get_rule_preview_note()
             );
+        }
+    }
+    #[test]
+    fn r9_outcome_unknown_clears_cache_persists_warning_and_reconciles_on_list() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let long_name = "very_long_production_sieve_script_name_for_team_routing_2026_v9";
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": long_name, "enabled": true, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            // Provider returns typed outcomeUnknown: true (e.g. EOF / BYE / reset / post-write reload failure).
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": true,
+                    "deactivatedId": long_name,
+                    "error": "Incomplete ManageSieve response",
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert!(!v.ui.get_form().is_empty(), "rtl={rtl} outcomeUnknown must open recovery dialog");
+            let dialog_msg = v.ui.get_form_message().to_string();
+            assert!(
+                dialog_msg.contains(long_name),
+                "rtl={rtl} recovery dialog must name script: {dialog_msg}"
+            );
+            if !rtl {
+                assert!(
+                    dialog_msg.starts_with("Filtering may be off."),
+                    "EN recovery dialog must lead with short status: {dialog_msg}"
+                );
+            }
+            assert!(v.ui.get_status_details().contains("Incomplete ManageSieve response"));
+            let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+            assert!(actions.iter().any(|a| a == "Refresh"), "rtl={rtl} must offer Refresh: {actions:?}");
+
+            // Dismiss dialog: cache is cleared, header shows short status, detail body wraps full recovery text.
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.run(Lane::List);
+            assert!(
+                !v.ui.get_rows().iter().any(|r| r.title == long_name),
+                "rtl={rtl} outcomeUnknown must invalidate account cache"
+            );
+            let hdr_idx = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .expect("Rules section header row must exist");
+            let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+            assert!(
+                !hdr_sub.contains(long_name),
+                "rtl={rtl} list row subtitle must stay short so long script name never pushes status out: {hdr_sub}"
+            );
+            assert_eq!(hdr_sub, crate::i18n::tr_str("Filtering may be off"));
+
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            assert_eq!(v.ui.get_sender().as_str(), hdr_sub);
+            assert!(
+                v.ui.get_body().contains(long_name),
+                "rtl={rtl} detail body must carry full recovery text naming script: {}",
+                v.ui.get_body()
+            );
+            v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
+            v.ui.show().unwrap();
+            update_timers_and_animations();
+            let detail_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::detailbody")
+                .next()
+                .expect("wrapping accessible detail body must be rendered");
+            assert_eq!(
+                detail_el.accessible_label().as_deref(),
+                Some(v.ui.get_body().as_str()),
+                "rtl={rtl} detail recovery body must be accessible"
+            );
+            assert!(
+                detail_el.size().height > 20.0 && detail_el.size().width <= 870.0,
+                "rtl={rtl} detail body must wrap within window bounds: {:?}",
+                detail_el.size()
+            );
+            v.ui.hide().unwrap();
+
+            // Reconcile on authoritative list with NO active script -> replaces with confirmed-off copy.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": long_name, "enabled": false, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx2 = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .unwrap();
+            assert_eq!(
+                v.ui.get_rows().row_data(hdr_idx2).unwrap().subtitle.as_str(),
+                crate::i18n::tr_str("Filtering is off")
+            );
+            v.w.pick(hdr_idx2, &v.ui).unwrap();
+            assert_eq!(
+                v.ui.get_body().as_str(),
+                crate::i18n::tr_str("No server script is active. Filtering is off until you activate one.")
+            );
+
+            // Reconcile on authoritative list WITH an active script -> clears warning completely.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": long_name, "enabled": true, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx3 = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .unwrap();
+            let sub3 = v.ui.get_rows().row_data(hdr_idx3).unwrap().subtitle.to_string();
+            assert!(
+                sub3 != crate::i18n::tr_str("Filtering is off")
+                    && sub3 != crate::i18n::tr_str("Filtering may be off"),
+                "rtl={rtl} active script list must clear persistent warning: {sub3}"
+            );
+        }
+    }
+    #[test]
+    fn r9_non_single_active_failure_warns_only_about_named_rule() {
+        for (provider, rule_json, display_name) in [
+            (
+                "outlook",
+                json!({
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }),
+                "VIP Invoices",
+            ),
+            (
+                "proton-native",
+                json!({
+                    "ID": "p1",
+                    "Name": "Proton VIP",
+                    "Status": 1,
+                    "Sieve": "keep;",
+                    "Version": 2,
+                    "Priority": 1
+                }),
+                "Proton VIP",
+            ),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = View::new(false, &[]);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!(provider);
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = provider.into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"reorder": true, "singleActive": false},
+                    "rules": [rule_json]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let idx = v
+                .ui
+                .get_rows()
+                .iter()
+                .position(|r| r.title == display_name)
+                .expect("rule row must exist");
+            v.w.pick(idx, &v.ui).unwrap();
+            let _req = v.command("Toggle").unwrap().unwrap();
+            v.w.server_result("a", Err("Connection timed out".into()), &v.ui);
+            assert!(
+                v.ui.get_form().is_empty(),
+                "{provider}: single-rule timeout must NOT open account-wide filtering-off dialog"
+            );
+            let st = v.ui.get_status().to_string();
+            assert!(
+                st.contains(display_name) && !st.to_lowercase().contains("filtering may be off"),
+                "{provider}: status must warn about named rule only, got: {st}"
+            );
+            assert!(
+                v.ui.get_status_details().contains("Connection timed out"),
+                "{provider}: Details must hold raw error"
+            );
+            v.run(Lane::List);
+            assert!(
+                v.ui.get_rows().iter().any(|r| r.title == display_name),
+                "{provider}: per-rule timeout must NOT clear the account rule cache"
+            );
+            let hdr_idx = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .unwrap();
+            let hdr = v.ui.get_rows().row_data(hdr_idx).unwrap();
+            assert!(
+                !hdr.subtitle.to_lowercase().contains("filtering"),
+                "{provider}: header must not show account-wide filtering warning: {}",
+                hdr.subtitle
+            );
+        }
+    }
+    #[test]
+    fn r9_preview_job_splits_unsupported_unavailable_and_pluralizes_body_and_evaluated_counts() {
+        let v = View::new(
+            false,
+            &[
+                (
+                    "m1",
+                    json!({
+                        "folder": "Inbox",
+                        "subject": "Invoice #1",
+                        "from": {"emailAddress": {"address": "a@example.test"}},
+                        "receivedDateTime": "2026-04-01T10:00:00Z",
+                        "ruleHeaders": [["Subject", "Invoice #1"], ["From", "a@example.test"], ["Date", "Wed, 01 Apr 2026 10:00:00 +0000"]],
+                        "ruleHeadersPartial": true
+                    }),
+                ),
+                (
+                    "m2",
+                    json!({
+                        "folder": "Inbox",
+                        "subject": "Newsletter",
+                        "from": {"emailAddress": {"address": "b@example.test"}},
+                        "receivedDateTime": "2026-04-02T10:00:00Z",
+                        "ruleHeaders": [["Subject", "Newsletter"], ["From", "b@example.test"], ["Date", "Thu, 02 Apr 2026 10:00:00 +0000"]],
+                        "ruleHeadersPartial": true
+                    }),
+                ),
+            ],
+        );
+
+        // 1. Direct evaluate::outcome must preserve Err("unsupported") vs Err("server").
+        let mime_rule = json!({"script": r#"if header :mime :type "Content-Type" "text" { keep; }"#});
+        let list_rule = json!({"script": r#"require "extlists"; if header :list "From" "tag:example.test,2026:vips" { keep; }"#});
+        let include_rule = json!({"script": r#"require "include"; include :personal "common"; keep;"#});
+        let missing_hdr_rule = json!({"script": r#"if header :is "X-Custom-Tag" "yes" { keep; }"#});
+        let date_no_zone_rule = json!({"script": r#"require "date"; if date :is "Date" "year" "2026" { keep; }"#});
+        let body_rule = json!({"script": r#"require "body"; if body :contains "secret" { keep; }"#});
+
+        let sample_mail = json!({
+            "ruleHeaders": [["Subject", "Invoice #1"], ["Date", "Wed, 01 Apr 2026 10:00:00 +0000"]],
+            "ruleHeadersPartial": true
+        });
+        for rule in [&mime_rule, &list_rule, &include_rule] {
+            assert_eq!(
+                crate::server_rules::outcome(rule, &sample_mail),
+                Err("unsupported"),
+                "outcome helper must return Err(\"unsupported\") unchanged for {rule}"
+            );
+        }
+        for rule in [&missing_hdr_rule, &date_no_zone_rule] {
+            assert_eq!(
+                crate::server_rules::outcome(rule, &sample_mail),
+                Err("server"),
+                "outcome helper must return Err(\"server\") for unavailable data in {rule}"
+            );
+        }
+        assert_eq!(crate::server_rules::outcome(&body_rule, &sample_mail), Err("body"));
+
+        // 2. Drive each case through the real rule-preview job.
+        for (name, rule) in [
+            ("unknown-tag", &mime_rule),
+            (":list", &list_rule),
+            ("include", &include_rule),
+        ] {
+            let res = crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op": "rule-preview", "body": rule}),
+            )
+            .unwrap();
+            assert_eq!(res["total"], 2, "{name}: total");
+            assert_eq!(res["unsupported"], 2, "{name}: must count as unsupported: {res}");
+            assert_eq!(res["serverOnly"], 0, "{name}: must not count as serverOnly: {res}");
+        }
+        for (name, rule) in [
+            ("missing-header", &missing_hdr_rule),
+            ("date-without-zone", &date_no_zone_rule),
+        ] {
+            let res = crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op": "rule-preview", "body": rule}),
+            )
+            .unwrap();
+            assert_eq!(res["total"], 2, "{name}: total");
+            assert_eq!(res["serverOnly"], 2, "{name}: must count as serverOnly: {res}");
+            assert_eq!(res["unsupported"], 0, "{name}: must not count as unsupported: {res}");
+        }
+        let body_res = crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-preview", "body": &body_rule}),
+        )
+        .unwrap();
+        assert_eq!(body_res["needsBody"], 2);
+        assert_eq!(body_res["serverOnly"], 0);
+        assert_eq!(body_res["unsupported"], 0);
+
+        // 3. Evaluated count + body count plurals (EN & all 6 AR forms) + Arabic unavailable phrasing.
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut ev = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, false);
+            ev.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One"], "total": 10, "serverOnly": 2, "unsupported": 1, "needsBody": 1})),
+                &ev.ui,
+            );
+            assert_eq!(
+                ev.ui.get_rule_preview_summary().as_str(),
+                "Matched 1 of 6",
+                "matches must be reported against evaluated count (10 - 2 - 1 - 1 = 6)"
+            );
+            assert!(
+                ev.ui.get_rule_preview_note().contains("1 message needs message body."),
+                "EN singular body count failed: {}",
+                ev.ui.get_rule_preview_note()
+            );
+            ev.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One"], "total": 10, "serverOnly": 0, "unsupported": 0, "needsBody": 3})),
+                &ev.ui,
+            );
+            assert!(
+                ev.ui.get_rule_preview_note().contains("3 messages need message body."),
+                "EN plural body count failed: {}",
+                ev.ui.get_rule_preview_note()
+            );
+        }
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut av = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+            // All 6 Arabic plural forms for needsBody & serverOnly (0, 1, 2, 3, 15, 100).
+            for (n, expected_body, expected_unavail) in [
+                (0i64, "لا توجد رسائل تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا (البيانات المطلوبة غير متاحة محليًا)."),
+                (1, "رسالة واحدة تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لرسالة واحدة (البيانات المطلوبة غير متاحة محليًا)."),
+                (2, "رسالتان تحتاجان إلى نص الرسالة.", "لا يمكن التحقق هنا لرسالتين (البيانات المطلوبة غير متاحة محليًا)."),
+                (3, "3 رسائل تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لـ 3 رسائل (البيانات المطلوبة غير متاحة محليًا)."),
+                (15, "15 رسالة تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لـ 15 رسالة (البيانات المطلوبة غير متاحة محليًا)."),
+                (100, "100 رسالة تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لـ 100 رسالة (البيانات المطلوبة غير متاحة محليًا)."),
+            ] {
+                assert_eq!(
+                    crate::i18n::tr_n("{} message needs message body.", "{} messages need message body.", n),
+                    expected_body,
+                    "AR body plural mismatch for n={n}"
+                );
+                assert_eq!(
+                    crate::i18n::tr_n(
+                        "Can't tell here for {} message (required data unavailable locally).",
+                        "Can't tell here for {} messages (required data unavailable locally).",
+                        n,
+                    ),
+                    expected_unavail,
+                    "AR unavailable wording mismatch for n={n}"
+                );
+            }
+            av.w.server_result(
+                "a",
+                Ok(json!({"preview": ["رسالة 1", "رسالة 2"], "total": 10, "serverOnly": 3, "unsupported": 0, "needsBody": 2})),
+                &av.ui,
+            );
+            // evaluated = 10 - 3 - 2 = 5
+            assert_eq!(av.ui.get_rule_preview_summary().as_str(), "تطابقت رسالتان من أصل 5");
+            let ar_note = av.ui.get_rule_preview_note().to_string();
+            assert!(ar_note.contains("البيانات المطلوبة غير متاحة محليًا"), "AR note missing updated wording: {ar_note}");
+            assert!(ar_note.contains("رسالتان تحتاجان إلى نص الرسالة."), "AR note missing dual body plural: {ar_note}");
         }
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}

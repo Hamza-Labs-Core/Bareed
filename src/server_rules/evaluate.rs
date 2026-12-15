@@ -940,8 +940,5 @@ impl Evaluator {
 }
 #[cfg(test)]
 pub fn outcome(rule: &Value, m: &Value) -> Decision {
-    match Evaluator::prepare(rule).and_then(|mut ev| ev.outcome(m)) {
-        Err(UNSUPPORTED) => Err(SERVER),
-        other => other,
-    }
+    Evaluator::prepare(rule)?.outcome(m)
 }
