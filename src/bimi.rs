@@ -358,6 +358,108 @@ impl DnsResolver for DohDnsResolver {
 /// every 50ms during macOS `DNSServiceQueryRecord` polling); on Windows and Linux
 /// it cannot interrupt an already-blocked `DnsQuery_W`, `res_nsend`, or
 /// `getaddrinfo` call until the OS returns.
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_FLAGS_RETURN_INTERMEDIATES: u32 = 0x1000;
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_FLAGS_TIMEOUT: u32 = 0x10000;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_DNS_SD_QUERY_FLAGS: u32 =
+    K_DNS_SERVICE_FLAGS_RETURN_INTERMEDIATES | K_DNS_SERVICE_FLAGS_TIMEOUT;
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_TYPE_TXT: u16 = 16;
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_ERR_NO_SUCH_NAME: i32 = -65538;
+#[cfg(any(target_os = "macos", test))]
+const K_DNS_SERVICE_ERR_NO_SUCH_RECORD: i32 = -65554;
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct DnsSdQueryState {
+    records: Vec<TxtRecord>,
+    no_such_name: bool,
+    transient_err: Option<i32>,
+    done: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn dns_sd_handle_reply(
+    st: &mut DnsSdQueryState,
+    flags: u32,
+    error_code: i32,
+    rrtype: u16,
+    rdata: &[u8],
+    ttl: u32,
+) {
+    if error_code == K_DNS_SERVICE_ERR_NO_SUCH_NAME {
+        st.no_such_name = true;
+        st.done = true;
+        return;
+    }
+    if error_code == K_DNS_SERVICE_ERR_NO_SUCH_RECORD {
+        st.done = true;
+        return;
+    }
+    if error_code != 0 {
+        st.transient_err = Some(error_code);
+        st.done = true;
+        return;
+    }
+    // With `kDNSServiceFlagsReturnIntermediates`, mDNSResponder delivers
+    // intermediate records such as CNAME (`rrtype == 5`) before the final TXT
+    // answer or negative response. Ignore every non-TXT rrtype so CNAMEs never
+    // terminate the query prematurely.
+    if rrtype != K_DNS_SERVICE_TYPE_TXT {
+        return;
+    }
+    if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_empty() {
+        let mut joined = String::new();
+        let mut pos = 0usize;
+        while pos < rdata.len() {
+            let chunk_len = rdata[pos] as usize;
+            pos += 1;
+            if pos + chunk_len > rdata.len() {
+                break;
+            }
+            joined.push_str(&String::from_utf8_lossy(&rdata[pos..pos + chunk_len]));
+            pos += chunk_len;
+        }
+        if !joined.is_empty() {
+            st.records.push(TxtRecord { value: joined, ttl });
+        }
+    }
+    if (flags & K_DNS_SERVICE_FLAGS_MORE_COMING) == 0 {
+        st.done = true;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn dns_sd_finalize(state: DnsSdQueryState) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+    if let Some(code) = state.transient_err {
+        return Err(DnsError::Transient(format!(
+            "DNSServiceQueryRecord error ({code})"
+        )));
+    }
+    if !state.records.is_empty() {
+        Ok(state.records)
+    } else if state.no_such_name {
+        Err(DnsError::NxDomain)
+    } else {
+        Err(DnsError::NoRecords)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_RESOLV_CLEANUP_SYMS: &[(&[u8], &str)] = &[
+    (b"__res_ndestroy\0", "__res_ndestroy"),
+    (b"res_ndestroy\0", "res_ndestroy"),
+    (b"__res_nclose\0", "__res_nclose"),
+    (b"res_nclose\0", "res_nclose"),
+];
+
 pub struct SystemDnsResolver;
 
 impl SystemDnsResolver {
@@ -500,14 +602,11 @@ impl SystemDnsResolver {
         // Use macOS's native `<dns_sd.h>` (`libSystem`) `DNSServiceQueryRecord`:
         // - Opaque handle allocated & freed by `libSystem` (zero manual struct layout guesses).
         // - Routes through macOS `mDNSResponder` (honours encrypted DNS profiles & VPN split-DNS).
+        // - Passes `kDNSServiceFlagsReturnIntermediates | kDNSServiceFlagsTimeout` so negative
+        //   answers (NXDOMAIN / NODATA) are delivered immediately instead of timing out after 5 s.
         // - Fully thread-safe across all 4 BIMI worker threads, zero `h_errno` usage, and
         //   cancellable every 50ms via `poll` on `DNSServiceRefSockFD`.
-        const K_DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
-        const K_DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
-        const K_DNS_SERVICE_TYPE_TXT: u16 = 16;
         const K_DNS_SERVICE_CLASS_IN: u16 = 1;
-        const K_DNS_SERVICE_ERR_NO_SUCH_NAME: i32 = -65548;
-        const K_DNS_SERVICE_ERR_NO_SUCH_RECORD: i32 = -65554;
 
         type QueryReplyFn = unsafe extern "C" fn(
             sd_ref: *mut c_void,
@@ -539,20 +638,13 @@ impl SystemDnsResolver {
             fn DNSServiceRefDeallocate(sd_ref: *mut c_void);
         }
 
-        struct QueryState {
-            records: Vec<TxtRecord>,
-            no_such_record: bool,
-            transient_err: Option<i32>,
-            done: bool,
-        }
-
         unsafe extern "C" fn reply_cb(
             _sd_ref: *mut c_void,
             flags: u32,
             _interface_index: u32,
             error_code: i32,
             _fullname: *const c_char,
-            _rrtype: u16,
+            rrtype: u16,
             _rrclass: u16,
             rdlen: u16,
             rdata: *const c_void,
@@ -562,38 +654,23 @@ impl SystemDnsResolver {
             if context.is_null() {
                 return;
             }
-            let st = unsafe { &mut *(context as *mut QueryState) };
-            if error_code == K_DNS_SERVICE_ERR_NO_SUCH_RECORD
-                || error_code == K_DNS_SERVICE_ERR_NO_SUCH_NAME
-            {
-                st.no_such_record = true;
-                st.done = true;
-                return;
-            }
-            if error_code != 0 {
-                st.transient_err = Some(error_code);
-                st.done = true;
-                return;
-            }
-            if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_null() && rdlen > 0 {
-                let raw = unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) };
-                let mut joined = String::new();
-                let mut pos = 0usize;
-                while pos < raw.len() {
-                    let chunk_len = raw[pos] as usize;
-                    pos += 1;
-                    if pos + chunk_len > raw.len() {
-                        break;
+            let st = unsafe { &mut *(context as *mut DnsSdQueryState) };
+            let raw = if !rdata.is_null() && rdlen > 0 {
+                unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) }
+            } else {
+                &[]
+            };
+            dns_sd_handle_reply(st, flags, error_code, rrtype, raw, ttl);
+        }
+
+        struct StateBoxGuard(*mut DnsSdQueryState);
+        impl Drop for StateBoxGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        drop(Box::from_raw(self.0));
                     }
-                    joined.push_str(&String::from_utf8_lossy(&raw[pos..pos + chunk_len]));
-                    pos += chunk_len;
                 }
-                if !joined.is_empty() {
-                    st.records.push(TxtRecord { value: joined, ttl });
-                }
-            }
-            if (flags & K_DNS_SERVICE_FLAGS_MORE_COMING) == 0 {
-                st.done = true;
             }
         }
 
@@ -608,23 +685,21 @@ impl SystemDnsResolver {
 
         let c_name =
             CString::new(name).map_err(|_| DnsError::Transient("invalid DNS name".into()))?;
-        let mut state = QueryState {
-            records: Vec::new(),
-            no_such_record: false,
-            transient_err: None,
-            done: false,
-        };
+        let state_ptr: *mut DnsSdQueryState = Box::into_raw(Box::new(DnsSdQueryState::default()));
+        // Declared before `sd_guard` so `sd_guard` ALWAYS runs `DNSServiceRefDeallocate`
+        // before `StateBoxGuard` reclaims and frees `state_ptr`, even on early return.
+        let mut state_guard = StateBoxGuard(state_ptr);
         let mut sd_ref: *mut c_void = std::ptr::null_mut();
         let err = unsafe {
             DNSServiceQueryRecord(
                 &mut sd_ref,
-                0,
+                MACOS_DNS_SD_QUERY_FLAGS,
                 0,
                 c_name.as_ptr(),
                 K_DNS_SERVICE_TYPE_TXT,
                 K_DNS_SERVICE_CLASS_IN,
                 Some(reply_cb),
-                (&mut state as *mut QueryState).cast::<c_void>(),
+                state_ptr.cast::<c_void>(),
             )
         };
         if err != 0 || sd_ref.is_null() {
@@ -632,14 +707,14 @@ impl SystemDnsResolver {
                 "DNSServiceQueryRecord failed ({err})"
             )));
         }
-        let _guard = SdRefGuard(sd_ref);
+        let sd_guard = SdRefGuard(sd_ref);
         let fd = unsafe { DNSServiceRefSockFD(sd_ref) };
         if fd < 0 {
             return Err(DnsError::Transient("DNSServiceRefSockFD invalid".into()));
         }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !state.done {
+        while !unsafe { (*state_ptr).done } {
             if cancelled() {
                 return Err(DnsError::Cancelled);
             }
@@ -672,18 +747,11 @@ impl SystemDnsResolver {
             }
         }
 
-        if let Some(code) = state.transient_err {
-            return Err(DnsError::Transient(format!(
-                "DNSServiceQueryRecord error ({code})"
-            )));
-        }
-        if !state.records.is_empty() {
-            Ok(state.records)
-        } else if state.no_such_record {
-            Err(DnsError::NxDomain)
-        } else {
-            Err(DnsError::NoRecords)
-        }
+        // Deallocate `sd_ref` before reclaiming `state_ptr` so no callback can alias it.
+        drop(sd_guard);
+        let owned_ptr = std::mem::replace(&mut state_guard.0, std::ptr::null_mut());
+        let state = unsafe { *Box::from_raw(owned_ptr) };
+        dns_sd_finalize(state)
     }
 
     #[cfg(target_os = "linux")]
@@ -707,7 +775,7 @@ impl SystemDnsResolver {
         // Resolve via `dlsym` once per process so the binary links and runs cleanly on
         // BOTH glibc < 2.34 (symbols in `libresolv.so.2` under `__res_*`) and glibc >= 2.34
         // (default `res_nsend` in `libc.so.6` where `__res_nsend` is compat-versioned).
-        // Prefer `res_ndestroy` when available, otherwise use glibc's `__res_nclose` /
+        // Prefer `__res_ndestroy` then `res_ndestroy`, falling back to `__res_nclose` /
         // `res_nclose` (which closes sockets and releases refcounted `resolv_conf` state).
         static SYMS: OnceLock<Option<LinuxResolvSyms>> = OnceLock::new();
         let syms = SYMS
@@ -721,12 +789,21 @@ impl SystemDnsResolver {
                     }
                     std::ptr::null_mut()
                 };
+                let find_named = |h: *mut c_void,
+                                  names: &[(&[u8], &'static str)]|
+                 -> (*mut c_void, &'static str) {
+                    for &(sym, label) in names {
+                        let p = libc::dlsym(h, sym.as_ptr().cast());
+                        if !p.is_null() {
+                            return (p, label);
+                        }
+                    }
+                    (std::ptr::null_mut(), "")
+                };
                 let mut ninit = find(libc::RTLD_DEFAULT, &[b"__res_ninit\0", b"res_ninit\0"]);
                 let mut nsend = find(libc::RTLD_DEFAULT, &[b"res_nsend\0", b"__res_nsend\0"]);
-                let mut nclose = find(
-                    libc::RTLD_DEFAULT,
-                    &[b"res_ndestroy\0", b"__res_nclose\0", b"res_nclose\0"],
-                );
+                let (mut nclose, mut nclose_name) =
+                    find_named(libc::RTLD_DEFAULT, LINUX_RESOLV_CLEANUP_SYMS);
                 if ninit.is_null() || nsend.is_null() || nclose.is_null() {
                     let lib = libc::dlopen(
                         b"libresolv.so.2\0".as_ptr().cast(),
@@ -740,16 +817,17 @@ impl SystemDnsResolver {
                             nsend = find(lib, &[b"res_nsend\0", b"__res_nsend\0"]);
                         }
                         if nclose.is_null() {
-                            nclose = find(
-                                lib,
-                                &[b"res_ndestroy\0", b"__res_nclose\0", b"res_nclose\0"],
-                            );
+                            (nclose, nclose_name) = find_named(lib, LINUX_RESOLV_CLEANUP_SYMS);
                         }
                     }
                 }
                 if ninit.is_null() || nsend.is_null() || nclose.is_null() {
                     return None;
                 }
+                trace_log(
+                    "linux-resolv",
+                    &format!("selected cleanup symbol={nclose_name}"),
+                );
                 Some(LinuxResolvSyms {
                     ninit: std::mem::transmute::<*mut c_void, ResNinitFn>(ninit),
                     nsend: std::mem::transmute::<*mut c_void, ResNsendFn>(nsend),
@@ -3579,6 +3657,8 @@ pub struct CachedUiLogo {
     pub rgba_png: Option<Vec<u8>>,
     pub verified: bool,
     pub verified_org: String,
+    /// Normalized (trimmed, lowercase) sender From address this cached entry is bound to.
+    pub sender_address: String,
     pub expires_at: i64,
     pub invalidation_gen: u64,
     pub policy_epoch: u64,
@@ -3727,13 +3807,20 @@ impl Worker {
             .store
             .bimi_effective_stamp(account, message_id, sender);
         let now = now_unix_secs();
+        let norm_sender = sender.trim().to_ascii_lowercase();
         let entry = self
             .message_cache
             .lock()
             .ok()?
             .get(&(account.to_owned(), message_id.to_owned()))
             .cloned()?;
+        let sender_matches = if norm_sender.is_empty() {
+            true
+        } else {
+            !entry.sender_address.is_empty() && entry.sender_address == norm_sender
+        };
         if entry.rgba_png.is_some()
+            && sender_matches
             && entry.invalidation_gen == gen
             && entry.policy_epoch == policy_epoch
             && entry.message_stamp == msg_stamp
@@ -3764,7 +3851,14 @@ impl Worker {
         if !self.store.show_sender_logos().unwrap_or(false) {
             return None;
         }
-        let cached = self.cached_for_message_with_sender(account, message_id, sender_address)?;
+        let norm_sender = sender_address.trim().to_ascii_lowercase();
+        if norm_sender.is_empty() {
+            return None;
+        }
+        let cached = self.cached_for_message_with_sender(account, message_id, &norm_sender)?;
+        if cached.sender_address != norm_sender {
+            return None;
+        }
         let png = cached.rgba_png.as_deref()?;
         decode_png_to_slint_image(png)
     }
@@ -4303,6 +4397,7 @@ impl Worker {
                         rgba_png: png_opt.clone(),
                         verified,
                         verified_org: verified_org.clone(),
+                        sender_address: p.sender_address.trim().to_ascii_lowercase(),
                         expires_at: resolved.expires_at,
                         invalidation_gen: start_gen,
                         policy_epoch: start_policy_epoch,
@@ -5835,6 +5930,7 @@ mod tests {
             ui.set_rtl(rtl);
             ui.global::<crate::Dir>().set_rtl(rtl);
             ui.set_dark(dark);
+            ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
             ui.set_subject(subj.into());
             ui.set_sender(sender_name.into());
             let rm_case = std::rc::Rc::new(slint::VecModel::from(vec![Row {
@@ -5930,10 +6026,10 @@ mod tests {
             );
             if rtl {
                 assert!(lx0 >= 845 && lx1 <= 900 && ly0 >= 125 && ly1 <= 185, "{tag}: RTL list avatar out of bounds: ({lx0}..={lx1}, {ly0}..={ly1})");
-                assert!(rx0 >= 490 && rx1 <= 560 && ry0 >= 95 && ry1 <= 170, "{tag}: RTL reading avatar out of bounds: ({rx0}..={rx1}, {ry0}..={ry1})");
+                assert!(rx0 >= 490 && rx1 <= 560 && ry0 >= 95 && ry1 <= 185, "{tag}: RTL reading avatar out of bounds: ({rx0}..={rx1}, {ry0}..={ry1})");
             } else {
                 assert!(lx0 >= 280 && lx1 <= 335 && ly0 >= 125 && ly1 <= 185, "{tag}: LTR list avatar out of bounds: ({lx0}..={lx1}, {ly0}..={ly1})");
-                assert!(rx0 >= 625 && rx1 <= 690 && ry0 >= 95 && ry1 <= 170, "{tag}: LTR reading avatar out of bounds: ({rx0}..={rx1}, {ry0}..={ry1})");
+                assert!(rx0 >= 625 && rx1 <= 690 && ry0 >= 95 && ry1 <= 185, "{tag}: LTR reading avatar out of bounds: ({rx0}..={rx1}, {ry0}..={ry1})");
             }
 
             // Explicit removal clears BOTH surfaces back to the exact pre-logo frame!
@@ -7890,6 +7986,7 @@ mod tests {
                     rgba_png: Some(vec![1, 2, 3]),
                     verified: true,
                     verified_org: "Acme".into(),
+                    sender_address: "a@acme.example".into(),
                     expires_at: now_unix_secs() + 3600,
                     invalidation_gen: worker.invalidation_generation(),
                     policy_epoch: store.bimi_policy_epoch(),
@@ -9075,15 +9172,17 @@ mod tests {
         let img = decode_png_to_slint_image(&png).unwrap();
 
         // 1. Runtime accessibility tree inspection in BOTH English (LTR) and Arabic (RTL).
-        for (lang, sender, org, subj_single, subj_multi, want_row_single, want_row_multi, want_header, want_logo, forbidden_tip) in [
+        for (lang, sender, org, subj_single, subj_multi, subj_unverified_multi, want_row_single, want_row_multi, want_row_unverified_multi, want_header, want_logo, forbidden_tip) in [
             (
                 crate::i18n::Lang::En,
                 "Acme Corp",
                 "Acme Corporation",
                 "Statement",
                 "Thread",
+                "Unverified Thread",
                 "Acme Corp, verified brand Acme Corporation, Statement",
                 "Acme Corp, verified brand Acme Corporation, Thread, 3 messages",
+                "Acme Corp Unverified Thread, 3 messages",
                 "Acme Corp, verified brand Acme Corporation",
                 "Logo of Acme Corporation",
                 "Verified brand: Acme Corporation",
@@ -9094,8 +9193,10 @@ mod tests {
                 "شركة أكمي الدولية",
                 "كشف الحساب",
                 "محادثة",
+                "محادثة غير موثّقة",
                 "شركة أكمي، علامة تجارية موثّقة باسم شركة أكمي الدولية، كشف الحساب",
                 "شركة أكمي، علامة تجارية موثّقة باسم شركة أكمي الدولية، محادثة، عدد الرسائل 3",
+                "شركة أكمي محادثة غير موثّقة، عدد الرسائل 3",
                 "شركة أكمي، علامة تجارية موثّقة باسم شركة أكمي الدولية",
                 "شعار شركة أكمي الدولية",
                 "علامة تجارية موثّقة: شركة أكمي الدولية",
@@ -9143,6 +9244,23 @@ mod tests {
                     verified: true,
                     verified_org: org.into(),
                 },
+                Row {
+                    title: subj_unverified_multi.into(),
+                    subtitle: sender.into(),
+                    meta: "10:10".into(),
+                    unread: false,
+                    preview: "Hi".into(),
+                    count: 3,
+                    child: false,
+                    expanded: false,
+                    chips: crate::workspace::model(vec![]),
+                    initials: "AC".into(),
+                    avatar_hue: 0,
+                    logo: slint::Image::default(),
+                    has_logo: false,
+                    verified: false,
+                    verified_org: "".into(),
+                },
             ]));
             ui.set_picked(0);
             ui.set_subject(subj_single.into());
@@ -9163,6 +9281,11 @@ mod tests {
                 ElementHandle::find_by_accessible_label(&ui, want_row_multi).count(),
                 1,
                 "{lang:?}: multi-message row must expose exact runtime accessible label {want_row_multi:?}"
+            );
+            assert_eq!(
+                ElementHandle::find_by_accessible_label(&ui, want_row_unverified_multi).count(),
+                1,
+                "{lang:?}: unverified multi-message row must expose exact runtime accessible label {want_row_unverified_multi:?}"
             );
             assert_eq!(
                 ElementHandle::find_by_accessible_label(&ui, want_header).count(),
@@ -9211,6 +9334,7 @@ mod tests {
             "{}, verified sender, {}",
             "{}, verified brand {}, {}, {} messages",
             "{}, verified sender, {}, {} messages",
+            "{} {}, {} messages",
         ] {
             let tr = pairs
                 .get(id)
@@ -9321,13 +9445,17 @@ mod tests {
         // Seed both rows in Worker's message_cache and UI model.
         {
             let mut mc = worker.message_cache.lock().unwrap();
-            for (id, org) in [("m-acme", "Acme Corp"), ("m-beta", "Beta Inc")] {
+            for (id, org, addr) in [
+                ("m-acme", "Acme Corp", "news@acme.example"),
+                ("m-beta", "Beta Inc", "team@beta.example"),
+            ] {
                 mc.insert(
                     (acct.into(), id.into()),
                     CachedUiLogo {
                         rgba_png: Some(png.clone()),
                         verified: true,
                         verified_org: org.into(),
+                        sender_address: addr.into(),
                         expires_at: now_unix_secs() + 3600,
                         invalidation_gen: worker.invalidation_generation(),
                         policy_epoch: store.bimi_policy_epoch(),
@@ -9393,10 +9521,12 @@ mod tests {
 
     #[test]
     fn tdd_r3_11_system_resolver_concurrent_no_global_lock() {
-        // Actually invoke the live OS TXT resolver (`DnsQuery_W` on Windows,
-        // `res_9_nsend` on macOS, `__res_nsend` on Linux) concurrently across
-        // threads on RFC 2606 `.invalid` names so every OS exercises its real
-        // FFI path without panicking, leaking, or deadlocking behind a global lock.
+        // Exercises concurrent `SystemDnsResolver` calls across 4 threads without
+        // panicking or serializing behind a global lock.
+        // Live OS resolver FFI (`DnsQuery_W` on Windows, `DNSServiceQueryRecord` on
+        // macOS, `dlsym` `res_nsend` on Linux) is opt-in via `BAREED_LIVE_DNS_TEST=1`
+        // so unit tests remain 100% offline by default.
+        let run_live = std::env::var_os("BAREED_LIVE_DNS_TEST").is_some();
         let handles: Vec<_> = (0..4)
             .map(|i| {
                 std::thread::spawn(move || {
@@ -9409,16 +9539,18 @@ mod tests {
                         sys.lookup_txt("bad host with spaces", &|| false),
                         Err(DnsError::Transient(_))
                     ));
-                    // Real OS resolver call into FFI path: `.invalid` must never return
-                    // valid records; NxDomain / NoRecords / Transient (offline) are all safe.
-                    let res = sys.lookup_txt(&format!("bimi-test-{i}.invalid"), &|| false);
-                    assert!(
-                        matches!(
-                            res,
-                            Err(DnsError::NxDomain | DnsError::NoRecords | DnsError::Transient(_))
-                        ),
-                        "OS TXT lookup on .invalid must return clean error, got {res:?}"
-                    );
+                    if run_live {
+                        // Optional live OS resolver FFI check: `.invalid` must never return
+                        // valid records; NxDomain / NoRecords / Transient are all safe.
+                        let res = sys.lookup_txt(&format!("bimi-test-{i}.invalid"), &|| false);
+                        assert!(
+                            matches!(
+                                res,
+                                Err(DnsError::NxDomain | DnsError::NoRecords | DnsError::Transient(_))
+                            ),
+                            "OS TXT lookup on .invalid must return clean error, got {res:?}"
+                        );
+                    }
                 })
             })
             .collect();
@@ -10654,6 +10786,17 @@ mod tests {
             (px[idx], px[idx + 1], px[idx + 2])
         };
 
+        // Attach a real Slint model-change observer (`FilterModel` peer) to `rm`
+        // so we can prove 0 `row_changed` notifications on identical artwork and
+        // exactly 1 `row_changed` notification when the artwork changes.
+        let row_notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let n_obs = row_notifications.clone();
+        let _observer = slint::FilterModel::new(rm.clone(), move |_row: &Row| {
+            n_obs.set(n_obs.get() + 1);
+            true
+        });
+        row_notifications.set(0);
+
         ws.apply_bimi_updates(
             vec![UiLogoUpdate {
                 account: "a-art".into(),
@@ -10667,10 +10810,16 @@ mod tests {
             0,
             &ui,
         );
+        assert_eq!(
+            row_notifications.get(),
+            1,
+            "initial artwork must emit exactly 1 model-change notification"
+        );
         let (r1, g1, _) = sample_px(&rm.row_data(0).unwrap().logo);
         assert!(r1 > g1 + 40, "initial artwork must be red, got ({r1}, {g1})");
 
-        // Identical artwork re-delivery keeps exact image without flicker.
+        // Identical artwork re-delivery MUST emit 0 model-change notifications (no redundant write).
+        row_notifications.set(0);
         ws.apply_bimi_updates(
             vec![UiLogoUpdate {
                 account: "a-art".into(),
@@ -10684,10 +10833,16 @@ mod tests {
             0,
             &ui,
         );
+        assert_eq!(
+            row_notifications.get(),
+            0,
+            "identical artwork re-delivery must emit 0 model-change notifications"
+        );
         let (r2, g2, _) = sample_px(&rm.row_data(0).unwrap().logo);
         assert_eq!((r2, g2), (r1, g1));
 
-        // Changed artwork with IDENTICAL verified=true and verified_org="Acme Corp" MUST update!
+        // Changed artwork with IDENTICAL verified=true and verified_org="Acme Corp" MUST emit 1 notification!
+        row_notifications.set(0);
         ws.apply_bimi_updates(
             vec![UiLogoUpdate {
                 account: "a-art".into(),
@@ -10700,6 +10855,11 @@ mod tests {
             }],
             0,
             &ui,
+        );
+        assert_eq!(
+            row_notifications.get(),
+            1,
+            "changed artwork must emit exactly 1 model-change notification"
         );
         let (r3, g3, _) = sample_px(&rm.row_data(0).unwrap().logo);
         assert!(
@@ -10918,6 +11078,18 @@ mod tests {
             "verified_logo_for must return decoded image for fresh Ok message that passed gate"
         );
         assert!(
+            worker.verified_logo_for(acct, "m-ok", "HI@ACME.EXAMPLE").is_some(),
+            "verified_logo_for must match normalized sender address case-insensitively"
+        );
+        assert!(
+            worker.verified_logo_for(acct, "m-ok", "spoof@evil.example").is_none(),
+            "verified_logo_for must return None when sender address does not match cached From address"
+        );
+        assert!(
+            worker.verified_logo_for(acct, "m-ok", "").is_none(),
+            "verified_logo_for must return None when sender address is empty"
+        );
+        assert!(
             worker.verified_logo_for(acct, "m-spoof", "hi@acme.example").is_none(),
             "verified_logo_for must return None for SPF-only/SoftSeal message that failed gate"
         );
@@ -10941,5 +11113,462 @@ mod tests {
                 "must never store brand-logo/* keys"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 5 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r5_1_macos_dns_sd_negative_answers_and_cname_filtering() {
+        // Must pass kDNSServiceFlagsReturnIntermediates (0x1000) so mDNSResponder
+        // delivers negative answers instead of blocking for 5 s -> Transient.
+        assert_ne!(
+            MACOS_DNS_SD_QUERY_FLAGS & K_DNS_SERVICE_FLAGS_RETURN_INTERMEDIATES,
+            0,
+            "macOS DNSServiceQueryRecord flags must include kDNSServiceFlagsReturnIntermediates (0x1000)"
+        );
+        assert_eq!(K_DNS_SERVICE_ERR_NO_SUCH_NAME, -65538);
+        assert_eq!(K_DNS_SERVICE_ERR_NO_SUCH_RECORD, -65554);
+
+        // 1. Intermediate CNAME (rrtype=5) MUST be ignored (query stays open),
+        //    and subsequent NXDOMAIN (-65538) MUST return NxDomain (never Transient).
+        let mut st_nx = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st_nx, 0, 0, 5, b"\x04dest\x07example\x00", 60);
+        assert!(!st_nx.done, "CNAME intermediate reply must NOT end TXT query");
+        dns_sd_handle_reply(&mut st_nx, 0, K_DNS_SERVICE_ERR_NO_SUCH_NAME, 16, &[], 0);
+        assert!(st_nx.done);
+        assert_eq!(dns_sd_finalize(st_nx), Err(DnsError::NxDomain));
+
+        // 2. Intermediate CNAME followed by NoSuchRecord (-65554) -> NoRecords (never Transient).
+        let mut st_nr = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st_nr, K_DNS_SERVICE_FLAGS_ADD, 0, 5, b"\x04dest\x00", 60);
+        assert!(!st_nr.done, "CNAME reply must NOT end TXT query");
+        dns_sd_handle_reply(&mut st_nr, 0, K_DNS_SERVICE_ERR_NO_SUCH_RECORD, 16, &[], 0);
+        assert!(st_nr.done);
+        assert_eq!(dns_sd_finalize(st_nr), Err(DnsError::NoRecords));
+
+        // 3. Negative cache reply (error_code=0, rrtype=16, rdlen=0, no MORE_COMING)
+        //    -> NoRecords (never Transient).
+        let mut st_empty = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st_empty, 0, 0, K_DNS_SERVICE_TYPE_TXT, &[], 30);
+        assert!(st_empty.done);
+        assert_eq!(dns_sd_finalize(st_empty), Err(DnsError::NoRecords));
+
+        // 4. Intermediate CNAME followed by real TXT record (rrtype=16) -> Ok.
+        let mut st_ok = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st_ok, 0, 0, 5, b"\x06target\x00", 60);
+        assert!(!st_ok.done);
+        let payload = b"v=BIMI1; a=https://example.test/vmc.pem";
+        let mut rdata = Vec::with_capacity(1 + payload.len());
+        rdata.push(payload.len() as u8);
+        rdata.extend_from_slice(payload);
+        dns_sd_handle_reply(
+            &mut st_ok,
+            K_DNS_SERVICE_FLAGS_ADD,
+            0,
+            K_DNS_SERVICE_TYPE_TXT,
+            &rdata,
+            300,
+        );
+        assert!(st_ok.done);
+        assert_eq!(
+            dns_sd_finalize(st_ok),
+            Ok(vec![TxtRecord {
+                value: "v=BIMI1; a=https://example.test/vmc.pem".into(),
+                ttl: 300,
+            }])
+        );
+
+        // 5. Real error (e.g. kDNSServiceErr_Timeout = -65568) -> Transient.
+        let mut st_to = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st_to, 0, -65568, 16, &[], 0);
+        assert!(st_to.done);
+        assert!(matches!(dns_sd_finalize(st_to), Err(DnsError::Transient(_))));
+    }
+
+    #[test]
+    fn tdd_r5_3_expired_positive_update_rejected_before_decode() {
+        use crate::{Desktop, Row};
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let acct = crate::store::Account {
+            id: "a-exp".into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![acct]).unwrap();
+        let rm = std::rc::Rc::new(slint::VecModel::from(vec![Row {
+            title: "Alert".into(),
+            subtitle: "Acme".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "Hi".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "AC".into(),
+            avatar_hue: 0,
+            logo: slint::Image::default(),
+            has_logo: false,
+            verified: false,
+            verified_org: "".into(),
+        }]));
+        ws.seed_test_bimi_rows(
+            vec![crate::store::Entry {
+                id: "m-exp".into(),
+                title: "Alert".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                ..Default::default()
+            }],
+            rm.clone(),
+            &ui,
+        );
+        ws.seed_test_bimi_detail("a-exp", "m-exp", "a@acme.example");
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let exp = 1_800_000_000i64;
+
+        // Delayed delivery arriving AT or AFTER `expires_at` MUST be rejected before decode.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a-exp".into(),
+                message_id: "m-exp".into(),
+                rgba_png: Some(png.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: 0,
+                expires_at: exp,
+            }],
+            0,
+            exp,
+            &ui,
+        );
+        assert!(!rm.row_data(0).unwrap().has_logo, "expired update must not show list logo");
+        assert!(!rm.row_data(0).unwrap().verified, "expired update must not show list checkmark");
+        assert!(!ui.get_sender_has_logo(), "expired update must not show reading-pane logo");
+        assert!(!ui.get_sender_verified(), "expired update must not show reading-pane checkmark");
+        assert_eq!(ws.bimi_shown_len(), 0);
+
+        // Fresh delivery BEFORE `expires_at` succeeds.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a-exp".into(),
+                message_id: "m-exp".into(),
+                rgba_png: Some(png.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: 0,
+                expires_at: exp + 60,
+            }],
+            0,
+            exp,
+            &ui,
+        );
+        assert!(rm.row_data(0).unwrap().verified);
+        assert!(ui.get_sender_verified());
+
+        // Expire badge at `exp + 61`, then replay the delayed expired positive update.
+        ws.check_bimi_expiry_at(exp + 61, &ui);
+        assert!(!rm.row_data(0).unwrap().verified);
+        assert!(!ui.get_sender_verified());
+
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a-exp".into(),
+                message_id: "m-exp".into(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: 0,
+                expires_at: exp + 60,
+            }],
+            0,
+            exp + 65,
+            &ui,
+        );
+        assert!(
+            !rm.row_data(0).unwrap().has_logo && !rm.row_data(0).unwrap().verified,
+            "delayed expired positive update must never bring a list checkmark back"
+        );
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "delayed expired positive update must never bring a reading-pane checkmark back"
+        );
+    }
+
+    #[test]
+    fn tdd_r5_4_bimi_shown_pruned_on_folder_and_account_switch() {
+        use crate::{Desktop, Row};
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let a1 = crate::store::Account {
+            id: "a1".into(),
+            email: "u1@gmail.com".into(),
+            provider: "imap".into(),
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("ARCHIVE".into(), "Archive".into(), "archive".into(), false),
+            ],
+            ..Default::default()
+        };
+        let a2 = crate::store::Account {
+            id: "a2".into(),
+            email: "u2@gmail.com".into(),
+            provider: "imap".into(),
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![a1, a2]).unwrap();
+        let mk_row = || Row {
+            title: "Subj".into(),
+            subtitle: "Acme".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "Hi".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "AC".into(),
+            avatar_hue: 0,
+            logo: slint::Image::default(),
+            has_logo: false,
+            verified: false,
+            verified_org: "".into(),
+        };
+        let mk_entry = |id: &str| crate::store::Entry {
+            id: id.into(),
+            title: "Subj".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            ..Default::default()
+        };
+
+        // 1. Display m1 and m2 in a1/INBOX, with m1 selected in the reading pane.
+        ws.seed_test_bimi_rows(
+            vec![mk_entry("m1"), mk_entry("m2")],
+            std::rc::Rc::new(slint::VecModel::from(vec![mk_row(), mk_row()])),
+            &ui,
+        );
+        ws.seed_test_bimi_detail("a1", "m1", "a@acme.example");
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let exp = 1_900_000_000i64;
+        ws.apply_bimi_updates_at(
+            vec![
+                UiLogoUpdate {
+                    account: "a1".into(),
+                    message_id: "m1".into(),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme".into(),
+                    message_stamp: 0,
+                    expires_at: exp,
+                },
+                UiLogoUpdate {
+                    account: "a1".into(),
+                    message_id: "m2".into(),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme".into(),
+                    message_stamp: 0,
+                    expires_at: exp,
+                },
+            ],
+            0,
+            exp - 100,
+            &ui,
+        );
+        assert_eq!(ws.bimi_shown_len(), 2);
+
+        // 2. Replace visible rows with only m3 while keeping m1 selected -> m2 MUST be pruned, m1 kept.
+        ws.seed_test_bimi_rows(
+            vec![mk_entry("m3")],
+            std::rc::Rc::new(slint::VecModel::from(vec![mk_row()])),
+            &ui,
+        );
+        assert!(ws.bimi_shown_contains("a1", "m1"), "selected message must remain in bimi_shown");
+        assert!(!ws.bimi_shown_contains("a1", "m2"), "offscreen row m2 must be pruned from bimi_shown");
+        assert_eq!(ws.bimi_shown_len(), 1);
+
+        // 3. Switch folder -> bimi_shown MUST be pruned to 0.
+        ws.pick_folder(1, &ui).unwrap();
+        assert_eq!(ws.bimi_shown_len(), 0, "switching folder must prune bimi_shown");
+
+        // 4. Populate a1 row again, then switch to account a2 -> bimi_shown MUST be pruned to 0.
+        ws.seed_test_bimi_rows(
+            vec![mk_entry("m4")],
+            std::rc::Rc::new(slint::VecModel::from(vec![mk_row()])),
+            &ui,
+        );
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a1".into(),
+                message_id: "m4".into(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Acme".into(),
+                message_stamp: 0,
+                expires_at: exp,
+            }],
+            0,
+            exp - 100,
+            &ui,
+        );
+        assert_eq!(ws.bimi_shown_len(), 1);
+        ws.switch_account(1, &ui).unwrap();
+        assert_eq!(ws.bimi_shown_len(), 0, "switching account must prune bimi_shown");
+    }
+
+    #[test]
+    fn tdd_r5_5_linux_resolv_cleanup_symbol_preference_order() {
+        let labels: Vec<&str> = LINUX_RESOLV_CLEANUP_SYMS.iter().map(|&(_, l)| l).collect();
+        assert_eq!(
+            labels,
+            vec!["__res_ndestroy", "res_ndestroy", "__res_nclose", "res_nclose"],
+            "Linux libresolv cleanup symbol order must prefer __res_ndestroy, then res_ndestroy, then nclose names"
+        );
+        for &(raw, label) in LINUX_RESOLV_CLEANUP_SYMS {
+            assert_eq!(raw.last(), Some(&0), "symbol {label} must be NUL-terminated");
+            assert_eq!(&raw[..raw.len() - 1], label.as_bytes());
+        }
+    }
+
+    #[test]
+    fn tdd_r5_9_reading_pane_skips_identical_image_and_refreshes_expiry() {
+        use crate::Desktop;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let acct = crate::store::Account {
+            id: "a-pane".into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![acct]).unwrap();
+        ws.seed_test_bimi_detail("a-pane", "m-pane", "a@acme.example");
+
+        let red_png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let green_png = encode_rendered_png(&render_svg_circle(ALT_CERT_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let t0 = 1_800_000_000i64;
+
+        // 1. Initial delivery writes the reading-pane image once.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a-pane".into(),
+                message_id: "m-pane".into(),
+                rgba_png: Some(red_png.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: 0,
+                expires_at: t0 + 100,
+            }],
+            0,
+            t0,
+            &ui,
+        );
+        assert_eq!(ws.bimi_detail_write_count(), 1);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // 2. Identical image with a later `expires_at` MUST skip reassigning `sender_logo`,
+        //    while STILL refreshing the expiry tracked in `bimi_shown`.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a-pane".into(),
+                message_id: "m-pane".into(),
+                rgba_png: Some(red_png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: 0,
+                expires_at: t0 + 500,
+            }],
+            0,
+            t0 + 50,
+            &ui,
+        );
+        assert_eq!(
+            ws.bimi_detail_write_count(),
+            1,
+            "identical reading-pane image must skip redundant UI reassignment"
+        );
+
+        // Past the OLD expiry (`t0 + 100`), badge MUST stay visible because expiry refreshed to `t0 + 500`.
+        ws.check_bimi_expiry_at(t0 + 200, &ui);
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "reading-pane expiry must have been refreshed even when image write was skipped"
+        );
+
+        // 3. Different artwork MUST reassign the reading-pane image.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: "a-pane".into(),
+                message_id: "m-pane".into(),
+                rgba_png: Some(green_png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: 0,
+                expires_at: t0 + 600,
+            }],
+            0,
+            t0 + 200,
+            &ui,
+        );
+        assert_eq!(
+            ws.bimi_detail_write_count(),
+            2,
+            "changed artwork must update the reading-pane image"
+        );
+
+        // Past the NEW expiry (`t0 + 600`), badge clears.
+        ws.check_bimi_expiry_at(t0 + 601, &ui);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
     }
 }

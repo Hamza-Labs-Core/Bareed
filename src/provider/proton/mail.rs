@@ -37,7 +37,7 @@ fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
     let at =
         chrono::DateTime::from_timestamp(m["Time"].as_i64().ok_or(crate::i18n::tr("Missing message time."))?, 0)
             .ok_or(crate::i18n::tr("Invalid message date."))?;
-    let out = json!({"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
+    let out = json!({"size":m["Size"],"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
  "from":address(&m["Sender"]),"toRecipients":recipients("ToList"),"ccRecipients":recipients("CCList"),"bccRecipients":recipients("BCCList"),
  "receivedDateTime":at.to_rfc3339(),"isRead":!yes(&m["Unread"]),"isDraft":has("8")||has("1"),
  "isJunk":m["SpamScore"].as_i64().is_some_and(|s| s >= 100),

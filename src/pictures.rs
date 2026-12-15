@@ -2304,6 +2304,10 @@ fn strip_rfc822_comments(input: &str) -> String {
 /// Splits an RFC 8601 header value on `;` outside double-quoted strings
 /// (honoring `\"` escapes).
 fn split_clauses_quoted(input: &str) -> Vec<&str> {
+    split_outside_quotes(input, |ch| ch == ';')
+}
+
+fn split_outside_quotes(input: &str, separator: impl Fn(char) -> bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut in_quotes = false;
@@ -2321,7 +2325,7 @@ fn split_clauses_quoted(input: &str) -> Vec<&str> {
             in_quotes = !in_quotes;
             continue;
         }
-        if ch == ';' && !in_quotes {
+        if !in_quotes && separator(ch) {
             out.push(&input[start..idx]);
             start = idx + 1;
         }
@@ -2537,7 +2541,9 @@ pub(crate) fn trusted_host_name(raw: &str) -> Option<String> {
         .unwrap_or(&host);
     if inner.is_empty()
         || inner == "localhost"
-        || inner.parse::<std::net::IpAddr>().is_ok()
+        || inner.split('%').next().unwrap_or_default().parse::<std::net::IpAddr>().is_ok()
+        || inner.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || inner.contains('%')
         || inner.contains(['[', ']', ':'])
     {
         return None;
@@ -2786,7 +2792,10 @@ fn auth_clauses(value: &str) -> Vec<AuthClause> {
             if method.is_empty() || method.contains(char::is_whitespace) {
                 return None;
             }
-            let mut words = rhs.split_whitespace();
+            // A quoted reason may contain spaces and text resembling header.d.
+            let mut words = split_outside_quotes(rhs, |ch| ch.is_ascii_whitespace())
+                .into_iter()
+                .filter(|word| !word.is_empty());
             let result = words
                 .next()?
                 .chars()
@@ -2802,6 +2811,49 @@ fn auth_clauses(value: &str) -> Vec<AuthClause> {
             Some(AuthClause { method, result, props })
         })
         .collect()
+}
+
+/// Show the receiver's checks, keeping the signed domain exclusively from
+/// the same authorship verdict used by the reading pane.
+pub(crate) fn authentication_results(input: &PolicyInput) -> Value {
+    let verdict = authorship(input);
+    let mut results = serde_json::json!({});
+    if let Some(domain) = verdict.signed_domain() {
+        // A signed verdict means the aligned DKIM clause passed. An unrelated
+        // signature's failure must not replace that result in the details.
+        results["signedDomain"] = Value::from(domain);
+        results["dkim"] = Value::from("pass");
+    }
+    let host = Some(input.trusted_auth_host.as_str());
+    let rank = |s: &str| match s {
+        "fail" => 5,
+        "pass" => 4,
+        "none" => 1,
+        "" => 0,
+        _ => 2,
+    };
+    for header in provider_auth_headers(&input.auth_headers, input.provider, host) {
+        for clause in auth_clauses(&header.value) {
+            let method = clause.method.as_str();
+            match method {
+                "dkim" if verdict.signed_domain().is_some() => continue,
+                "spf" | "dkim" | "dmarc" => {}
+                "compauth" if input.provider == ReceivingProvider::Microsoft => {}
+                _ => continue,
+            }
+            // This label only explains an unrelated signature. It cannot grant trust.
+            if method == "dkim" && clause.result == "pass"
+                && clause.domain(&["header.d", "header.i"]).zip(address_domain(&input.sender))
+                    .is_some_and(|(signer, sender)| signer != sender)
+            {
+                results["otherSigner"] = Value::Bool(true);
+            }
+            if rank(&clause.result) > rank(results[method].as_str().unwrap_or("")) {
+                results[method] = Value::String(clause.result);
+            }
+        }
+    }
+    results
 }
 
 /// Free and shared mailbox provider domains, vendored as data. The file's
