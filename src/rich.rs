@@ -632,7 +632,9 @@ pub(crate) fn url(href: &str) -> Option<String> {
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
             '\\' => out.push_str("%5C"),
-            c if c.is_control() => {}
+            // Marks that change the order text is shown in have no place
+            // in an address: they would show or read out another one.
+            c if c.is_control() || crate::bidi::is_bidi_control(c) => {}
             c => out.push(c),
         }
     }

@@ -3570,10 +3570,7 @@ fn install(
         let moved = mail::anchor(&ui.get_body_blocks(), &rows);
         mail::carry(ui, &rows);
         ui.set_body_blocks(crate::workspace::model(rows));
-        if moved != 0. {
-            ui.set_mail_shift(moved);
-            ui.set_mail_shift_tick(ui.get_mail_shift_tick().wrapping_add(1));
-        }
+        mail::shift(ui, moved);
         ui.set_text_next(false);
     } else {
         if structured && w.structured_text.is_none() {
@@ -3680,6 +3677,15 @@ pub(crate) fn install_with_banner(
     if banner.is_junk {
         ui.set_junk_message(true);
         ui.set_ribbon_junk(true);
+    }
+    // A picture that says only its width keeps a likely room while it is
+    // expected, and none when it is blocked and will not come. When pictures
+    // arrive in this same answer, the new page takes the place of the old
+    // one and only what it needs is set.
+    if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+        mail::expect_pictures(!banner.blocked);
+    } else {
+        mail::keep_room(ui, !banner.blocked);
     }
     install(w, ui, version, structured, blocks);
 }

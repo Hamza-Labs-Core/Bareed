@@ -277,6 +277,7 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         }
         (_, Ok(Data::Detail(i, value, interim))) => {
             let blocked = value["pictureBlock"].as_str().map(str::to_owned);
+            let expected = blocked.is_none();
             let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
             let result = w.detail_arrived(generation, i, value, ui);
             if result.is_ok() {
@@ -288,6 +289,8 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
                     ui.set_picture_sender(crate::bidi::safe_address(&sender).into());
                 }
                 if let Some(blocks) = interim {
+                    // Pictures known to be blocked keep no room of unknown height.
+                    crate::pictures::mail::expect_pictures(expected);
                     w.install_interim(ui, blocks);
                 }
             }

@@ -218,7 +218,7 @@ const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 pub(crate) const LIGHT_PAPER: u32 = 0xffffff;
 pub(crate) const DARK_PAPER: u32 = 0x17161c;
 
-fn luminance(rgb: u32) -> f64 {
+pub(crate) fn luminance(rgb: u32) -> f64 {
     let channel = |shift: u32| {
         let v = f64::from((rgb >> shift) & 255) / 255.;
         if v <= 0.04045 {
@@ -286,6 +286,16 @@ impl Style {
         self.ink_on(paper, true)
     }
 
+    /// The contrast text of this size needs on a dark surface: 4.5 to 1,
+    /// or 3 to 1 for large text.
+    pub(crate) fn wanted(&self) -> f64 {
+        if self.size >= 24. || self.size >= 18.66 && self.bold() {
+            3.
+        } else {
+            4.5
+        }
+    }
+
     /// The same, knowing whether the picture behind the text is painted.
     pub(crate) fn ink_on(&self, paper: u32, picture: bool) -> u32 {
         let style = self;
@@ -295,12 +305,21 @@ impl Style {
             (_, true) => style.fg.unwrap_or(0),
             (Some(bg), _) => {
                 let fg = style.fg.unwrap_or(0);
-                if contrast(fg, bg) >= 1.35 {
-                    fg
-                } else if luminance(bg) > 0.179 {
-                    0
+                let dark = luminance(bg) <= 0.179;
+                if contrast(fg, bg) < 1.35 {
+                    // Text nobody could see at all.
+                    if dark {
+                        0xffffff
+                    } else {
+                        0
+                    }
+                } else if dark {
+                    // On the author's own dark surface text has to be read
+                    // as well as on the dark pane. A colour short of that
+                    // keeps its hue and is made lighter.
+                    readable(fg, bg, style.wanted())
                 } else {
-                    0xffffff
+                    fg
                 }
             }
             (None, _) => match style.fg {
@@ -315,10 +334,7 @@ impl Style {
                 // The author chose it for white paper. On the dark pane
                 // it is kept if it can be read there, and otherwise made
                 // light enough: ordinary text needs 4.5 to 1, large text 3.
-                Some(fg) => {
-                    let large = style.size >= 24. || style.size >= 18.66 && style.bold();
-                    readable(fg, paper, if large { 3. } else { 4.5 })
-                }
+                Some(fg) => readable(fg, paper, style.wanted()),
                 None => themed,
             },
         }
@@ -692,6 +708,11 @@ impl Style {
             };
         dirs.explicit = false;
         // A relative length needs the element's own font size first.
+        // A size in `em` or percent is taken from what the element would
+        // have had: for `<pre>` that is its smaller default. Only a length
+        // makes the size a set one. A relative size leaves that as it was
+        // above, as in the browser.
+        let relative_to = if name == "pre" { self.size } else { parent.size };
         let font = |style: &mut Self, value: &str| {
             let length = value.starts_with(|c: char| c.is_ascii_digit() || c == '.');
             match unit(value) {
@@ -699,10 +720,8 @@ impl Style {
                     style.size = n;
                     style.sized |= length;
                 }
-                Some(Unit::Em(n)) => {
-                    style.size = parent.size * n;
-                    style.sized |= length;
-                }
+                Some(Unit::Em(n)) => style.size = relative_to * n,
+                Some(Unit::Pct(n)) => style.size = relative_to * n / 100.,
                 _ => {}
             }
         };
@@ -978,28 +997,35 @@ fn preformatted(raw: &str) -> String {
     let raw = crate::bidi::strip_bidi_controls(raw).replace("\r\n", "\n").replace('\r', "\n");
     // The line break after `<pre>` is markup, as are those before `</pre>`.
     let raw = raw.strip_prefix('\n').unwrap_or(&raw).trim_end_matches('\n');
-    let mut out = String::with_capacity(raw.len());
-    let (mut column, mut empty) = (0, 0);
-    for c in raw.chars() {
-        match c {
-            // A flood of empty lines is not kept: it would be a page of nothing.
-            '\n' => {
-                empty += 1;
-                if empty <= MAX_BREAKS {
-                    out.push(c);
+    let mut out = String::with_capacity(raw.len().min(1 << 16));
+    let mut blank = 0;
+    for (n, line) in raw.split('\n').enumerate() {
+        // A flood of empty lines is not kept: it would be a page of nothing.
+        // A line of nothing but spaces is as empty as one with nothing on it.
+        let empty = line.chars().all(|c| c.is_whitespace() || c.is_control());
+        blank = if empty { blank + 1 } else { 0 };
+        if blank >= MAX_BREAKS {
+            continue;
+        }
+        if n > 0 {
+            out.push('\n');
+        }
+        if empty {
+            continue;
+        }
+        let mut column = 0;
+        for c in line.chars() {
+            match c {
+                '\t' => {
+                    let n = 8 - column % 8;
+                    out.extend(std::iter::repeat_n(' ', n));
+                    column += n;
                 }
-                column = 0;
-            }
-            '\t' => {
-                let n = 8 - column % 8;
-                out.extend(std::iter::repeat_n(' ', n));
-                column += n;
-            }
-            c if c.is_control() => {}
-            _ => {
-                out.push(c);
-                column += 1;
-                empty = 0;
+                c if c.is_control() => {}
+                _ => {
+                    out.push(c);
+                    column += 1;
+                }
             }
         }
     }

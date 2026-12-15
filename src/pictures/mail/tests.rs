@@ -1042,7 +1042,7 @@ fn eighth_05_one_selection_runs_through_the_whole_message() {
     let got = map.text(from, to);
     assert!(got.starts_with("kettle\t19.00\nTea towels\t7.50\nThank") && got.len() < 40, "{got:?}");
     // One rectangle for each line that has selected text on it.
-    let marks = map.marks(from, to);
+    let marks = map.marks(from, to, 0., 100_000.);
     assert_eq!(marks.len(), 5, "{marks:?}");
     assert!(marks.iter().all(|m| m[2] > 0. && m[3] >= 20.));
     assert!(marks[0][0] > kettle.x + 20. && (marks[4][0] - thanks.x).abs() < 1. && marks[4][2] < 60.);
@@ -1124,7 +1124,8 @@ fn eighth_08_preformatted_text_is_smaller_only_when_nobody_set_a_size() {
     assert_eq!(size("<pre>x = 1</pre>"), 13.);
     assert_eq!(size(r#"<div style="font-size:16px"><pre>x = 1</pre></div>"#), 16.);
     assert_eq!(size(r#"<div style="font-size:20px"><div><pre>x = 1</pre></div></div>"#), 20.);
-    assert_eq!(size(r#"<div style="font-size:150%"><pre>x = 1</pre></div>"#), 24.);
+    // A size in percent is not a set length: the smaller default still applies.
+    assert_eq!(size(r#"<div style="font-size:150%"><pre>x = 1</pre></div>"#), 19.5);
     assert_eq!(size(r#"<pre style="font-size:11px">x = 1</pre>"#), 11.);
 }
 
@@ -1201,4 +1202,233 @@ fn eighth_13_hostile_tables_lay_out_without_tripping_an_assertion() {
         let page = engine::layout(&tree, &leaves, &mut shaper, &sized, [240., 680., 1200.][iteration % 3]);
         assert_eq!(page.repaired, 0, "case {iteration} produced a number that had to be repaired:\n{html}");
     }
+}
+
+// Ninth review.
+
+#[test]
+fn ninth_01_a_message_of_linked_pictures_has_links_and_no_text() {
+    let (laid, map) = pointed(
+        r#"<a href="https://x.test/go"><img src="cid:600x400" width="600" height="400" style="display:block"></a><a href="https://x.test/box" style="display:block;background:#123456;height:40px"></a>"#,
+    );
+    // Nothing to select, and that stops no link.
+    assert!(map.place(300., 200.).is_none() && map.all().is_none() && map.word(300., 200.).is_none());
+    assert!(!map.text_at(300., 200.));
+    let picture = laid.pictures()[0];
+    assert_eq!(map.link_at(picture.x + 300., picture.y + 200.), "https://x.test/go");
+    let button = laid.paint(0x123456);
+    assert_eq!(map.link_at(button.x + 5., button.y + 20.), "https://x.test/box");
+    assert_eq!(map.link_at(button.x + 5., button.y + button.h + 30.), "");
+    // Both are stops for the keyboard, in the order they are read.
+    let mut stops: Vec<&str> = map.stops().iter().map(|s| s.link.as_str()).collect();
+    stops.dedup();
+    assert_eq!(stops, ["https://x.test/go", "https://x.test/box"]);
+}
+
+#[test]
+fn ninth_02_a_long_address_in_a_sentence_that_breaks_anywhere_does_not_widen_the_table() {
+    let url = format!("https://files.example.test/{}", "a1b2c3d4e5".repeat(18));
+    let laid = lay(&format!(
+        r#"<table width="600" cellpadding="0" cellspacing="0" style="width:600px"><tr><td style="word-break:break-all;font-size:14px;line-height:20px">Or paste: <a href="{url}">{url}</a></td></tr></table>"#
+    ));
+    // Wider than the pane would be shown smaller: it is not.
+    let right = laid.page.items.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+    assert!(right <= 600.5, "the message is {right} px wide");
+    let run = laid.text("Or paste");
+    assert!(run.w <= 600.5 && run.h >= 60., "{} by {}", run.w, run.h);
+    // Text with no link in it that breaks anywhere asked for one letter already.
+    let plain = lay(&format!(
+        r#"<table width="600" cellpadding="0" cellspacing="0" style="width:600px"><tr><td style="word-break:break-all;font-size:14px;line-height:20px">{url}</td></tr></table>"#
+    ));
+    assert!(plain.page.items.iter().map(|i| i.x + i.w).fold(0f32, f32::max) <= 600.5);
+}
+
+#[test]
+fn ninth_07_a_paragraph_of_many_links_is_mapped_in_a_bounded_time() {
+    let links: String = (0..1000).map(|n| format!(r#"<a href="https://x.test/{n}">l{n}</a> "#)).collect();
+    let html = format!(r#"<html><body style="margin:0"><p style="font-size:14px;line-height:20px">{links}</p></body></html>"#);
+    let copy = crate::provider::mime::picture_html(&html);
+    let (tree, leaves) = tree::parse(&copy).expect("the message is laid out");
+    let mut shaper = gate::shaper(&root());
+    let mut shaped = std::collections::HashMap::new();
+    let page = engine::layout_again(&tree, &leaves, &mut shaper, &sized, gate::WIDTH, &mut shaped);
+    let start = std::time::Instant::now();
+    let map = super::select::Map::new(&page, &leaves, &mut shaped);
+    let took = start.elapsed();
+    let stops = map.stops();
+    assert_eq!(stops.len(), 1000);
+    assert_eq!((stops[0].link.as_str(), stops[0].label.as_str()), ("https://x.test/0", "l0"));
+    assert_eq!((stops[999].link.as_str(), stops[999].label.as_str()), ("https://x.test/999", "l999"));
+    // Every link is found where it is painted.
+    let last = &stops[999];
+    assert_eq!(map.link_at(last.rect[0] + last.rect[2] / 2., last.rect[1] + last.rect[3] / 2.), "https://x.test/999");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?} for a thousand links");
+}
+
+#[test]
+fn ninth_08_text_on_the_authors_own_dark_surface_is_made_readable_too() {
+    let laid = lay(r##"<div style="background:#1b1b1b;font-size:12px;color:#555555">Dim grey</div><div style="background:#1b1b1b;font-size:12px;color:#8b0000">Dim red</div><div style="background:#1b1b1b;font-size:30px;color:#777777">Large grey</div><div style="background:#1b1b1b;font-size:12px;color:#eeeeee">Light</div><div style="background:#f4f4f4;font-size:12px;color:#999999">Grey on light</div>"##);
+    for paper in [LIGHT_PAPER, DARK_PAPER] {
+        let ink = |needle: &str| laid.leaf(needle).style.ink_on(paper, true);
+        let grey = ink("Dim grey");
+        assert!(tree::contrast(grey, 0x1b1b1b) >= 4.5, "#{grey:06x}: {}", tree::contrast(grey, 0x1b1b1b));
+        assert!(grey >> 16 == grey & 0xff && grey < 0xd0d0d0, "still a grey: #{grey:06x}");
+        let red = ink("Dim red");
+        assert!(tree::contrast(red, 0x1b1b1b) >= 4.5, "#{red:06x}");
+        let (r, g, b) = (red >> 16, red >> 8 & 0xff, red & 0xff);
+        assert!(r > g + 60 && r > b + 60, "still red: #{red:06x}");
+        // Large text needs less, and what could be read is the author's.
+        assert_eq!(ink("Large grey"), 0x777777);
+        assert_eq!(ink("Light"), 0xeeeeee);
+        // A light surface of the author's is left to the author.
+        assert_eq!(ink("Grey on light"), 0x999999);
+    }
+}
+
+#[test]
+fn ninth_09_the_empty_end_of_a_links_last_line_is_not_the_link() {
+    let html = std::fs::read_to_string(root().join("docs/design/rendering/corpus/seventh-06-url.html")).unwrap();
+    let copy = crate::provider::mime::picture_html(&html);
+    let (tree, leaves) = tree::parse(&copy).unwrap();
+    let mut shaper = gate::shaper(&root());
+    let mut shaped = std::collections::HashMap::new();
+    let page = engine::layout_again(&tree, &leaves, &mut shaper, &sized, gate::WIDTH, &mut shaped);
+    let item = page.items.iter().find(|i| i.kind == Kind::Text && leaves[i.leaf - 1].breaks()).unwrap();
+    let href = leaves[item.leaf - 1].link.clone();
+    let metrics = shaper.metrics(&engine::font(&item.style));
+    let rules = super::select::Map::rules(item, &leaves[item.leaf - 1], shaped.get_mut(&item.leaf).unwrap(), metrics);
+    let map = super::select::Map::new(&page, &leaves, &mut shaped);
+    let last = rules[rules.len() - 1];
+    assert!(rules.len() >= 2 && last[2] + 20. < rules[0][2], "the last line is short: {rules:?}");
+    let y = item.y + item.h - 11.;
+    // On the words of the last line, and on a full line above it.
+    assert_eq!(map.link_at(last[0] + last[2] / 2., y), href);
+    assert_eq!(map.link_at(item.x + item.w / 2., item.y + 11.), href);
+    // Beside the end of the last line there is nothing to click.
+    assert_eq!(map.link_at(last[0] + last[2] + 10., y), "");
+    assert_eq!(map.link_at(item.x + item.w - 2., y), "");
+    // It is still text there: a drag from it selects to the end.
+    assert!(map.text_at(item.x + item.w - 2., y));
+}
+
+#[test]
+fn ninth_10_marks_written_on_a_letter_are_never_parted_from_it() {
+    let words = "مَرْحَبًا بِكُمْ";
+    let (laid, map) = pointed(&format!(r#"<div dir="rtl" style="font-size:20px;line-height:30px">{words}</div>"#));
+    let run = laid.page.items.iter().find(|i| i.kind == Kind::Text).unwrap();
+    let y = run.y + 15.;
+    let (first, _) = map.all().unwrap();
+    let mark = |c: char| ('\u{064b}'..='\u{0652}').contains(&c);
+    let mut ends = std::collections::BTreeSet::new();
+    let mut x = run.x;
+    while x < run.x + run.w {
+        let chosen = map.text(first, map.place(x, y).unwrap());
+        assert!(words.starts_with(&chosen), "{chosen:?} is not the start of the line");
+        let rest = &words[chosen.len()..];
+        assert!(!rest.chars().next().is_some_and(mark), "a selection ended between a letter and its mark: {chosen:?}");
+        ends.insert(chosen.len());
+        x += 1.;
+    }
+    assert!(ends.len() >= 6, "the pointer found only {} places", ends.len());
+    // A second press takes the word with every mark on it.
+    let (a, b) = map.word(run.x + run.w - 14., y).unwrap();
+    assert_eq!(map.text(a, b), "مَرْحَبًا");
+}
+
+#[test]
+fn ninth_10_a_link_of_arabic_and_latin_words_is_one_link() {
+    let (laid, map) = pointed(r#"<div dir="rtl" style="font-size:16px;line-height:24px">اضغط <a href="https://x.test/a">هنا now</a> للمتابعة</div>"#);
+    let stops = map.stops();
+    assert_eq!(stops.len(), 1);
+    assert_eq!((stops[0].link.as_str(), stops[0].label.as_str()), ("https://x.test/a", "هنا now"));
+    let run = laid.text("اضغط");
+    let y = run.y + 12.;
+    let mut words = std::collections::BTreeSet::new();
+    let mut x = run.x;
+    while x < run.x + run.w {
+        if !map.link_at(x, y).is_empty() {
+            let (a, b) = map.word(x, y).unwrap();
+            words.insert(map.text(a, b));
+        }
+        x += 1.;
+    }
+    words.remove(" ");
+    assert_eq!(words.into_iter().collect::<Vec<_>>(), ["now", "هنا"]);
+}
+
+#[test]
+fn ninth_11_a_relative_size_on_preformatted_text_is_of_its_smaller_default() {
+    let size = |html: &str| lay(html).leaf("x = 1").style.size;
+    // 150% and 1.5em of the 13 px a browser gives fixed-pitch text.
+    assert_eq!(size(r#"<pre style="font-size:150%">x = 1</pre>"#), 19.5);
+    assert_eq!(size(r#"<div><pre style="font-size:1.5em">x = 1</pre></div>"#), 19.5);
+    // Around it they are no set length either.
+    assert_eq!(size(r#"<div style="font-size:1.5em"><pre>x = 1</pre></div>"#), 19.5);
+    // A length is: the default gives way, and a relative size is of that length.
+    assert_eq!(size(r#"<div style="font-size:20px"><pre style="font-size:150%">x = 1</pre></div>"#), 30.);
+    assert_eq!(size(r#"<div style="font-size:12pt"><pre>x = 1</pre></div>"#), 16.);
+}
+
+#[test]
+fn ninth_12_lines_of_nothing_but_spaces_are_empty_lines() {
+    for flood in ["\n \n".repeat(100_000), " \t \n".repeat(100_000), "\r\n   ".repeat(60_000)] {
+        let laid = lay(&format!("<pre>first{flood}last</pre>"));
+        let label = &laid.leaf("first").label;
+        assert!(label.trim_end().ends_with("last") && label.len() < 200, "{} characters", label.len());
+        assert!(laid.page.height < 1000., "{} px of empty lines", laid.page.height);
+    }
+    // Spaces that indent a line are the author's.
+    assert_eq!(lay("<pre>a\n    b\n\n  c</pre>").leaf("a").label, "a\n    b\n\n  c");
+}
+
+#[test]
+fn ninth_14_marks_that_turn_text_around_never_reach_an_address() {
+    for mark in ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'] {
+        let href = format!("https://x.test/{mark}gpj.exe");
+        assert_eq!(crate::rich::url(&href).as_deref(), Some("https://x.test/gpj.exe"), "U+{:04X}", mark as u32);
+    }
+    let laid = lay("<p><a href=\"https://x.test/a\u{202e}gpj.exe\">Open the file</a></p>");
+    let leaf = laid.leaf("Open the file");
+    assert!(!leaf.link.contains('\u{202e}') && !leaf.text.contains('\u{202e}'), "{:?} {:?}", leaf.link, leaf.text);
+}
+
+#[test]
+fn ninth_15_what_is_selected_stays_on_the_same_words_when_the_page_changes() {
+    let body = r#"<html><body style="margin:0"><p style="font-size:16px;line-height:22px">Above the picture</p><img src="cid:600x300" width="600" style="display:block"><table><tr><td style="font-size:14px;line-height:20px">Blue kettle and towels</td></tr></table></body></html>"#;
+    let copy = crate::provider::mime::picture_html(body);
+    let (tree, leaves) = tree::parse(&copy).unwrap();
+    let mut shaper = gate::shaper(&root());
+    let mut shaped = std::collections::HashMap::new();
+    // Before the picture is there.
+    let absent = |_: &Leaf| Picture::Absent;
+    let page = engine::layout_again(&tree, &leaves, &mut shaper, &absent, gate::WIDTH, &mut shaped);
+    let before = super::select::Map::new(&page, &leaves, &mut shaped);
+    let run = page.items.iter().find(|i| i.kind == Kind::Text && leaves[i.leaf - 1].label.contains("kettle")).unwrap();
+    let (a, b) = before.word(run.x + 45., run.y + 10.).unwrap();
+    assert_eq!(before.text(a, b), "kettle");
+    let was = before.marks(a, b, 0., 100_000.);
+    // The picture arrives, and the pane is narrower.
+    let page = engine::layout_again(&tree, &leaves, &mut shaper, &sized, 420., &mut shaped);
+    let after = super::select::Map::new(&page, &leaves, &mut shaped);
+    assert_eq!(after.text(a, b), "kettle");
+    let now = after.marks(a, b, 0., 100_000.);
+    assert_eq!((was.len(), now.len()), (1, 1));
+    assert!(now[0][1] > was[0][1] + 150. && (now[0][2] - was[0][2]).abs() < 0.5, "{was:?} then {now:?}");
+}
+
+#[test]
+fn ninth_16_a_long_selection_is_painted_where_it_is_in_view() {
+    let lines: String = (0..4500).map(|n| format!("L{n}<br>")).collect();
+    let (_, map) = pointed(&format!(r#"<div style="font-size:14px;line-height:20px">{lines}end</div>"#));
+    let (first, last) = map.all().unwrap();
+    // Far down the message, past where a list of every line used to stop.
+    let (top, bottom) = (86_000., 87_000.);
+    let marks = map.marks(first, last, top, bottom);
+    assert!(marks.len() >= 45 && marks.len() <= 60, "{} lines are painted", marks.len());
+    assert!(marks.iter().all(|m| m[1] + m[3] >= top && m[1] <= bottom && m[2] > 0.));
+    // Out of view nothing is painted, and what is copied is all of it.
+    assert!(map.marks(first, last, 200_000., 201_000.).is_empty());
+    let text = map.text(first, last);
+    assert!(text.starts_with("L0\nL1\n") && text.ends_with("L4499\nend"), "{} characters", text.len());
+    assert!(!map.empty(first, last) && map.empty(first, first));
 }

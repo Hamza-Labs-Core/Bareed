@@ -325,7 +325,8 @@ pub(crate) fn compare(name: &str, page: &Page, leaves: &[Leaf], reference: &Valu
             // The reader replaces a colour only where it could not be read,
             // and text nobody coloured is written in the reader's own ink.
             let unreadable = match item.style.bg {
-                Some(bg) => tree::contrast(colour, bg) < 1.35,
+                // On a dark surface of the author's that is ordinary contrast.
+                Some(bg) => tree::contrast(colour, bg) < if tree::luminance(bg) <= 0.179 { item.style.wanted() } else { 1.35 },
                 None => tree::contrast(colour, tree::LIGHT_PAPER) < 3.,
             };
             let own_ink = item.style.fg.is_none() && item.style.bg.is_none() && colour == 0 && ours == READER_INK;

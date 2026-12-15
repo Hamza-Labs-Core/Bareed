@@ -96,6 +96,10 @@ struct Shown {
     seen: HashMap<usize, Seen>,
     /// What each link is called: its words. Made once for the message.
     names: HashMap<String, String>,
+    /// Its pictures are allowed or still being decided, so one that says
+    /// only its width keeps a likely room. Not when they are blocked: a
+    /// picture that will not come leaves no hole.
+    room: std::cell::Cell<bool>,
     /// The text as shaped for one window scale. Shaping does not depend on
     /// the width, so a pane being resized only breaks the lines again.
     shaped: RefCell<(f32, HashMap<usize, text::Shaped>)>,
@@ -126,7 +130,7 @@ impl Shown {
                 // Only its width is said. It keeps room of a likely shape
                 // until its own is known, so that what is under it moves
                 // little when it arrives, and never by more than this.
-                _ if self.seen.contains_key(&leaf.style.leaf) => match provisional(&leaf.style) {
+                _ if self.room.get() && self.seen.contains_key(&leaf.style.leaf) => match provisional(&leaf.style) {
                     Some((w, h)) => Picture::Sized(w, h),
                     None => Picture::Absent,
                 },
@@ -229,27 +233,48 @@ struct Screen {
     /// The place of every character of the message the pointer is in, for
     /// one width and scale, with how much the page was shrunk to fit.
     map: Option<(i32, f32, f32, f32, Rc<select::Map>)>,
+    /// The page last laid out, so that the pointer's first use of it does
+    /// not lay it out a second time.
+    laid: Option<(i32, f32, f32, Rc<engine::Page>, f32)>,
     chosen: Option<Chosen>,
+    /// The last press of the button, whatever was under it.
+    down: Option<Down>,
     /// The message the pointer last worked in. Zero: none.
     active: i32,
     /// The link the menu was opened on.
     menu_link: String,
+    /// The link the keyboard is on: the message, and which of its stops.
+    ring: Option<(i32, usize)>,
+    /// How tall the reading pane is.
+    view: f32,
+    /// Pictures of the message being shown are expected, not blocked.
+    expect: bool,
+    /// How many times a message was laid out.
+    layouts: usize,
 }
 
-/// What the reader has selected in a message, between two places.
+/// What the reader has selected in a message, between two places. The
+/// places are in the text of the message, not on one layout of it, so they
+/// stay on the same words when the page is laid out again.
 struct Chosen {
     doc: i32,
     anchor: select::Place,
     focus: select::Place,
+    /// A second press chose a word. It stays chosen while the button is down.
+    word: bool,
+}
+
+/// A press of the button in a message. It is kept apart from the selection:
+/// a message of pictures has no text to select and its links still open.
+struct Down {
+    doc: i32,
     /// Where the button went down, on the page, and the link under it.
-    down: (f32, f32),
+    at: (f32, f32),
     link: String,
     /// The pointer moved with the button down, or the press chose text:
     /// letting go follows no link.
-    dragged: bool,
-    /// A second press chose a word. It stays chosen while the button is down.
-    word: bool,
-    at: std::time::Instant,
+    moved: bool,
+    when: std::time::Instant,
 }
 
 /// A press this soon after another in the same spot chooses the word.
@@ -293,9 +318,15 @@ thread_local! {
         pace: Pace::default(),
         waiting: None,
         map: None,
+        laid: None,
         chosen: None,
+        down: None,
         active: 0,
         menu_link: String::new(),
+        ring: None,
+        view: 0.,
+        expect: true,
+        layouts: 0,
     });
     static LATER: slint::Timer = slint::Timer::default();
 }
@@ -347,12 +378,14 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
             *shown.shaped.borrow_mut() = (0., HashMap::new());
         }
         let names = names(&doc.leaves);
+        let room = std::cell::Cell::new(screen.expect);
         screen.shown.push_back((
             id,
             Rc::new(Shown {
                 doc,
                 seen,
                 names,
+                room,
                 shaped: RefCell::new((0., HashMap::new())),
             }),
         ));
@@ -480,15 +513,24 @@ pub(crate) fn wire(ui: &crate::Desktop) {
         }
     });
     let weak = ui.as_weak();
-    ui.on_mail_scrolled(move |offset| {
-        SCREEN.with(|screen| screen.borrow_mut().offset = offset);
+    ui.on_mail_scrolled(move |offset, view| {
+        let selecting = SCREEN.with(|screen| {
+            let mut screen = screen.borrow_mut();
+            screen.offset = offset;
+            screen.view = view;
+            screen.chosen.as_ref().is_some_and(|c| c.anchor != c.focus)
+        });
+        let Some(ui) = weak.upgrade() else { return };
         // The room the picture bar left is given back once the reader has
         // scrolled past it. The pane scrolls by as much in the same
         // update, so nothing in view moves.
-        if let Some(ui) = weak.upgrade().filter(|ui| offset > 0. && ui.get_picture_room()) {
+        if offset > 0. && ui.get_picture_room() {
             ui.set_picture_room(false);
-            ui.set_mail_shift(-STRIP);
-            ui.set_mail_shift_tick(ui.get_mail_shift_tick().wrapping_add(1));
+            shift(&ui, -STRIP);
+        }
+        // A selection is painted for what is in view, and follows the view.
+        if selecting {
+            mark(&ui);
         }
     });
     let weak = ui.as_weak();
@@ -508,10 +550,10 @@ pub(crate) fn wire(ui: &crate::Desktop) {
         let Some((map, fit)) = mapped(doc) else {
             return Default::default();
         };
+        let link = map.link_at(x / fit, y / fit);
         crate::MailUnder {
-            // Where the link leads, as it is. Marks that would show it
-            // in another order than it is written are left out.
-            link: crate::bidi::strip_bidi_controls(map.link_at(x / fit, y / fit)).into(),
+            link: link.into(),
+            tip: tip(link).into(),
             text: map.text_at(x / fit, y / fit),
         }
     });
@@ -519,7 +561,17 @@ pub(crate) fn wire(ui: &crate::Desktop) {
     ui.on_mail_context(move |doc, x, y| {
         let mut items: Vec<slint::SharedString> = Vec::new();
         if let (Some(ui), Some((map, fit))) = (weak.upgrade(), mapped(doc)) {
-            let link = map.link_at(x / fit, y / fit).to_owned();
+            // Without a place the menu is for the link the keyboard is on.
+            let link = if x < 0. {
+                SCREEN
+                    .with(|screen| screen.borrow().ring)
+                    .filter(|ring| ring.0 == doc)
+                    .and_then(|ring| map.stops().get(ring.1))
+                    .map_or(String::new(), |stop| stop.link.clone())
+            } else {
+                unring(&ui);
+                map.link_at(x / fit, y / fit).to_owned()
+            };
             if ui.get_mail_chosen() {
                 items.push("Copy".into());
             }
@@ -543,11 +595,58 @@ pub(crate) fn wire(ui: &crate::Desktop) {
             command(&ui, &name);
         }
     });
+    let weak = ui.as_weak();
+    ui.on_mail_step(move |by| weak.upgrade().is_some_and(|ui| step(&ui, by)));
+}
+
+/// The longest address shown whole under the pointer.
+const TIP: usize = 64;
+/// How much of a long host is shown: its end, which says whose it is.
+const TIP_HOST: usize = 40;
+/// How much of each end of a long address is shown after the host.
+const TIP_SIDE: usize = 12;
+
+/// The host of an address: what comes after any name and password, and
+/// before the port and the path. For `mailto:` it is the mail domain.
+fn host(link: &str) -> &str {
+    let authority = match link.split_once("://") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(""),
+        None => link.split_once(':').map_or("", |p| p.1).split('?').next().unwrap_or(""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.split(':').next().unwrap_or(host)
+}
+
+/// What is shown for a link under the pointer. A short address is shown as
+/// it is. A long one, or one that names somebody else before its host,
+/// starts with the host it really leads to, cut from the left if it must
+/// be, so that the end of the host is always there to read.
+fn tip(link: &str) -> String {
+    let link = crate::bidi::strip_bidi_controls(link);
+    let count = link.chars().count();
+    let named = link.split_once("://").is_some_and(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("").contains('@'));
+    if link.is_empty() || count <= TIP && !named {
+        return link;
+    }
+    let host = host(&link);
+    let length = host.chars().count();
+    let host: String = if length > TIP_HOST {
+        std::iter::once('\u{2026}').chain(host.chars().skip(length + 1 - TIP_HOST)).collect()
+    } else {
+        host.to_owned()
+    };
+    let address: String = if count <= TIP {
+        link.clone()
+    } else {
+        link.chars().take(TIP_SIDE).chain(std::iter::once('\u{2026}')).chain(link.chars().skip(count - TIP_SIDE)).collect()
+    };
+    format!("{host} \u{2014} {address}")
 }
 
 /// The place of every character of a shown message at the pane's width,
 /// and how much the page was shrunk to fit. Made when the pointer first
-/// needs it, and kept for one message.
+/// needs it, from the page that was laid out to be painted, and kept for
+/// one message.
 fn mapped(doc: i32) -> Option<(Rc<select::Map>, f32)> {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
@@ -556,24 +655,40 @@ fn mapped(doc: i32) -> Option<(Rc<select::Map>, f32)> {
             return Some((map.clone(), *fit));
         }
         let shown = screen.shown.iter().find(|(k, _)| *k == doc).map(|(_, s)| s.clone())?;
-        let page = engine_page(&mut screen, &shown, width, scale);
-        let fit = fit(&page, width);
+        let kept = screen.laid.as_ref().filter(|l| (l.0, l.1, l.2) == (doc, width, scale)).map(|l| (l.3.clone(), l.4));
+        let (page, fit) = match kept {
+            Some(kept) => kept,
+            None => {
+                let page = engine_page(&mut screen, &shown, width, scale);
+                let fit = fit(&page, width);
+                (Rc::new(page), fit)
+            }
+        };
+        // The kept page may be older than the shaped text: break the lines
+        // of every run at its own width again, which costs no shaping.
         let map = Rc::new(select::Map::new(&page, &shown.doc.leaves, &mut shown.shaped.borrow_mut().1));
         screen.map = Some((doc, width, scale, fit, map.clone()));
         Some((map, fit))
     })
 }
 
-/// Paint what is selected.
+/// Paint what is selected: the part of it that is in view, and a margin.
 fn mark(ui: &crate::Desktop) {
-    let chosen = SCREEN.with(|screen| screen.borrow().chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)));
+    let (chosen, offset, view) = SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        (screen.chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)), screen.offset, screen.view)
+    });
     let mut doc = 0;
     let mut marks = Vec::new();
-    if let Some((chosen, a, b)) = chosen {
+    // A press that selected nothing needs no map and no layout.
+    if let Some((chosen, a, b)) = chosen.filter(|c| c.1 != c.2) {
         if let Some((map, fit)) = mapped(chosen) {
             doc = chosen;
+            // Before the pane has said how tall it is, a tall one is assumed.
+            let view = if view > 0. { view } else { 4000. };
+            let (top, bottom) = ((offset - view) / fit, (offset + 2. * view) / fit);
             marks = map
-                .marks(a, b)
+                .marks(a, b, top, bottom)
                 .into_iter()
                 .map(|m| crate::MailMark {
                     x: m[0] * fit,
@@ -584,51 +699,135 @@ fn mark(ui: &crate::Desktop) {
                 .collect();
         }
     }
+    // Text can be selected and out of view: what is copied is not what is painted.
+    let selected = doc > 0 && chosen.is_some_and(|c| mapped(c.0).is_some_and(|(map, _)| !map.empty(c.1, c.2)));
+    ui.set_mail_chosen(selected);
     if marks.is_empty() && ui.get_mail_marks().row_count() == 0 {
-        ui.set_mail_chosen(false);
         return;
     }
-    ui.set_mail_chosen(!marks.is_empty());
     ui.set_mail_marks_doc(doc);
     ui.set_mail_marks(ModelRc::from(Rc::new(VecModel::from(marks))));
+}
+
+/// Scroll the pane by this much with its next update. Asked twice before
+/// the pane has moved, it moves by both.
+pub(crate) fn shift(ui: &crate::Desktop, by: f32) {
+    if by != 0. {
+        ui.set_mail_shift(ui.get_mail_shift() + by);
+        ui.set_mail_shift_tick(ui.get_mail_shift_tick().wrapping_add(1));
+    }
+}
+
+/// Take the keyboard's ring off the link it was on.
+fn unring(ui: &crate::Desktop) {
+    let had = SCREEN.with(|screen| screen.borrow_mut().ring.take().is_some());
+    if had || ui.get_mail_ring_doc() != 0 {
+        ui.set_mail_ring_doc(0);
+        ui.set_mail_ring_link("".into());
+    }
+}
+
+/// Tab and Shift+Tab move through the links of the open message, and only
+/// through them. True: the keyboard is on a link now. False: there is no
+/// link that way, and the key goes on to the rest of the window.
+fn step(ui: &crate::Desktop, by: i32) -> bool {
+    let (active, ring, offset, view) = SCREEN.with(|screen| {
+        let screen = screen.borrow();
+        (screen.active, screen.ring, screen.offset, screen.view)
+    });
+    // Shift+Tab does not go into a message the keyboard is not in.
+    if ring.is_none() && by < 0 {
+        return false;
+    }
+    let doc = match ring {
+        Some((doc, _)) => doc,
+        None if active > 0 => active,
+        None => ui.get_body_blocks().iter().find(|row| row.doc > 0).map_or(0, |row| row.doc),
+    };
+    let Some((map, fit)) = mapped(doc) else {
+        unring(ui);
+        return false;
+    };
+    let count = map.stops().len() as i32;
+    let next = ring.map_or(0, |(_, at)| at as i32 + by);
+    if next < 0 || next >= count {
+        unring(ui);
+        return false;
+    }
+    let stop = &map.stops()[next as usize];
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        screen.ring = Some((doc, next as usize));
+        screen.active = doc;
+        screen.menu_link = stop.link.clone();
+    });
+    ui.set_mail_ring(crate::MailMark {
+        x: stop.rect[0] * fit,
+        y: stop.rect[1] * fit,
+        w: stop.rect[2] * fit,
+        h: stop.rect[3] * fit,
+    });
+    ui.set_mail_ring_link(stop.link.as_str().into());
+    ui.set_mail_ring_doc(doc);
+    ui.set_mail_active(true);
+    // The link is brought into view.
+    let (top, bottom) = (stop.rect[1] * fit, (stop.rect[1] + stop.rect[3]) * fit);
+    let by = if top < offset + 8. {
+        top - offset - 24.
+    } else if view > 0. && bottom > offset + view - 8. {
+        bottom - offset - view + 24.
+    } else {
+        0.
+    };
+    shift(ui, by);
+    true
 }
 
 fn press(ui: &crate::Desktop, doc: i32, x: f32, y: f32, shift: bool) {
     let Some((map, fit)) = mapped(doc) else { return };
     let (x, y) = (x / fit, y / fit);
     let now = std::time::Instant::now();
+    unring(ui);
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
         screen.active = doc;
+        let again = screen.down.take().is_some_and(|d| {
+            d.doc == doc && !d.moved && now.duration_since(d.when) < TWICE && (d.at.0 - x).hypot(d.at.1 - y) < SLOP
+        });
         let before = screen.chosen.take();
         let place = map.place(x, y);
+        let mut quiet = false;
         screen.chosen = match (place, before) {
             // Shift and a press stretch the selection to the pointer.
-            (Some(place), Some(c)) if shift && c.doc == doc => Some(Chosen {
-                focus: place,
-                dragged: true,
-                word: false,
-                at: now,
-                ..c
-            }),
-            (Some(place), before) => {
-                let again = before.is_some_and(|c| {
-                    c.doc == doc && !c.dragged && now.duration_since(c.at) < TWICE && (c.down.0 - x).hypot(c.down.1 - y) < SLOP
-                });
+            (Some(place), Some(c)) if shift && c.doc == doc => {
+                quiet = true;
+                Some(Chosen {
+                    focus: place,
+                    word: false,
+                    ..c
+                })
+            }
+            (Some(place), _) => {
                 let word = if again { map.word(x, y) } else { None };
+                quiet = word.is_some();
                 Some(Chosen {
                     doc,
                     anchor: word.map_or(place, |w| w.0),
                     focus: word.map_or(place, |w| w.1),
-                    down: (x, y),
-                    link: map.link_at(x, y).to_owned(),
-                    dragged: word.is_some(),
                     word: word.is_some(),
-                    at: now,
                 })
             }
+            // A message with no text has nothing to select. Its links
+            // are still pressed.
             (None, _) => None,
         };
+        screen.down = Some(Down {
+            doc,
+            at: (x, y),
+            link: map.link_at(x, y).to_owned(),
+            moved: quiet,
+            when: now,
+        });
     });
     ui.set_mail_active(true);
     mark(ui);
@@ -639,13 +838,16 @@ fn drag(ui: &crate::Desktop, doc: i32, x: f32, y: f32) {
     let (x, y) = (x / fit, y / fit);
     let changed = SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
+        let Some(down) = screen.down.as_mut().filter(|d| d.doc == doc) else {
+            return false;
+        };
+        if !down.moved && (down.at.0 - x).hypot(down.at.1 - y) < SLOP {
+            return false;
+        }
+        down.moved = true;
         let Some(c) = screen.chosen.as_mut().filter(|c| c.doc == doc && !c.word) else {
             return false;
         };
-        if !c.dragged && (c.down.0 - x).hypot(c.down.1 - y) < SLOP {
-            return false;
-        }
-        c.dragged = true;
         match map.place(x, y) {
             Some(place) if place != c.focus => {
                 c.focus = place;
@@ -659,7 +861,8 @@ fn drag(ui: &crate::Desktop, doc: i32, x: f32, y: f32) {
     }
 }
 
-/// The button is let go. The link to follow, when this was a click on one.
+/// The button is let go. The link to follow, when this was a click on one:
+/// pressed and let go on the same link, without a drag between.
 fn release(doc: i32, x: f32, y: f32) -> String {
     let Some((map, fit)) = mapped(doc) else {
         return String::new();
@@ -667,8 +870,8 @@ fn release(doc: i32, x: f32, y: f32) -> String {
     let link = map.link_at(x / fit, y / fit);
     SCREEN.with(|screen| {
         let screen = screen.borrow();
-        match screen.chosen.as_ref() {
-            Some(c) if c.doc == doc && !c.dragged && !link.is_empty() && c.link == link => link.to_owned(),
+        match screen.down.as_ref() {
+            Some(d) if d.doc == doc && !d.moved && !link.is_empty() && d.link == link => link.to_owned(),
             _ => String::new(),
         }
     })
@@ -694,6 +897,7 @@ fn command(ui: &crate::Desktop, name: &str) {
             }
         }
         "Copy link address" => copy(link),
+        "Leave links" => unring(ui),
         "Select all message text" | "Copy message text" => {
             let Some((map, _)) = mapped(active) else { return };
             let Some((a, b)) = map.all() else { return };
@@ -705,11 +909,7 @@ fn command(ui: &crate::Desktop, name: &str) {
                     doc: active,
                     anchor: a,
                     focus: b,
-                    down: (0., 0.),
-                    link: String::new(),
-                    dragged: true,
                     word: false,
-                    at: std::time::Instant::now(),
                 })
             });
             mark(ui);
@@ -725,20 +925,27 @@ pub(crate) fn forget(ui: &crate::Desktop) {
         let mut screen = screen.borrow_mut();
         screen.offset = 0.;
         screen.map = None;
+        screen.laid = None;
         screen.chosen = None;
+        screen.down = None;
         screen.active = 0;
         screen.menu_link.clear();
+        screen.expect = true;
     });
+    unring(ui);
+    ui.set_mail_shift(0.);
     ui.set_mail_active(false);
     mark(ui);
 }
 
 /// The open message was laid out again as a new copy, as when its pictures
-/// arrive. What was selected in the old copy is selected in the new one.
+/// arrive. What was selected in the old copy is selected in the new one:
+/// the places are in the text of the message, so they are on the same words.
 pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
     let Some(now) = new.iter().find(|row| row.doc > 0).map(|row| row.doc) else {
         return forget(ui);
     };
+    unring(ui);
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
         if screen.active > 0 {
@@ -747,7 +954,43 @@ pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
         if let Some(c) = screen.chosen.as_mut() {
             c.doc = now;
         }
+        screen.down = None;
     });
+    mark(ui);
+}
+
+/// Whether the pictures of the message shown next are expected. A message
+/// whose pictures are blocked keeps no room for a picture of unknown height.
+pub(crate) fn expect_pictures(expected: bool) {
+    SCREEN.with(|screen| screen.borrow_mut().expect = expected);
+}
+
+/// The pictures of the open message are blocked, or allowed and on their
+/// way. A picture of unknown height keeps a likely room only while it is
+/// expected. The reader's place is kept when room comes or goes above it.
+pub(crate) fn keep_room(ui: &crate::Desktop, keep: bool) {
+    expect_pictures(keep);
+    let rows = ui.get_body_blocks();
+    let mut moved = 0.;
+    for index in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(index).filter(|row| row.doc > 0) else {
+            continue;
+        };
+        let changed = SCREEN.with(|screen| {
+            let screen = screen.borrow();
+            screen.shown.iter().find(|(k, _)| *k == row.doc).is_some_and(|(_, shown)| {
+                let roomy = shown.doc.leaves.iter().any(|leaf| !leaf.src.is_empty() && provisional(&leaf.style).is_some());
+                shown.room.replace(keep) != keep && roomy
+            })
+        });
+        if changed {
+            SCREEN.with(|screen| screen.borrow_mut().map = None);
+            row.page = page(row.doc);
+            moved += anchor(&rows, std::slice::from_ref(&row));
+            rows.set_row_data(index, row);
+        }
+    }
+    shift(ui, moved);
     mark(ui);
 }
 
@@ -822,6 +1065,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                 let rich = leaf
                     .filter(|leaf| !leaf.plain())
                     .and_then(|leaf| slint::StyledText::from_markdown(&leaf.text).ok());
+                let rich_links = rich.is_some();
                 let label = leaf.map(|leaf| leaf.label.as_str()).unwrap_or(&item.marker);
                 let weight = leaf.map(|leaf| leaf.weight()).unwrap_or(s.weight);
                 let mut linked = *s;
@@ -851,6 +1095,24 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                     link_dark: color(linked.ink_on(tree::DARK_PAPER, !item.bare)),
                     ..base(item, 1)
                 });
+                // Each link inside a run of rich text is told to a screen
+                // reader on its own: its words, and where it leads.
+                if let Some(leaf) = leaf.filter(|leaf| rich_links && leaf.text.contains("](")) {
+                    if let Some(shaped) = shown.shaped.borrow_mut().1.get_mut(&item.leaf) {
+                        for stop in select::Map::inside(item, leaf, shaped) {
+                            out.push(crate::MailItem {
+                                kind: 6,
+                                x: stop.rect[0],
+                                y: stop.rect[1],
+                                w: stop.rect[2],
+                                h: stop.rect[3],
+                                label: stop.label.as_str().into(),
+                                link: stop.link.as_str().into(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
                 // A link painted as plain text so that it breaks where the
                 // layout broke it gets its underline here, line by line.
                 if let Some(leaf) = leaf.filter(|leaf| leaf.breaks() && !s.undecorated) {
@@ -905,6 +1167,7 @@ fn engine_page(screen: &mut Screen, shown: &Shown, width: f32, scale: f32) -> en
         let collection = slint::fontique_012::shared_collection();
         screen.shaper = Some((scale, text::Shaper::new(collection, &[], scale)));
     }
+    screen.layouts += 1;
     let shaper = &mut screen.shaper.as_mut().unwrap().1;
     let natural = |leaf: &tree::Leaf| shown.picture(leaf);
     let mut kept = shown.shaped.borrow_mut();
@@ -955,11 +1218,19 @@ fn page(id: i32) -> crate::MailPage {
                 item.border *= fit;
             }
         }
+        let height = page.height * fit;
+        screen.laid = Some((id, width, scale, Rc::new(page), fit));
         crate::MailPage {
-            height: page.height * fit,
+            height,
             items: ModelRc::from(Rc::new(VecModel::from(items))),
         }
     })
+}
+
+/// How many times a message was laid out, for tests.
+#[cfg(test)]
+pub(crate) fn layouts() -> usize {
+    SCREEN.with(|screen| screen.borrow().layouts)
 }
 
 /// How far the open message is scrolled, for tests.
@@ -1241,6 +1512,87 @@ mod shown {
         }
         // The first two lines are full, the last one is not.
         assert!(lines[0].w > 600. && lines[1].w > 600. && lines[2].w < lines[0].w - 100., "{} {} {}", lines[0].w, lines[1].w, lines[2].w);
+    }
+
+    // Ninth review.
+
+    #[test]
+    fn ninth_03_each_link_inside_a_sentence_is_told_on_its_own() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let row = &rows(layout(r#"<table><tr><td style="font-size:14px;line-height:20px">Read <a href="https://shop.example.test/terms">the terms</a> and <a href="https://shop.example.test/privacy">the privacy note</a> first.</td></tr></table>"#).unwrap())[0];
+        let run = texts(row).into_iter().find(|i| i.label.starts_with("Read")).unwrap();
+        assert_eq!(run.kind, 2);
+        let told: Vec<crate::MailItem> = items(row).into_iter().filter(|i| i.kind == 6).collect();
+        let named: Vec<(&str, &str)> = told.iter().map(|i| (i.label.as_str(), i.link.as_str())).collect();
+        assert_eq!(named, [("the terms", "https://shop.example.test/terms"), ("the privacy note", "https://shop.example.test/privacy")]);
+        for link in &told {
+            assert!(link.w > 20. && link.w < 160. && (link.h - 20.).abs() < 0.5, "{} by {}", link.w, link.h);
+            assert!(link.x >= run.x - 0.5 && link.x + link.w <= run.x + run.w + 0.5 && link.y >= run.y - 0.5 && link.y + link.h <= run.y + run.h + 0.5);
+        }
+        assert!(told[0].x + told[0].w <= told[1].x, "in the order they are read");
+    }
+
+    #[test]
+    fn ninth_04_a_long_address_is_shown_by_the_host_it_leads_to() {
+        // A short address is shown as it is.
+        assert_eq!(tip("https://shop.example.test/terms"), "https://shop.example.test/terms");
+        assert_eq!(tip(""), "");
+        // A host too long to show: its end, which says whose it is, comes first.
+        let long = format!("https://{}.evil.test/login?session={}", "a".repeat(290), "9".repeat(80));
+        let shown = tip(&long);
+        assert!(shown.starts_with('\u{2026}') && shown.contains("evil.test \u{2014} https://"), "{shown}");
+        assert!(shown.chars().count() <= 72, "{} characters", shown.chars().count());
+        // A long path: the host, then both ends of the address.
+        let deep = format!("https://shop.example.test/{}/end", "p".repeat(100));
+        let shown = tip(&deep);
+        assert!(shown.starts_with("shop.example.test \u{2014} https://shop") && shown.ends_with("/end"), "{shown}");
+        // A name before the host is not the host.
+        assert_eq!(tip("https://paypal.com@evil.test/"), "evil.test \u{2014} https://paypal.com@evil.test/");
+        assert_eq!(host("https://user:word@h.example.test:8443/p"), "h.example.test");
+        assert_eq!(host("mailto:ann@mail.example.test?subject=x"), "mail.example.test");
+        // Marks that turn the text around are never shown.
+        assert_eq!(tip("https://x.test/\u{202e}gpj"), "https://x.test/gpj");
+    }
+
+    #[test]
+    fn ninth_05_a_blocked_picture_of_unknown_height_leaves_no_hole() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let html = r#"<div style="font-size:16px;line-height:22px"><p>Above it</p><img src="https://hole.example.test/a.png" width="600"><p>Below it</p></div>"#;
+        let gap = |row: &crate::BodyBlock| {
+            let runs = texts(row);
+            let above = runs.iter().find(|i| i.label == "Above it").unwrap();
+            let below = runs.iter().find(|i| i.label == "Below it").unwrap();
+            below.y - (above.y + above.h)
+        };
+        // Blocked: the picture will not come, and keeps no room.
+        expect_pictures(false);
+        let blocked = rows(layout(html).unwrap());
+        assert!(gap(&blocked[0]) < 30., "{} px between the paragraphs", gap(&blocked[0]));
+        assert!(items(&blocked[0]).iter().all(|i| i.kind != 3 || i.h == 0.));
+        // Allowed and on its way: a likely room, so that little moves when it arrives.
+        expect_pictures(true);
+        let expected = rows(layout(html).unwrap());
+        assert!(gap(&expected[0]) >= 240., "{}", gap(&expected[0]));
+    }
+
+    #[test]
+    fn ninth_06_the_pointer_uses_the_page_that_was_laid_out_to_be_painted() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let row = &rows(layout(r#"<table><tr><td style="font-size:14px;line-height:20px">Read <a href="https://shop.example.test/terms">the terms</a> first.</td></tr></table>"#).unwrap())[0];
+        let before = layouts();
+        let (map, fit) = mapped(row.doc).expect("the message is shown");
+        assert_eq!(fit, 1.);
+        assert_eq!(map.stops().len(), 1);
+        assert!(mapped(row.doc).is_some());
+        assert_eq!(layouts(), before, "the pointer laid the message out again");
+        // Another width is another page: laid out once, and mapped from that.
+        SCREEN.with(|screen| screen.borrow_mut().width = 500.);
+        page(row.doc);
+        assert!(mapped(row.doc).is_some());
+        assert_eq!(layouts(), before + 1);
     }
 
     #[test]

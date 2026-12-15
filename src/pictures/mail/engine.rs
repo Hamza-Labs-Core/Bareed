@@ -201,7 +201,14 @@ pub(crate) fn shape(shaper: &mut Shaper, leaf: &Leaf) -> Shaped {
     f.weight = if rich { 400 } else { leaf.weight() };
     // Rich text is painted by Slint, which breaks it at words.
     f.break_all &= !rich;
-    shaper.shape(&paragraphs, &f)
+    let mut shaped = shaper.shape(&paragraphs, &f);
+    // A sentence with a link that may break anywhere is painted as rich
+    // text, which breaks a word too long for its line. It asks for no more
+    // room than one letter, as in the browser, and does not widen a table.
+    if rich && leaf.style.break_all {
+        shaped.min = shaped.min.min(leaf.style.size.max(1.));
+    }
+    shaped
 }
 
 fn px(len: Len) -> f32 {

@@ -96,6 +96,8 @@ pub(crate) struct Placed {
     pub(crate) at: usize,
     /// It is read from right to left.
     pub(crate) rtl: bool,
+    /// It starts a cluster. A letter and the marks on it are one cluster.
+    pub(crate) start: bool,
 }
 
 impl Shaped {
@@ -129,6 +131,7 @@ impl Shaped {
                                     para,
                                     at: range.start + at,
                                     rtl,
+                                    start: at == 0,
                                 },
                             ));
                         }

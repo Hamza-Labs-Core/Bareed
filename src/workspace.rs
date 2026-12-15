@@ -7993,19 +7993,22 @@ mod view_tests {
         // The other message, whose picture says only its width.
         v.w.open_row(1, &v.ui).unwrap();
         assert!(v.run(Lane::Detail));
-        assert!(crate::pictures::mail::offset() <= 0., "the place in the last message was kept for the next: {}", crate::pictures::mail::offset());
         let job = v.picture_job.take().unwrap();
         crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
         let before = place_of(&v, "Below the picture");
         let pane = canvas(&v).0;
+        // The pane is at its very top: scrolling up moves nothing.
+        v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: 120. });
+        assert!((place_of(&v, "Below the picture") - before).abs() < 0.5, "the place in the last message was kept for the next");
+        assert!(crate::pictures::mail::offset() <= 0., "the message is {} above the pane", crate::pictures::mail::offset());
         crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 400));
         let after = place_of(&v, "Below the picture");
         let pane_after = canvas(&v).0;
         // The pane is not scrolled: the page is where it was.
         assert!((pane_after.y - pane.y).abs() < 0.5, "the page was at {} and is at {}", pane.y, pane_after.y);
-        // Room was kept for a picture 360 wide before its height was known:
-        // 180 of the 240 it turned out to need. The text moves by the rest.
-        assert!((after - before - 60.).abs() < 1., "the text was at {before} and is at {after}");
+        // While its pictures were blocked the message kept no room for one
+        // that says only its width. Allowed, it takes its 240 pixels.
+        assert!((after - before - 240.).abs() < 1., "the text was at {before} and is at {after}");
     }
 
     #[test]
@@ -8077,9 +8080,161 @@ mod view_tests {
         }
         let scrolled = place_of(&v, "Row number 20");
         assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
-        // The pane moved by what was scrolled and no more: the strip went without a jump.
-        let third = place_of(&v, "Row number 20");
-        assert!((scrolled - third).abs() < 0.5 && (start - scrolled - 360.).abs() < 1.5, "{start} then {scrolled}");
+        // What one notch scrolls, measured now that the strip is gone.
+        v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        let fourth = place_of(&v, "Row number 20");
+        let notch = scrolled - fourth;
+        assert!(notch > 20., "a notch scrolls {notch}");
+        // The pane moved by three notches and no more: the strip went without a jump.
+        assert!((start - scrolled - 3. * notch).abs() < 1.5, "{start} then {scrolled}, and a notch is {notch}");
+    }
+
+    // Ninth review.
+
+    #[test]
+    fn ninth_01_a_linked_picture_and_an_empty_linked_box_open_on_a_click() {
+        let html = r##"<div style="padding:16px"><a href="https://x.test/go"><img src="https://img.example.test/hero.png" width="600" height="400" alt="" style="display:block"></a><a href="https://x.test/box" style="display:block;background:#123456;height:40px;margin-top:10px"></a></div>"##;
+        let mut v = reading(html, (1200, 900));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 400));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        assert!(items.iter().all(|i| i.kind != 1 && i.kind != 2), "the message has no text");
+        let picture = items.iter().find(|i| i.kind == 3).unwrap();
+        let boxed = items.iter().find(|i| i.kind == 0 && i.link == "https://x.test/box").unwrap();
+        let (on_picture, on_box) = (pointer(&v, origin, picture.x + 300., picture.y + 200.), pointer(&v, origin, boxed.x + 40., boxed.y + 20.));
+        click(&v, on_picture);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://x.test/go"]);
+        click(&v, on_box);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://x.test/go", "https://x.test/box"]);
+        // A drag is not a click, on one link or from one to another.
+        drag(&v, on_picture, pointer(&v, origin, picture.x + 420., picture.y + 260.));
+        drag(&v, on_picture, on_box);
+        assert_eq!(OPENED.with(|o| o.borrow().len()), 2, "a drag opened {:?}", OPENED.with(|o| o.borrow().clone()));
+    }
+
+    #[test]
+    fn ninth_03_the_keyboard_reaches_every_link_and_only_links() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        // A link inside a sentence is told to a screen reader on its own.
+        let told = ElementHandle::find_by_accessible_label(&v.ui, "the terms")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .filter_map(|e| e.accessible_description())
+            .any(|d| d == "https://shop.example.test/terms");
+        assert!(told, "the link in the sentence says where it leads");
+        // The reader is in the message.
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        assert_eq!(v.ui.get_mail_ring_doc(), 0);
+        let tab = |v: &View, key: Key| {
+            press_keys(v, &[key.into()]);
+            (v.ui.get_mail_ring_doc() > 0).then(|| v.ui.get_mail_ring_link().to_string())
+        };
+        assert_eq!(tab(&v, Key::Tab).as_deref(), Some("https://shop.example.test/go"));
+        let ring = v.ui.get_mail_ring();
+        assert!(ring.w > 20. && ring.h > 10., "the ring is around the link: {} by {}", ring.w, ring.h);
+        assert_eq!(tab(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        shot(&v, "ninth-link-ring");
+        // Enter opens the link the keyboard is on.
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+        // The Menu key offers its address, and copies it without opening it.
+        press_keys(&v, &[Key::Menu.into()]);
+        COPIED.with(|copied| copied.borrow_mut().clear());
+        ElementHandle::find_by_accessible_label(&v.ui, "Copy link address").next().expect("the menu offers the address").invoke_accessible_default_action();
+        assert_eq!(COPIED.with(|copied| copied.borrow().clone()), "https://shop.example.test/terms");
+        assert_eq!(OPENED.with(|o| o.borrow().len()), 1);
+        // Back with Shift+Tab, and Escape leaves the links.
+        assert_eq!(tab(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/go"));
+        assert_eq!(tab(&v, Key::Escape), None);
+        // From the first link to the last, and then Tab goes on to the rest of the window.
+        let mut seen = vec![];
+        for _ in 0..8 {
+            match tab(&v, Key::Tab) {
+                Some(link) => seen.push(link),
+                None => break,
+            }
+        }
+        seen.dedup();
+        assert_eq!(seen, ["https://shop.example.test/go", "https://shop.example.test/terms", "https://shop.example.test/lookbook"]);
+        assert_eq!(v.ui.get_mail_ring_doc(), 0);
+    }
+
+    #[test]
+    fn ninth_04_the_tip_of_a_long_address_shows_the_host_it_leads_to() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let host = format!("{}.evil.test", "a".repeat(290));
+        let html = format!(r#"<table><tr><td style="padding:12px 0;font-size:14px;line-height:20px">Visit <a href="https://{host}/login?next=home">your account</a> now.</td></tr></table>"#);
+        let v = reading(&html, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let link = items.iter().find(|i| i.kind == 6).expect("the link in the sentence is on the page");
+        assert_eq!(link.label, "your account");
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer(&v, origin, link.x + link.w / 2., link.y + link.h / 2.) });
+        slint::platform::update_timers_and_animations();
+        let tip = v.ui.global::<crate::Tips>().get_message().to_string();
+        assert!(tip.contains("evil.test"), "the tip hides where the link leads: {tip:?}");
+        assert!(tip.chars().count() <= 72, "{} characters", tip.chars().count());
+        shot(&v, "ninth-long-tip");
+        v.ui.window().take_snapshot().unwrap();
+        let widest = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").map(|e| e.size().width).fold(0f32, f32::max);
+        assert!(widest > 40. && widest <= 460.5, "the tip is {widest} wide");
+    }
+
+    #[test]
+    fn ninth_05_a_blocked_picture_that_says_only_its_width_leaves_no_hole() {
+        let html = NEWS.replace("IMG", r#"width="600""#).replace("REST", "");
+        let mut v = reading(&html, (1200, 900));
+        assert!(v.ui.get_blocked_pictures());
+        let gap = |v: &View| place_of(v, "Below the picture") - place_of(v, "Studio news") - 22.;
+        assert!(gap(&v) < 30., "{} px are kept for a picture that will not come", gap(&v));
+        shot(&v, "ninth-blocked-no-hole");
+        // Allowed and on their way: the likely room is kept, as before.
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (0, 0));
+        assert!(!v.ui.get_blocked_pictures());
+        assert!(gap(&v) >= 240., "{} px for a picture on its way", gap(&v));
+    }
+
+    #[test]
+    fn ninth_06_a_click_in_the_message_lays_nothing_out_again() {
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        let before = crate::pictures::mail::layouts();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        assert_eq!(crate::pictures::mail::layouts(), before, "a click laid the message out");
+        assert!(!v.ui.get_mail_chosen());
+        // Afterwards a new width costs one layout, as it did before the click.
+        assert!(crate::pictures::mail::resize(&v.ui, 500.));
+        assert_eq!(crate::pictures::mail::layouts(), before + 1);
+    }
+
+    #[test]
+    fn ninth_15_what_is_selected_stays_selected_on_the_same_words_when_pictures_arrive() {
+        let html = NEWS.replace("IMG", r#"width="360""#).replace("REST", "");
+        let mut v = reading(&html, (1200, 900));
+        wired(&v);
+        let job = v.picture_job.take().unwrap();
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.label == "Below the picture").unwrap();
+        let y = run.y + run.h / 2.;
+        drag(&v, pointer(&v, origin, run.x + 1., y), pointer(&v, origin, run.x + run.w - 1., y));
+        assert_eq!(copy(&v), "Below the picture");
+        let was = v.ui.get_mail_marks().row_data(0).expect("the selection is painted");
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
+        assert_eq!(copy(&v), "Below the picture");
+        let now = v.ui.get_mail_marks().row_data(0).expect("the selection is still painted");
+        assert!((now.y - was.y - 180.).abs() < 1. && (now.w - was.w).abs() < 0.5, "painted at {} and then at {}", was.y, now.y);
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";

@@ -6,6 +6,35 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Ninth review of `7a7bc4a`: clicks without text, links for the keyboard, and room only for pictures that come
+
+Two reviewers read `7a7bc4a` and both said fix. Eighteen items came out of it. This round was written without building or running anything on the author's machine: the tests below were written with their fixes and first ran on Desktop CI. No browser references and no side-by-side pictures were captured for it, so items 2 and 11 are held by engine tests and have no gate page yet.
+
+| # | Finding | Test | Now |
+| --- | --- | --- | --- |
+| 1 | In a message of pictures only, a linked picture or a linked box could not be clicked: with no text there was no place for the press | `ninth_01_a_message_of_linked_pictures_has_links_and_no_text`, `ninth_01_a_linked_picture_and_an_empty_linked_box_open_on_a_click` | The press is kept apart from the selection: where the button went down and the link under it. Letting go on the same link without a drag opens it, whether or not the message has text |
+| 2 | A long address in a sentence under `word-break: break-all` asked for its whole width, widened the table and shrank the message | `ninth_02_a_long_address_in_a_sentence_that_breaks_anywhere_does_not_widen_the_table` | Such a run asks for the room of one letter, as it does in the browser |
+| 3 | A link inside a sentence had no accessible element and could not be reached with the keyboard | `ninth_03_each_link_inside_a_sentence_is_told_on_its_own`, `ninth_03_the_keyboard_reaches_every_link_and_only_links` | Each stretch of a link in rich text is a button for a screen reader: its words, where it leads, and opening it as its action, behind the junk gate. Tab and Shift+Tab move through the links of the open message and nothing else in it, with a ring around the link. Enter opens it, the Menu key or Shift+F10 opens the menu with Copy link address, Escape leaves. After the last link Tab goes on to the rest of the window |
+| 4 | The tip of a long address hid the host, could span the window and stayed while the page scrolled | `ninth_04_a_long_address_is_shown_by_the_host_it_leads_to`, `ninth_04_the_tip_of_a_long_address_shows_the_host_it_leads_to` | The tip is at most 460 px wide. An address over 64 characters, or one with a name before its host, is shown as the host it leads to and then both ends of the address. A host too long is cut from the left, so its end is always there. The tip goes when the page moves or changes |
+| 5 | A blocked picture that says only its width left a hole up to 240 px tall | `ninth_05_a_blocked_picture_of_unknown_height_leaves_no_hole`, `ninth_05_a_blocked_picture_that_says_only_its_width_leaves_no_hole` | The likely room is kept only while the pictures of the message are expected: allowed, or not yet decided. Blocked, the room is given back; allowed again, it returns. The reader's place is kept when it does |
+| 6 | A click made every later layout cost twice | `ninth_06_the_pointer_uses_the_page_that_was_laid_out_to_be_painted`, `ninth_06_a_click_in_the_message_lays_nothing_out_again` | The pointer's map is made from the page that was laid out to be painted. A press that selects nothing paints nothing and asks for no map |
+| 7 | Naming the links of a paragraph scanned a list for every character | `ninth_07_a_paragraph_of_many_links_is_mapped_in_a_bounded_time` | Links are named through a hash map, and each character finds its link by a binary search of the paragraph's links |
+| 8 | Dim text on the author's own dark background was left at as little as 1.35 to 1 | `ninth_08_text_on_the_authors_own_dark_surface_is_made_readable_too` | On a dark background of the author's, text needs what it needs on the dark pane: 4.5 to 1, or 3 to 1 when large. It keeps its hue. Text over a painted picture is still left alone |
+| 9 | A click beside the short last line of a wrapped link opened it | `ninth_09_the_empty_end_of_a_links_last_line_is_not_the_link` | The words of a link are the link, on their lines and no wider. Only a button or a linked picture is a link all over its box |
+| 10 | A selection could end between an Arabic letter and the mark written on it | `ninth_10_marks_written_on_a_letter_are_never_parted_from_it`, `ninth_10_a_link_of_arabic_and_latin_words_is_one_link` | A selection ends only where the shaping starts a cluster, and a second press takes the word with its marks |
+| 11 | `em` and percent sizes counted as a set size for `<pre>` | `ninth_11_a_relative_size_on_preformatted_text_is_of_its_smaller_default`, `eighth_08_…` | Only a length sets the size. A relative size on `<pre>` is of its 13 px default |
+| 12 | Lines of nothing but spaces passed the cap on empty lines in `<pre>` | `ninth_12_lines_of_nothing_but_spaces_are_empty_lines` | They count as empty lines |
+| 13 | A linked picture that had not loaded had no accessible element | `seventh_01_a_link_box_and_a_linked_picture_say_what_they_are`, `ninth_03_the_keyboard_reaches_every_link_and_only_links` | The button is there whether or not the pixels are |
+| 14 | Marks that turn text around could reach the address a link shows and copies | `ninth_14_marks_that_turn_text_around_never_reach_an_address` | They are left out of every address |
+| 15 | A selection could move to other words when pictures arrived | `ninth_15_what_is_selected_stays_on_the_same_words_when_the_page_changes`, `ninth_15_what_is_selected_stays_selected_on_the_same_words_when_pictures_arrive` | The two ends of a selection are places in the text of the message: the leaf, and the characters before. They do not depend on a layout |
+| 16 | The highlight stopped after 4,000 lines | `ninth_16_a_long_selection_is_painted_where_it_is_in_view` | The highlight is painted for the view and a view above and below it, and follows the scrolling. What is copied is the whole selection |
+| 17 | Two links in one run have one colour | | Not done. Slint's `StyledText` has one `link-color` for the whole run, so a link the author coloured and one they did not cannot differ inside one run |
+| 18 | Two tests proved little | `eighth_07_a_message_opened_after_another_was_scrolled_keeps_its_own_place`, `eighth_15_the_room_of_the_picture_bar_is_given_back_out_of_sight` | The first now scrolls up in the new message and requires that nothing moves. The second measures what one notch scrolls and compares three notches with it |
+
+Corrections to the pane's place that are asked for in one update now add up. Before, the second replaced the first.
+
+What is still open: Tab enters the links of a message from the window's shortcuts, not from a search field. A cluster is the unit of selection, which is a letter with its marks; no word list is used for languages written without spaces.
+
 ## Eighth review of `0a5d6bf`: links, one selection and the keys
 
 Two reviewers read `0a5d6bf` and both said fix. Seventeen items came out of it. Each has a test that failed first, except where the table says otherwise. Three corpus pages were added with browser references: `eighth-01-break-all-link`, `eighth-06-link-colour` and `eighth-08-pre-size`.
@@ -41,7 +70,7 @@ Side by side with the browser, both 680 px wide: [the sentence with a link under
 Nothing is fetched to learn a size before the policy allows the pictures, so a picture that says only its width has no height when the message opens. Three things now keep the text under it still:
 
 - A size learned once is kept for the session, so a message opened again reserves the real room from the first frame. This was already so.
-- A picture that says its width and not its height keeps a provisional room: half as tall as wide, and never taller than 240 px. When it arrives, what is under it moves by the difference only, and not at all for a picture of that shape. A picture that says neither keeps no room, as before.
+- A picture that says its width and not its height keeps a provisional room while the pictures of the message are expected: half as tall as wide, and never taller than 240 px. A blocked one keeps none (ninth review). When it arrives, what is under it moves by the difference only, and not at all for a picture of that shape. A picture that says neither keeps no room, as before.
 - All pictures of a message arrive in one update, and the page is laid out once for all of them.
 
 Sizes are not kept between sessions. The store is encrypted and has no table for them, and a plain file of picture addresses beside it would say which mail had been read. That is left as it is.

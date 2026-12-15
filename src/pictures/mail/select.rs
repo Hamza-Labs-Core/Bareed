@@ -15,9 +15,12 @@ struct Char {
     /// Extent along the line, from the left edge of the run.
     from: f32,
     to: f32,
-    /// One more than the place of its link in `Map::links`. Zero: no link.
+    /// One more than the place of its link in `Links::list`. Zero: no link.
     link: u32,
     rtl: bool,
+    /// It starts a cluster: a letter with the marks written on it is one
+    /// cluster, and a selection never ends inside one.
+    start: bool,
 }
 
 struct Run {
@@ -27,44 +30,83 @@ struct Run {
     h: f32,
     lines: usize,
     chars: Vec<Char>,
-    /// The whole run is one link.
-    link: u32,
+    /// The leaf of the message this run paints.
+    leaf: usize,
     /// A space was trimmed off its end by the layout.
     spaced: bool,
 }
 
-/// A place between two characters: the run, and how many of its characters
-/// come before.
+/// A place between two characters that stays the same however the message
+/// is laid out: the leaf, and how many characters of it come before.
 pub(crate) type Place = (usize, usize);
 
-/// Highlights are painted one rectangle a line. A page of them is plenty:
-/// what is copied never depends on how many were painted.
+/// The same place on this page: the run, and the characters before.
+type Spot = (usize, usize);
+
+/// Highlights are painted one rectangle a line, for the part of the page
+/// in view. This many is far more than a view holds.
 const MARKS: usize = 4000;
+
+/// The links of a page, each named once.
+#[derive(Default)]
+struct Links {
+    ids: HashMap<String, u32>,
+    list: Vec<String>,
+}
+
+impl Links {
+    fn id(&mut self, link: &str) -> u32 {
+        if link.is_empty() {
+            return 0;
+        }
+        if let Some(id) = self.ids.get(link) {
+            return *id;
+        }
+        self.list.push(link.to_owned());
+        let id = self.list.len() as u32;
+        self.ids.insert(link.to_owned(), id);
+        id
+    }
+
+    fn get(&self, id: u32) -> &str {
+        id.checked_sub(1).and_then(|k| self.list.get(k as usize)).map(String::as_str).unwrap_or("")
+    }
+}
+
+/// Something a link covers on the page: where the keyboard stops, and what
+/// a screen reader is told.
+pub(crate) struct Stop {
+    pub(crate) link: String,
+    /// The words of the link. Empty for a box or a picture.
+    pub(crate) label: String,
+    pub(crate) rect: [f32; 4],
+}
 
 #[derive(Default)]
 pub(crate) struct Map {
     runs: Vec<Run>,
+    by_leaf: HashMap<usize, usize>,
     /// Boxes and pictures that are links, in paint order.
     boxes: Vec<([f32; 4], u32)>,
-    links: Vec<String>,
-}
-
-fn intern(links: &mut Vec<String>, link: &str) -> u32 {
-    if link.is_empty() {
-        return 0;
-    }
-    let at = links.iter().position(|l| l == link).unwrap_or_else(|| {
-        links.push(link.to_owned());
-        links.len() - 1
-    });
-    at as u32 + 1
+    links: Links,
+    stops: Vec<Stop>,
 }
 
 impl Run {
-    fn new(item: &Item, leaf: &Leaf, shaped: &mut Shaped, links: &mut Vec<String>) -> Self {
+    fn new(item: &Item, leaf: &Leaf, shaped: &mut Shaped, links: &mut Links) -> Self {
         let paragraphs = engine::paragraphs_of(leaf);
         let placed = shaped.placed(&paragraphs, if item.nowrap { None } else { Some(item.w) });
-        let whole = if leaf.plain() && (leaf.native() || leaf.breaks()) { intern(links, &leaf.link) } else { 0 };
+        let whole = if leaf.plain() && (leaf.native() || leaf.breaks()) { links.id(&leaf.link) } else { 0 };
+        // The links of each paragraph, named once and in the order they are written.
+        let ranges: Vec<Vec<(usize, usize, u32)>> = paragraphs
+            .iter()
+            .map(|paragraph| {
+                let mut ranges: Vec<(usize, usize, u32)> =
+                    paragraph.links.iter().map(|(range, link)| (range.start, range.end, links.id(link))).collect();
+                ranges.sort_by_key(|range| range.0);
+                ranges
+            })
+            .collect();
         let lines = placed.iter().map(|p| p.line + 1).max().unwrap_or(1);
         // Where the ink of each line starts and ends, to align it as Slint does.
         let mut ink = vec![(f32::MAX, f32::MIN); lines];
@@ -96,16 +138,19 @@ impl Run {
                     to: at,
                     link: 0,
                     rtl: false,
+                    start: true,
                 });
                 para = p.para;
             }
             let link = if whole > 0 {
                 whole
             } else {
-                paragraphs
+                ranges
                     .get(p.para)
-                    .and_then(|paragraph| paragraph.links.iter().find(|(range, _)| range.contains(&p.at)))
-                    .map(|(_, link)| intern(links, link))
+                    .and_then(|ranges| {
+                        let k = ranges.partition_point(|range| range.1 <= p.at);
+                        ranges.get(k).filter(|range| range.0 <= p.at).map(|range| range.2)
+                    })
                     .unwrap_or(0)
             };
             chars.push(Char {
@@ -115,6 +160,7 @@ impl Run {
                 to: p.to + shift[p.line],
                 link,
                 rtl: p.rtl,
+                start: p.start,
             });
         }
         Self {
@@ -124,7 +170,7 @@ impl Run {
             h: item.h,
             lines,
             chars,
-            link: whole,
+            leaf: item.leaf,
             spaced: item.style.space_after,
         }
     }
@@ -145,13 +191,32 @@ impl Run {
         ((y - self.y) / leading).floor().clamp(0., (self.lines.max(1) - 1) as f32) as u32
     }
 
-    /// The character under a point of the run.
+    /// The character under a point of the run: on its line, and within
+    /// the room it takes on that line.
     fn char_at(&self, x: f32, y: f32) -> Option<usize> {
         let (line, x) = (self.line(y), x - self.x);
         self.chars.iter().position(|c| c.line == line && c.to > c.from && x >= c.from && x < c.to)
     }
 
-    /// The place between characters nearest to a point.
+    /// The nearest place at or after `k` where a cluster starts.
+    fn after(&self, mut k: usize) -> usize {
+        while k < self.chars.len() && !self.chars[k].start {
+            k += 1;
+        }
+        k.min(self.chars.len())
+    }
+
+    /// The nearest place at or before `k` where a cluster starts.
+    fn before(&self, mut k: usize) -> usize {
+        k = k.min(self.chars.len());
+        while k > 0 && k < self.chars.len() && !self.chars[k].start {
+            k -= 1;
+        }
+        k
+    }
+
+    /// The place between characters nearest to a point. It is never
+    /// inside a cluster.
     fn place(&self, x: f32, y: f32) -> usize {
         if y < self.y {
             return 0;
@@ -171,18 +236,29 @@ impl Run {
             });
         match near {
             Some((k, c)) => {
+                let k = self.before(k);
                 let after = x > (c.from + c.to) / 2.;
-                k + usize::from(after != c.rtl)
+                if after != c.rtl {
+                    self.after(k + 1)
+                } else {
+                    k
+                }
             }
             // A line with nothing on it: where the next line starts.
             None => self.chars.iter().position(|c| c.line > line).unwrap_or(self.chars.len()),
         }
     }
 
-    /// One rectangle for each stretch of chosen characters on a line.
-    fn marks(&self, from: usize, to: usize, out: &mut Vec<[f32; 4]>) {
+    /// One rectangle for each stretch of chosen characters on a line whose
+    /// line is between `top` and `bottom` of the page.
+    fn marks(&self, from: usize, to: usize, top: f32, bottom: f32, out: &mut Vec<[f32; 4]>) {
         let leading = self.leading();
-        let mut spans: Vec<(u32, f32, f32)> = self.chars[from..to].iter().filter(|c| c.to > c.from).map(|c| (c.line, c.from, c.to)).collect();
+        let seen = |line: u32| {
+            let y = self.y + line as f32 * leading;
+            y + leading >= top && y <= bottom
+        };
+        let mut spans: Vec<(u32, f32, f32)> =
+            self.chars[from..to].iter().filter(|c| c.to > c.from && seen(c.line)).map(|c| (c.line, c.from, c.to)).collect();
         spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let start = out.len();
         for (line, from, to) in spans {
@@ -192,6 +268,41 @@ impl Run {
                 None => out.push([self.x + from, y, to - from, leading]),
             }
         }
+    }
+
+    /// The box around the characters `from..to`.
+    fn bounds(&self, from: usize, to: usize) -> Option<[f32; 4]> {
+        let leading = self.leading();
+        let mut found: Option<[f32; 4]> = None;
+        for c in self.chars[from..to].iter().filter(|c| c.to > c.from) {
+            let (left, top, right, bottom) = (self.x + c.from, self.y + c.line as f32 * leading, self.x + c.to, self.y + (c.line + 1) as f32 * leading);
+            found = Some(match found {
+                Some(b) => [b[0].min(left), b[1].min(top), b[2].max(right), b[3].max(bottom)],
+                None => [left, top, right, bottom],
+            });
+        }
+        found.map(|b| [b[0], b[1], b[2] - b[0], b[3] - b[1]])
+    }
+
+    /// Each stretch of characters that is one link, in the order written:
+    /// the link, the first character and one past the last.
+    fn linked(&self) -> Vec<(u32, usize, usize)> {
+        let mut out: Vec<(u32, usize, usize)> = Vec::new();
+        for (k, c) in self.chars.iter().enumerate() {
+            if c.link == 0 {
+                continue;
+            }
+            if let Some(last) = out.last_mut().filter(|last| last.0 == c.link && last.2 == k) {
+                last.2 = k + 1;
+                continue;
+            }
+            out.push((c.link, k, k + 1));
+        }
+        out
+    }
+
+    fn words(&self, from: usize, to: usize) -> String {
+        self.chars[from..to].iter().map(|c| if c.c == '\n' { ' ' } else { c.c }).collect::<String>().trim().to_owned()
     }
 }
 
@@ -203,11 +314,28 @@ impl Map {
             match item.kind {
                 Kind::Text => {
                     let Some(shaped) = shaped.get_mut(&item.leaf) else { continue };
-                    map.runs.push(Run::new(item, &leaves[item.leaf - 1], shaped, &mut map.links));
+                    let run = Run::new(item, &leaves[item.leaf - 1], shaped, &mut map.links);
+                    for (link, from, to) in run.linked() {
+                        if let Some(rect) = run.bounds(from, to) {
+                            let stop = Stop {
+                                link: map.links.get(link).to_owned(),
+                                label: run.words(from, to),
+                                rect,
+                            };
+                            map.stop(stop);
+                        }
+                    }
+                    map.by_leaf.entry(item.leaf).or_insert(map.runs.len());
+                    map.runs.push(run);
                 }
                 Kind::Paint | Kind::Image if !item.link.is_empty() && item.w > 0. && item.h > 0. => {
-                    let link = intern(&mut map.links, &item.link);
+                    let link = map.links.id(&item.link);
                     map.boxes.push(([item.x, item.y, item.w, item.h], link));
+                    map.stop(Stop {
+                        link: item.link.clone(),
+                        label: String::new(),
+                        rect: [item.x, item.y, item.w, item.h],
+                    });
                 }
                 _ => {}
             }
@@ -215,25 +343,38 @@ impl Map {
         map
     }
 
-    fn link(&self, link: u32) -> &str {
-        link.checked_sub(1).and_then(|k| self.links.get(k as usize)).map(String::as_str).unwrap_or("")
+    /// A button and the words on it are one stop, not two.
+    fn stop(&mut self, stop: Stop) {
+        let (x, y) = (stop.rect[0] + stop.rect[2] / 2., stop.rect[1] + stop.rect[3] / 2.);
+        let within = |r: &[f32; 4]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+        if let Some(last) = self.stops.last_mut().filter(|last| last.link == stop.link && within(&last.rect)) {
+            if last.label.is_empty() {
+                last.label = stop.label;
+            }
+            return;
+        }
+        self.stops.push(stop);
     }
 
-    /// Where a click at this point leads. Empty: nowhere.
+    /// Where the keyboard stops: every link of the page, in reading order.
+    pub(crate) fn stops(&self) -> &[Stop] {
+        &self.stops
+    }
+
+    /// Where a click at this point leads. Empty: nowhere. The words of a
+    /// link are the link, on the lines they are on and no wider. A box or
+    /// a picture that is a link is one all over.
     pub(crate) fn link_at(&self, x: f32, y: f32) -> &str {
         for run in self.runs.iter().rev().filter(|run| run.holds(x, y)) {
-            if run.link > 0 {
-                return self.link(run.link);
-            }
             if let Some(link) = run.char_at(x, y).map(|k| run.chars[k].link).filter(|link| *link > 0) {
-                return self.link(link);
+                return self.links.get(link);
             }
         }
         self.boxes
             .iter()
             .rev()
             .find(|(b, _)| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3])
-            .map(|(_, link)| self.link(*link))
+            .map(|(_, link)| self.links.get(*link))
             .unwrap_or("")
     }
 
@@ -242,8 +383,25 @@ impl Map {
         self.runs.iter().any(|run| run.holds(x, y))
     }
 
+    fn logical(&self, spot: Spot) -> Place {
+        (self.runs[spot.0].leaf, spot.1)
+    }
+
+    /// Where a place of the message is on this page. A leaf this page does
+    /// not show stands for the start of the next one it does.
+    fn spot(&self, place: Place) -> Option<Spot> {
+        if let Some(run) = self.by_leaf.get(&place.0) {
+            return Some((*run, place.1.min(self.runs[*run].chars.len())));
+        }
+        let last = self.runs.len().checked_sub(1)?;
+        Some(match self.runs.iter().position(|run| run.leaf > place.0) {
+            Some(run) => (run, 0),
+            None => (last, self.runs[last].chars.len()),
+        })
+    }
+
     /// The place between characters nearest to a point, in the run under
-    /// it or else the run nearest to it.
+    /// it or else the run nearest to it. None: the page has no text.
     pub(crate) fn place(&self, x: f32, y: f32) -> Option<Place> {
         let far = |run: &Run| {
             let dx = (run.x - x).max(x - (run.x + run.w)).max(0.);
@@ -252,38 +410,49 @@ impl Map {
             dx + dy * 8.
         };
         let run = (0..self.runs.len()).rev().min_by(|a, b| far(&self.runs[*a]).total_cmp(&far(&self.runs[*b])))?;
-        Some((run, self.runs[run].place(x, y)))
+        Some(self.logical((run, self.runs[run].place(x, y))))
     }
 
-    /// The word under a point, as two places.
+    /// The word under a point, as two places. Marks written on a letter
+    /// belong to its word.
     pub(crate) fn word(&self, x: f32, y: f32) -> Option<(Place, Place)> {
         let run = (0..self.runs.len()).rev().find(|k| self.runs[*k].holds(x, y))?;
         let chars = &self.runs[run].chars;
-        let at = self.runs[run].char_at(x, y)?;
-        let word = |c: &Char| c.c.is_alphanumeric() || c.c == '_' || c.c == '\'';
+        let at = self.runs[run].before(self.runs[run].char_at(x, y)?);
+        let word = |c: &Char| c.c.is_alphanumeric() || c.c == '_' || c.c == '\'' || !c.start;
         if !word(&chars[at]) {
-            return Some(((run, at), (run, at + 1)));
+            return Some((self.logical((run, at)), self.logical((run, self.runs[run].after(at + 1)))));
         }
         let from = (0..at).rev().find(|k| !word(&chars[*k])).map_or(0, |k| k + 1);
         let to = (at..chars.len()).find(|k| !word(&chars[*k])).unwrap_or(chars.len());
-        Some(((run, from), (run, to)))
+        Some((self.logical((run, from)), self.logical((run, to))))
     }
 
     /// The first and the last place of the message.
     pub(crate) fn all(&self) -> Option<(Place, Place)> {
         let last = self.runs.len().checked_sub(1)?;
-        Some(((0, 0), (last, self.runs[last].chars.len())))
+        Some((self.logical((0, 0)), self.logical((last, self.runs[last].chars.len()))))
     }
 
-    fn parts(&self, a: Place, b: Place) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    /// The runs between two places, each with the characters chosen in it.
+    fn parts(&self, a: Place, b: Place) -> Vec<(usize, usize, usize)> {
+        let (Some(a), Some(b)) = (self.spot(a), self.spot(b)) else {
+            return Vec::new();
+        };
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        let last = b.0.min(self.runs.len().saturating_sub(1));
-        (a.0..=last).filter(move |_| !self.runs.is_empty()).map(move |k| {
-            let n = self.runs[k].chars.len();
-            let from = if k == a.0 { a.1.min(n) } else { 0 };
-            let to = if k == b.0 { b.1.min(n) } else { n };
-            (k, from, to.max(from))
-        })
+        (a.0..=b.0)
+            .map(|k| {
+                let n = self.runs[k].chars.len();
+                let from = if k == a.0 { a.1.min(n) } else { 0 };
+                let to = if k == b.0 { b.1.min(n) } else { n };
+                (k, from, to.max(from))
+            })
+            .collect()
+    }
+
+    /// Nothing is between the two places.
+    pub(crate) fn empty(&self, a: Place, b: Place) -> bool {
+        self.parts(a, b).iter().all(|(_, from, to)| from == to)
     }
 
     /// The text between two places, in reading order. Runs on a line of
@@ -308,23 +477,46 @@ impl Map {
         out
     }
 
-    /// What to paint behind the text between two places.
-    pub(crate) fn marks(&self, a: Place, b: Place) -> Vec<[f32; 4]> {
+    /// What to paint behind the text between two places, for the part of
+    /// the page from `top` to `bottom`. The rest is painted when it comes
+    /// into view.
+    pub(crate) fn marks(&self, a: Place, b: Place, top: f32, bottom: f32) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
         for (k, from, to) in self.parts(a, b) {
+            let run = &self.runs[k];
+            if run.y + run.h < top || run.y > bottom {
+                continue;
+            }
             if out.len() >= MARKS {
                 break;
             }
-            self.runs[k].marks(from, to, &mut out);
+            run.marks(from, to, top, bottom, &mut out);
         }
         out.truncate(MARKS);
         out
     }
 
+    /// The links inside a run of rich text: for each, its words, where it
+    /// leads and the box around it. A screen reader is told of each.
+    pub(crate) fn inside(item: &Item, leaf: &Leaf, shaped: &mut Shaped) -> Vec<Stop> {
+        let mut links = Links::default();
+        let run = Run::new(item, leaf, shaped, &mut links);
+        run.linked()
+            .into_iter()
+            .filter_map(|(link, from, to)| {
+                Some(Stop {
+                    link: links.get(link).to_owned(),
+                    label: run.words(from, to),
+                    rect: run.bounds(from, to)?,
+                })
+            })
+            .collect()
+    }
+
     /// Where each line of a run is underlined: one rule under the ink of
-    /// every line. `leaf` names the run.
+    /// every line.
     pub(crate) fn rules(item: &Item, leaf: &Leaf, shaped: &mut Shaped, metrics: super::text::Metrics) -> Vec<[f32; 4]> {
-        let run = Run::new(item, leaf, shaped, &mut Vec::new());
+        let run = Run::new(item, leaf, shaped, &mut Links::default());
         let leading = run.leading();
         let size = item.style.size;
         // The baseline of a line: its ascent under half of the leading.
