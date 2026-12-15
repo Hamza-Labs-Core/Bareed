@@ -3430,3 +3430,32 @@ msgstr "{} محظور عبر إدخال النطاق {}. أزِله من الح�
 
 msgid "{} is still blocked. Remove it in Accounts → Junk email or More → Junk email options…"
 msgstr "{} لا يزال محظورًا. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"
+
+# --- About Bareed & open-source licences ---
+
+msgid "About Bareed"
+msgstr "حول بريد"
+
+msgid "Bareed is free and open-source software under the Mozilla Public License 2.0. It is built with Slint and other open-source components."
+msgstr "بريد برنامج حر ومفتوح المصدر بموجب رخصة موزيلا العامة 2.0، وهو مبني باستخدام Slint ومكونات أخرى مفتوحة المصدر."
+
+msgid "Licence: MPL-2.0"
+msgstr "الترخيص: MPL-2.0"
+
+msgid "Read the licence"
+msgstr "قراءة الترخيص"
+
+msgid "Open the Mozilla Public License 2.0 in your browser"
+msgstr "فتح رخصة موزيلا العامة 2.0 في المتصفح"
+
+msgid "Open-source licences"
+msgstr "تراخيص البرامج مفتوحة المصدر"
+
+msgid "Show the licences of the open-source software in Bareed"
+msgstr "عرض تراخيص البرامج مفتوحة المصدر المستخدمة في بريد"
+
+msgid "Close open-source licences"
+msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
+
+msgid "Version {}"
+msgstr "الإصدار {}"
