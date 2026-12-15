@@ -2459,7 +2459,7 @@ impl Workspace {
                 (name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed"))) {
             "Unsnooze"
         } else { "" }.into());
-        refresh_more(ui);
+        refresh_open_menu(ui);
     }
 
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
@@ -5321,11 +5321,25 @@ fn delete_actions(items: &mut Vec<&'static str>, ui: &Desktop) {
     if ui.get_ribbon_empty() { items.push("Empty folder"); }
 }
 
-fn refresh_more(ui: &Desktop) {
+fn refresh_open_menu(ui: &Desktop) {
     let old = ui.get_flyout();
     let name = ui.get_menu_name();
-    if old.row_count() == 0 || !matches!(name.as_str(), "More" | "Reader") { return; }
-    let next = more_actions(ui, name == "More");
+    if old.row_count() == 0 || matches!(name.as_str(), "Compose" | "Snooze" | "Toggle star") { return; }
+    let next = ui.invoke_menu_items(name.clone());
+    // Move and Quick steps snapshot labels and IDs together. Close if either
+    // changes so an in-flight click cannot select a different destination.
+    let labels = match name.as_str() {
+        "Move" => Some(ui.get_ribbon_recents()),
+        "Quick steps" => Some(ui.get_quick_steps()),
+        _ => None,
+    };
+    if let Some(labels) = labels {
+        if !old.iter().eq(next.iter()) || !ui.get_menu_labels().iter().eq(labels.iter()) {
+            ui.set_flyout(ModelRc::default());
+            ui.set_menu_index(-1);
+        }
+        return;
+    }
     if old.iter().eq(next.iter()) { return; }
     let selected = usize::try_from(ui.get_menu_index()).ok().and_then(|i| old.row_data(i));
     let index = selected.and_then(|cmd| next.iter().position(|s| s == cmd));
@@ -7539,6 +7553,7 @@ mod view_tests {
         let second = v.ui.get_flyout().row_data(1).unwrap();
         v.w.accounts[0].quick_steps.remove(0);
         v.w.sync_ribbon(&v.ui);
+        assert_eq!(v.ui.get_flyout().row_count(), 0);
         assert_eq!(v.ui.get_menu_labels().iter().collect::<Vec<_>>(), ["File", "Read"]);
         assert!(v.command(&first).is_err(), "File silently ran Read");
         assert_eq!(v.command(&second).unwrap().unwrap()["body"]["name"], "Read");
@@ -7553,6 +7568,7 @@ mod view_tests {
         let original = v.ui.get_flyout().row_data(0).unwrap();
         v.w.remember_move("a", "Trash");
         v.w.sync_ribbon(&v.ui);
+        assert_eq!(v.ui.get_flyout().row_count(), 0);
         assert_eq!(v.ui.get_menu_labels().row_data(0).unwrap(), "Archive");
         assert_eq!(v.command(&original).unwrap().unwrap()["body"]["value"], "Archive");
         v.w.accounts[0].folders.retain(|f| f.0 != "Archive");
@@ -7834,9 +7850,70 @@ mod view_tests {
         assert_eq!((end,home,ui.get_menu_index()),(ui.get_flyout().row_count() as i32-1,0,ui.get_flyout().iter().position(|v|v=="Snooze").unwrap() as i32));
         ui.window().set_size(slint::PhysicalSize::new(520,900));
         update_timers_and_animations();
-        refresh_more(ui);
+        refresh_open_menu(ui);
         assert!(ui.get_overflow_count() > 0);
         assert_eq!(ui.get_overflow_count(),ui.get_ribbon_commands().row_count() as i32-ui.get_ribbon_count());
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_sync_refreshes_open_menus_without_selection_change() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let selected = v.w.selected.clone();
+        let has = |item: &str| ui.get_flyout().iter().any(|s| s == item);
+        let inbox = v.w.accounts[0].folders.iter().position(|f| f.0 == v.w.folder).unwrap();
+        ui.invoke_open_menu("Trash".into(), 100.);
+        assert!(has("Ignore conversation"));
+        v.w.accounts[0].folders[inbox].2 = "trash".into();
+        v.w.sync_ribbon(ui);
+        assert!(has("Delete permanently") && !has("Ignore conversation"));
+
+        ui.invoke_open_menu("Junk".into(), 100.);
+        assert!(has("Block sender"));
+        v.w.accounts[0].folders[inbox].3 = true;
+        v.w.sync_ribbon(ui);
+        assert!(!has("Block sender") && has("Never block sender"));
+
+        ui.invoke_open_menu("Reply".into(), 100.);
+        assert!(!has("Reply with meeting"));
+        v.w.accounts[0].provider = "outlook".into();
+        v.w.sync_ribbon(ui);
+        assert!(has("Reply with meeting"));
+        assert_eq!(v.w.selected, selected);
+    }
+
+    #[test]
+    fn message_details_m365_chip_snapshots() {
+        use crate::i18n::{Lang, apply_ui_lang, test_support::ScopedLang};
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 810));
+        ui.set_form("Message details".into());
+        let fixture = String::from_utf8_lossy(crate::message_view::auth_tests::M365_RELAYED_SPOOF);
+        for lang in [Lang::En, Lang::Ar] {
+            let _guard = ScopedLang::new(lang);
+            apply_ui_lang(ui);
+            for (theme, dark) in [("light", false), ("dark", true)] {
+                ui.set_dark(dark);
+                for (identity, signer) in [("aligned", "relay.example.test"), ("unaligned", "relay.other.test")] {
+                    let raw = fixture.replace("header.d=relay.other.test", &format!("header.d={signer}"));
+                    let info = crate::message_view::details(raw.as_bytes(), &json!({}), &json!({"provider":"outlook"})).unwrap();
+                    crate::message_view::show_details(ui, &info);
+                    update_timers_and_animations();
+                    let shot = ui.window().take_snapshot().unwrap();
+                    let green = if dark { (22, 68, 46) } else { (214, 244, 223) };
+                    let pixels = shot.as_slice().iter().filter(|p| (p.r,p.g,p.b) == green).count();
+                    if let Some(dir) = std::env::var_os("BAREED_AUTH_SHOTS") {
+                        let path = std::path::Path::new(&dir).join(format!("{}-{theme}-{identity}.png", lang.code()));
+                        image::save_buffer(path, shot.as_bytes(), shot.width(), shot.height(), image::ColorType::Rgba8).unwrap();
+                    }
+                    assert_eq!(pixels > 1000, identity == "aligned", "{lang:?} {theme} {identity}");
+                }
+            }
+        }
         ui.hide().unwrap();
     }
 

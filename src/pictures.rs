@@ -2157,7 +2157,9 @@ pub(crate) fn trusted_host_name(raw: &str) -> Option<String> {
         .unwrap_or(&host);
     if inner.is_empty()
         || inner == "localhost"
-        || inner.parse::<std::net::IpAddr>().is_ok()
+        || inner.split('%').next().unwrap_or_default().parse::<std::net::IpAddr>().is_ok()
+        || inner.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || inner.contains('%')
         || inner.contains(['[', ']', ':'])
     {
         return None;
@@ -2203,22 +2205,12 @@ pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> Aut
     evaluate_auth_with_host(headers, provider, None)
 }
 
-pub(crate) fn normalized_auth_host(host: &str) -> Option<String> {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let literal = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&host);
-    if host.is_empty() || host == "localhost" || literal.parse::<std::net::IpAddr>().is_ok() {
-        None
-    } else {
-        Some(host)
-    }
-}
-
 fn trusted_auth_headers<'a>(
     headers: &'a [AuthHeader],
     provider: ReceivingProvider,
     trusted_host: Option<&str>,
 ) -> Vec<&'a AuthHeader> {
-    let normalized = trusted_host.and_then(normalized_auth_host);
+    let normalized = trusted_host.and_then(trusted_host_name);
     let trusted_host = normalized.as_deref();
     let matches_provider = |h: &AuthHeader| -> bool {
         match provider {
@@ -2253,18 +2245,68 @@ fn trusted_auth_headers<'a>(
     trusted
 }
 
-/// Display the receiver's actual results. Missing evidence is never a pass.
-pub(crate) fn authentication_results(headers: &[AuthHeader], provider: ReceivingProvider, host: Option<&str>) -> Value {
-    let trusted = trusted_auth_headers(headers, provider, host);
+// Parse property values as units so a quoted reason cannot supply header.d.
+fn signing_domain(rhs: &str) -> Option<String> {
+    let clean = strip_rfc822_comments(rhs);
+    let mut rest = clean.trim_start().trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let mut domain = None;
+    while !rest.trim().is_empty() {
+        let (key, tail) = rest.trim_start().split_once('=')?;
+        rest = tail.trim_start();
+        let value;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut escaped = false;
+            let end = quoted.find(|c| {
+                let close = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                close
+            })?;
+            value = &quoted[..end];
+            rest = &quoted[end + 1..];
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) { return None; }
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (value, rest) = rest.split_at(end);
+        }
+        if key.trim_end().eq_ignore_ascii_case("header.d") {
+            if domain.is_some() { return None; }
+            domain = Some(organizational_domain(value)?);
+        }
+    }
+    domain
+}
+
+fn organizational_domain(raw: &str) -> Option<String> {
+    let name = raw.trim_end_matches('.').to_ascii_lowercase();
+    if name.split('.').any(|label| label.is_empty()
+        || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        return None;
+    }
+    psl::domain_str(&name).map(str::to_owned)
+}
+
+/// Keep the reported checks distinct from DKIM alignment with the sole From address.
+pub(crate) fn authentication_results(
+    headers: &[AuthHeader],
+    provider: ReceivingProvider,
+    host: Option<&str>,
+    from_domain: Option<&str>,
+) -> Value {
+    let from = from_domain.and_then(organizational_domain);
     let mut results = serde_json::json!({});
-    for header in trusted {
+    let mut identity = "none";
+    for header in trusted_auth_headers(headers, provider, host) {
         for clause in split_clauses_raw(&header.value) {
-            let Some((method, result, _)) = auth_clause(clause) else { continue };
+            let Some((method, result, rhs)) = auth_clause(clause) else { continue };
             if method == "compauth" && provider != ReceivingProvider::Microsoft { continue; }
-            // Multiple signatures can yield different results. Keep a successful
-            // verification regardless of clause order, then prefer explicit failures.
+            if method == "dkim" && result == "pass" && identity != "aligned" {
+                if let (Some(from), Some(signer)) = (&from, signing_domain(rhs)) {
+                    identity = if *from == signer { "aligned" } else { "unaligned" };
+                }
+            }
+            // An explicit trusted failure wins regardless of header order.
             let rank = |s: &str| match s {
-                "pass" => 5, "fail" => 4, "none" => 1, "" => 0, _ => 2,
+                "fail" => 5, "pass" => 4, "none" => 1, "" => 0, _ => 2,
             };
             if matches!(method.as_str(), "spf" | "dkim" | "dmarc" | "compauth")
                 && rank(&result) > rank(results[&method].as_str().unwrap_or("")) {
@@ -2272,6 +2314,7 @@ pub(crate) fn authentication_results(headers: &[AuthHeader], provider: Receiving
             }
         }
     }
+    results["identity"] = Value::from(identity);
     results
 }
 

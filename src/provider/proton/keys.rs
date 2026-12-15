@@ -362,13 +362,13 @@ impl Client {
             (key.trim().eq_ignore_ascii_case("charset") && !value.is_empty() && value.len() <= 64
                 && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))).then_some(value)
         });
-        let mut body = match (charset, std::str::from_utf8(&bytes)) {
+        let body = match (charset, std::str::from_utf8(&bytes)) {
             (None, Ok(text)) => MimePart::new(kind, text),
             _ => MimePart::new(mail_builder::headers::content_type::ContentType::new(kind)
                 .attribute("charset",charset.unwrap_or("iso-8859-1")), bytes.as_slice()),
         };
         if m["Attachments"].as_array().is_some_and(|files| !files.is_empty()) {
-            let mut parts = vec![body];
+            let mut decrypted = Vec::new();
             // Keep raw decrypted packets for MIME encoding. Going through
             // files() would retain a second base64 copy of every attachment.
             let mut total = 0;
@@ -379,17 +379,23 @@ impl Client {
                 if !export && file["Size"].as_u64().is_some_and(|n| n > remaining as u64) {
                     return Ok(None);
                 }
-                let Some(mut data) = self.file_bytes(file, &keys, &mut total, (!export).then_some(remaining))? else { return Ok(None); };
-                let mut part = MimePart::new(kind.to_owned(), std::mem::take(&mut *data)).attachment(name);
+                let Some(data) = self.file_bytes(file, &keys, &mut total, (!export).then_some(remaining))? else { return Ok(None); };
+                decrypted.push((file, kind.to_owned(), name, data));
+            }
+            // Borrow the Zeroizing buffers until the encoder has finished.
+            let mut parts = vec![body];
+            for (file, kind, name, data) in &decrypted {
+                let mut part = MimePart::new(kind.as_str(), data.as_slice()).attachment(name.as_str());
                 let cid = file["Headers"].as_object().and_then(|h| h.iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-id")).map(|(_, v)| v));
                 let metadata = json!({"contentId":cid,"isInline":file["Disposition"]=="inline"});
                 if let Some(cid) = crate::pictures::inline_id(&metadata) { part = part.cid(cid.to_owned()); }
                 parts.push(part);
             }
-            body = MimePart::new("multipart/mixed", parts);
+            MimePart::new("multipart/mixed", parts).write_part(&mut out);
+        } else {
+            body.write_part(&mut out);
         }
-        body.write_part(&mut out);
         Ok(Some(out))
     }
 

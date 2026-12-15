@@ -895,10 +895,13 @@ impl Imap {
                     }
                     "INTERNALDATE" => f.internal_date = Some(value.text()),
                     k if k.starts_with("BODY[]<") && k.ends_with('>') => {
-                        if let Item::Str(s) = value {
-                            f.body_offset = k[7..k.len()-1].parse().ok();
-                            f.body = Some(s.clone());
-                        }
+                        f.body_offset = k[7..k.len()-1].parse().ok();
+                        f.body = match value {
+                            Item::Str(s) => Some(s.clone()),
+                            // Some servers answer the final probe with NIL.
+                            Item::Nil if f.body_offset.is_some_and(|n| n > 0) => Some(Vec::new()),
+                            _ => None,
+                        };
                     }
                     k if matches!(k, "BODY[]" | "RFC822" | "BODY[HEADER]")
                         || (k.starts_with("BODY[HEADER.FIELDS") && k.ends_with(']')) =>
@@ -2383,6 +2386,19 @@ pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_fetch_nil_at_exact_mib_boundary_is_eof() {
+        let rows = Imap::fetches(&[
+            b"1 FETCH (UID 7 BODY[]<1048576> NIL)\r\n".to_vec(),
+            b"2 FETCH (UID 8 BODY[]<0> NIL)\r\n".to_vec(),
+            b"3 FETCH (UID 9 FLAGS ())\r\n".to_vec(),
+        ]).unwrap();
+        assert_eq!(rows[&7].body_offset, Some(1 << 20));
+        assert_eq!(rows[&7].body.as_deref(), Some(&[][..]));
+        assert!(rows[&8].body.is_none());
+        assert!(rows[&9].body.is_none());
+    }
+
     #[test]
     fn parses_fetch_lines_with_literals_and_codes() {
         let line = b"1 FETCH (UID 7 FLAGS (\\Seen $Junk) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {5}\r\nhello)";

@@ -3437,6 +3437,21 @@ msgstr "{} بايت"
 msgid "Authentication"
 msgstr "المصادقة"
 
+msgid "Pass (other domain)"
+msgstr "نجاح (نطاق آخر)"
+
+msgid "SPF checks the sending server."
+msgstr "يتحقق SPF من خادم الإرسال."
+
+msgid "Green means a valid DKIM signature matches the From domain."
+msgstr "يشير اللون الأخضر إلى أن توقيع DKIM صالح ويطابق نطاق المرسل."
+
+msgid "DMARC can pass through SPF alone."
+msgstr "قد ينجح فحص DMARC اعتمادًا على SPF وحده."
+
+msgid "Microsoft combines several checks for this result."
+msgstr "تجمع Microsoft بين عدة فحوص للحصول على هذه النتيجة."
+
 msgid "Pass"
 msgstr "نجاح"
 

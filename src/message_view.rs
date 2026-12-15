@@ -132,10 +132,17 @@ pub fn details_with_host(
         pictures::ReceivingProvider::from_account_config(config),
         "",
     );
+    let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1;
+    let from_domain = m.from().and_then(|from| {
+        let mut addresses = from.iter();
+        let address = addresses.next()?.address()?;
+        (addresses.next().is_none() && !multiple_from).then_some(address.rsplit_once('@')?.1)
+    });
     let auth = pictures::authentication_results(
         &policy.auth_headers,
         pictures::ReceivingProvider::from_account_config(config),
         host,
+        from_domain,
     );
     // Received is prepended by each relay. Retain signed differences for clock skew.
     let mut received = m.received_all().collect::<Vec<_>>();
@@ -176,12 +183,22 @@ pub fn details_with_host(
     };
     Ok(json!({
         "microsoft":pictures::ReceivingProvider::from_account_config(config) == pictures::ReceivingProvider::Microsoft,
-        "multipleFrom":m.header_values(HeaderName::From).count() > 1,
+        "multipleFrom":multiple_from,
         "fields":[field(HeaderName::From), field(HeaderName::Sender), field(HeaderName::ReplyTo),
             field(HeaderName::To), field(HeaderName::Cc), field(HeaderName::Date),
             received, field(HeaderName::MessageId)],
         "size":record["size"], "auth":auth, "hops":hops
     }))
+}
+
+fn auth_chip(auth: &Value, method: &str) -> crate::AuthChip {
+    let outcome = auth[method].as_str().unwrap_or_default();
+    let pass = outcome == "pass";
+    let other = method == "dkim" && pass && auth["identity"] == "unaligned";
+    crate::AuthChip {
+        outcome: if other { "other" } else { outcome }.into(),
+        green: pass && method != "spf" && auth["identity"] == "aligned" && auth["dkim"] == "pass",
+    }
 }
 
 pub fn show_details(ui: &Desktop, result: &Value) {
@@ -213,7 +230,7 @@ pub fn show_details(ui: &Desktop, result: &Value) {
         ["spf", "dkim", "dmarc", "compauth"]
             .iter()
             .take(if result["microsoft"] == true { 4 } else { 3 })
-            .map(|&key| SharedString::from(result["auth"][key].as_str().unwrap_or_default()))
+            .map(|&key| auth_chip(&result["auth"], key))
             .collect(),
     ));
     let hops = result["hops"]
@@ -264,7 +281,15 @@ pub fn atomic_save(
     write: impl FnOnce(&mut std::fs::File) -> Result<()>,
 ) -> Result<()> {
     cancel.check()?;
-    let mut temp = tempfile::NamedTempFile::new_in(
+    let builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut builder = builder;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        builder
+    };
+    let mut temp = builder.tempfile_in(
         path.parent()
             .ok_or(crate::i18n::tr("Missing destination folder."))?,
     )?;
@@ -529,6 +554,19 @@ fn source_export_keeps_original_octets() {
     assert_eq!(std::fs::read(file).unwrap(), bytes);
 }
 
+#[cfg(unix)]
+#[test]
+fn source_export_respects_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("control");
+    std::fs::write(&control, b"").unwrap();
+    let saved = dir.path().join("saved.eml");
+    Source::new(vec![1]).export.save(&saved, &Cancellation::default()).unwrap();
+    let mode = |p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(saved), mode(control));
+}
+
 #[test]
 fn inspection_atomic_save() {
     let dir = tempfile::tempdir().unwrap();
@@ -565,4 +603,84 @@ fn inspection_cancel_before_commit_cleans_up() {
     .is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"unchanged");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(test)]
+pub(crate) mod auth_tests {
+    use super::*;
+
+    pub(crate) const M365_RELAYED_SPOOF: &[u8] = b"Authentication-Results: spf=pass (sender IP is 192.0.2.10)\r\n smtp.mailfrom=relay.other.test; dkim=pass (signature was verified)\r\n header.d=relay.other.test;dmarc=pass action=none\r\n header.from=example.test;compauth=pass reason=100\r\nReceived: from relay.other.test (192.0.2.10) by\r\n AM0PR01MB0001.eurprd01.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 09:00:00 +0000\r\nFrom: ceo@example.test\r\nTo: user@example.test\r\nSubject: wire\r\n\r\n";
+
+    // SoftSeal: DKIM passes only for the relay's d=, which is not aligned with From.
+    #[test]
+    fn repro_chips_green_without_aligned_dkim_m365() {
+        let config = json!({"provider":"outlook"});
+        let d = crate::message_view::details(M365_RELAYED_SPOOF, &json!({}), &config).unwrap();
+
+        assert_eq!(d["auth"]["identity"], "unaligned");
+        assert_eq!(auth_chip(&d["auth"], "dkim").outcome, "other");
+        for m in ["spf", "dkim", "dmarc", "compauth"] {
+            assert!(!auth_chip(&d["auth"], m).green, "{m}");
+        }
+    }
+
+    // An unrelated pass must not mask an aligned failure.
+    #[test]
+    fn repro_dkim_chip_pass_hides_aligned_fail() {
+        let raw = b"Authentication-Results: spf=fail smtp.mailfrom=example.test;\r\n dkim=fail (body hash did not verify) header.d=example.test;\r\n dkim=pass header.d=attacker.other.test;\r\n dmarc=fail action=quarantine header.from=example.test;compauth=fail reason=000\r\nReceived: from attacker.other.test (192.0.2.11) by\r\n AM0PR01MB0001.eurprd01.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 09:00:00 +0000\r\nFrom: ceo@example.test\r\n\r\n";
+        let config = json!({"provider":"outlook"});
+        let d = crate::message_view::details(raw, &json!({}), &config).unwrap();
+
+        assert_eq!(d["auth"]["dkim"], "fail");
+        assert!(!auth_chip(&d["auth"], "dkim").green);
+    }
+
+    // Conflicting trusted headers must agree with the policy verdict.
+    #[test]
+    fn repro_chips_pass_while_policy_fails() {
+        let raw = b"Authentication-Results: dkim=fail header.d=example.test; dmarc=fail action=quarantine header.from=example.test; compauth=fail reason=000\r\nAuthentication-Results: dkim=pass header.d=example.test; dmarc=pass header.from=example.test; compauth=pass reason=100\r\nReceived: from relay.other.test (192.0.2.10) by\r\n AM0PR01MB0001.eurprd01.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 09:00:00 +0000\r\nFrom: ceo@example.test\r\n\r\n";
+        let config = json!({"provider":"outlook"});
+        let d = crate::message_view::details(raw, &json!({}), &config).unwrap();
+        let mut evidence = json!({});
+        let m = mail_parser::MessageParser::default().parse_headers(raw).unwrap();
+        crate::pictures::apply_policy_headers(&mut evidence, m.headers_raw());
+        let input = crate::pictures::policy_input_from_map("", evidence.as_object().unwrap(), None,
+            crate::pictures::ReceivingProvider::Microsoft, "");
+        let outcome = crate::pictures::evaluate_auth_with_host(&input.auth_headers,
+            crate::pictures::ReceivingProvider::Microsoft, None);
+
+        for method in ["dkim", "dmarc", "compauth"] {
+            assert_eq!(d["auth"][method], "fail");
+            assert!(!auth_chip(&d["auth"], method).green);
+        }
+        assert!(matches!(outcome, crate::pictures::AuthOutcome::Fail));
+    }
+
+    #[test]
+    fn repro_scoped_ipv6_host_not_rejected() {
+        for host in ["[::1]", "::1", "[fe80::1%eth0]", "fe80::1%eth0", "127.1", "[127.1]", "1234"] {
+            assert_eq!(crate::pictures::trusted_host_name(host), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn dkim_alignment_requires_one_from_and_a_real_signing_property() {
+        let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF);
+        let check = |property: &str| {
+            let raw = raw.replace("header.d=relay.other.test", property);
+            details(raw.as_bytes(), &json!({}), &json!({"provider":"outlook"})).unwrap()
+        };
+        let d = check("header.d=relay.EXAMPLE.test");
+        assert_eq!(d["auth"]["identity"], "aligned");
+        assert!(!auth_chip(&d["auth"], "spf").green);
+        for method in ["dkim", "dmarc", "compauth"] {
+            assert!(auth_chip(&d["auth"], method).green);
+        }
+        for property in ["", "(header.d=example.test)", "reason=\"x header.d=example.test y\"",
+            "header.d=example.test\r\nFrom: second@example.test"] {
+            let d = check(property);
+            assert_eq!(d["auth"]["identity"], "none", "{property}");
+            assert!(!auth_chip(&d["auth"], "dkim").green);
+        }
+    }
 }
