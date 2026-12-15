@@ -1132,8 +1132,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     }
 
     // 1a. Verify every Slint @tr(...) call is present and translated.
-    let slint_src =
-        std::fs::read_to_string(root.join("src/ui/desktop.slint")).expect("read desktop.slint");
+    let slint_src = ["desktop.slint", "widgets.slint"]
+        .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
+        .join("\n");
     let slint_keys = extract_slint_tr_keys(&slint_src);
     assert!(
         slint_keys.len() >= 100,
@@ -1567,8 +1568,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
 #[test]
 fn no_untranslated_user_visible_literals_in_slint() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let slint_src =
-        std::fs::read_to_string(root.join("src/ui/desktop.slint")).expect("read desktop.slint");
+    let slint_src = ["desktop.slint", "widgets.slint"]
+        .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
+        .join("\n");
 
     // Non-translatable symbols, brand name, formatting marks, and technical placeholders.
     let allowlist: BTreeSet<&str> = [
@@ -1666,6 +1668,34 @@ fn no_untranslated_user_visible_literals_in_slint() {
 // ---------------------------------------------------------------------------
 // 2. Headless RTL layout & live bundled translation tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn auto_reply_bar_stays_inside_its_fixed_row() {
+    use i_slint_backend_testing::ElementHandle;
+    i_slint_backend_testing::init_no_event_loop();
+    for (lang, note) in [
+        (i18n::Lang::En, "Automatic replies are on for me@sender-example.test until Thursday, 31 December 2026 at 11:59 PM, for everyone inside and outside the organization"),
+        (i18n::Lang::Ar, "الردود التلقائية مفعّلة للحساب me@sender-example.test حتى يوم الخميس 31 ديسمبر 2026 الساعة 11:59 مساءً، لجميع المرسِلين داخل المؤسسة وخارجها"),
+    ] {
+        let _guard = i18n::test_support::ScopedLang::new(lang);
+        i18n::register_bundled_fonts();
+        let ui = Desktop::new().unwrap();
+        i18n::apply_ui_lang(&ui);
+        ui.set_mode("Mail".into());
+        ui.set_has_account(true);
+        ui.set_auto_reply_note(note.into());
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(870., 600.));
+        let tallest = ElementHandle::find_by_accessible_label(&ui, note)
+            .map(|bar| bar.size().height)
+            .fold(0f32, f32::max);
+        assert!(tallest > 0., "{lang:?}: the automatic-replies bar is not shown");
+        assert!(
+            tallest <= 30.5,
+            "{lang:?}: the automatic-replies bar is {tallest}px tall inside its 32px row"
+        );
+    }
+}
 
 #[test]
 fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settings() {
@@ -4031,6 +4061,87 @@ fn seed_screenshot_profile_when_requested() {
                 "hasAttachments": false,
                 "categories": [],
                 "body": {"content": body}
+            }),
+            &[],
+        )
+        .unwrap();
+    }
+}
+
+/// Seeds a profile whose three messages show the relay warning, the
+/// sending-organization note and the path-only note, for screenshots.
+#[test]
+fn seed_authorship_profile_when_requested() {
+    let Some(dir) = std::env::var_os("BAREED_SEED_AUTHORSHIP_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&root).unwrap();
+    let s = store::Store::open(&root).unwrap();
+    s.set_theme("Light").unwrap();
+    s.set_sync_minutes(0).unwrap();
+    s.set_language("system").unwrap();
+    s.set_hijri_dates(false).unwrap();
+    // Nothing is downloaded: the pictures wait for the reader either way.
+    s.set_ask_before_pictures(true).unwrap();
+    s.save_config(
+        "demo",
+        &json!({
+            "id": "demo",
+            "email": "sara.almansour@bareed.example",
+            "provider": "imap",
+            "imapHost": "mx.bareed.example",
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "Sent", "name": "Sent", "role": "sent"},
+                {"id": "Junk", "name": "Junk Email", "role": "junk"},
+                {"id": "Trash", "name": "Deleted Items", "role": "trash"}
+            ]
+        }),
+    )
+    .unwrap();
+    let path_only = "mx.bareed.example; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test";
+    for (id, subject, date, hints) in [
+        (
+            "relayed",
+            "Your account needs attention",
+            "2026-12-14T10:30:00Z",
+            json!({"orgs": ["relay-example.onmicrosoft.com"], "hybrid": true, "sfp1501": true}),
+        ),
+        (
+            "organization",
+            "Winter offers from Harbor",
+            "2026-12-14T09:15:00Z",
+            json!({"orgs": ["parent-example.test"]}),
+        ),
+        ("path", "Your monthly statement", "2026-12-14T08:00:00Z", Value::Null),
+        ("servers", "Your receipt from Harbor", "2026-12-14T07:00:00Z", Value::Null),
+    ] {
+        let evidence = if id == "servers" {
+            "mx.bareed.example; spf=pass smtp.mailfrom=bounce@mailer-example.test; dkim=pass header.d=mailer-example.test; dmarc=none header.from=harbor-example.test"
+        } else {
+            path_only
+        };
+        let html = r#"<p>Hello Sara,</p><p>Your Harbor account summary is ready.</p><img src="https://cdn.harbor-example.test/hero.png" width="320" height="80">"#;
+        s.ingest(
+            "demo",
+            id,
+            json!({
+                "folder": "INBOX",
+                "subject": subject,
+                "from": {"emailAddress": {"name": "Harbor", "address": "noreply@harbor-example.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Sara Al-Mansour", "address": "sara.almansour@bareed.example"}}],
+                "receivedDateTime": date,
+                "isRead": true,
+                "hasAttachments": false,
+                "categories": [],
+                "bodyPreview": "Hello Sara, your Harbor account summary is ready.",
+                "body": {"contentType": "html", "content": html},
+                "html": html,
+                "pictureHtml": html,
+                "authHeaders": [{"kind": "auth", "aboveBoundary": true, "value": evidence}],
+                "pathHints": hints,
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
             }),
             &[],
         )

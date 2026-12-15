@@ -2330,6 +2330,8 @@ impl Workspace {
         ui.set_known_sender(false);
         ui.set_picture_sender("".into());
         ui.set_picture_block_reason("".into());
+        ui.set_picture_warning(Default::default());
+        ui.set_authorship_note(Default::default());
         ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
@@ -2507,6 +2509,8 @@ impl Workspace {
                 ui.set_known_sender(false);
                 ui.set_picture_sender("".into());
                 ui.set_picture_block_reason("".into());
+                ui.set_picture_warning(Default::default());
+                ui.set_authorship_note(Default::default());
                 ui.set_junk_message(false);
             }
             self.bidi_blocks.clear();
@@ -5037,6 +5041,13 @@ impl Workspace {
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
     }
+    /// Reads the open message again so its pictures are judged afresh, after
+    /// evidence about it arrived late.
+    pub(crate) fn rejudge_pictures(&mut self, ui: &Desktop) {
+        if let Some(i) = self.picked_row() {
+            let _ = self.open_row(i, ui);
+        }
+    }
     /// True while the reading pane is waiting on a detail read (not yet shown).
     pub fn detail_pending(&self) -> bool {
         self.loading.detail.is_some() || self.loading.detail_awaits_list
@@ -6979,6 +6990,145 @@ mod view_tests {
     }
 
     #[test]
+    fn picture_warning_does_not_linger_on_the_next_message() {
+        use crate::pictures::{BlockReason, Decision};
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<a href="https://login.evil-example.test/x">bank-example.test</a><img src="https://cdn.x.test/hero.png">"#;
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        let job = v.picture_job.take().unwrap();
+        let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false);
+        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+        crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), link);
+        assert_eq!(v.ui.get_picture_warning().kind, "link");
+        let mut changed = v.w.selected.clone();
+        changed["body"]["content"] = json!("Corrected");
+        changed["richBody"] = Value::Null;
+        changed["pictureKey"] = Value::Null;
+        v.w.show_detail(0, changed, &v.ui).unwrap();
+        let warning = v.ui.get_picture_warning();
+        assert_eq!(
+            (warning.kind.as_str(), warning.shown.as_str(), warning.target.as_str()),
+            ("", "", ""),
+            "the previous message's warning is still set"
+        );
+    }
+
+    #[test]
+    fn unrelated_tenant_warning_reaches_the_reading_pane_in_both_languages() {
+        use crate::pictures::{Authorship, BannerState, BlockReason, Decision};
+        for (lang, text) in [
+            (crate::i18n::Lang::En, "relayed this message as if it came from"),
+            (crate::i18n::Lang::Ar, "مرّرت مؤسسة Microsoft 365"),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut mail = message("Your account", "Harbor", "2026-12-09T09:00:00Z", "<a@x>", "");
+            mail["from"]["emailAddress"]["address"] = json!("noreply@harbor-example.test");
+            let html = r#"<p>Hi</p><img src="https://cdn.harbor-example.test/hero.png">"#;
+            mail["pictureHtml"] = json!(html);
+            mail["html"] = json!(html);
+            // The evidence as the header scan stores it on the record.
+            mail["authHeaders"] = json!([{"kind": "auth", "aboveBoundary": true,
+                "value": "mx.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test"}]);
+            mail["pathHints"] = json!({"orgs": ["relay-example.onmicrosoft.com"],
+                "entities": ["HybridOnPrem"], "sfp1501": true});
+            mail["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
+            let mut v = View::new(false, &[("a", mail)]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut job = v.picture_job.take().unwrap();
+            assert_eq!(job.policy.own_domain, "x.test");
+            assert_eq!(job.policy.path_hints.orgs, ["relay-example.onmicrosoft.com"]);
+            // The fixture account names no server, so name the one that wrote the results.
+            job.policy.trusted_auth_host = "mx.test".into();
+            let verdict = crate::pictures::judge_pictures(&job.policy, |_, _| false);
+            assert_eq!(verdict.decision, Decision::Block(BlockReason::ForeignTenant));
+            crate::pictures::render_local_with_banner(
+                &mut v.w,
+                &v.ui,
+                &job.html,
+                BannerState {
+                    blocked: true,
+                    trusted: false,
+                    known_sender: true,
+                    sender: "noreply@harbor-example.test".into(),
+                    block_reason: Some(BlockReason::ForeignTenant),
+                    detail: verdict.detail,
+                    authorship: verdict.authorship,
+                    is_junk: false,
+                    failed_pictures: false,
+                    enriched_policy: None,
+                },
+            );
+            assert!(v.ui.get_blocked_pictures());
+            assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+            let shown = v.ui.get_suspicious_picture_message();
+            assert!(shown.contains(text), "{lang:?}: {shown}");
+            for host in ["relay-example.onmicrosoft.com", "harbor-example.test"] {
+                assert!(shown.contains(&crate::bidi::safe_address(host)), "{lang:?}: {shown}");
+            }
+            // A warning replaces the neutral note; it is never shown as verified.
+            assert_eq!(v.ui.get_authorship_message(), "");
+
+            // A path-only message that is not suspicious shows the neutral note.
+            crate::pictures::render_local_with_banner(
+                &mut v.w,
+                &v.ui,
+                &job.html,
+                BannerState {
+                    blocked: false,
+                    trusted: false,
+                    known_sender: true,
+                    sender: "noreply@harbor-example.test".into(),
+                    block_reason: None,
+                    detail: None,
+                    authorship: Authorship::PathOnly { relay: "outlook.com".into() },
+                    is_junk: false,
+                    failed_pictures: false,
+                    enriched_policy: None,
+                },
+            );
+            assert_eq!(v.ui.get_picture_warning().kind, "");
+            let note = v.ui.get_authorship_message();
+            let expected = if lang == crate::i18n::Lang::Ar { "وصلت هذه الرسالة عبر خوادم بريد" } else { "This message came through" };
+            assert!(note.contains(expected), "{lang:?}: {note}");
+            assert!(note.contains(&crate::bidi::safe_address("outlook.com")), "{lang:?}: {note}");
+
+            // The path-only note and the sending-organization note.
+            for (authorship, en, ar) in [
+                (
+                    Authorship::PathOnly { relay: String::new() },
+                    "We checked how this message arrived, but couldn't confirm it came from",
+                    "تحققنا من طريقة وصول هذه الرسالة، لكن تعذّر تأكيد أنها من",
+                ),
+                (
+                    Authorship::ForeignTenant { org: "parent-example.test".into(), relayed: false },
+                    "It arrived through the Microsoft 365 organization",
+                    "وصلت عبر مؤسسة",
+                ),
+            ] {
+                crate::pictures::set_authorship_note(&v.ui, &authorship, "noreply@harbor-example.test");
+                let note = v.ui.get_authorship_message();
+                let expected = if lang == crate::i18n::Lang::Ar { ar } else { en };
+                assert!(note.contains(expected), "{lang:?}: {note}");
+                assert!(note.contains(&crate::bidi::safe_address("harbor-example.test")), "{lang:?}: {note}");
+                if let Authorship::ForeignTenant { org, .. } = &authorship {
+                    assert!(note.contains(&crate::bidi::safe_address(org)), "{lang:?}: {note}");
+                }
+            }
+
+            // Opening other content clears both.
+            let mut changed = v.w.selected.clone();
+            changed["body"]["content"] = json!("Corrected");
+            changed["richBody"] = Value::Null;
+            changed["pictureKey"] = Value::Null;
+            v.w.show_detail(0, changed, &v.ui).unwrap();
+            assert_eq!(v.ui.get_authorship_message(), "");
+            assert_eq!(v.ui.get_picture_warning().kind, "");
+        }
+    }
+
+    #[test]
     fn picture_banner_sender_is_bidi_isolated_for_display() {
         let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
         let html = r#"<p>Hi</p><img src="https://cdn.x.test/hero.png">"#;
@@ -6995,7 +7145,9 @@ mod view_tests {
                 trusted: false,
                 known_sender: true,
                 sender: "\u{202E}عمر@example.test".into(),
-                block_reason: "blocked-sender",
+                block_reason: Some(crate::pictures::BlockReason::BlockedSender),
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: false,
                 enriched_policy: None,
@@ -7024,7 +7176,9 @@ mod view_tests {
                 trusted: false,
                 known_sender: true,
                 sender: "studio@x.test".into(),
-                block_reason: "privacy",
+                block_reason: Some(crate::pictures::BlockReason::AskBeforeDownloading),
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: false,
                 enriched_policy: None,
@@ -7049,7 +7203,9 @@ mod view_tests {
                 trusted: false,
                 known_sender: true,
                 sender: "studio@x.test".into(),
-                block_reason: "suspicious",
+                block_reason: Some(crate::pictures::BlockReason::AuthFailure),
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: false,
                 enriched_policy: Some(json!({
@@ -7077,7 +7233,9 @@ mod view_tests {
                 trusted: true,
                 known_sender: true,
                 sender: "studio@x.test".into(),
-                block_reason: "",
+                block_reason: None,
+                detail: None,
+                authorship: crate::pictures::Authorship::Unknown,
                 is_junk: false,
                 failed_pictures: true,
                 enriched_policy: None,
