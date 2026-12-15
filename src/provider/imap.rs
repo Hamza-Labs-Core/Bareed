@@ -457,7 +457,7 @@ impl Imap {
         let stream = match security {
             "TLS" => net::Stream::tls(tcp, host, tls.clone())?,
             "STARTTLS" => net::Stream::Plain(tcp),
-            _ => return Err("Choose TLS or STARTTLS for the incoming server.".into()),
+            _ => return Err(crate::i18n::tr("Choose TLS or STARTTLS for the incoming server.").into()),
         };
         let mut imap = Self {
             conn: BufReader::new(stream),
@@ -467,13 +467,13 @@ impl Imap {
         };
         let greeting = imap.read_line()?;
         if !(greeting.starts_with(b"* OK") || greeting.starts_with(b"* PREAUTH")) {
-            return Err("The incoming mail server refused the connection.".into());
+            return Err(crate::i18n::tr("The incoming mail server refused the connection.").into());
         }
         if security == "STARTTLS" {
             imap.command(&[Arg::Raw("STARTTLS")])?;
             let Imap { conn, tag, .. } = imap;
             if !conn.buffer().is_empty() {
-                return Err("The incoming mail server sent data before encryption started.".into());
+                return Err(crate::i18n::tr("The incoming mail server sent data before encryption started.").into());
             }
             let tcp = conn.into_inner().into_plain()?;
             imap = Self {
@@ -488,7 +488,7 @@ impl Imap {
     }
     pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
         if !self.conn.get_ref().is_tls() {
-            return Err("Refusing to send a password without encryption.".into());
+            return Err(crate::i18n::tr("Refusing to send a password without encryption.").into());
         }
         self.command(&[
             Arg::Raw("LOGIN"),
@@ -1991,7 +1991,8 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     let kind = val(action, "/type");
     let mut value = val(action, "/value");
     if kind == "find inbox" && config["provider"] == "imap" {
-        let inbox = crate::timed::folder(config, "role", "inbox").ok_or("No Inbox for this account.")?;
+        let inbox = crate::timed::folder(config, "role", "inbox")
+            .ok_or(crate::i18n::tr("No Inbox for this account."))?;
         let gmail_id = if c.has("X-GM-EXT-1") {
             match c.select(&folder, true) {
                 Ok(meta) if meta.validity == validity => c.fetch(&[uid], "(UID X-GM-MSGID)")?.get(&uid).and_then(|f| f.gmail_id),
@@ -2199,7 +2200,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         let mut ack = match moved {
             Some((v, new)) => json!({"remote":remote_key(&value, v, new)}),
             None if archive => archived(c, &value, current.gmail_id, action)?,
-            None => return Err("Move was submitted without a destination UID. Check the destination folder.".into()),
+            None => return Err(crate::i18n::tr("Move was submitted without a destination UID. Check the destination folder.").into()),
         };
         if archive {
             if let Some(flags) = &current.flags {

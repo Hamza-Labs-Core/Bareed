@@ -44,26 +44,114 @@ pub(crate) fn stored_html(html: &str) -> (String, String) {
     (safe, extra)
 }
 
+/// Extracts the document-level `dir` attribute from `<body>` (preferred) or
+/// `<html>` before `ammonia` strips those wrapper tags, so inherited document
+/// direction (`<body dir="rtl">`, `<html dir="rtl">`) survives sanitization.
+/// Properly switches the html5ever tokenizer into raw/script/rcdata states for
+/// `<script>`, `<style>`, `<title>`, etc., so `<head><script>...</script></head><body dir="rtl">`
+/// is parsed accurately.
+pub(crate) fn document_dir(html: &str) -> Option<&'static str> {
+    use html5ever::tokenizer::states::{RawKind, Rawtext, Rcdata, ScriptData};
+    use html5ever::tokenizer::{
+        BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer,
+    };
+    struct DirSink {
+        html_dir: std::cell::Cell<Option<&'static str>>,
+        body_dir: std::cell::Cell<Option<&'static str>>,
+        in_head: std::cell::Cell<bool>,
+        done: std::cell::Cell<bool>,
+    }
+    impl TokenSink for DirSink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            if self.done.get() {
+                return TokenSinkResult::Continue;
+            }
+            if let Token::TagToken(tag) = token {
+                let name = &*tag.name;
+                if tag.kind == EndTag {
+                    if name == "head" {
+                        self.in_head.set(false);
+                    }
+                    return TokenSinkResult::Continue;
+                }
+                if tag.kind == StartTag {
+                    if name == "html" || name == "body" {
+                        let css_dir = tag
+                            .attrs
+                            .iter()
+                            .find(|a| &*a.name.local == "style")
+                            .and_then(|a| crate::bidi::parse_css_direction(&a.value));
+                        let dir = css_dir.or_else(|| {
+                            tag.attrs
+                                .iter()
+                                .find(|a| &*a.name.local == "dir")
+                                .and_then(|a| crate::bidi::parse_html_dir(&a.value))
+                        });
+                        if name == "body" {
+                            if dir.is_some() {
+                                self.body_dir.set(dir);
+                            }
+                            self.done.set(true);
+                        } else if self.html_dir.get().is_none() {
+                            self.html_dir.set(dir);
+                        }
+                    } else if name == "head" {
+                        self.in_head.set(true);
+                    } else if name == "script" {
+                        return TokenSinkResult::RawData(RawKind::ScriptData);
+                    } else if matches!(name, "style" | "noscript" | "noembed" | "noframes" | "iframe" | "xmp") {
+                        return TokenSinkResult::RawData(RawKind::Rawtext);
+                    } else if matches!(name, "title" | "textarea") {
+                        return TokenSinkResult::RawData(RawKind::Rcdata);
+                    } else if !self.in_head.get()
+                        && !matches!(name, "meta" | "link" | "base" | "template")
+                    {
+                        self.done.set(true);
+                    }
+                }
+            }
+            let _ = (Rawtext, Rcdata, ScriptData);
+            TokenSinkResult::Continue
+        }
+    }
+    let sink = DirSink {
+        html_dir: std::cell::Cell::new(None),
+        body_dir: std::cell::Cell::new(None),
+        in_head: std::cell::Cell::new(false),
+        done: std::cell::Cell::new(false),
+    };
+    let input = BufferQueue::default();
+    input.push_back(html.into());
+    let parser = Tokenizer::new(sink, Default::default());
+    let _ = parser.feed(&input);
+    parser.end();
+    parser.sink.body_dir.get().or_else(|| parser.sink.html_dir.get())
+}
+
 fn clean(html: &str, images: bool, remote: bool) -> String {
+    let doc_dir = document_dir(html);
     let mut tags: HashSet<&str> = [
-        "a", "b", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
+        "a", "b", "bdi", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
         "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre", "s", "small", "span", "strong",
         "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
     ]
     .into();
     let mut attrs: HashMap<&str, HashSet<&str>> = [
         ("a", ["href", "title"].into()),
+        ("ol", ["start"].into()),
         ("td", ["colspan", "rowspan"].into()),
         ("th", ["colspan", "rowspan"].into()),
     ]
     .into();
+    let generic_attrs: HashSet<&str> = ["dir"].into();
     if images {
         tags.extend(["img", "font"]);
         attrs.insert("img", ["src"].into());
         attrs.insert("font", ["size"].into());
     }
     let classes = remote.then(|| crate::pictures::mail::classes(html));
-    ammonia::Builder::new()
+    let cleaned = ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {
             if let Some(classes) = &classes {
                 if matches!(attr, "style" | "class" | "align" | "bgcolor" | "width" | "height") {
@@ -81,6 +169,16 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
             if tag == "font" && !matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
                 return None;
             }
+            if tag == "ol" && attr == "start" {
+                let trimmed = value.trim();
+                let n: i64 = trimmed.parse().ok()?;
+                return (-1_000_000_000..=1_000_000_000)
+                    .contains(&n)
+                    .then(|| n.to_string().into());
+            }
+            if attr == "dir" {
+                return crate::bidi::parse_html_dir(value).map(Into::into);
+            }
             if tag == "a" && attr == "href" && !["https://", "http://", "mailto:"].iter().any(|prefix| value.to_ascii_lowercase().starts_with(prefix)) {
                 return None;
             }
@@ -88,12 +186,22 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         })
         .tags(tags)
         .tag_attributes(attrs)
-        .generic_attributes(if remote { ["style", "class", "align", "bgcolor", "width", "height"].into() } else { HashSet::new() })
+        .generic_attributes(if remote {
+            ["dir", "style", "class", "align", "bgcolor", "width", "height"].into()
+        } else {
+            generic_attrs
+        })
         .set_tag_attribute_value("a", "target", "_blank")
         .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)
         .clean(html)
-        .to_string()
+        .to_string();
+    if let Some(dir) = doc_dir {
+        if !cleaned.trim().is_empty() {
+            return format!("<div dir=\"{dir}\">{cleaned}</div>");
+        }
+    }
+    cleaned
 }
 
 /// Splits "Ann <ann@x.test>, bob@y.test (Bob); \"Doe, J\" <j@z.test>" into

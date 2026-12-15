@@ -8,7 +8,7 @@ Releases run in GitHub Actions. Nothing is built or signed on a maintainer's mac
    - builds and tests Windows, macOS and Linux through the Desktop workflow: unit tests, a smoke start, packaging, the setup program and a test install into a throwaway home;
    - checks the tag is on main and matches Cargo.toml;
    - writes SHA256SUMS.txt and publishes the five setup files with it as the GitHub release;
-   - signs `website/release.json` with the `BAREED_RELEASE_KEY` secret, points `website/index.html` at the new downloads, commits both to main;
+   - signs `website/release.json` with the `BAREED_RELEASE_KEY` secret, points `website/index.html` and `website/ar/index.html` at the new downloads, commits both to main;
    - deploys the website to Cloudflare.
 
 Every step is a `cargo xtask` command (`xtask/src/main.rs`); run `cargo xtask` to list them. They work the same locally, e.g. `cargo xtask setup windows-x64 --test` then `cargo xtask test-setup windows-x64`. On Windows build from a Visual Studio x64 developer prompt with libclang. The ignored native window test (`cargo test --release --locked -- --include-ignored`) needs an unlocked interactive desktop, so Windows CI skips it.

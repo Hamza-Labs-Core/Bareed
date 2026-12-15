@@ -1,10 +1,15 @@
 #![windows_subsystem = "windows"]
 mod attachments;
 mod autoreply;
+mod bidi;
 mod calendar;
 mod categories;
 mod compose;
 mod focused;
+mod hijri;
+mod i18n;
+#[cfg(test)]
+mod i18n_tests;
 mod install_paths;
 mod jobs;
 mod junk;
@@ -52,7 +57,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, BodyCell, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
+slint::include_modules!();
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -78,6 +83,24 @@ fn windows_dark() -> bool {
 fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
     ui.set_dark(mode == "Dark" || (mode == "System" && SYSTEM_DARK.with(Cell::get)));
+}
+fn set_shortcut_help(ui: &Desktop) {
+    ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
+        shortcuts::help(cfg!(target_os = "macos"))
+            .into_iter()
+            .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
+            .collect::<Vec<_>>(),
+    )));
+}
+fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
+    i18n::set_lang(lang);
+    i18n::apply_ui_lang(ui);
+    ui.set_color_presets(workspace::color_presets());
+    set_shortcut_help(ui);
+    update::refresh_status(ui);
+    ui.set_language_override_note(i18n::override_note(cli_lang).into());
+    #[cfg(windows)]
+    tray::refresh_lang();
 }
 #[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
@@ -208,11 +231,11 @@ impl WorkQueues {
             .is_ok()
     }
 }
-fn form_hint(ui: &Desktop, editor: &str, sign_in: &str) {
+fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
     if ui.get_sign_in_status().is_empty() {
-        ui.set_status(editor.into());
+        ui.set_status(i18n::tr(editor).into());
     } else {
-        ui.set_sign_in_status(sign_in.into());
+        ui.set_sign_in_status(i18n::tr(sign_in).into());
     }
 }
 
@@ -247,7 +270,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .map(str::to_owned)
                 .unwrap_or_else(|| w.current().id.clone());
             if saving_junk && w.junk_saving.contains(&account) {
-                ui.set_status("Wait for the previous Junk email settings save to finish.".into());
+                ui.set_status(i18n::tr("Wait for the previous Junk email settings save to finish.").into());
                 return;
             }
             let work = Work {
@@ -268,9 +291,13 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     w.revert_category_toggle(toggle, true, ui);
                 }
                 if browser {
-                    w.finish_sign_in(form, Err("Could not start sign-in. Try again shortly.".into()), ui);
+                    w.finish_sign_in(
+                        form,
+                        Err(i18n::tr("Could not start sign-in. Try again shortly.").to_owned()),
+                        ui,
+                    );
                 } else {
-                    ui.set_status("Background workers are busy. Try again shortly.".into());
+                    ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
             } else {
                 if let Some(toggle) = category_toggle {
@@ -294,7 +321,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     ui.set_busy(true);
                 }
                 if !browser {
-                    ui.set_status("Working...".into());
+                    ui.set_status(i18n::tr("Working...").into());
                 }
             }
         }
@@ -309,20 +336,21 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
 }
 // One bounded job per account per turn. A restart picks up committed master
 // edits even for local calendars and accounts without automatic sync.
-fn rename_retry(error: &str, attempts: u32) -> Option<std::time::Duration> {
-    match error {
-        categories::NEEDS_CONSENT | provider::oauth::EXPIRED => None,
-        "Account not found" | "Category not found." | "Cannot authenticate cached record" => None,
-        _ => Some(std::time::Duration::from_millis(250 << attempts.min(7))),
+fn rename_retry(error: &(dyn std::error::Error + 'static), attempts: u32) -> Option<std::time::Duration> {
+    if error.downcast_ref::<store::TerminalError>().is_some() {
+        return None;
     }
+    Some(std::time::Duration::from_millis(250 << attempts.min(7)))
 }
 
 #[test]
 fn rename_retry_is_bounded_and_stops_for_removed_accounts() {
-    assert!(rename_retry("busy", 0) < rename_retry("busy", 1));
-    assert_eq!(rename_retry("busy", 7), rename_retry("busy", u32::MAX));
+    let transient: Box<dyn std::error::Error> = "busy".into();
+    assert!(rename_retry(transient.as_ref(), 0) < rename_retry(transient.as_ref(), 1));
+    assert_eq!(rename_retry(transient.as_ref(), 7), rename_retry(transient.as_ref(), u32::MAX));
     for error in ["Account not found", categories::NEEDS_CONSENT, provider::oauth::EXPIRED] {
-        assert!(rename_retry(error, 0).is_none());
+        let err = store::terminal_err(error);
+        assert!(rename_retry(err.as_ref(), 0).is_none());
     }
 }
 
@@ -376,19 +404,33 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                 Ok(v) => {
                     let count = v["affected"].as_u64().unwrap_or(0);
                     if v["done"] == true {
-                        (format!("Category renamed. Updated {count} messages."), true)
+                        (
+                            i18n::tr_n(
+                                "Category renamed. Updated {} message.",
+                                "Category renamed. Updated {} messages.",
+                                count as i64,
+                            ),
+                            true,
+                        )
                     } else {
                         pending.push_back((account.clone(), Instant::now(), 0));
-                        (format!("Renaming category... Updated {count} messages."), false)
+                        (
+                            i18n::tr_n(
+                                "Renaming category... Updated {} message.",
+                                "Renaming category... Updated {} messages.",
+                                count as i64,
+                            ),
+                            false,
+                        )
                     }
                 }
                 Err(e) => {
                     let active = !matches!(store.category_rename_migration(&account), Ok(None));
-                    let retry = active.then(|| rename_retry(&e.to_string(), attempts)).flatten();
+                    let retry = active.then(|| rename_retry(e.as_ref(), attempts)).flatten();
                     if let Some(delay) = retry {
                         pending.push_back((account.clone(), Instant::now() + delay, attempts.saturating_add(1)));
                     }
-                    (if active { format!("Category rename paused. {e}") } else { e.to_string() }, retry.is_none())
+                    (if active { i18n::tr1("Category rename paused. {}", &e) } else { e.to_string() }, retry.is_none())
                 }
             };
             let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
@@ -462,14 +504,16 @@ fn workers(
                     return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
                         let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
                             if w.form_version == form && w.sign_in.is_some() {
-                                ui.set_sign_in_status(format!("Browser sign-in received. Checking your mailbox... {seconds}s").into());
+                                ui.set_sign_in_status(
+                                    i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
+                                );
                             }
                         }));
                     });
                 }
                 jobs::execute(&store, &work.account, work.request)
             }))
-            .unwrap_or_else(|_| Err("Background task failed unexpectedly.".into()));
+            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()));
             let resume = (op == "sync" || op.starts_with("categories-"))
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
@@ -482,6 +526,9 @@ fn workers(
                 Ok(_) => Some(vec![]),
                 Err(e) => e.downcast_ref::<jobs::CalendarsFailed>().map(|f| f.ids.clone()),
             };
+            let sync_busy = op == "sync"
+                && (result.as_ref().is_err_and(|e| e.downcast_ref::<jobs::SyncBusy>().is_some())
+                    || result.as_ref().is_ok_and(|v| v["busy"] == true));
             let result = result.map_err(|e| e.to_string());
             let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -500,10 +547,8 @@ fn workers(
                         return;
                     }
                     if op == "sync" {
-                        let busy = result.as_ref().is_err_and(|e| e.to_string().contains("already has a sync in progress"))
-                            || result.as_ref().is_ok_and(|v| v["error"].as_str().is_some_and(|e| e.contains("already has a sync in progress")));
                         let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
-                        w.sync_finished(&account, (!busy).then_some(ok), &ui);
+                        w.sync_finished(&account, (!sync_busy).then_some(ok), &ui);
                     }
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -577,7 +622,7 @@ fn workers(
                         if let Err(message) = result {
                             // A calendar that keeps failing warns once; Refresh shows it again.
                             if fresh_failure && w.current().id == account && ui.get_form().is_empty() {
-                                ui.set_status(message.into());
+                                ui.set_status(i18n::tr_str(&message).into());
                             }
                         }
                         return;
@@ -615,7 +660,7 @@ fn workers(
                                 w.selected["revision"] = v["revision"].clone();
                                 match w.command("Edit", &ui) {
                                     Ok(_) => {
-                                        ui.set_status("Schedule cancelled. Choose Send later to reschedule.".into())
+                                        ui.set_status(i18n::tr("Schedule cancelled. Choose Send later to reschedule.").into())
                                     }
                                     Err(e) => ui.set_status(e.to_string().into()),
                                 }
@@ -676,57 +721,67 @@ fn workers(
                                 match op.as_str() {
                                     "send" | "schedule-change" if v["scheduled"] == true => {
                                         if w.current().provider == "outlook" {
-                                            "Scheduled with Microsoft.".into()
+                                            i18n::tr("Scheduled with Microsoft.").to_owned()
                                         } else {
-                                            "Scheduled. If Bareed is closed, it will send on next start.".into()
+                                            i18n::tr("Scheduled. If Bareed is closed, it will send on next start.").to_owned()
                                         }
                                     }
-                                    "schedule-change" if v["sent"] == true => "Message already sent. Check Sent.".into(),
+                                    "schedule-change" if v["sent"] == true => i18n::tr("Message already sent. Check Sent.").to_owned(),
                                     "send" | "schedule-change" => submission_status(&v),
-                                    "draft" => "Draft saved.".into(),
+                                    "draft" => i18n::tr("Draft saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
-                                    "refresh-organizer" => "Sync complete.".into(),
-                                    "account" => "Account connected.".into(),
+                                    "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
+                                    "account" => i18n::tr("Account connected.").to_owned(),
                                     "remove-account" => {
-                                        let base = v["notice"].as_str().unwrap_or("Account removed from this computer.");
+                                        let base = v["notice"]
+                                            .as_str()
+                                            .map(i18n::tr_str)
+                                            .unwrap_or_else(|| i18n::tr("Account removed from this computer.").to_owned());
                                         let note = security::handoff::notice(v["kept"] == true);
                                         format!("{base} {note}").trim_end().to_owned()
                                     }
-                                    "proton-purge"=>"Deleted permanently from Proton Mail.".into(),
-                                    "run" => format!("{} messages matched.", v["matched"]),
-                                    "report-phishing" => "Phishing reported to Microsoft.".into(),
-                                    "undo-mail" => "Action undone.".into(),
-                                    "conversation" if v["undoable"] == true => "Saved.".into(),
+                                    "proton-purge" => i18n::tr("Deleted permanently from Proton Mail.").to_owned(),
+                                    "run" => i18n::tr_n(
+                                        "{} message matched.",
+                                        "{} messages matched.",
+                                        v["matched"].as_i64().unwrap_or(0),
+                                    ),
+                                    "report-phishing" => i18n::tr("Phishing reported to Microsoft.").to_owned(),
+                                    "undo-mail" => i18n::tr("Action undone.").to_owned(),
+                                    "conversation" if v["undoable"] == true => i18n::tr("Saved.").to_owned(),
                                     "conversation" | "event-categories" => String::new(),
-                                    "categories-create" => "Category created.".into(),
-                                    "categories-recolor" => "Category updated.".into(),
-                                    "categories-rename" if v["continuing"] == true => "Renaming category...".into(),
+                                    "categories-create" => i18n::tr("Category created.").to_owned(),
+                                    "categories-recolor" => i18n::tr("Category updated.").to_owned(),
+                                    "categories-rename" if v["continuing"] == true => i18n::tr("Renaming category...").to_owned(),
                                     "categories-rename" => match v["affected"].as_u64().unwrap_or(0) {
-                                        0 => "Category saved.".into(),
-                                        1 => "Category renamed and updated 1 message.".into(),
-                                        n => format!("Category renamed and updated {n} messages."),
+                                        0 => i18n::tr("Category saved.").to_owned(),
+                                        n => i18n::tr_n(
+                                            "Category renamed and updated {} message.",
+                                            "Category renamed and updated {} messages.",
+                                            n as i64,
+                                        ),
                                     },
-                                    "categories-delete" => "Category deleted.".into(),
+                                    "categories-delete" => i18n::tr("Category deleted.").to_owned(),
                                     "categories-sync" => String::new(),
                                     "rsvp" => match v["response"].as_str() {
-                                        Some("decline") => "Meeting declined.".into(),
-                                        Some("tentativelyAccept") => "Answered tentatively.".into(),
-                                        _ => "Meeting accepted.".into(),
+                                        Some("decline") => i18n::tr("Meeting declined.").to_owned(),
+                                        Some("tentativelyAccept") => i18n::tr("Answered tentatively.").to_owned(),
+                                        _ => i18n::tr("Meeting accepted.").to_owned(),
                                     },
                                     "calendar-visibility" => String::new(),
-                                    "signature" => "Signature saved.".into(),
-                                    "junk-senders" | "sender" | "placement" => store::val(&v, "/status"),
+                                    "signature" => i18n::tr("Signature saved.").to_owned(),
+                                    "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
-                                        Some("disabled") => "Automatic replies are off.".into(),
-                                        _ => "Automatic replies saved.".into(),
+                                        Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
+                                        _ => i18n::tr("Automatic replies saved.").to_owned(),
                                     },
                                     "print-calendar" => store::val(&v, "/status"),
-                                    "classification-override" => format!(
+                                    "classification-override" => i18n::tr2(
                                         "Always moving {} to {}.",
-                                        store::val(&v, "/address"),
-                                        if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }
+                                        &bidi::safe_address(&store::val(&v, "/address")),
+                                        &i18n::tr(if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }),
                                     ),
-                                    _ => "Saved.".into(),
+                                    _ => i18n::tr("Saved.").to_owned(),
                                 }
                             };
                             ui.set_status(
@@ -881,8 +936,17 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
     let line = |m: &Value| {
         let from = store::val(m, "/from");
         let subject = store::val(m, "/subject");
-        let subject = if subject.trim().is_empty() { "(no subject)".to_owned() } else { subject };
-        (if from.trim().is_empty() { "Unknown sender".to_owned() } else { from }, subject)
+        let subject = if bidi::strip_bidi_controls(&subject).trim().is_empty() {
+            i18n::tr("(no subject)").to_owned()
+        } else {
+            bidi::safe_identity(&subject)
+        };
+        let from = if bidi::strip_bidi_controls(&from).trim().is_empty() {
+            i18n::tr("Unknown sender").to_owned()
+        } else {
+            bidi::safe_sender_list(&from)
+        };
+        (from, subject)
     };
     if let [one] = fresh {
         return line(one);
@@ -895,14 +959,20 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
         }
     }
     let shown = senders.len().min(3);
-    let mut text = format!("From {}", senders[..shown].join(", "));
-    if senders.len() > shown {
-        text.push_str(&format!(" and {} more", senders.len() - shown));
-    }
-    let title = if mailbox.is_empty() {
-        format!("{} new messages", fresh.len())
+    let joined = senders[..shown].join(i18n::tr(", "));
+    let extra = senders.len() - shown;
+    let text = if extra > 0 {
+        let more = i18n::tr_n("and {} more", "and {} more", extra as i64);
+        i18n::tr2("From {} {}", &joined, &more)
     } else {
-        format!("{} new messages in {mailbox}", fresh.len())
+        i18n::tr1("From {}", &joined)
+    };
+    let count = i18n::tr_n("{} new message", "{} new messages", fresh.len() as i64);
+    let safe_mailbox = bidi::safe_address(mailbox);
+    let title = if safe_mailbox.is_empty() {
+        count
+    } else {
+        i18n::tr2("{} in {}", &count, &safe_mailbox)
     };
     (title, text)
 }
@@ -962,7 +1032,7 @@ fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         compose::preview(&store, &account, draft, files).map_err(|e| e.to_string())
                     }))
-                    .unwrap_or_else(|_| Err("Could not prepare preview.".into()));
+                    .unwrap_or_else(|_| Err(i18n::tr("Could not prepare preview.").into()));
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         with_state(|w| {
                             if w.form_version != form || w.preview_version != version {
@@ -993,25 +1063,34 @@ fn start() -> Result<()> {
         .join("Bareed")
         .join("Desktop");
     let mut custom = false;
+    let mut cli_lang: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
             custom = true;
             root = PathBuf::from(args.next().ok_or("Missing profile directory")?);
+        } else if arg == "--lang" {
+            cli_lang = Some(
+                args.next()
+                    .ok_or("Missing language code after --lang")?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--lang=")) {
+            cli_lang = Some(v.to_owned());
         } else {
-            return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
+            return Err("Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]".into());
         }
     }
+    i18n::set_lang(i18n::resolve_lang(cli_lang.as_deref()));
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select().map_err(|_| "Cannot initialize display")?;
+    i18n::register_bundled_fonts();
     let guard = install_paths::installed_lock()?;
-    let installed = guard.is_some() && env::args_os().len() == 1;
+    let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
-    let locale = ["LC_ALL","LC_MESSAGES","LANG"].into_iter().filter_map(|k|std::env::var(k).ok()).find(|s|!s.is_empty()).unwrap_or_default();
-    let language = locale.split(['-','_','.']).next().unwrap_or_default();
-    ui.set_rule_arabic(language=="ar");
-    ui.set_rtl(matches!(language,"ar"|"he"|"fa"|"ur"));
+    i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
@@ -1041,13 +1120,16 @@ fn start() -> Result<()> {
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     let live_store: Arc<Mutex<Option<Arc<store::Store>>>> = Arc::new(Mutex::new(None));
     let startup_store = live_store.clone();
-    ui.set_status("Opening mailbox...".into());
+    ui.set_status(i18n::tr("Opening mailbox...").into());
     let weak = ui.as_weak();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if guard.is_some() {
         watch_for_setup(&ui, closing.clone());
     }
     let stop_indexing = closing.clone();
+    let cli_lang_for_open = cli_lang.clone();
+    let cli_lang_for_cb = cli_lang.clone();
+    ui.set_language_override_note(i18n::override_note(cli_lang.as_deref()).into());
     // Native controls are already available while the background thread resolves
     // the profile path and unlocks storage.
     std::thread::spawn(move || {
@@ -1060,17 +1142,35 @@ fn start() -> Result<()> {
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
+            let language = store.language()?;
+            let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view, ask_pictures)))
+            Ok((
+                resolved_root,
+                store,
+                accounts,
+                local_categories,
+                theme,
+                dark,
+                (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
+            ))
         })()
         .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view, ask_pictures))) => {
+            Ok((
+                resolved_root,
+                store,
+                accounts,
+                local_categories,
+                theme,
+                system_dark,
+                (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
+            )) => {
                 *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
@@ -1078,7 +1178,16 @@ fn start() -> Result<()> {
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_language_mode(language.clone().into());
+                ui.set_hijri_dates(hijri);
                 ui.set_ask_before_pictures(ask_pictures);
+                ui.set_search_indexing(!store.search_v2_ready());
+                let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
+                if resolved_lang != i18n::current_lang() {
+                    apply_language_live(&ui, resolved_lang, cli_lang_for_open.as_deref());
+                } else {
+                    ui.set_language_override_note(i18n::override_note(cli_lang_for_open.as_deref()).into());
+                }
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1103,7 +1212,10 @@ fn start() -> Result<()> {
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
-                        match indexer.index_conversations().and_then(|_| indexer.index_search(&cancelled)) {
+                        if cancelled() {
+                            return;
+                        }
+                        match indexer.migrate_pending_purge_briefs(&cancelled) {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
                                 let message = e.to_string();
@@ -1115,6 +1227,43 @@ fn start() -> Result<()> {
                             }
                         }
                     }
+                    let mut pause = Duration::from_millis(500);
+                    for attempt in 1..=4 {
+                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        if cancelled() {
+                            break;
+                        }
+                        match indexer.index_conversations().and_then(|_| indexer.index_search(&cancelled)) {
+                            Ok(_) if indexer.search_v2_ready() => break,
+                            Ok(_) if attempt < 4 => {
+                                std::thread::sleep(pause);
+                                pause *= 2;
+                            }
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 2;
+                            }
+                        }
+                    }
+                    let v2_ready = indexer.search_v2_ready();
+                    let _ = indexer_ui.upgrade_in_event_loop(move |ui| {
+                        ui.set_search_indexing(false);
+                        if v2_ready {
+                            let mut handled = false;
+                            with_state(|w| {
+                                handled = true;
+                                w.search_index_ready(&ui);
+                            });
+                            if !handled {
+                                ui.set_search_incomplete(false);
+                            }
+                        }
+                    });
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1143,28 +1292,28 @@ fn start() -> Result<()> {
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
-                                // Settings writes stay off the UI thread; "sync:N" is the sync interval.
-                                let saved = match (
-                                    mode.strip_prefix("sync:"),
-                                    mode.strip_prefix("conversations:"),
-                                    mode.strip_prefix("focused:"),
-                                    mode.strip_prefix("cal-view:"),
-                                    mode.strip_prefix("ask-pictures:"),
-                                ) {
-                                    (Some(n), _, _, _, _) => n
-                                        .parse()
-                                        .map_err(|_| "Unsupported sync interval".into())
-                                        .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _, _, _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on), _, _) => settings_store.set_focused_inbox(on == "1"),
-                                    (_, _, _, Some(v), _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
-                                    (_, _, _, _, Some(rest)) => {
-                                        let mut parts = rest.splitn(2, ':');
-                                        let on = parts.next() == Some("1");
-                                        let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                                        settings_store.persist_ask_before_pictures(on, rev)
-                                    }
-                                    _ => settings_store.set_theme(&mode),
+                                // Settings writes stay off the UI thread; prefixed keys name specific settings.
+                                let saved = if let Some(n) = mode.strip_prefix("sync:") {
+                                    n.parse()
+                                        .map_err(|_| i18n::tr("Unsupported sync interval").into())
+                                        .and_then(|n| settings_store.set_sync_minutes(n))
+                                } else if let Some(on) = mode.strip_prefix("conversations:") {
+                                    settings_store.set_conversations_view(on == "1")
+                                } else if let Some(on) = mode.strip_prefix("focused:") {
+                                    settings_store.set_focused_inbox(on == "1")
+                                } else if let Some(v) = mode.strip_prefix("cal-view:") {
+                                    settings_store.set_calendar_view(calendar::CalendarView::parse(v))
+                                } else if let Some(v) = mode.strip_prefix("language:") {
+                                    settings_store.set_language(v)
+                                } else if let Some(on) = mode.strip_prefix("hijri:") {
+                                    settings_store.set_hijri_dates(on == "1")
+                                } else if let Some(rest) = mode.strip_prefix("ask-pictures:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_ask_before_pictures(on, rev)
+                                } else {
+                                    settings_store.set_theme(&mode)
                                 };
                                 if let Err(error) = saved {
                                     let message = error.to_string();
@@ -1239,6 +1388,7 @@ fn start() -> Result<()> {
                         w.conversations = conversations;
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
+                        w.hijri_dates = hijri;
                         apply_theme(&ui, &theme);
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
@@ -1352,13 +1502,49 @@ fn start() -> Result<()> {
             }
         }
     });
+    ui.on_language({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |s| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                let (pref, next, override_src) = i18n::select_language_pref(cli_lang_for_cb.as_deref(), &s);
+                ui.set_language_mode(pref.into());
+                let _ = theme_tx.send(format!("language:{pref}"));
+                if let Some(src) = override_src {
+                    ui.set_language_override_note(i18n::override_note(cli_lang_for_cb.as_deref()).into());
+                    ui.set_status(
+                        i18n::tr1("Saved language preference. {} overrides the language for this session.", &src).into(),
+                    );
+                    return;
+                }
+                apply_language_live(&ui, next, cli_lang_for_cb.as_deref());
+                with_state(|w| {
+                    if let Err(e) = w.retranslate(&ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+            }
+        }
+    });
+    ui.on_toggle_hijri({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                with_state(|w| w.set_hijri_dates(on, &ui));
+                let _ = theme_tx.send(format!("hijri:{}", if on { "1" } else { "0" }));
+            }
+        }
+    });
     let fields_ui = ui.as_weak();
     let rule_timer = Timer::default();
     let check_queue = send.clone();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
             with_state(|w| {
-                workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields());
+                w.edit_field(i as usize, v, &ui);
                 let Some(revision) = w.rule_edited(i, &ui) else { return };
                 let weak = ui.as_weak();
                 let queue = check_queue.clone();
@@ -1409,7 +1595,7 @@ fn start() -> Result<()> {
             let i = i.max(0) as usize;
             with_state(|w| {
                 if action == "Open" {
-                    let job = w.attachment_job(i, None).ok_or("Select an attachment.");
+                    let job = w.attachment_job(i, None).ok_or(i18n::tr("Select an attachment."));
                     dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
                     return;
                 }
@@ -1419,7 +1605,7 @@ fn start() -> Result<()> {
                 // The dialog is started here, on the UI thread (macOS needs that),
                 // and awaited on another thread so the window keeps responding.
                 let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Save attachment")
+                    .set_title(i18n::tr("Save attachment"))
                     .set_file_name(&name)
                     .set_parent(&ui.window().window_handle())
                     .save_file();
@@ -1436,7 +1622,7 @@ fn start() -> Result<()> {
                                 return;
                             }
                             if w.view_version != view || w.selected_id() != id {
-                                ui.set_status("The message changed before the file was saved. Try again.".into());
+                                ui.set_status(i18n::tr("The message changed before the file was saved. Try again.").into());
                                 return;
                             }
                             job["path"] = path.into();
@@ -1455,8 +1641,8 @@ fn start() -> Result<()> {
             with_state(|w| {
                 if ui.get_busy() || w.attaching > 0 {return}
                 let dialog = (!paste).then(|| rfd::AsyncFileDialog::new()
-                    .set_title("Insert picture")
-                    .add_filter("Pictures", &["png","jpg","jpeg","gif","webp"])
+                    .set_title(i18n::tr("Insert picture"))
+                    .add_filter(i18n::tr("Pictures"), &["png","jpg","jpeg","gif","webp"])
                     .set_parent(&ui.window().window_handle()).pick_file());
                 let form = w.form_version;
                 w.attaching += 1;
@@ -1490,7 +1676,7 @@ fn start() -> Result<()> {
             }
             with_state(|w| {
                 let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Attach files")
+                    .set_title(i18n::tr("Attach files"))
                     .set_parent(&ui.window().window_handle())
                     .pick_files();
                 w.attaching += 1;
@@ -1897,12 +2083,7 @@ fn start() -> Result<()> {
         }
     });
     // Keyboard shortcuts like Outlook's (see shortcuts.rs) and the filter row.
-    ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
-        shortcuts::help(cfg!(target_os = "macos"))
-            .into_iter()
-            .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
-            .collect::<Vec<_>>(),
-    )));
+    set_shortcut_help(&ui);
     ui.on_shortcut({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -1956,7 +2137,8 @@ fn start() -> Result<()> {
                 return;
             }
             match choice.as_str() {
-                "This folder" | "All folders" => ui.set_search_scope(choice),
+                "This folder" => ui.set_search_scope("This folder".into()),
+                "All folders" => ui.set_search_scope("All folders".into()),
                 c => ui.set_search(search::apply(&ui.get_search(), c, chrono::Local::now().date_naive()).into()),
             }
             with_state(|w| {
@@ -1992,9 +2174,14 @@ fn start() -> Result<()> {
                         if w.is_syncing(id) {
                             if let Ok(progress) = store.sync_progress.try_lock() {
                                 if let Some((folder, count)) = progress.get(id) {
-                                    let name = w.current().folders.iter().find(|f| &f.0 == folder)
-                                        .map(|f| f.1.as_str()).unwrap_or("mail");
-                                    ui.set_sync_state(format!("Syncing {name}\u{2026} {count} messages").into());
+                                    let name = w
+                                        .current()
+                                        .folders
+                                        .iter()
+                                        .find(|f| &f.0 == folder)
+                                        .map(|f| bidi::safe_identity(&i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                                        .unwrap_or_else(|| i18n::tr("mail").to_owned());
+                                    ui.set_sync_state(i18n::tr2("Syncing {}… {} messages", &name, count).into());
                                 }
                             }
                         }
@@ -2081,7 +2268,7 @@ fn start() -> Result<()> {
                 Ok(icon) => *slot.borrow_mut() = Some(icon),
                 Err(_) if attempts.get() < 50 => return,
                 Err(error) => {
-                    ui.set_status(format!("Tray unavailable: {error}").into())
+                    ui.set_status(i18n::tr1("Tray unavailable: {}", &error).into())
                 }
             }
             if let Some(timer) = timer.upgrade() {
@@ -2154,7 +2341,11 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
 }
 fn submission_status(v: &Value) -> String {
     let status = v["note"].as_str().filter(|text| !text.is_empty()).unwrap_or(
-        if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." }
+        if v["cancelled"] == true {
+            i18n::tr("Returned to Drafts.")
+        } else {
+            i18n::tr("Message submitted.")
+        },
     );
     match v["notice"].as_str().filter(|text| !text.is_empty()) {
         Some(note) => format!("{status} {note}"),
@@ -2182,8 +2373,10 @@ fn install_diagnostics() {
 
 fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
     match error.to_string().as_str() {
-        "Usage: bareed-desktop [--data-dir DIRECTORY]" => {
-            "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY]"
+        "Usage: bareed-desktop [--data-dir DIRECTORY]"
+        | "Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]"
+        | "Missing language code after --lang" => {
+            "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]"
         }
         "Missing profile directory"
         | "Missing Windows profile"
@@ -2230,6 +2423,7 @@ fn fatal(error: &(dyn std::error::Error + 'static)) {
 fn startup_classes_are_specific_and_path_free() {
     for (input, code) in [
         ("Usage: bareed-desktop [--data-dir DIRECTORY]", "E_USAGE"),
+        ("Missing language code after --lang", "E_USAGE"),
         ("Missing profile directory", "E_PROFILE"),
         (
             "Bareed Setup is updating the app. Try again when it finishes.",
@@ -2308,6 +2502,7 @@ fn main() {
         return;
     }
     if env::args().nth(1).as_deref() == Some("--provider") {
+        i18n::set_lang(i18n::resolve_lang(None));
         provider::main();
     }
     let result = start();
