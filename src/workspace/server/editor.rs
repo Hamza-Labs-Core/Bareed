@@ -2,6 +2,11 @@ use super::*;
 use std::ops::Range;
 mod sieve;
 #[derive(Clone)]
+struct CheckedSnapshot {
+    script: String,
+    spans: Vec<Option<Range<usize>>>,
+}
+#[derive(Clone)]
 pub(in crate::workspace) struct Editor {
     account: String,
     before: Value,
@@ -11,6 +16,9 @@ pub(in crate::workspace) struct Editor {
     bindings: Vec<Binding>,
     contacts: Vec<String>,
     remote: Option<Value>,
+    conflict_draft_text: Option<String>,
+    last_checked: Option<CheckedSnapshot>,
+    deactivate_name: Option<String>,
 }
 #[derive(Clone)]
 enum Binding {
@@ -414,6 +422,15 @@ impl Editor {
         Ok(Some(j))
     }
     fn collect(&mut self, fields: &[Field], a: &Account, action: &str) -> Result<()> {
+        let _ = self.collect_with_snapshot(fields, a, action)?;
+        Ok(())
+    }
+    fn collect_with_snapshot(
+        &mut self,
+        fields: &[Field],
+        a: &Account,
+        action: &str,
+    ) -> Result<Option<CheckedSnapshot>> {
         let mut edits = vec![];
         let src = source(&self.draft);
         let parsed_src = if a.provider != "outlook" {
@@ -523,6 +540,10 @@ impl Editor {
                     if span.start < removed_end || f.heading && !remove {
                         continue;
                     }
+                    if matches!(kind, Token::Advanced) && !remove {
+                        // Unsupported Sieve commands are read-only and preserved byte-for-byte.
+                        continue;
+                    }
                     let original = &source(&self.draft)[span.clone()];
                     if remove {
                         removed_end = span.end;
@@ -534,8 +555,8 @@ impl Editor {
                     } else {
                         sieve::shown(&decode(original), helper.as_deref())
                     };
-                    if matches!(kind, Token::Advanced | Token::Raw) && s == original
-                        || !matches!(kind, Token::Advanced | Token::Raw)
+                    if matches!(kind, Token::Raw) && s == original
+                        || !matches!(kind, Token::Raw)
                             && !mode_changed
                             && s == expected
                     {
@@ -570,6 +591,7 @@ impl Editor {
                 _ => {}
             }
         }
+        let mut snapshot = None;
         if a.provider == "outlook" {
             if let Some((g, k)) = add {
                 let options = graph_options(&k, a);
@@ -590,22 +612,30 @@ impl Editor {
                 }
             }
         } else {
-            let src = source(&self.draft);
-            let mut s = src.to_owned();
+            let src = source(&self.draft).to_owned();
+            let old_ast = Script::parse(&src).ok();
+            let old_spans: Vec<Option<Range<usize>>> = self
+                .bindings
+                .iter()
+                .enumerate()
+                .map(|(i, b)| binding_span_in(b, fields.get(i), old_ast.as_ref()))
+                .collect();
+            let mut s = src.clone();
             edits.sort_by_key(|(span, _)| (span.start, span.end));
             for (span, text) in edits.iter().rev() {
                 s.replace_range(span.clone(), text)
             }
+            let mid = s.clone();
             if let Some(index) = remove_condition {
-                s = sieve::remove_test(&s, sieve::remap(src, &s, &edits, index)?)?;
+                s = sieve::remove_test(&s, sieve::remap(&src, &s, &edits, index)?)?;
             } else if let Some((_, key)) = add {
-                let target = sieve::remap(src, &s, &edits, target)?;
+                let target = sieve::remap(&src, &s, &edits, target)?;
                 s = sieve::insert(&s, target, &key, &val(&self.caps, "/sieve"))?;
             } else if let Some((dir, index)) = action
                 .split_once(' ')
                 .filter(|(d, _)| matches!(*d, "Up" | "Down"))
             {
-                let index = sieve::remap(src, &s, &edits, index.parse()?)?;
+                let index = sieve::remap(&src, &s, &edits, index.parse()?)?;
                 s = sieve::reorder(&s, index, dir == "Up")?;
             }
             if needs_dollar && helper.is_none() {
@@ -614,14 +644,57 @@ impl Editor {
             if s != src {
                 s = sieve::requirements(s, &val(&self.caps, "/sieve"))?
             }
+            let post_edits: Vec<(Range<usize>, String)> = differences_spans(&mid, &s)
+                .into_iter()
+                .filter_map(|(bs, ns)| Some((bs, s.get(ns)?.to_owned())))
+                .collect();
+            let mapped_spans = old_spans
+                .into_iter()
+                .map(|sp| {
+                    sp.map(|r| {
+                        let m_start = shift_pos(r.start, &edits);
+                        let m_end = shift_pos(r.end, &edits).max(m_start);
+                        let f_start = shift_pos(m_start, &post_edits).min(s.len());
+                        let f_end = shift_pos(m_end, &post_edits).max(f_start).min(s.len());
+                        f_start..f_end
+                    })
+                })
+                .collect();
+            snapshot = Some(CheckedSnapshot {
+                script: s.clone(),
+                spans: mapped_spans,
+            });
             self.draft[if a.provider == "proton-native" {
                 "Sieve"
             } else {
                 "script"
             }] = json!(s)
         }
-        Ok(())
+        Ok(snapshot)
     }
+}
+fn binding_span_in(b: &Binding, field: Option<&Field>, ast: Option<&Script>) -> Option<Range<usize>> {
+    match b {
+        Binding::Token(span, _) => Some(span.clone()),
+        Binding::Option(opt) if opt.span.start < opt.span.end => Some(opt.span.clone()),
+        Binding::Condition(idx) => ast?.nodes.get(*idx).map(|n| n.span.clone()),
+        Binding::Heading => {
+            let idx = usize::try_from(field?.node_index).ok()?;
+            ast?.nodes.get(idx).map(|n| n.span.clone())
+        }
+        _ => None,
+    }
+}
+fn shift_pos(pos: usize, edits: &[(Range<usize>, String)]) -> usize {
+    let mut delta: isize = 0;
+    for (r, rep) in edits {
+        if r.end < pos || (r.end == pos && (r.start < r.end || r.start == pos)) {
+            delta += rep.len() as isize - (r.end - r.start) as isize;
+        } else if r.start < pos {
+            return (r.start as isize + delta + rep.len() as isize).max(0) as usize;
+        }
+    }
+    (pos as isize + delta).max(0) as usize
 }
 // Use UTF-8 boundaries for the smallest contiguous changed range within a slice,
 // returning `(base_range, next_range)` relative to the full strings.
@@ -751,19 +824,22 @@ fn is_token_boundary(b: u8) -> bool {
 }
 /// Expand character-level hunks onto whole Sieve token boundaries so merges
 /// never splice characters inside a string, number, or identifier.
+/// Maps each merged hunk's new-side span from its first and last raw edits so
+/// multiple shrinking edits inside one multiline token never overflow or copy
+/// trailing bytes. Returns `Err` (conflict fallback) rather than panicking.
 fn token_hunks<'a>(
     base: &str,
     next: &'a str,
     tokens: &[Range<usize>],
-) -> Vec<(Range<usize>, &'a str)> {
+) -> Result<Vec<(Range<usize>, &'a str)>> {
     let raw = differences_spans(base, next);
-    let mut snapped: Vec<(Range<usize>, Range<usize>)> = Vec::with_capacity(raw.len());
-    for (b_span, n_span) in raw {
-        let rep = &next[n_span.clone()];
+    let mut groups: Vec<(Range<usize>, usize, usize)> = Vec::with_capacity(raw.len());
+    for (idx, (b_span, n_span)) in raw.iter().enumerate() {
+        let rep = next.get(n_span.clone()).ok_or("Invalid edit span")?;
         let mut s = b_span.start;
         let mut e = b_span.end;
         for t in tokens {
-            let touches = if b_span.is_empty() {
+            let touches = if b_span.start == b_span.end {
                 (t.start < b_span.start && b_span.start < t.end)
                     || (b_span.start == t.end
                         && rep.as_bytes().first().is_some_and(|&b| !is_token_boundary(b)))
@@ -777,29 +853,41 @@ fn token_hunks<'a>(
                 e = e.max(t.end);
             }
         }
-        let dl = b_span.start - s;
-        let dr = e - b_span.end;
-        let ns = (n_span.start - dl)..(n_span.end + dr);
-        if let Some((pb, pn)) = snapped.last_mut() {
+        if let Some((pb, _lo, hi)) = groups.last_mut() {
             if s < pb.end || (s == pb.end && pb.start < pb.end && s < e) {
+                pb.start = pb.start.min(s);
                 pb.end = pb.end.max(e);
-                pn.end = pn.end.max(ns.end);
+                *hi = idx;
                 continue;
             }
         }
-        snapped.push((s..e, ns));
+        groups.push((s..e, idx, idx));
     }
-    snapped
-        .into_iter()
-        .map(|(bs, ns)| (bs, &next[ns]))
-        .collect()
+    let mut out = Vec::with_capacity(groups.len());
+    for (bs, lo, hi) in groups {
+        let first = &raw[lo];
+        let last = &raw[hi];
+        let dl = first.0.start.checked_sub(bs.start).ok_or("Invalid hunk start")?;
+        let dr = bs.end.checked_sub(last.0.end).ok_or("Invalid hunk end")?;
+        let ns_start = first.1.start.checked_sub(dl).ok_or("Invalid mapped start")?;
+        let ns_end = last.1.end.checked_add(dr).ok_or("Invalid mapped end")?;
+        let slice = next.get(ns_start..ns_end).ok_or("Mapped hunk out of bounds")?;
+        out.push((bs, slice));
+    }
+    Ok(out)
 }
 fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
-    let base_tokens = crate::server_rules::tokens(base)?;
-    let local = token_hunks(base, mine, &base_tokens);
-    let remote = token_hunks(base, server, &base_tokens);
     let conflict =
         || Err("The same part changed on the server. Review both versions before saving.".into());
+    let base_tokens = crate::server_rules::tokens(base).map_err(|_| {
+        "The same part changed on the server. Review both versions before saving."
+    })?;
+    let Ok(local) = token_hunks(base, mine, &base_tokens) else {
+        return conflict();
+    };
+    let Ok(remote) = token_hunks(base, server, &base_tokens) else {
+        return conflict();
+    };
     let mut out = String::with_capacity(server.len().max(mine.len()));
     let mut pos = 0usize;
     let (mut li, mut ri) = (0usize, 0usize);
@@ -808,15 +896,17 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
             (Some((ls, lt)), Some((rs, rt))) => {
                 if ls == rs {
                     if lt == rt {
-                        out.push_str(&base[pos..ls.start]);
+                        let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
+                        out.push_str(seg);
                         out.push_str(lt);
                         pos = ls.end;
-                    } else if ls.is_empty()
+                    } else if ls.start == ls.end
                         && Script::parse(rt).is_ok()
                         && Script::parse(lt).is_ok()
                     {
                         // Two whole-rule/command insertions at the same token boundary: keep both.
-                        out.push_str(&base[pos..ls.start]);
+                        let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
+                        out.push_str(seg);
                         out.push_str(rt);
                         out.push_str(lt);
                         pos = ls.end;
@@ -825,23 +915,27 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                     }
                     li += 1;
                     ri += 1;
-                } else if ls.end <= rs.start && !(ls.start == rs.start && ls.is_empty()) {
-                    out.push_str(&base[pos..ls.start]);
+                } else if ls.end <= rs.start && !(ls.start == rs.start && ls.start == ls.end) {
+                    let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
+                    out.push_str(seg);
                     out.push_str(lt);
                     pos = ls.end;
                     li += 1;
-                } else if rs.end <= ls.start && !(rs.start == ls.start && rs.is_empty()) {
-                    out.push_str(&base[pos..rs.start]);
+                } else if rs.end <= ls.start && !(rs.start == ls.start && rs.start == rs.end) {
+                    let Some(seg) = base.get(pos..rs.start) else { return conflict(); };
+                    out.push_str(seg);
                     out.push_str(rt);
                     pos = rs.end;
                     ri += 1;
-                } else if ls.is_empty() && ls.start == rs.start {
-                    out.push_str(&base[pos..ls.start]);
+                } else if ls.start == ls.end && ls.start == rs.start {
+                    let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
+                    out.push_str(seg);
                     out.push_str(lt);
                     pos = ls.start;
                     li += 1;
-                } else if rs.is_empty() && rs.start == ls.start {
-                    out.push_str(&base[pos..rs.start]);
+                } else if rs.start == rs.end && rs.start == ls.start {
+                    let Some(seg) = base.get(pos..rs.start) else { return conflict(); };
+                    out.push_str(seg);
                     out.push_str(rt);
                     pos = rs.start;
                     ri += 1;
@@ -850,13 +944,15 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
                 }
             }
             (Some((ls, lt)), None) => {
-                out.push_str(&base[pos..ls.start]);
+                let Some(seg) = base.get(pos..ls.start) else { return conflict(); };
+                out.push_str(seg);
                 out.push_str(lt);
                 pos = ls.end;
                 li += 1;
             }
             (None, Some((rs, rt))) => {
-                out.push_str(&base[pos..rs.start]);
+                let Some(seg) = base.get(pos..rs.start) else { return conflict(); };
+                out.push_str(seg);
                 out.push_str(rt);
                 pos = rs.end;
                 ri += 1;
@@ -864,7 +960,8 @@ fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
             (None, None) => break,
         }
     }
-    out.push_str(&base[pos..]);
+    let Some(tail) = base.get(pos..) else { return conflict(); };
+    out.push_str(tail);
     Script::parse(&out)?;
     Ok(out)
 }
@@ -948,21 +1045,61 @@ fn strip_sieve_response(raw: &str) -> String {
         rest.to_owned()
     }
 }
+fn translate_sieve_diagnostic(reason: &str, ui: &Desktop) -> Option<String> {
+    let lower = reason.to_ascii_lowercase();
+    let key = if lower.contains("invalid test") || lower.contains("unknown test") {
+        "Unknown or invalid condition"
+    } else if lower.contains("unknown command") || lower.contains("invalid command") {
+        "Unknown or invalid action"
+    } else if lower.contains("missing require")
+        || lower.contains("must be required")
+        || lower.contains("not enabled")
+        || lower.contains("unsupported extension")
+        || lower.contains("unknown capability")
+    {
+        "This server does not support a required rule feature"
+    } else if lower.contains("invalid address") {
+        "Invalid email address"
+    } else if lower.contains("invalid regex") || lower.contains("regular expression") {
+        "Invalid regular expression"
+    } else if lower.contains("quota") || lower.contains("too large") || lower.contains("exceeded") {
+        "The script exceeds the server size limit"
+    } else if lower.contains("syntax error")
+        || lower.contains("parse error")
+        || lower.contains("unexpected")
+    {
+        "Invalid rule syntax"
+    } else {
+        return None;
+    };
+    Some(tr(ui, key))
+}
 pub(super) fn friendly_server_error(raw: &str, ui: &Desktop) -> (String, Option<String>) {
     let lower = raw.to_ascii_lowercase();
     let clean = strip_sieve_response(raw);
+    if lower.contains("(active)") || (lower.contains("active") && lower.contains("delete")) {
+        return (
+            tr(ui, "Turn this rule off before deleting it."),
+            Some(raw.to_owned()),
+        );
+    }
     if let Some(line) = extract_error_line(raw) {
         let detail = clean
             .split_once(':')
             .map(|(_, r)| r.trim())
             .filter(|r| !r.is_empty());
+        let prefix = crate::i18n::tr_fmt("Rule syntax error on line {}", &[&line]);
         let msg = match detail {
-            Some(reason) => format!(
-                "{}: {}",
-                crate::i18n::tr_fmt("Rule syntax error on line {}", &[&line]),
-                crate::bidi::strip_bidi_controls(reason)
-            ),
-            None => crate::i18n::tr_fmt("Rule syntax error on line {}", &[&line]),
+            Some(reason) => {
+                if let Some(translated) = translate_sieve_diagnostic(reason, ui) {
+                    format!("{prefix}: {translated}")
+                } else if crate::i18n::is_rtl() {
+                    prefix
+                } else {
+                    format!("{prefix}: {}", crate::bidi::strip_bidi_controls(reason))
+                }
+            }
+            None => prefix,
         };
         return (msg, Some(raw.to_owned()));
     }
@@ -1152,30 +1289,32 @@ impl Workspace {
         let Some(e) = self.server.editor.as_ref() else {
             return false;
         };
-        let script = source(&e.draft);
-        let ast = Script::parse(script).ok();
+        let (script, mapped_spans): (&str, Option<&[Option<Range<usize>>]>) =
+            if let Some(snap) = e.last_checked.as_ref() {
+                (snap.script.as_str(), Some(snap.spans.as_slice()))
+            } else {
+                (source(&e.draft), None)
+            };
+        let ast = if mapped_spans.is_none() {
+            Script::parse(script).ok()
+        } else {
+            None
+        };
         let line_of = |at: usize| {
             let clamped = at.min(script.len());
             script[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
-        };
-        let binding_span = |i: usize, b: &Binding| -> Option<Range<usize>> {
-            match b {
-                Binding::Token(span, _) => Some(span.clone()),
-                Binding::Option(opt) if !opt.span.is_empty() => Some(opt.span.clone()),
-                Binding::Condition(idx) => ast.as_ref()?.nodes.get(*idx).map(|n| n.span.clone()),
-                Binding::Heading => {
-                    let idx = usize::try_from(self.fields.get(i)?.node_index).ok()?;
-                    ast.as_ref()?.nodes.get(idx).map(|n| n.span.clone())
-                }
-                _ => None,
-            }
         };
         let mut best_field = None;
         let mut best_heading = None;
         let mut best_covering = None;
         let mut nearest_before = None;
         for (i, b) in e.bindings.iter().enumerate() {
-            let Some(span) = binding_span(i, b) else {
+            let span = if let Some(spans) = mapped_spans {
+                spans.get(i).and_then(Clone::clone)
+            } else {
+                binding_span_in(b, self.fields.get(i), ast.as_ref())
+            };
+            let Some(span) = span else {
                 continue;
             };
             let start_line = line_of(span.start);
@@ -1210,20 +1349,62 @@ impl Workspace {
         ui.set_rule_error_rule_index(rule_idx as i32);
         ui.set_rule_error_index(field_idx as i32);
         ui.set_rule_error(friendly_msg.into());
+        ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
         true
     }
-    pub(crate) fn rule_check(&self, revision: u64, ui: &Desktop) -> Option<Value> {
+    pub(crate) fn rule_check(&mut self, revision: u64, ui: &Desktop) -> Option<Value> {
+        const LIVE_CHECK_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+        const LIVE_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+        const LIVE_CHECK_MAX_PER_WINDOW: usize = 4;
         if self.server.revision != revision {
             return None;
         }
         let mut e = self.server.editor.clone()?;
-        let a = self.accounts.iter().find(|a| a.id == e.account)?;
-        if let Err(err) = e.collect(&self.fields, a, "Check") {
+        if e.remote.is_some() {
+            return None;
+        }
+        let a = self.accounts.iter().find(|a| a.id == e.account)?.clone();
+        let snapshot = match e.collect_with_snapshot(&self.fields, &a, "Check") {
+            Ok(s) => s,
+            Err(err) => {
+                ui.set_rule_error(tr(ui, &err.to_string()).into());
+                return None;
+            }
+        };
+        if !e.can_check() {
+            return None;
+        }
+        let script = source(&e.draft).to_owned();
+        // Local parse gate avoids network traffic for locally invalid scripts.
+        if let Err(err) = Script::parse(&script) {
             ui.set_rule_error(tr(ui, &err.to_string()).into());
             return None;
         }
-        if !e.can_check() {
+        if self.server.last_live_checked.as_deref() == Some(script.as_str()) {
             return None;
+        }
+        let now = std::time::Instant::now();
+        while self
+            .server
+            .live_check_times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= LIVE_CHECK_WINDOW)
+        {
+            self.server.live_check_times.pop_front();
+        }
+        if self
+            .server
+            .live_check_times
+            .back()
+            .is_some_and(|t| now.duration_since(*t) < LIVE_CHECK_MIN_GAP)
+            || self.server.live_check_times.len() >= LIVE_CHECK_MAX_PER_WINDOW
+        {
+            return None;
+        }
+        self.server.live_check_times.push_back(now);
+        self.server.last_live_checked = Some(script);
+        if let Some(ed) = self.server.editor.as_mut() {
+            ed.last_checked = snapshot;
         }
         Some(
             json!({"op":"rule-check","account":e.account,"revision":revision,
@@ -1280,15 +1461,37 @@ impl Workspace {
             return Err(tr(ui, "Proton did not return this filter's Sieve source.").into());
         }
         let mut draft = before.clone();
-        let create = matches!(action, "New" | "Duplicate");
+        let mut create = matches!(action, "New" | "Duplicate");
         if create {
             if action == "New" {
-                draft = match a.provider.as_str() {
-                    "outlook" => {
-                        json!({"displayName":"","conditions":if seed.is_object(){seed}else{json!({"subjectContains":[""]})},"actions":{"markAsRead":true}})
-                    }
-                    "proton-native" => json!({"Name":"","Sieve":sieve::initial(&seed)}),
-                    _ => json!({"id":"","script":sieve::initial(&seed)}),
+                let single_active = data["capabilities"]["singleActive"] == true;
+                let active_sieve = if single_active && a.provider != "outlook" && a.provider != "proton-native" {
+                    rules
+                        .iter()
+                        .find(|r| enabled(r) && !locked(r) && Script::parse(source(r)).is_ok())
+                        .cloned()
+                } else {
+                    None
+                };
+                if let Some(active) = active_sieve {
+                    let appended = sieve::append_rule(
+                        source(&active),
+                        &sieve::initial(&seed),
+                        &val(&data["capabilities"], "/sieve"),
+                    )?;
+                    before = active.clone();
+                    draft = active;
+                    draft["script"] = json!(appended);
+                    create = false;
+                } else {
+                    draft = match a.provider.as_str() {
+                        "outlook" => {
+                            json!({"displayName":"","conditions":if seed.is_object(){seed}else{json!({"subjectContains":[""]})},"actions":{"markAsRead":true}})
+                        }
+                        "proton-native" => json!({"Name":"","Sieve":sieve::initial(&seed)}),
+                        _ => json!({"id":"","script":sieve::initial(&seed)}),
+                    };
+                    before = Value::Null;
                 }
             } else {
                 let key = match a.provider.as_str() {
@@ -1297,8 +1500,9 @@ impl Workspace {
                     _ => "id",
                 };
                 draft[key] = json!(format!("{} ({})", label(&before), tr(ui, "Copy")));
+                before = Value::Null;
             }
-            if a.provider == "outlook" {
+            if create && a.provider == "outlook" {
                 draft.as_object_mut().unwrap().retain(|k, _| {
                     matches!(
                         k.as_str(),
@@ -1316,11 +1520,13 @@ impl Workspace {
                 );
                 draft["isEnabled"] = json!(action == "New");
             }
-            before = Value::Null;
         }
         let e = Editor {
             account: id.into(),
             remote: None,
+            conflict_draft_text: None,
+            last_checked: None,
+            deactivate_name: None,
             draft,
             before,
             kind: if create {
@@ -1339,6 +1545,35 @@ impl Workspace {
                 .flatten()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect(),
+        };
+        self.show_server_editor(e, ui)
+    }
+    pub(in crate::workspace::server) fn confirm_server_toggle(
+        &mut self,
+        id: &str,
+        before: Value,
+        turning_on: bool,
+        other_active: Option<String>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        let caps = self
+            .server
+            .cache
+            .get(id)
+            .map(|(_, d)| d["capabilities"].clone())
+            .unwrap_or(Value::Null);
+        let e = Editor {
+            account: id.into(),
+            remote: None,
+            conflict_draft_text: None,
+            last_checked: None,
+            deactivate_name: other_active,
+            draft: before.clone(),
+            before,
+            kind: if turning_on { "activate" } else { "deactivate" }.into(),
+            caps,
+            bindings: vec![],
+            contacts: vec![],
         };
         self.show_server_editor(e, ui)
     }
@@ -1402,17 +1637,22 @@ impl Workspace {
                 let a_src = old.as_str().unwrap_or_default();
                 let b_src = new.as_str().unwrap_or_default();
                 for (span, replacement) in differences(a_src, b_src) {
-                    let left = a_src[..span.start].rfind('\n').map_or(0, |i| i + 1);
-                    let right = a_src[span.end..]
-                        .find('\n')
+                    let left = a_src
+                        .get(..span.start)
+                        .and_then(|s| s.rfind('\n'))
+                        .map_or(0, |i| i + 1);
+                    let right = a_src
+                        .get(span.end..)
+                        .and_then(|s| s.find('\n'))
                         .map_or(a_src.len(), |i| i + span.end);
-                    changes.push(format!(
-                        "- {}\n+ {}{}{}",
-                        &a_src[left..right],
-                        &a_src[left..span.start],
-                        replacement,
-                        &a_src[span.end..right]
-                    ));
+                    let (Some(old_line), Some(pref), Some(suff)) = (
+                        a_src.get(left..right),
+                        a_src.get(left..span.start),
+                        a_src.get(span.end..right),
+                    ) else {
+                        continue;
+                    };
+                    changes.push(format!("- {old_line}\n+ {pref}{replacement}{suff}"));
                 }
             } else {
                 let name = match key {
@@ -1458,6 +1698,7 @@ impl Workspace {
         } else {
             format!("{}\n{}", tr(ui, "Server changes"), bounded_change)
         };
+        e.conflict_draft_text = Some(draft_text.clone());
         if fresh.is_null() || locked(&fresh) {
             ui.set_form_actions(strings(&["Cancel"]));
             ui.set_rule_conflict_mine(draft_text.into());
@@ -1492,14 +1733,60 @@ impl Workspace {
             .ok_or("Account missing")?;
         e.bindings.clear();
         let mut fields = vec![];
+        let mut initial_status = String::new();
         if e.kind == "delete" {
+            let active_single = e.caps["singleActive"] == true && enabled(&e.before);
+            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
+            if active_single {
+                self.dialog(
+                    ui,
+                    &format!("{} {}", tr(ui, "Delete active server rule?"), name),
+                    fields,
+                    None,
+                    &["Cancel", "Turn off and delete"],
+                );
+                initial_status = crate::i18n::tr_fmt(
+                    "\"{}\" is currently active. Turn it off before deleting it, or choose \"Turn off and delete\" to turn off all server rules and delete it.",
+                    &[&name],
+                );
+            } else {
+                self.dialog(
+                    ui,
+                    &format!("{} {}", tr(ui, "Delete server rule?"), name),
+                    fields,
+                    None,
+                    &["Cancel", "Delete"],
+                );
+            }
+        } else if e.kind == "activate" {
+            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
+            let other = crate::bidi::strip_bidi_controls(
+                e.deactivate_name.as_deref().unwrap_or_default(),
+            );
             self.dialog(
                 ui,
-                &format!("{} {}", tr(ui, "Delete server rule?"), label(&e.before)),
+                &tr(ui, "Activate server rule?"),
                 fields,
                 None,
-                &["Cancel", "Delete"],
-            )
+                &["Cancel", "Activate"],
+            );
+            initial_status = crate::i18n::tr_fmt(
+                "Only one Sieve script can be active on this server. Activating \"{}\" will turn off \"{}\".",
+                &[&name, &other],
+            );
+        } else if e.kind == "deactivate" {
+            let name = crate::bidi::strip_bidi_controls(&label(&e.before));
+            self.dialog(
+                ui,
+                &tr(ui, "Turn off all server rules?"),
+                fields,
+                None,
+                &["Cancel", "Turn off"],
+            );
+            initial_status = crate::i18n::tr_fmt(
+                "Turning off \"{}\" leaves no active Sieve script on this server. No server rules will run until you activate one.",
+                &[&name],
+            );
         } else {
             if e.kind == "create" || matches!(a.provider.as_str(), "outlook" | "proton-native") {
                 e.push(
@@ -1542,8 +1829,16 @@ impl Workspace {
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
         ui.set_rule_error_rule_index(-1);
+        ui.set_rule_preview_open(false);
+        ui.set_rule_preview_summary("".into());
+        ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_items(model(vec![]));
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
+        if !initial_status.is_empty() {
+            ui.set_status(initial_status.into());
+        }
+        self.server.last_live_checked = None;
         self.server.editor = Some(e);
         Ok(())
     }
@@ -1557,118 +1852,173 @@ impl Workspace {
             .accounts
             .iter()
             .find(|a| a.id == e.account)
-            .ok_or("Account missing")?;
-        if e.kind != "delete" {
-            e.collect(&self.fields, a, action)?;
-            if let Some(fresh) = e.remote.take() {
+            .ok_or("Account missing")?
+            .clone();
+        if e.kind == "activate" {
+            if action != "Activate" {
+                return Ok(None);
+            }
+            return Ok(Some(job(
+                &e.account,
+                json!({"kind":"toggle","enabled":true,"before":e.before}),
+            )));
+        }
+        if e.kind == "deactivate" {
+            if action != "Turn off" {
+                return Ok(None);
+            }
+            return Ok(Some(job(
+                &e.account,
+                json!({"kind":"toggle","enabled":false,"before":e.before}),
+            )));
+        }
+        if e.kind == "delete" {
+            let kind = match action {
+                "Delete" => "delete",
+                "Turn off and delete" => "deactivate-and-delete",
+                _ => return Ok(None),
+            };
+            return Ok(Some(job(
+                &e.account,
+                json!({"kind":kind,"before":e.before,"patch":e.draft}),
+            )));
+        }
+        // Handle conflict actions BEFORE validating/collecting the draft so an
+        // invalid draft never blocks "Load server version", and block structural
+        // edits while conflict resolution is active.
+        if let Some(fresh) = e.remote.clone() {
+            if action == "Load server version" {
                 if fresh.is_null() || locked(&fresh) {
                     return Err(tr(ui, "Changed elsewhere, reloaded").into());
                 }
-                if action == "Load server version" {
+                let mut preview = e.clone();
+                let draft_copy = if preview.collect(&self.fields, &a, "Check").is_ok() {
+                    if a.provider == "outlook" {
+                        summary(&preview.draft, &a, ui)
+                    } else {
+                        source(&preview.draft).to_owned()
+                    }
+                } else if let Some(saved) = e.conflict_draft_text.clone() {
+                    saved
+                } else if a.provider == "outlook" {
+                    summary(&e.draft, &a, ui)
+                } else {
+                    source(&e.draft).to_owned()
+                };
+                e.remote = None;
+                e.conflict_draft_text = None;
+                e.last_checked = None;
+                e.before = fresh.clone();
+                e.draft = fresh;
+                self.show_server_editor(e, ui)?;
+                let note = tr(
+                    ui,
+                    "Loaded server version. Your previous draft is shown below to copy.",
+                );
+                ui.set_rule_conflict(note.into());
+                ui.set_rule_conflict_mine(draft_copy.into());
+                ui.set_rule_conflict_server("".into());
+                ui.set_rule_conflict_mine_lines(model(vec![]));
+                ui.set_rule_conflict_server_lines(model(vec![]));
+                ui.set_rule_draft_open(true);
+                ui.set_status("".into());
+                return Ok(None);
+            }
+            if action != "Reapply my changes" {
+                return Err(tr(ui, "Resolve the conflict before editing this rule.").into());
+            }
+            if fresh.is_null() || locked(&fresh) {
+                return Err(tr(ui, "Changed elsewhere, reloaded").into());
+            }
+            e.collect(&self.fields, &a, action)?;
+            match reapply(&e.before, &e.draft, &fresh) {
+                Ok(merged) => {
+                    e.remote = None;
+                    e.conflict_draft_text = None;
+                    e.last_checked = None;
+                    e.draft = merged;
+                    e.before = fresh;
+                    self.show_server_editor(e, ui)?;
+                    return Ok(None);
+                }
+                Err(err) => {
                     let draft_copy = if a.provider == "outlook" {
-                        summary(&e.draft, a, ui)
+                        summary(&e.draft, &a, ui)
                     } else {
                         source(&e.draft).to_owned()
                     };
-                    e.before = fresh.clone();
-                    e.draft = fresh;
-                    self.show_server_editor(e, ui)?;
-                    let note = tr(
-                        ui,
-                        "Loaded server version. Your previous draft is shown below to copy.",
-                    );
-                    ui.set_rule_conflict(note.clone().into());
+                    let server_copy = if a.provider == "outlook" {
+                        summary(&fresh, &a, ui)
+                    } else {
+                        source(&fresh).to_owned()
+                    };
+                    let (mine_lines, server_lines) = conflict_lines(&draft_copy, &server_copy);
+                    ui.set_form_actions(strings(&[
+                        "Cancel",
+                        "Load server version",
+                        "Reapply my changes",
+                    ]));
                     ui.set_rule_conflict_mine(draft_copy.into());
-                    ui.set_rule_conflict_server("".into());
-                    ui.set_rule_conflict_mine_lines(model(vec![]));
-                    ui.set_rule_conflict_server_lines(model(vec![]));
-                    ui.set_rule_draft_open(true);
-                    ui.set_status(note.into());
-                    return Ok(None);
-                }
-                if action != "Reapply my changes" {
-                    return Err(tr(ui, "Changed elsewhere, reloaded").into());
-                }
-                match reapply(&e.before, &e.draft, &fresh) {
-                    Ok(merged) => {
-                        e.draft = merged;
-                        e.before = fresh;
-                        self.show_server_editor(e, ui)?;
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        let draft_copy = if a.provider == "outlook" {
-                            summary(&e.draft, a, ui)
-                        } else {
-                            source(&e.draft).to_owned()
-                        };
-                        let server_copy = if a.provider == "outlook" {
-                            summary(&fresh, a, ui)
-                        } else {
-                            source(&fresh).to_owned()
-                        };
-                        let (mine_lines, server_lines) = conflict_lines(&draft_copy, &server_copy);
-                        ui.set_form_actions(strings(&[
-                            "Cancel",
-                            "Load server version",
-                            "Reapply my changes",
-                        ]));
-                        ui.set_rule_conflict_mine(draft_copy.into());
-                        ui.set_rule_conflict_server(server_copy.into());
-                        ui.set_rule_conflict_mine_lines(model(mine_lines));
-                        ui.set_rule_conflict_server_lines(model(server_lines));
-                        return Err(tr(ui, &err.to_string()).into());
-                    }
+                    ui.set_rule_conflict_server(server_copy.into());
+                    ui.set_rule_conflict_mine_lines(model(mine_lines));
+                    ui.set_rule_conflict_server_lines(model(server_lines));
+                    return Err(tr(ui, &err.to_string()).into());
                 }
             }
-            if action == "Add"
-                || action.starts_with("Remove ")
-                || action.starts_with("Up ")
-                || action.starts_with("Down ")
-            {
-                self.show_server_editor(e, ui)?;
-                return Ok(None);
-            }
-            if action == "Test rule" {
-                return Ok(Some(
-                    json!({"op":"rule-preview","account":e.account,"body":e.draft}),
-                ));
-            }
-            if action == "Check" && e.can_check() {
-                return Ok(Some(job(
-                    &e.account,
-                    json!({"kind":"check","patch":e.draft}),
-                )));
-            }
-            if action != "Save" {
-                return Ok(None);
-            }
-            if label(&e.draft).trim().is_empty() {
-                return Err(tr(ui, "Enter a rule name").into());
-            }
-            if a.provider == "outlook" {
-                if !e.draft["actions"].as_object().is_some_and(|o| {
-                    o.values().any(|v| {
-                        !v.is_null() && v != false && !v.as_array().is_some_and(Vec::is_empty)
-                    })
-                }) {
-                    return Err(tr(ui, "Choose an action").into());
-                }
-                for group in ["conditions", "exceptions", "actions"] {
-                    for (k, v) in e.draft[group].as_object().into_iter().flatten() {
-                        if v == &json!([""]) || v == "" {
-                            return Err(format!(
-                                "{} · {}",
-                                tr(ui, "Enter a value"),
-                                tr(ui, &friendly(k))
-                            )
-                            .into());
-                        }
-                    }
-                }
-            }
-        } else if action != "Delete" {
+        }
+        let snapshot = e.collect_with_snapshot(&self.fields, &a, action)?;
+        if action == "Add"
+            || action.starts_with("Remove ")
+            || action.starts_with("Up ")
+            || action.starts_with("Down ")
+        {
+            e.last_checked = None;
+            self.show_server_editor(e, ui)?;
             return Ok(None);
+        }
+        if action == "Test rule" {
+            return Ok(Some(
+                json!({"op":"rule-preview","account":e.account,"body":e.draft}),
+            ));
+        }
+        if action == "Check" && e.can_check() {
+            if let Some(ed) = self.server.editor.as_mut() {
+                ed.last_checked = snapshot;
+            }
+            return Ok(Some(job(
+                &e.account,
+                json!({"kind":"check","patch":e.draft}),
+            )));
+        }
+        if action != "Save" {
+            return Ok(None);
+        }
+        if label(&e.draft).trim().is_empty() {
+            return Err(tr(ui, "Enter a rule name").into());
+        }
+        if a.provider == "outlook" {
+            if !e.draft["actions"].as_object().is_some_and(|o| {
+                o.values().any(|v| {
+                    !v.is_null() && v != false && !v.as_array().is_some_and(Vec::is_empty)
+                })
+            }) {
+                return Err(tr(ui, "Choose an action").into());
+            }
+            for group in ["conditions", "exceptions", "actions"] {
+                for (k, v) in e.draft[group].as_object().into_iter().flatten() {
+                    if v == &json!([""]) || v == "" {
+                        return Err(format!(
+                            "{} · {}",
+                            tr(ui, "Enter a value"),
+                            tr(ui, &friendly(k))
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        if let Some(ed) = self.server.editor.as_mut() {
+            ed.last_checked = snapshot;
         }
         let mut patch = e.draft;
         if e.kind == "update" {
@@ -1732,5 +2082,72 @@ mod r4_editor {
         let n_fresh = json!({"script": "if size :over 105 { keep; }"});
         let n_res = reapply(&n_old, &n_mine, &n_fresh);
         assert!(n_res.is_err(), "same numeric token edited by both sides must conflict, got: {n_res:?}");
+    }
+    #[test]
+    fn r6_multiline_shrink_merge_never_panics_or_copies_stray_bytes() {
+        // 1. Exact prompt repro: two shrinking edits in one multiline text: token + server append.
+        let base = "require \"vacation\";\nvacation text:\nHello there\nThanks,\nI am away until Monday the 5th\n.\n;\n";
+        let mine = "require \"vacation\";\nvacation text:\nHi there\nThanks,\n\n.\n;\n";
+        let server = format!("{base}keep;\n");
+        let merged = reapply(&json!({"script": base}), &json!({"script": mine}), &json!({"script": server}))
+            .expect("disjoint multiline shrink + server append must merge");
+        let out = merged["script"].as_str().unwrap();
+        assert_eq!(out, format!("{mine}keep;\n"), "exact merged script mismatch");
+
+        // 2. Mirrored case: shrinking edits are on the server side, local appends keep.
+        let mirrored = reapply(
+            &json!({"script": base}),
+            &json!({"script": format!("{base}keep;\n")}),
+            &json!({"script": mine}),
+        )
+        .expect("mirrored server multiline shrink + local append must merge");
+        assert_eq!(mirrored["script"].as_str().unwrap(), format!("{mine}keep;\n"));
+
+        // 3. Trailing text longer than the shrink must not copy stray bytes or add extra blank lines.
+        let tail = "if header :is \"Subject\" \"billing-notice-alpha-beta-gamma\" { keep; }\n";
+        let base_long = format!("{base}{tail}");
+        let mine_long = format!("{mine}{tail}");
+        let server_long = format!("{base_long}stop;\n");
+        let merged_long = reapply(
+            &json!({"script": base_long}),
+            &json!({"script": mine_long}),
+            &json!({"script": server_long}),
+        )
+        .expect("multiline shrink with long trailing text must merge");
+        assert_eq!(
+            merged_long["script"].as_str().unwrap(),
+            format!("{mine_long}stop;\n"),
+            "stray bytes or extra blank line copied from trailing text"
+        );
+
+        // 4. Property-style fuzz over random multiline text: and quoted-string edits: never panics.
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words = ["", "a", "Hi", "Hello world", "Longer line with spaces and 12345", "x\ny"];
+        for _ in 0..200 {
+            let l1 = words[(next_u64() as usize) % words.len()];
+            let l2 = words[(next_u64() as usize) % words.len()];
+            let l3 = words[(next_u64() as usize) % words.len()];
+            let b = format!(
+                "require \"vacation\";\nvacation text:\n{l1}\n{l2}\n{l3}\n.\n;\nif header :is \"Subject\" \"sub\n{l1}\" {{ keep; }}\n"
+            );
+            let mutate_one = |next_u64: &mut dyn FnMut() -> u64| {
+                let a1 = words[(next_u64() as usize) % words.len()];
+                let a2 = words[(next_u64() as usize) % words.len()];
+                let a3 = words[(next_u64() as usize) % words.len()];
+                let extra = if (next_u64() & 1) == 0 { "stop;\n" } else { "" };
+                format!(
+                    "require \"vacation\";\nvacation text:\n{a1}\n{a2}\n{a3}\n.\n;\nif header :is \"Subject\" \"sub\n{a1}\" {{ keep; }}\n{extra}"
+                )
+            };
+            let m = mutate_one(&mut next_u64);
+            let s = mutate_one(&mut next_u64);
+            let _ = reapply(&json!({"script": b}), &json!({"script": m}), &json!({"script": s}));
+        }
     }
 }

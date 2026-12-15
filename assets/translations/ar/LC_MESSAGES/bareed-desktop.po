@@ -4335,3 +4335,81 @@ msgstr "تعذّر التحقق من أمان الاتصال بالخادم."
 
 msgid "The server rejected this rule change."
 msgstr "رفض الخادم هذا التعديل على القاعدة."
+
+msgid "Activate"
+msgstr "تفعيل"
+
+msgid "Turn off and delete"
+msgstr "إيقاف وحذف"
+
+msgid "Activate server rule?"
+msgstr "تفعيل قاعدة الخادم؟"
+
+msgid "Turn off all server rules?"
+msgstr "إيقاف جميع قواعد الخادم؟"
+
+msgid "Delete active server rule?"
+msgstr "حذف قاعدة الخادم النشطة؟"
+
+msgid "Only one Sieve script can be active on this server. Activating \"{}\" will turn off \"{}\"."
+msgstr "يمكن تفعيل برنامج Sieve واحد فقط على هذا الخادم. سيؤدي تفعيل \"{}\" إلى إيقاف \"{}\"."
+
+msgid "Turning off \"{}\" leaves no active Sieve script on this server. No server rules will run until you activate one."
+msgstr "إيقاف \"{}\" يعني عدم وجود أي برنامج Sieve نشط على هذا الخادم. لن تعمل أي قواعد خادم حتى تفعّل إحداها."
+
+msgid "\"{}\" is currently active. Turn it off before deleting it, or choose \"Turn off and delete\" to turn off all server rules and delete it."
+msgstr "\"{}\" مفعّلة حاليًا. أوقفها قبل حذفها، أو اختر \"إيقاف وحذف\" لإيقاف جميع قواعد الخادم وحذفها."
+
+msgid "Active script \"{}\" runs on {}'s servers, even when Bareed is closed. Only one script can be active."
+msgstr "يعمل البرنامج النصي النشط \"{}\" على خوادم {} حتى عند إغلاق بريد. يمكن تفعيل برنامج واحد فقط."
+
+msgid "No script is active yet. Activate a script to run rules on {}'s servers when Bareed is closed."
+msgstr "لا يوجد برنامج نصي نشط بعد. فعّل برنامجًا لتشغيل القواعد على خوادم {} عند إغلاق بريد."
+
+msgid "Active — runs on server"
+msgstr "نشطة — تعمل على الخادم"
+
+msgid "Inactive — does not run"
+msgstr "غير نشطة — لا تعمل"
+
+msgid "Unsupported command"
+msgstr "أمر غير مدعوم"
+
+msgid "Preserved as-is on save (unsupported command)"
+msgstr "يُحفظ كما هو عند الحفظ (أمر غير مدعوم)"
+
+msgid "Resolve the conflict before editing this rule."
+msgstr "احسم التعارض قبل تعديل هذه القاعدة."
+
+msgid "Test rule results"
+msgstr "نتائج اختبار القاعدة"
+
+msgid "Close results"
+msgstr "إغلاق النتائج"
+
+msgid "No matching messages in this inbox."
+msgstr "لا توجد رسائل مطابقة في صندوق الوارد هذا."
+
+msgid "Turn this rule off before deleting it."
+msgstr "أوقف هذه القاعدة قبل حذفها."
+
+msgid "Unknown or invalid condition"
+msgstr "شرط غير معروف أو غير صالح"
+
+msgid "Unknown or invalid action"
+msgstr "إجراء غير معروف أو غير صالح"
+
+msgid "This server does not support a required rule feature"
+msgstr "لا يدعم هذا الخادم ميزة مطلوبة في القاعدة"
+
+msgid "Invalid email address"
+msgstr "عنوان بريد إلكتروني غير صالح"
+
+msgid "Invalid regular expression"
+msgstr "تعبير نمطي غير صالح"
+
+msgid "The script exceeds the server size limit"
+msgstr "يتجاوز البرنامج النصي حد الحجم المسموح به على الخادم"
+
+msgid "Invalid rule syntax"
+msgstr "صياغة القاعدة غير صالحة"

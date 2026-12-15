@@ -83,6 +83,10 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
         match kind.as_str() {
             "update" => p.update(&current, patch),
             "delete" => p.delete(id),
+            "deactivate-and-delete" => {
+                p.set_enabled(id, false)?;
+                p.delete(id)
+            }
             "toggle" => p.set_enabled(id, c["enabled"].as_bool().ok_or("Missing state")?),
             "reorder" => p.reorder(
                 id,

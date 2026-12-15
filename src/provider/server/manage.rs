@@ -425,6 +425,13 @@ impl ServerRules for Session {
         Err("Only one Sieve script can be active.".into())
     }
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
+        if !on {
+            // Never send SETACTIVE "" unless `id` is actually the currently active script.
+            let is_active = self.names()?.into_iter().any(|(n, a)| n == id && a);
+            if !is_active {
+                return Ok(());
+            }
+        }
         self.command(&format!(
             "SETACTIVE {}",
             if on { quoted(id)? } else { "\"\"".into() }

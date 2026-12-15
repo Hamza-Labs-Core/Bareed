@@ -1,4 +1,4 @@
-﻿import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
+import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
 export { Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
@@ -186,10 +186,15 @@ component HeaderPicker inherits VerticalLayout {
 component RuleGrip inherits FocusScope {
     width:24px;
     height:22px;
+    in property <bool> active: true;
+    enabled: active;
+    opacity: active ? 1 : 0.35;
     callback shift(bool);
     accessible-role:button;
+    accessible-enabled: active;
     accessible-label:@tr("Drag to reorder or use the arrow keys");
     key-pressed(e)=>{
+        if !root.active { return reject; }
         if e.text==Key.UpArrow || e.text==Key.DownArrow {root.shift(e.text==Key.UpArrow);return accept;}
         return reject;
     }
@@ -203,8 +208,10 @@ component RuleGrip inherits FocusScope {
         }
     }
     rule-handle := TouchArea {
-        mouse-cursor:grab;
+        enabled: root.active;
+        mouse-cursor: root.active ? grab : default;
         pointer-event(e)=>{
+            if !root.active { return; }
             if e.kind==PointerEventKind.down {root.focus();}
             if e.kind==PointerEventKind.up && abs(self.mouse-y - self.pressed-y)>8px {root.shift(self.mouse-y < self.pressed-y);}
         }
@@ -323,7 +330,7 @@ export component Desktop inherits Window {
         root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 : 16);
     out property <[string]> flyout;
     changed flyout => {
-        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open) { shortcuts.focus(); }
+        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && Modal.opener == "") { shortcuts.focus(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -334,7 +341,7 @@ export component Desktop inherits Window {
         if (name == "More" && tools.length == 0) { return; }
         anchor = pos;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
-        else if (name == "Junk" || name == "Not junk") { flyout = [name, ribbon-virtual ? "" : "Block sender", "Never block sender", "Junk email optionsâ€¦"]; }
+        else if (name == "Junk" || name == "Not junk") { flyout = [name, ribbon-virtual ? "" : "Block sender", "Never block sender", "Junk email options…"]; }
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
         else if (name == "Quick steps") { flyout = ["Manage quick steps"]; }
         else if (name == "Move") { flyout = [ribbon-recents.length > 0 ? "Recent 1" : "", ribbon-recents.length > 1 ? "Recent 2" : "",
@@ -367,7 +374,7 @@ export component Desktop inherits Window {
         if (name == "Monday 08:00") { return @tr("Monday 08:00"); }
         if (name == "Block sender") { return @tr("Block sender"); }
         if (name == "Never block sender") { return @tr("Never block sender"); }
-        if (name == "Junk email optionsâ€¦") { return @tr("Junk email optionsâ€¦"); }
+        if (name == "Junk email options…") { return @tr("Junk email options…"); }
         if (name == "Sweep") { return @tr("Sweep"); }
         if (name == "Report phishing") { return @tr("Report phishing"); }
         if (name == "Junk") { return @tr("Report junk"); }
@@ -491,7 +498,12 @@ export component Desktop inherits Window {
     in-out property <bool> rule-draft-open: true;
     in property <int> rule-error-index: -1;
     in property <int> rule-error-rule-index: -1;
+    in property <int> rule-error-reveal: 0;
     in-out property <int> rule-picker-open-index: -1;
+    in-out property <bool> rule-preview-open: false;
+    in property <string> rule-preview-summary;
+    in property <string> rule-preview-note;
+    in property <[string]> rule-preview-items;
     in property <string> status-details;
     in-out property <bool> status-details-open: false;
     callback drag-rule(int,int);
@@ -574,7 +586,15 @@ export component Desktop inherits Window {
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { Modal.open = root.form != ""; flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
+    changed form => {
+        Modal.open = root.form != "";
+        if (flyout.length > 0) { flyout = []; }
+        Tips.dismiss();
+        if (root.form == "") {
+            shortcuts.focus();
+            if (Modal.opener != "") { Modal.restore-seq += 1; }
+        }
+    }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -641,7 +661,7 @@ export component Desktop inherits Window {
         if (id == "Not junk") { return @tr("Not junk"); }
         if (id == "Block sender") { return @tr("Block sender"); }
         if (id == "Junk email") { return @tr("Junk email"); }
-        if (id == "Junk email optionsâ€¦") { return @tr("Junk email optionsâ€¦"); }
+        if (id == "Junk email options…") { return @tr("Junk email options…"); }
         if (id == "Mark read") { return @tr("Mark read"); }
         if (id == "Mark unread") { return @tr("Mark unread"); }
         if (id == "Star") { return @tr("Star"); }
@@ -689,6 +709,9 @@ export component Desktop inherits Window {
         if (id == "Move up") { return @tr("Move up"); }
         if (id == "Move down") { return @tr("Move down"); }
         if (id == "Server rules") { return @tr("Server rules"); }
+        if (id == "Activate") { return @tr("Activate"); }
+        if (id == "Turn off") { return @tr("Turn off"); }
+        if (id == "Turn off and delete") { return @tr("Turn off and delete"); }
         return id;
     }
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
@@ -771,6 +794,7 @@ export component Desktop inherits Window {
                             FlexboxLayout {
                                 flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                                 main := Action {
+                                    focus-id: name;
                                     joined: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
                                     menu-indicator: Toolbar.dropdown(name);
                                     ribbon: true; primary: name == "Compose"; height: 32px; width: self.ribbon-width;
@@ -969,7 +993,7 @@ export component Desktop inherits Window {
                         Rectangle { height:1px; background:Colors.edge; }
                     }
                     if (root.search-indexing || root.search-incomplete) && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
-                        Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for searchâ€¦"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                        Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
@@ -989,7 +1013,7 @@ export component Desktop inherits Window {
                                 if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 VerticalLayout {padding-left: Dir.rtl ? 10px : (r.child ? 32px : 13px);padding-right: Dir.rtl ? (r.child ? 32px : 13px) : 10px;padding-top:9px;padding-bottom:9px;spacing:2px;
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
-                                        if r.count > 1: Text {text:r.expanded ? "â–¾" : (Dir.rtl ? "â—‚" : "â–¸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
+                                        if r.count > 1: Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
                                         if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
                                         Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" && root.rtl ? right : left;}
                                         if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
@@ -1048,7 +1072,7 @@ export component Desktop inherits Window {
                                 mth := TouchArea { mouse-cursor:pointer; clicked => { root.mini-toggle-picker(); } }
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; padding-left: Dir.rtl ? 4px : 6px; padding-right: Dir.rtl ? 6px : 4px; spacing:4px; alignment:start;
                                     Label { text:root.mini-title; font-size:12.5px; font-weight:700; }
-                                    Text { text: root.mini-picker-open ? "â–´" : "â–¾"; font-size:10px; color:Colors.muted; vertical-alignment:center; }
+                                    Text { text: root.mini-picker-open ? "▴" : "▾"; font-size:10px; color:Colors.muted; vertical-alignment:center; }
                                 }
                             }
                             if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:26px; height:26px; hint:@tr("Previous mini-calendar month"); trigger=>{root.mini-shift-month(-1);} }
@@ -1577,7 +1601,7 @@ export component Desktop inherits Window {
                                     || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
-                                    text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
+                                    focus-id: action; text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
                                 if root.mode != "Mail" && action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
                                     command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
                             }
@@ -1608,7 +1632,7 @@ export component Desktop inherits Window {
                                         Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:11.5px; font-weight:500; vertical-alignment:center; }
                                         Rectangle { width:16px; height:16px; border-radius:8px;
                                             background: rmx.has-hover ? Colors.hover : transparent;
-                                            Text { text:"Ã—"; color:Colors.muted; font-size:11px; horizontal-alignment:center; vertical-alignment:center; }
+                                            Text { text:"×"; color:Colors.muted; font-size:11px; horizontal-alignment:center; vertical-alignment:center; }
                                             accessible-role:button; accessible-label:@tr("Remove category {}", c.name);
                                             accessible-action-default => { root.toggle-category(c.name, false); }
                                             rmx := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-category(c.name, false); } }
@@ -1622,7 +1646,7 @@ export component Desktop inherits Window {
                                         Rectangle {width:18px; Image {width:16px;height:16px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
                                         VerticalLayout {alignment:center;spacing:0px;horizontal-stretch:1;
                                             Label {text:a.name;font-weight:600;height:18px;}
-                                            Label {text:a.risky ? @tr("{} Â· Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
+                                            Label {text:a.risky ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
                                         }
                                         if !a.risky: Action {text:@tr("Open");hint:@tr("Open {}", a.name);height:30px;trigger=>{root.attachment("Open",i);}}
                                         Action {text:@tr("Save");hint:@tr("Save {}", a.name);height:30px;trigger=>{root.attachment("Save",i);}}
@@ -1863,7 +1887,7 @@ export component Desktop inherits Window {
                                     border-color: root.ask-before-pictures ? Colors.accent : Colors.muted;
                                     background: root.ask-before-pictures ? Colors.accent : transparent;
                                     if root.ask-before-pictures: Text {
-                                        text: "âœ“";
+                                        text: "✓";
                                         color: Colors.dark ? #1d1633 : white;
                                         font-size: 11px;
                                         font-weight: 700;
@@ -1906,7 +1930,7 @@ export component Desktop inherits Window {
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
                                 Action{text:@tr("Follow system");primary:root.language-mode=="system";trigger=>{root.language("system");}}
                                 Action{text:@tr("English");primary:root.language-mode=="en";trigger=>{root.language("en");}}
-                                Action{text:"Ø§Ù„Ø¹Ø±Ø¨ÙŠØ©";primary:root.language-mode=="ar";trigger=>{root.language("ar");}}
+                                Action{text:"العربية";primary:root.language-mode=="ar";trigger=>{root.language("ar");}}
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
                                 Label{text:@tr("Hijri dates (Umm al-Qura)");color:Colors.body;}
@@ -1934,11 +1958,36 @@ export component Desktop inherits Window {
             }
         }
         if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
-            height:30px; background:Colors.toolbar;
-            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: 16px; padding-right: 16px;
-                Label { text:root.status; color:Colors.body; horizontal-stretch:1; }
-                if root.show-undo && root.mode == "Mail": Action {
-                    text: @tr("Undo"); height: 28px; trigger => { root.show-undo = false; root.cmd("Undo"); }
+            background: Colors.toolbar;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 4px;
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    flex-wrap: no-wrap;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
+                    height: 26px;
+                    spacing: 8px;
+                    Label { text: root.status; color: Colors.body; horizontal-stretch: 1; }
+                    if root.status-details != "": Action {
+                        height: 24px;
+                        text: root.status-details-open ? @tr("Hide details") : @tr("Details");
+                        trigger => { root.status-details-open = !root.status-details-open; }
+                    }
+                    if root.show-undo && root.mode == "Mail": Action {
+                        text: @tr("Undo"); height: 26px; trigger => { root.show-undo = false; root.cmd("Undo"); }
+                    }
+                }
+                if root.status-details != "" && root.status-details-open: TextEdit {
+                    height: 76px;
+                    text: root.status-details;
+                    read-only: true;
+                    wrap: word-wrap;
+                    accessible-label: @tr("Details");
                 }
             }
         }
@@ -1979,7 +2028,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.flyout[0] == "Compose" && root.tools.length > 0: Action {
-                    text: @tr("Junk email optionsâ€¦"); trigger => { root.flyout = []; root.cmd("Junk email optionsâ€¦"); }
+                    text: @tr("Junk email options…"); trigger => { root.flyout = []; root.cmd("Junk email options…"); }
                 }
                 if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose" && root.can-create-rule: Action {
                     text: @tr("Create rule from this message"); trigger => { root.flyout = []; root.cmd("Create rule from this message"); }
@@ -2018,7 +2067,7 @@ export component Desktop inherits Window {
             VerticalLayout { padding: 8px; spacing: 4px;
                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height: 26px; padding-left: Dir.rtl ? 2px : 4px; padding-right: Dir.rtl ? 4px : 2px;
                     Label { text: @tr("Categorize"); font-weight: 600; horizontal-stretch: 1; }
-                    Action { text: "Ã—"; hint: @tr("Close categorize menu"); height: 24px; trigger => { root.cat-menu-open = false; } }
+                    Action { text: "×"; hint: @tr("Close categorize menu"); height: 24px; trigger => { root.cat-menu-open = false; } }
                 }
                 ScrollView { vertical-stretch: 1; content-width: self.width;
                     VerticalLayout { alignment: start; spacing: 2px;
@@ -2029,7 +2078,7 @@ export component Desktop inherits Window {
                                 Rectangle { width: 14px; height: 14px; border-radius: 3px; border-width: 1.5px;
                                     border-color: opt.checked ? (opt.has-color ? opt.swatch : Colors.accent) : Colors.muted;
                                     background: opt.checked ? (opt.has-color ? opt.swatch : Colors.accent) : transparent;
-                                    if opt.checked: Text { text: "âœ“"; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                    if opt.checked: Text { text: "✓"; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                                 }
                                 Rectangle { width: 10px; height: 10px; border-radius: 5px;
                                     background: opt.has-color ? opt.swatch : Colors.chip-ink; }
@@ -2042,8 +2091,8 @@ export component Desktop inherits Window {
                     }
                 }
                 Rectangle { height: 1px; background: Colors.edge; }
-                Action { text: @tr("New categoryâ€¦"); height: 30px; trigger => { root.open-category-dialog(true); } }
-                Action { text: @tr("Manage categoriesâ€¦"); height: 30px; trigger => { root.open-category-dialog(false); } }
+                Action { text: @tr("New category…"); height: 30px; trigger => { root.open-category-dialog(true); } }
+                Action { text: @tr("Manage categories…"); height: 30px; trigger => { root.open-category-dialog(false); } }
             }
         }
     }
@@ -2100,7 +2149,7 @@ export component Desktop inherits Window {
                                 background: self.p.swatch;
                                 border-width: root.cat-edit-color == self.p.code ? 2.5px : 1px;
                                 border-color: root.cat-edit-color == self.p.code ? Colors.ink : Colors.edge;
-                                if root.cat-edit-color == self.p.code: Text { text:"âœ“"; color:white; font-size:12px; font-weight:700; horizontal-alignment:center; vertical-alignment:center; }
+                                if root.cat-edit-color == self.p.code: Text { text:"✓"; color:white; font-size:12px; font-weight:700; horizontal-alignment:center; vertical-alignment:center; }
                                 accessible-role:button; accessible-label:self.p.label;
                                 accessible-action-default => { root.pick-category-color(sw.p.code); }
                                 TouchArea { mouse-cursor:pointer; clicked => { root.pick-category-color(sw.p.code); } }
@@ -2124,6 +2173,7 @@ export component Desktop inherits Window {
     // that uses it first.
     if root.form!="": form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         property <string> conflict-banner: root.rule-conflict;
+        property <bool> conflict-locked: root.rule-conflict-server != "";
         init => { self.focus(); }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
         capture-key-pressed(e) => {
@@ -2150,7 +2200,7 @@ export component Desktop inherits Window {
         Rectangle { width:min(root.rule-conflict-server != "" ? 760px : 580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
-                ScrollView {content-width:self.width;vertical-stretch:1;
+                form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.rule-conflict!="": Label {text:root.rule-conflict;color:Colors.accent;wrap:word-wrap;horizontal-alignment:Dir.start;}
                         if root.rule-conflict-server!="": FlexboxLayout {
@@ -2187,28 +2237,38 @@ export component Desktop inherits Window {
                                 accessible-label: @tr("Your previous draft");
                             }
                         }
-                        for field[i] in root.fields: VerticalLayout{
+                        for field[i] in root.fields: field-row := VerticalLayout{
                             property <bool> is-err: root.rule-error != "" && (i == root.rule-error-index || (field.heading && i == root.rule-error-rule-index));
+                            property <int> err-tick: root.rule-error-reveal;
+                            changed err-tick => {
+                                if (i == root.rule-error-index && root.rule-error != "") {
+                                    form-scroll.content-y = -clamp(
+                                        field-row.y - 24px,
+                                        0px,
+                                        max(0px, form-scroll.content-height - form-scroll.visible-height)
+                                    );
+                                }
+                            }
                             spacing:3px;padding-right:root.mode=="Rules" ? 10px : 0px;
                             Rectangle {
                                 background: is-err ? (Colors.dark ? #3d222c : #fff0f3) : transparent;
                                 border-radius: 4px;
                                 height: 22px;
                                 HorizontalLayout {
-                                    if field.removable && root.rtl: Action {modal:true;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
-                                    if field.draggable && !root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
+                                    if field.removable && root.rtl: Action {modal:true;enabled:!form-modal.conflict-locked;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                    if field.draggable && !root.rtl: RuleGrip { active:!form-modal.conflict-locked; shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
                                     Label{text:field.label;color:is-err ? (Colors.dark ? #ff9288 : #b42318) : (field.advanced || field.heading ? Colors.accent : Colors.body);font-weight:is-err ? 600 : 400;height:22px;horizontal-stretch:1;horizontal-alignment: root.rtl ? right : left;}
-                                    if field.draggable && root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
-                                    if field.removable && !root.rtl: Action {modal:true;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                    if field.draggable && root.rtl: RuleGrip { active:!form-modal.conflict-locked; shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
+                                    if field.removable && !root.rtl: Action {modal:true;enabled:!form-modal.conflict-locked;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
                                 }
                             }
-                            if field.choices.length==0 && !field.multiline && !field.heading && field.suggestions.length==0: LineEdit{
+                            if field.choices.length==0 && !field.multiline && !field.heading && !field.advanced && field.suggestions.length==0: LineEdit{
                                 horizontal-alignment:field.secret ? left : Dir.start;
                                 property <string> shown-value: field.value;
                                 text:self.shown-value;
                                 changed shown-value => { self.text = self.shown-value; }
                                 accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
-                            if field.choices.length==0 && field.suggestions.length>0: VerticalLayout {
+                            if field.choices.length==0 && !field.advanced && field.suggestions.length>0: VerticalLayout {
                                 input := LineEdit {horizontal-alignment:Dir.start;
                                     property <string> shown-value:field.value;
                                     text:self.shown-value;
@@ -2229,9 +2289,37 @@ export component Desktop inherits Window {
                                 edited(s) => { root.change-field(i, s); }
                                 picked(s) => { root.rule-picker-open-index = -1; root.change-field(i, s); }
                             }
-                            if field.advanced: VerticalLayout {
-                                StyledText {text:root.highlight-sieve(advanced-code.text);default-color:Colors.body;default-font-size:12px;}
-                                advanced-code := TextEdit {preferred-height:90px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                            if field.advanced: Rectangle {
+                                background: Colors.list;
+                                border-width: 1px;
+                                border-color: Colors.edge;
+                                border-radius: 6px;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    Label {
+                                        text: @tr("Preserved as-is on save (unsupported command)");
+                                        color: Colors.muted;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        horizontal-alignment: Dir.start;
+                                    }
+                                    ScrollView {
+                                        height: 76px;
+                                        content-width: self.width;
+                                        VerticalLayout {
+                                            alignment: start;
+                                            padding-right: 12px;
+                                            advanced-code := StyledText {
+                                                text: root.highlight-sieve(field.value);
+                                                default-color: Colors.body;
+                                                default-font-size: 12px;
+                                                selectable: true;
+                                                horizontal-alignment: left;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
@@ -2310,6 +2398,66 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;height:32px;
                                 Action{modal:true;text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
+                            }
+                        }
+                    }
+                }
+                if root.rule-preview-open: Rectangle {
+                    height: 158px;
+                    background: Colors.list;
+                    border-width: 1px;
+                    border-color: Colors.edge;
+                    border-radius: 6px;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        FlexboxLayout {
+                            flex-direction: Dir.row;
+                            flex-wrap: no-wrap;
+                            alignment: stretch;
+                            cross-axis-alignment: center;
+                            height: 24px;
+                            spacing: 6px;
+                            Label {
+                                text: @tr("Test rule results") + " · " + root.rule-preview-summary;
+                                font-weight: 600;
+                                font-size: 12.5px;
+                                horizontal-stretch: 1;
+                            }
+                            Action {
+                                modal: true;
+                                text: "×";
+                                hint: @tr("Close results");
+                                height: 22px;
+                                min-btn-width: 26px;
+                                trigger => { root.rule-preview-open = false; }
+                            }
+                        }
+                        if root.rule-preview-note != "": Label {
+                            text: root.rule-preview-note;
+                            color: Colors.accent;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                            max-height: 34px;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.width;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 2px;
+                                padding-right: 12px;
+                                if root.rule-preview-items.length == 0: Label {
+                                    text: @tr("No matching messages in this inbox.");
+                                    color: Colors.muted;
+                                    font-size: 12px;
+                                }
+                                for item in root.rule-preview-items: Label {
+                                    text: item;
+                                    color: Colors.body;
+                                    font-size: 12px;
+                                    height: 18px;
+                                }
                             }
                         }
                     }

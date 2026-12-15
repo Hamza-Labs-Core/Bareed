@@ -1567,7 +1567,7 @@ fn start() -> Result<()> {
                 let weak = ui.as_weak();
                 let queue = check_queue.clone();
                 let form = w.form_version;
-                rule_timer.start(TimerMode::SingleShot, Duration::from_millis(700), move || {
+                rule_timer.start(TimerMode::SingleShot, Duration::from_millis(3500), move || {
                     if let Some(ui) = weak.upgrade() {
                         with_state(|w| {
                             if form != w.form_version || ui.get_busy() { return }

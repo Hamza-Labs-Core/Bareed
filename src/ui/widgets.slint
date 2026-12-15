@@ -18,6 +18,8 @@ export global Colors {
 }
 export global Modal {
     in-out property <bool> open;
+    in-out property <string> opener;
+    in-out property <int> restore-seq;
 }
 export global Dir {
     in-out property <bool> rtl;
@@ -201,12 +203,25 @@ export component Action inherits Rectangle {
         }
     }
     in property <bool> modal: false;
+    in property <string> focus-id;
+    property <int> modal-restore: Modal.restore-seq;
+    changed modal-restore => {
+        if (!Modal.open && !root.modal && root.focus-id != "" && Modal.opener == root.focus-id) {
+            keys.focus();
+            Modal.opener = "";
+        }
+    }
     keys := FocusScope {
         enabled: root.enabled && (root.modal || !Modal.open);
         changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (e.text == Key.Escape) { Tips.dismiss(); }
-            if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
+            if (e.text == Key.Return || e.text == " ") {
+                Tips.dismiss();
+                if (!root.modal && root.focus-id != "") { Modal.opener = root.focus-id; }
+                root.trigger();
+                return accept;
+            }
             return reject;
         }
     }
@@ -216,11 +231,16 @@ export component Action inherits Rectangle {
         mouse-cursor: pointer;
         changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
-        clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
+        clicked => {
+            if (!root.preserve-focus) { keys.focus(); }
+            if (!root.modal && root.focus-id != "") { Modal.opener = root.focus-id; }
+            root.trigger();
+        }
     }
 }
 export component IconAction inherits Action {
     in property <string> command;
+    focus-id: command;
     property <Tool> tool: Toolbar.lookup(command);
     icon: tool.icon;
     hint: tool.hint;

@@ -2897,6 +2897,10 @@ impl Workspace {
         ui.set_rule_draft_open(true);
         ui.set_rule_error_rule_index(-1);
         ui.set_rule_picker_open_index(-1);
+        ui.set_rule_preview_open(false);
+        ui.set_rule_preview_summary("".into());
+        ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_items(model(vec![]));
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
         self.fields = fields;
@@ -2943,6 +2947,10 @@ impl Workspace {
         ui.set_rule_draft_open(true);
         ui.set_rule_error_rule_index(-1);
         ui.set_rule_picker_open_index(-1);
+        ui.set_rule_preview_open(false);
+        ui.set_rule_preview_summary("".into());
+        ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_items(model(vec![]));
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
         self.fields.clear();
@@ -6971,6 +6979,7 @@ mod view_tests {
             store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
+            ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
             w.conversations = conversations;
             w.refresh(&ui).unwrap();
@@ -7711,7 +7720,6 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     #[test]
     fn review_remove_after_advanced() {
         let mut v = completion_editor(r#"x-test; if allof (exists "From", exists "To") { discard; }"#);
-        v.w.fields.iter_mut().find(|f| f.advanced).unwrap().value = "x-test; x-extra;".into();
         let i =
             v.w.fields
                 .iter()
@@ -7720,7 +7728,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.w.submit_server(&format!("Remove {i}"), &v.ui).unwrap();
         assert_eq!(
             review_save(&mut v),
-            r#"x-test; x-extra; if allof ( exists "To") { discard; }"#
+            r#"x-test; if allof ( exists "To") { discard; }"#
         );
     }
     #[test]
@@ -8451,6 +8459,9 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "Move up",
             "Move down",
             "Server rules",
+            "Activate",
+            "Turn off",
+            "Turn off and delete",
         ] {
             assert!(
                 tr_action_body.contains(&format!("if (id == \"{action}\")")),
@@ -8485,6 +8496,548 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             assert!(!auth.starts_with("NO "), "rtl={rtl} raw NO response shown: {auth}");
             assert!(v.ui.get_status_details().contains("Authentication failed"), "rtl={rtl} details missing raw auth error");
         }
+    }
+    #[test]
+    fn r6_single_active_appends_new_and_confirms_activation_and_deactivation() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let rc_script = r#"if header :is "Subject" "rc" { keep; }"#;
+        let extra_script = r#"if header :is "Subject" "extra" { keep; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "roundcube", "enabled": true, "script": rc_script, "structured": true},
+                    {"id": "extra", "enabled": false, "script": extra_script, "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        // Header subtitle must truthfully describe single-active behavior (not claim all scripts run).
+        let hdr = v.ui.get_rows().iter().find(|r| r.title.starts_with("Server rules")).unwrap();
+        assert!(
+            hdr.subtitle.contains("roundcube") || hdr.subtitle.to_lowercase().contains("active"),
+            "header subtitle must be truthful about singleActive script: {}",
+            hdr.subtitle
+        );
+        // 1. Clicking New on a singleActive server with an active script appends to the active script by default.
+        let hdr_idx = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "update", "New on singleActive with active script should append to active script");
+        assert_eq!(req["change"]["before"]["id"], "roundcube");
+        assert!(req["change"]["patch"]["script"].as_str().unwrap().contains("rc"));
+        v.w.close_form(&v.ui);
+
+        // 2. Activating an inactive script while roundcube is active must prompt confirmation naming roundcube.
+        let extra_idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(extra_idx, &v.ui).unwrap();
+        let immediate = v.command("Toggle").unwrap();
+        assert!(immediate.is_none(), "Toggle on inactive singleActive script must confirm first, not send SETACTIVE immediately");
+        assert!(!v.ui.get_form().is_empty(), "confirmation modal must open");
+        assert!(
+            v.ui.get_status().contains("roundcube") || v.ui.get_form_title().contains("roundcube") || v.ui.get_rule_conflict().contains("roundcube"),
+            "confirmation must name the script that will be turned off (roundcube)"
+        );
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let mut sv = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&sv.ui);
+                sv.command("Rules").unwrap();
+                sv.run(Lane::List);
+                sv.w.server_result(
+                    "a",
+                    Ok(json!({
+                        "capabilities": {"sieve": "fileinto", "singleActive": true},
+                        "rules": [
+                            {"id": "roundcube", "enabled": true, "script": rc_script, "structured": true},
+                            {"id": "extra", "enabled": false, "script": extra_script, "structured": true}
+                        ]
+                    })),
+                    &sv.ui,
+                );
+                sv.run(Lane::List);
+                let ei = sv.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+                sv.w.pick(ei, &sv.ui).unwrap();
+                sv.command("Toggle").unwrap();
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "activate-confirm-ar.png" } else { "activate-confirm-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+        let confirmed = v.w.submit_server("Activate", &v.ui).unwrap().unwrap();
+        assert_eq!(confirmed["change"]["kind"], "toggle");
+        assert_eq!(confirmed["change"]["enabled"], true);
+        v.w.close_form(&v.ui);
+
+        // 3. Turning off the active script must also confirm before sending SETACTIVE "".
+        let rc_idx = v.ui.get_rows().iter().position(|r| r.title == "roundcube").unwrap();
+        v.w.pick(rc_idx, &v.ui).unwrap();
+        let immediate_off = v.command("Toggle").unwrap();
+        assert!(immediate_off.is_none(), "Deactivating the only active script must confirm before SETACTIVE \"\"");
+        assert!(!v.ui.get_form().is_empty(), "deactivation confirmation modal must open");
+        let confirmed_off = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+        assert_eq!(confirmed_off["change"]["kind"], "toggle");
+        assert_eq!(confirmed_off["change"]["enabled"], false);
+    }
+    #[test]
+    fn r6_unsupported_sieve_command_is_readonly_card_not_textedit() {
+        let slint = include_str!("ui/desktop.slint");
+        let adv_line = slint.lines().find(|l| l.contains("advanced-code :=")).unwrap();
+        assert!(
+            !adv_line.contains("TextEdit") && !adv_line.contains("LineEdit"),
+            "unsupported Sieve command must not use an editable raw text box: {adv_line}"
+        );
+        let src = r#"if header :is "Subject" "old" { x-future :tag "body"; keep; }"#;
+        let mut v = completion_editor(src);
+        let adv = v.w.fields.iter_mut().find(|f| f.advanced).unwrap();
+        adv.value = "hacked;".into();
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "new".into();
+        let saved = review_save(&mut v);
+        assert!(
+            saved.contains(r#"x-future :tag "body";"#) && !saved.contains("hacked"),
+            "unsupported command must be preserved byte-for-byte: {saved}"
+        );
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            let card_src = r#"if exists "Subject" { x-future :tag "body"; keep; }"#;
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let sv = completion_localized_editor(card_src, rtl);
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "unsupported-card-ar.png" } else { "unsupported-card-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_conflict_load_server_ignores_invalid_draft_and_disables_structural_edits() {
+        let base = r#"require ["vacation","vacation-seconds"]; vacation :seconds 3600 "out";"#;
+        let remote = r#"require ["vacation","vacation-seconds"]; vacation :seconds 7200 "away";"#;
+        let mut v = completion_editor(base);
+        v.w.fields.iter_mut().find(|f| f.value == "out").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict":true,"capabilities":{"sieve":"vacation vacation-seconds"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+            &v.ui,
+        );
+        // Make the draft invalid (bad interval number), then click Load server version: must NOT be blocked!
+        v.w.fields.iter_mut().find(|f| f.label.trim() == "Interval").unwrap().value = "abc".into();
+        // Structural edits during conflict must be rejected cleanly without mutating.
+        assert!(v.w.submit_server("Add", &v.ui).is_err(), "Add must be blocked during conflict");
+        assert!(v.w.submit_server("Remove 1", &v.ui).is_err(), "Remove must be blocked during conflict");
+        assert!(v.w.submit_server("Up 1", &v.ui).is_err(), "Up must be blocked during conflict");
+        // Now Load server version must succeed even though draft has invalid number "abc"!
+        v.w.submit_server("Load server version", &v.ui)
+            .expect("Load server version must not validate draft first");
+        assert!(v.w.fields.iter().any(|f| f.value == "away"), "server version must load");
+        assert!(v.ui.get_rule_conflict_mine().contains("mine"), "previous draft must be preserved");
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            let two_base = "keep;\nstop;\nif header :is \"Subject\" \"old\" { keep; }\n";
+            let two_remote = "keep;\nstop;\nif header :is \"Subject\" \"theirs\" { keep; }\n";
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let mut sv = completion_localized_editor(two_base, rtl);
+                sv.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+                let _ = sv.w.submit_server("Save", &sv.ui).unwrap().unwrap();
+                sv.w.server_result(
+                    "a",
+                    Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":two_remote}]})),
+                    &sv.ui,
+                );
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "conflict-disabled-ar.png" } else { "conflict-disabled-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_test_rule_results_scrollable_not_truncated_in_footer() {
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let titles: Vec<String> = (1..=15).map(|i| format!("Matching email #{i}")).collect();
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": titles, "serverOnly": 3, "total": 20})),
+            &v.ui,
+        );
+        assert!(
+            v.ui.get_status().lines().count() <= 2,
+            "Test-rule results must not dump 15 lines into the 54px footer: {}",
+            v.ui.get_status()
+        );
+        assert!(v.ui.get_rule_preview_open(), "scrollable results card must open");
+        assert_eq!(v.ui.get_rule_preview_items().row_count(), 15, "all 15 matched emails must be listed");
+        assert!(v.ui.get_rule_preview_summary().contains("15 / 20"));
+        assert!(v.ui.get_rule_preview_note().contains("checked on the server"));
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let mut sv = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+                sv.w.server_result(
+                    "a",
+                    Ok(json!({"preview": titles, "serverOnly": 3, "total": 20})),
+                    &sv.ui,
+                );
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "results-ar.png" } else { "results-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_main_rules_view_shows_expandable_details_on_connection_error() {
+        let slint = include_str!("ui/desktop.slint");
+        let bar_start = slint.find(r#"if root.status!="" && root.form=="" && !root.cat-manage-open:"#).unwrap();
+        let bar_end = slint[bar_start..].find("if root.flyout.length").unwrap() + bar_start;
+        let main_bar = &slint[bar_start..bar_end];
+        assert!(
+            main_bar.contains("status-details"),
+            "Main Rules view status bar must include expandable Details control"
+        );
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Err("No connection could be made because the target machine actively refused it. (os error 10061)".into()),
+                &v.ui,
+            );
+            assert!(v.ui.get_form().is_empty());
+            assert!(v.ui.get_status_details().contains("10061"));
+            if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+                use slint::ComponentHandle;
+                v.ui.set_status_details_open(true);
+                v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "main-details-ar.png" } else { "main-details-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_inline_syntax_error_maps_against_submitted_script_after_require_shift() {
+        let src = "if header :is \"Subject\" \"a\" { keep; }\nif header :is \"Subject\" \"b\" { keep; }\n";
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto regex", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        // Changing rule 1 Match type to Regular expression causes collect() to prepend `require "regex";\n`,
+        // shifting rule 2 from line 2 to line 3 in the submitted script!
+        let mt = v.w.fields.iter().position(|f| f.label.trim() == "Match type").unwrap();
+        v.w.edit_field(mt, "Regular expression".into(), &v.ui);
+        let rev = v.w.rule_edited(mt as i32, &v.ui).unwrap();
+        let req = v.w.rule_check(rev, &v.ui).expect("rule_check should produce request");
+        let submitted = req["change"]["patch"]["script"].as_str().unwrap();
+        assert!(submitted.lines().next().unwrap().contains("require"), "expected require line added: {submitted}");
+        assert!(submitted.lines().nth(2).unwrap().contains("\"b\""), "rule 2 should be on line 3: {submitted}");
+        v.w.rule_checked(Some(rev), Err(r#"NO "line 3: Invalid test""#.into()), &v.ui);
+        let err_idx = v.ui.get_rule_error_index() as usize;
+        let b_idx = v.w.fields.iter().position(|f| f.value == "b").unwrap();
+        let b_heading = (0..=b_idx).rev().find(|&k| v.w.fields[k].heading).unwrap();
+        assert!(
+            err_idx >= b_heading && err_idx <= b_idx,
+            "line 3 error should map to rule 2 ({b_heading}..={b_idx}), got {err_idx}"
+        );
+    }
+    #[test]
+    fn r6_live_syntax_check_debounced_and_rate_capped_while_explicit_check_works() {
+        let main_rs = include_str!("main.rs");
+        assert!(
+            !main_rs.contains("Duration::from_millis(700)"),
+            "live syntax check debounce must not be 700ms (fail2ban lockout risk)"
+        );
+        let src = r#"if header :is "Subject" "old" { keep; }"#;
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        let mut fired = 0;
+        for n in 0..6 {
+            v.w.edit_field(val_idx, format!("v{n}").into(), &v.ui);
+            let rev = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+            if v.w.rule_check(rev, &v.ui).is_some() {
+                fired += 1;
+            }
+        }
+        assert!(fired <= 1, "rapid live checks must be rate-capped, fired {fired} times");
+        // Explicit Check button must still work immediately!
+        let explicit = v.w.submit_server("Check", &v.ui).unwrap();
+        assert!(explicit.is_some(), "explicit Check button must still work immediately");
+    }
+    #[test]
+    fn r6_delete_active_script_offers_turn_off_and_delete_and_translates_no_active() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            actions.iter().any(|a| a == "Turn off and delete"),
+            "deleting active singleActive script must offer 'Turn off and delete', got {actions:?}"
+        );
+        let req = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "deactivate-and-delete");
+        // Also check NO (ACTIVE) fallback error mapping in EN and AR.
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            v.w.server_result("a", Err(r#"NO (ACTIVE) "Cannot delete active script""#.into()), &v.ui);
+            let st = v.ui.get_status().to_string();
+            assert!(!st.starts_with("NO "), "raw NO (ACTIVE) leaked: {st}");
+            if rtl {
+                assert!(st.contains("أوقف"), "missing Arabic active-delete hint: {st}");
+            } else {
+                assert!(st.contains("Turn this rule off before deleting it"), "missing EN active-delete hint: {st}");
+            }
+        }
+    }
+    #[test]
+    fn r6_focus_restores_to_opener_and_full_tab_shift_tab_with_header_picker() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": r#"if exists "Subject" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let row_idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(row_idx, &v.ui).unwrap();
+        let weak = v.ui.as_weak();
+        let reopened = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let reopened_c = reopened.clone();
+        v.ui.on_cmd(move |c| {
+            if c == "Edit" {
+                reopened_c.set(reopened_c.get() + 1);
+            }
+        });
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                if let Some(u) = weak.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edit_pos = slint::LogicalPosition::new(487.0, 59.0);
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: edit_pos });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: edit_pos, button: slint::platform::PointerEventButton::Left });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: edit_pos, button: slint::platform::PointerEventButton::Left });
+        update_timers_and_animations();
+        assert_eq!(reopened.get(), 1, "clicking Edit toolbar button should trigger Edit");
+        v.command("Edit").unwrap();
+        let ui = &v.ui;
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+        };
+        assert!(!ui.get_form().is_empty());
+        // Expand header picker and cycle Tab + Backtab repeatedly; minimize button must NEVER get focus!
+        let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
+        ui.set_rule_picker_open_index(hdr_idx as i32);
+        update_timers_and_animations();
+        for _ in 0..24 {
+            press(Key::Tab.into());
+            let shot = ui.window().take_snapshot().unwrap();
+            let min_focus_px = (0..38)
+                .flat_map(|y| (990..1035).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert_eq!(min_focus_px, 0, "Tab escaped modal with HeaderPicker open");
+        }
+        for _ in 0..24 {
+            press(Key::Backtab.into());
+            let shot = ui.window().take_snapshot().unwrap();
+            let min_focus_px = (0..38)
+                .flat_map(|y| (990..1035).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert_eq!(min_focus_px, 0, "Shift+Tab escaped modal with HeaderPicker open");
+        }
+        // First Escape closes HeaderPicker; second Escape closes modal and restores focus to Edit button!
+        press(Key::Escape.into());
+        assert_eq!(ui.get_rule_picker_open_index(), -1, "first Escape closes HeaderPicker");
+        assert!(!ui.get_form().is_empty(), "modal stays open when Escape closes HeaderPicker");
+        press(Key::Escape.into());
+        assert!(ui.get_form().is_empty(), "second Escape closes modal");
+        // Pressing Space/Enter on the restored Edit button must trigger Edit again!
+        press(" ".into());
+        assert_eq!(reopened.get(), 2, "focus must return to the Edit button that opened the modal");
+        ui.hide().unwrap();
+    }
+    #[test]
+    fn r6_arabic_server_diagnostic_translated_and_load_notice_shown_once() {
+        // 1. Arabic syntax error must translate recognized diagnostic ("Invalid test"), keeping raw in Details.
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+            v.w.server_result("a", Err(r#"NO "line 1: Invalid test""#.into()), &v.ui);
+            assert!(
+                !v.ui.get_rule_error().contains("Invalid test"),
+                "Arabic inline error leaked English diagnostic: {}",
+                v.ui.get_rule_error()
+            );
+            assert!(
+                !v.ui.get_status().contains("Invalid test"),
+                "Arabic status leaked English diagnostic: {}",
+                v.ui.get_status()
+            );
+            assert!(
+                v.ui.get_status_details().contains("Invalid test"),
+                "raw server diagnostic must be preserved in Details"
+            );
+        }
+        // 2. Load server version notice must appear once (not both above and below the editor).
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":r#"if header :is "Subject" "theirs" { keep; }"#}]})),
+            &v.ui,
+        );
+        v.w.submit_server("Load server version", &v.ui).unwrap();
+        assert!(!v.ui.get_rule_conflict().is_empty(), "notice should appear in top banner");
+        assert!(
+            v.ui.get_status().is_empty(),
+            "Load server version notice must not be duplicated in footer status: {}",
+            v.ui.get_status()
+        );
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,_rtl:bool)->View {

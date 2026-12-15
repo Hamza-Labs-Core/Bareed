@@ -404,6 +404,15 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
     Script::parse(&out)?;
     Ok(out)
 }
+pub(super) fn append_rule(existing: &str, addition: &str, caps: &str) -> Result<String> {
+    let sep = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = existing.trim_end_matches(['\r', '\n']).to_owned();
+    if !out.is_empty() {
+        out.push_str(sep);
+    }
+    out.push_str(addition.trim_start_matches(['\r', '\n']));
+    requirements(out, caps)
+}
 pub(super) fn remove_test(source: &str, index: usize) -> Result<String> {
     let ast = Script::parse(source)?;
     let parent = ast
@@ -474,8 +483,8 @@ impl Editor {
             };
             let title = format!("{indent}{}  {name}", i + 1);
             if n.advanced && advanced > 0 {
-                let mut f = multiline_field(
-                    &format!("{indent}{} · {}", tr(ui, "Advanced"), n.key),
+                let mut f = field(
+                    &format!("{indent}{} · {}", tr(ui, "Unsupported command"), n.key),
                     ast.source[n.span.clone()].into(),
                 );
                 f.advanced = true;

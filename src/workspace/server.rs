@@ -1,12 +1,14 @@
 use super::*;
 use crate::server_rules::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 mod editor;
 use editor::Editor;
 #[derive(Default)]
 pub(super) struct State {
     revision: u64,
     cache: HashMap<String, (std::time::Instant, Value)>,
+    live_check_times: VecDeque<std::time::Instant>,
+    last_live_checked: Option<String>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
 }
@@ -82,6 +84,10 @@ impl Workspace {
                 _ => a.email.split_once('@').map_or("IMAP", |(_, s)| s),
             };
             let unavailable = !supported(a) || data["unsupported"] == true;
+            let single_active = data["capabilities"]["singleActive"] == true;
+            let active_name = data["rules"]
+                .as_array()
+                .and_then(|rs| rs.iter().find(|r| enabled(r)).map(label));
             let note = if gmail(a) {
                 tr(ui, "Gmail filters: coming soon")
             } else if unavailable {
@@ -93,6 +99,21 @@ impl Workspace {
                         "Server rules not supported"
                     },
                 )
+            } else if single_active {
+                if let Some(name) = active_name.as_deref() {
+                    crate::i18n::tr_fmt(
+                        "Active script \"{}\" runs on {}'s servers, even when Bareed is closed. Only one script can be active.",
+                        &[
+                            &crate::bidi::strip_bidi_controls(name),
+                            &crate::bidi::safe_identity(provider),
+                        ],
+                    )
+                } else {
+                    crate::i18n::tr_fmt(
+                        "No script is active yet. Activate a script to run rules on {}'s servers when Bareed is closed.",
+                        &[&crate::bidi::safe_identity(provider)],
+                    )
+                }
             } else {
                 tr(ui, "Run on %1's servers, even when Bareed is closed.")
                     .replace("%1", &crate::bidi::safe_identity(provider))
@@ -122,6 +143,12 @@ impl Workspace {
                         ui,
                         if locked(r) {
                             "Edit in Outlook on the web"
+                        } else if single_active {
+                            if enabled(r) {
+                                "Active — runs on server"
+                            } else {
+                                "Inactive — does not run"
+                            }
                         } else if enabled(r) {
                             "Enabled"
                         } else {
@@ -261,7 +288,35 @@ impl Workspace {
             return Ok(None);
         }
         let change = match action {
-            "Toggle" => json!({"kind":"toggle","enabled":!enabled(&before),"before":before}),
+            "Toggle" => {
+                let single_active = self
+                    .server
+                    .cache
+                    .get(account)
+                    .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
+                let turning_on = !enabled(&before);
+                if single_active {
+                    if !turning_on {
+                        self.confirm_server_toggle(account, before, false, None, ui)?;
+                        return Ok(None);
+                    }
+                    let other_active = self
+                        .server
+                        .cache
+                        .get(account)
+                        .and_then(|(_, d)| d["rules"].as_array())
+                        .and_then(|rs| {
+                            rs.iter()
+                                .find(|r| enabled(r) && rid(r) != rid(&before))
+                                .map(label)
+                        });
+                    if other_active.is_some() {
+                        self.confirm_server_toggle(account, before, true, other_active, ui)?;
+                        return Ok(None);
+                    }
+                }
+                json!({"kind":"toggle","enabled":turning_on,"before":before})
+            }
             "Move up" | "Move down" => {
                 return self.move_rule(&row, if action == "Move up" { -1 } else { 1 })
             }
@@ -358,29 +413,46 @@ impl Workspace {
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
         if let Some(list) = data["preview"].as_array() {
-            let titles = list
+            let items: Vec<slint::SharedString> = list
                 .iter()
                 .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut text = format!("{} / {}", list.len(), data["total"]);
+                .map(|s| crate::bidi::strip_bidi_controls(s).into())
+                .collect();
+            let summary_line = format!("{} / {}", items.len(), data["total"]);
+            let mut notes = Vec::new();
             if let Some(n) = data["needsBody"].as_u64().filter(|n| *n > 0) {
-                text.push_str(&format!("  \u{b7}  {n} {}", tr(ui, "needs message body")));
+                notes.push(format!("{n} {}", tr(ui, "needs message body")));
             }
             if let Some(n) = data["serverOnly"].as_u64().filter(|n| *n > 0) {
-                text.push_str(&format!(
-                    "  \u{b7}  {n} \u{2014} {}",
+                notes.push(format!(
+                    "{n} \u{2014} {}",
                     tr(
                         ui,
                         "Can't tell here; this rule will be checked on the server"
                     )
                 ));
             }
-            text.push('\n');
-            text.push_str(&titles);
-            ui.set_status(text.clone().into());
+            let note_line = notes.join("  \u{b7}  ");
+            let header_line = if note_line.is_empty() {
+                summary_line.clone()
+            } else {
+                format!("{summary_line}  \u{b7}  {note_line}")
+            };
             if ui.get_form().is_empty() {
-                ui.set_body(text.into())
+                let titles = items
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let full = format!("{header_line}\n{titles}");
+                ui.set_status(header_line.into());
+                ui.set_body(full.into());
+            } else {
+                ui.set_rule_preview_summary(summary_line.into());
+                ui.set_rule_preview_note(note_line.into());
+                ui.set_rule_preview_items(model(items));
+                ui.set_rule_preview_open(true);
+                ui.set_status("".into());
             }
             return;
         }
