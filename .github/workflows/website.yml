@@ -23,11 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check public assets
         run: |
           cargo xtask verify-feed
@@ -38,6 +38,11 @@ jobs:
             test -s "website/$image.png"
           done
           test -s website/logo.svg
+          test -s website/fonts/OFL.txt
+          # Slint's royalty-free licence: the attribution badge on the download page.
+          test -s website/MadeWithSlint-logo-dark.svg
+          grep -q 'MadeWithSlint-logo-dark.svg' website/index.html
+          grep -q 'MadeWithSlint-logo-dark.svg' website/ar/index.html
           grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/index.html
           grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/ar/index.html
       - name: Check organization access
@@ -48,7 +53,7 @@ jobs:
           : "${CLOUDFLARE_API_TOKEN:?Allow Bareed to use CLOUDFLARE_API_TOKEN}"
           : "${CLOUDFLARE_ACCOUNT_ID:?Allow Bareed to use CLOUDFLARE_ACCOUNT_ID}"
       - name: Publish static assets to Cloudflare Workers
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
