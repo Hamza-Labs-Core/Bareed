@@ -38,6 +38,11 @@ jobs:
             test -s "website/$image.png"
           done
           test -s website/logo.svg
+          test -s website/fonts/OFL.txt
+          # Slint's royalty-free licence: the attribution badge on the download page.
+          test -s website/MadeWithSlint-logo-dark.svg
+          grep -q 'MadeWithSlint-logo-dark.svg' website/index.html
+          grep -q 'MadeWithSlint-logo-dark.svg' website/ar/index.html
           grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/index.html
           grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/ar/index.html
       - name: Check organization access

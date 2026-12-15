@@ -649,6 +649,13 @@
     gap: 16px;
   }
 
+  /* Slint's attribution badge, unmodified (CC-BY-ND-4.0), served from this site. */
+  .made-with-slint img {
+    display: block;
+    height: 40px;
+    width: auto;
+  }
+
   .btn-github {
     display: inline-flex;
     align-items: center;

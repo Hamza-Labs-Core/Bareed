@@ -9,7 +9,7 @@ on:
         required: false
   pull_request:
   push:
-    paths: ['src/**', 'Cargo.*', 'build.rs', 'packaging/**', 'assets/**', 'xtask/**', '.cargo/**', 'website/logo*', 'website/bareed.ico', '.github/workflows/desktop.yml']
+    paths: ['src/**', 'Cargo.*', 'build.rs', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'packaging/**', 'assets/**', 'xtask/**', '.cargo/**', 'website/logo*', 'website/bareed.ico', '.github/workflows/desktop.yml']
     branches: [main]
 permissions:
   contents: read
@@ -52,6 +52,9 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo test --locked -p xtask
+      # THIRD-PARTY-NOTICES.txt must match Cargo.lock, and every shipped
+      # dependency's licence must be on the MPL-compatible allowlist.
+      - run: cargo xtask notices --check
       - run: cargo build --release --locked
       - if: runner.os == 'Linux'
         run: |

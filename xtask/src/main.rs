@@ -17,6 +17,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod notices;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const TARGETS: [&str; 3] = ["windows-x64", "macos-arm64", "linux-x64"];
@@ -41,6 +43,8 @@ const USAGE: &str = "usage: cargo xtask <task>
   sign-legacy <dir>       sign website/update.json with the local Windows key
   verify-feed             check both feeds' signatures and the download links
   keygen <secret-file>    make a release key; writes the secret, prints the public key
+  notices [--check]       write THIRD-PARTY-NOTICES.txt from Cargo.lock; --check fails if it
+                          is stale or a dependency's licence is not on the allowlist
 
 targets: windows-x64, macos-arm64, linux-x64";
 
@@ -81,6 +85,8 @@ fn run(args: &[&str]) -> Result {
         }
         ["verify-feed"] => verify_feed(),
         ["keygen", secret] => keygen(Path::new(secret)),
+        ["notices"] => write_notices(false),
+        ["notices", "--check"] => write_notices(true),
         _ => Err(USAGE.into()),
     }
 }
@@ -180,6 +186,9 @@ fn package(target: &str) -> Result {
     };
     fs::write(assets.join(".bareed-version"), format!("{version}\n"))?;
     copy("assets/fonts/OFL.txt", assets.join("OFL-NotoSansArabic.txt"))?;
+    // Bareed's own licence and the licences of everything it ships.
+    copy("LICENSE", assets.join("LICENSE.txt"))?;
+    copy(notices::FILE, assets.join(notices::FILE))?;
     copy("README.md", dir.join("README.md"))?;
     if target == "macos-arm64" {
         codesign(&dir.join("Bareed.app"))?;
@@ -210,7 +219,14 @@ fn setup(target: &str, test: bool) -> Result {
         tar.follow_symlinks(false);
         match target {
             "windows-x64" => {
-                for name in ["Bareed.exe", ".bareed-version", "README.md", "OFL-NotoSansArabic.txt"] {
+                for name in [
+                    "Bareed.exe",
+                    ".bareed-version",
+                    "README.md",
+                    "OFL-NotoSansArabic.txt",
+                    "LICENSE.txt",
+                    notices::FILE,
+                ] {
                     tar.append_path_with_name(folder.join(name), format!("app/{name}"))?;
                 }
             }
@@ -278,27 +294,28 @@ fn test_setup(target: &str) -> Result {
         }
         status(c)?;
     }
-    let (app, extra, ofl) = match target {
+    let (app, extra, assets) = match target {
         "windows-x64" => (
             h.join("Local/Programs/Bareed/current/Bareed.exe"),
             h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk"),
-            h.join("Local/Programs/Bareed/current/OFL-NotoSansArabic.txt"),
+            h.join("Local/Programs/Bareed/current"),
         ),
         "macos-arm64" => {
             exec("codesign", &[&"--verify", &h.join("Applications/Bareed.app")])?;
             (
                 h.join("Applications/Bareed.app/Contents/MacOS/Bareed"),
                 h.join("Applications/Bareed.app/Contents/Info.plist"),
-                h.join("Applications/Bareed.app/Contents/Resources/OFL-NotoSansArabic.txt"),
+                h.join("Applications/Bareed.app/Contents/Resources"),
             )
         }
         _ => (
             h.join(".local/opt/Bareed/current/Bareed"),
             h.join(".local/share/applications/dev.hamzalabs.bareed.desktop"),
-            h.join(".local/opt/Bareed/current/OFL-NotoSansArabic.txt"),
+            h.join(".local/opt/Bareed/current"),
         ),
     };
-    for file in [&app, &extra, &ofl] {
+    let licences = ["OFL-NotoSansArabic.txt", "LICENSE.txt", notices::FILE].map(|f| assets.join(f));
+    for file in [&app, &extra].into_iter().chain(&licences) {
         if fs::metadata(file).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err(format!("Setup did not install {}", file.display()).into());
         }
@@ -570,6 +587,46 @@ fn keygen(secret: &Path) -> Result {
     Ok(())
 }
 
+/// Build THIRD-PARTY-NOTICES.txt, or check the committed one is current.
+fn write_notices(check: bool) -> Result {
+    // Every platform's packages, once each.
+    let mut names = std::collections::BTreeSet::new();
+    for platform in notices::PLATFORMS {
+        names.extend(notices::tree("bareed-desktop", platform)?);
+    }
+    let packages = notices::shipped(&notices::metadata()?, &names)?;
+    let mut bad = notices::violations(&packages);
+    bad.extend(notices::missing_bundled(&packages));
+    if !bad.is_empty() {
+        return Err(format!(
+            "Dependencies Bareed (MPL-2.0) cannot ship as they are:\n  {}",
+            bad.join("\n  ")
+        )
+        .into());
+    }
+    let text = notices::render(&packages, &bundled_extras()?)?;
+    if check {
+        let committed = fs::read_to_string(notices::FILE).unwrap_or_default();
+        if !notices::same(&committed, &text) {
+            return Err(format!("{} is out of date: run cargo xtask notices and commit it", notices::FILE).into());
+        }
+        println!("{} is current: {} packages, all licences allowed", notices::FILE, packages.len());
+    } else {
+        fs::write(notices::FILE, &text)?;
+        println!("wrote {}: {} packages", notices::FILE, packages.len());
+    }
+    Ok(())
+}
+
+/// Parts of Bareed that are not crates but ship in it, with their licences.
+fn bundled_extras() -> Result<Vec<(&'static str, &'static str, String)>> {
+    Ok(vec![(
+        "Noto Sans Arabic font (assets/fonts/NotoSansArabic-Variable.ttf)",
+        "OFL-1.1",
+        fs::read_to_string("assets/fonts/OFL.txt")?,
+    )])
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -640,6 +697,25 @@ mod tests {
             }
         }
         assert!(point_at("<p>No links</p>", "0.6.30").is_err());
+    }
+
+    #[test]
+    fn site_footers_carry_the_licence_and_the_slint_badge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let badge = root.join("website/MadeWithSlint-logo-dark.svg");
+        let slint = fs::read(&badge).unwrap();
+        assert!(slint.starts_with(b"<svg") && slint.len() > 1000, "the badge is the local, unmodified SVG");
+        for (page, prefix) in [("website/index.html", ""), ("website/ar/index.html", "../")] {
+            let html = fs::read_to_string(root.join(page)).unwrap();
+            let footer = &html[html.find("<footer").unwrap()..html.find("</footer>").unwrap()];
+            assert!(footer.contains("https://github.com/Hamza-Labs-Core/Bareed/blob/main/LICENSE"), "{page}");
+            assert!(footer.contains("MPL-2.0"), "{page}");
+            assert!(footer.contains(&format!("src=\"{prefix}MadeWithSlint-logo-dark.svg\"")), "{page}");
+            assert!(footer.contains("href=\"https://slint.dev\""), "{page}");
+            // Nothing in the footer loads from another site.
+            assert!(!footer.contains("src=\"http"), "{page}");
+        }
+        assert!(fs::metadata(root.join("website/fonts/OFL.txt")).unwrap().len() > 0);
     }
 
     #[test]
