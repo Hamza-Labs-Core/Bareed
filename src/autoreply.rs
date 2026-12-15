@@ -55,10 +55,10 @@ pub fn from_graph(settings: &Value) -> Result<Value> {
     let s = settings
         .get("automaticRepliesSetting")
         .filter(|s| s.is_object())
-        .ok_or("Microsoft didn't return the automatic replies setting.")?;
+        .ok_or(crate::i18n::tr("Microsoft didn't return the automatic replies setting."))?;
     let status = val(s, "/status");
     if !STATUSES.contains(&status.as_str()) {
-        return Err(format!("Microsoft returned an automatic replies status Bareed doesn't know ({status}).").into());
+        return Err(crate::i18n::tr1("Microsoft returned an automatic replies status Bareed doesn't know ({}).", &status).into());
     }
     let time = |key: &str| json!({"dateTime":val(s, &format!("/{key}/dateTime")),"timeZone":val(s, &format!("/{key}/timeZone"))});
     Ok(json!({
@@ -77,12 +77,12 @@ pub fn from_graph(settings: &Value) -> Result<Value> {
 pub fn to_graph(change: &Value) -> Result<Value> {
     let status = val(change, "/status");
     if !STATUSES.contains(&status.as_str()) {
-        return Err("Choose whether automatic replies are on.".into());
+        return Err(crate::i18n::tr("Choose whether automatic replies are on.").into());
     }
     let mut setting = json!({"status":status});
     if let Some(audience) = change["externalAudience"].as_str() {
         if !AUDIENCES.contains(&audience) {
-            return Err("Choose who outside your organization gets replies.".into());
+            return Err(crate::i18n::tr("Choose who outside your organization gets replies.").into());
         }
         setting["externalAudience"] = json!(audience);
     }
@@ -91,7 +91,7 @@ pub fn to_graph(change: &Value) -> Result<Value> {
         let t = &change[key];
         if t.is_null() {
             if scheduled {
-                return Err("Enter when automatic replies start and end.".into());
+                return Err(crate::i18n::tr("Enter when automatic replies start and end.").into());
             }
             continue;
         }
@@ -100,7 +100,7 @@ pub fn to_graph(change: &Value) -> Result<Value> {
         let at = val(t, "/dateTime");
         let zone = val(t, "/timeZone");
         if graph_time(&at).is_none() || zone.trim().is_empty() {
-            return Err("Enter when automatic replies start and end, with a time zone.".into());
+            return Err(crate::i18n::tr("Enter when automatic replies start and end, with a time zone.").into());
         }
         setting[key] = json!({"dateTime":at,"timeZone":zone});
     }
@@ -137,7 +137,7 @@ pub fn form_time(text: &str) -> Result<String> {
     let t = text.trim().replace('T', " ");
     NaiveDateTime::parse_from_str(&t, "%Y-%m-%d %H:%M")
         .map(|t| t.format("%Y-%m-%dT%H:%M:%S").to_string())
-        .map_err(|_| format!("Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\").", text.trim()).into())
+        .map_err(|_| crate::i18n::tr1("Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\").", &text.trim()).into())
 }
 /// A form time that may name its own time zone after it, in brackets
 /// ("2026-12-20 08:00 (Custom Zone)"), as Microsoft's dateTime and that zone.
@@ -199,14 +199,22 @@ fn sure(b: &Bound) -> DateTime<Utc> {
 /// A schedule in a time zone Bareed doesn't know shows until its end has
 /// passed everywhere.
 pub fn banner(email: &str, setting: &Value, now: DateTime<Utc>) -> String {
+    use crate::i18n::{format_short_month_day_year, tr1, tr2};
+    let email_shown = crate::bidi::safe_address(email);
     match val(setting, "/status").as_str() {
-        "alwaysEnabled" => format!("Automatic replies are on for {email}."),
+        "alwaysEnabled" => tr1("Automatic replies are on for {}.", &email_shown),
         "scheduled" => {
             let start = bound(setting, "scheduledStartDateTime");
             let Some(end) = bound(setting, "scheduledEndDateTime") else {
-                return format!("Automatic replies are scheduled for {email}.");
+                return tr1("Automatic replies are scheduled for {}.", &email_shown);
             };
-            let at = |b: &Bound| b.written.format("%b %-d, %Y %H:%M").to_string();
+            let at = |b: &Bound| {
+                format!(
+                    "{} {}",
+                    format_short_month_day_year(b.written.date()),
+                    b.written.format("%H:%M")
+                )
+            };
             let until = format!("{} ({})", at(&end), end.zone);
             let from = |s: &Bound| if s.zone == end.zone { at(s) } else { format!("{} ({})", at(s), s.zone) };
             if now >= sure(&end) {
@@ -214,14 +222,20 @@ pub fn banner(email: &str, setting: &Value, now: DateTime<Utc>) -> String {
             }
             if end.at.is_none() {
                 return match &start {
-                    Some(s) => format!("Automatic replies for {email} are scheduled from {} to {until}.", from(s)),
-                    None => format!("Automatic replies for {email} are scheduled until {until}."),
+                    Some(s) => crate::i18n::tr_fmt(
+                        "Automatic replies for {} are scheduled from {} to {}.",
+                        &[&email_shown, &from(s), &until],
+                    ),
+                    None => tr2("Automatic replies for {} are scheduled until {}.", &email_shown, &until),
                 };
             }
             match &start {
                 // A start in an unknown zone stays "scheduled" until it has passed everywhere.
-                Some(s) if now < sure(s) => format!("Automatic replies for {email} are scheduled from {} to {until}.", from(s)),
-                _ => format!("Automatic replies are on for {email} until {until}."),
+                Some(s) if now < sure(s) => crate::i18n::tr_fmt(
+                    "Automatic replies for {} are scheduled from {} to {}.",
+                    &[&email_shown, &from(s), &until],
+                ),
+                _ => tr2("Automatic replies are on for {} until {}.", &email_shown, &until),
             }
         }
         _ => String::new(),
@@ -356,19 +370,19 @@ mod tests {
         let now = at("2026-12-21T12:00:00Z");
         let off = json!({"status":"disabled"});
         assert_eq!(banner("me@x.test", &off, now), "");
-        assert_eq!(banner("me@x.test", &json!({"status":"alwaysEnabled"}), now), "Automatic replies are on for me@x.test.");
+        assert_eq!(banner("me@x.test", &json!({"status":"alwaysEnabled"}), now), "Automatic replies are on for \u{2066}me@x.test\u{2069}.");
         let window = |start: &str, end: &str, zone: &str| json!({"status":"scheduled",
             "scheduledStartDateTime":{"dateTime":start,"timeZone":zone},"scheduledEndDateTime":{"dateTime":end,"timeZone":zone}});
         // UTC: exact.
         let utc = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "UTC");
-        assert_eq!(banner("me@x.test", &utc, now), "Automatic replies are on for me@x.test until Dec 27, 2026 17:00 (UTC).");
+        assert_eq!(banner("me@x.test", &utc, now), "Automatic replies are on for \u{2066}me@x.test\u{2069} until Dec 27, 2026 17:00 (UTC).");
         assert!(banner("me@x.test", &utc, at("2026-12-19T12:00:00Z")).contains("scheduled from Dec 20, 2026 08:00"));
         assert_eq!(banner("me@x.test", &utc, at("2026-12-27T17:00:00Z")), "", "over");
         // A Windows zone: exact instants, daylight saving time included.
         // 08:00 Pacific on Dec 20 is 16:00 UTC; 17:00 on Dec 27 is 01:00 UTC on Dec 28.
         let pacific = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "Pacific Standard Time");
-        let scheduled = "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (Pacific Standard Time).";
-        let on = "Automatic replies are on for me@x.test until Dec 27, 2026 17:00 (Pacific Standard Time).";
+        let scheduled = "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (Pacific Standard Time).";
+        let on = "Automatic replies are on for \u{2066}me@x.test\u{2069} until Dec 27, 2026 17:00 (Pacific Standard Time).";
         assert_eq!(banner("me@x.test", &pacific, at("2026-12-20T15:59:00Z")), scheduled);
         assert_eq!(banner("me@x.test", &pacific, at("2026-12-20T16:00:00Z")), on, "on from the exact start");
         assert_eq!(banner("me@x.test", &pacific, now), on);
@@ -389,13 +403,13 @@ mod tests {
             "scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00","timeZone":"Tokyo Standard Time"},
             "scheduledEndDateTime":{"dateTime":"2026-12-27T17:00:00","timeZone":"W. Europe Standard Time"}});
         assert_eq!(banner("me@x.test", &mixed, at("2026-12-19T22:59:00Z")),
-            "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 (Tokyo Standard Time) to Dec 27, 2026 17:00 (W. Europe Standard Time).");
+            "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 (Tokyo Standard Time) to Dec 27, 2026 17:00 (W. Europe Standard Time).");
         assert!(banner("me@x.test", &mixed, at("2026-12-19T23:00:00Z")).contains("are on"));
         assert_eq!(banner("me@x.test", &mixed, at("2026-12-27T16:00:00Z")), "");
         // An unknown zone: the times as written, shown until the end has passed in every zone.
         let unknown = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "tzone://Microsoft/Custom");
         let text = banner("me@x.test", &unknown, now);
-        assert_eq!(text, "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (tzone://Microsoft/Custom).");
+        assert_eq!(text, "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (tzone://Microsoft/Custom).");
         assert_ne!(banner("me@x.test", &unknown, at("2026-12-28T06:59:00Z")), "");
         assert_eq!(banner("me@x.test", &unknown, at("2026-12-28T07:00:00Z")), "");
         assert_eq!(next_change(&unknown, now), Some(at("2026-12-28T07:00:00Z")));

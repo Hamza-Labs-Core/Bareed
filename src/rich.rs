@@ -15,9 +15,27 @@ pub const MAX_LEN: usize = 64 * 1024;
 pub const MAX_LINES: usize = 2_000;
 /// Plain text is cut off here; it is for search, previews and replies.
 const MAX_PLAIN: usize = 1024 * 1024;
-/// Deeper inline nesting is flattened, and deeper quotes share one marker.
+/// Deeper inline nesting is flattened, and deeper quotes/lists share one cap.
 const MAX_SPANS: usize = 16;
 const MAX_QUOTES: usize = 3;
+const MAX_LIST_INDENT: usize = 32;
+
+/// Appends as much of `s` as fits in `max_len` bytes (on a UTF-8 boundary).
+/// Returns `true` when `s` had to be truncated because the budget was reached.
+fn push_bounded(buf: &mut String, s: &str, max_len: usize) -> bool {
+    let room = max_len.saturating_sub(buf.len());
+    if s.len() <= room {
+        buf.push_str(s);
+        false
+    } else {
+        let mut end = room;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&s[..end]);
+        true
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
@@ -30,7 +48,9 @@ enum Style {
 
 struct Frame {
     style: Style,
-    href: String,
+    /// Validated link destination and pre-normalized bare target (`None` for
+    /// non-links or unsupported/rejected hrefs), computed once when `<a>` opens.
+    link: Option<std::rc::Rc<(String, String)>>,
     text: String,
 }
 
@@ -51,6 +71,8 @@ const GAP: &str = "\n\n\u{a0}\n\n";
 struct Writer {
     /// Bytes in `blocks` so far, to stop early once the output is too big.
     written: usize,
+    /// Hard output byte limit; writing stops once `size()` exceeds this.
+    limit: usize,
     /// Plain text instead of markdown: no markers and no escaping.
     plain: bool,
     caption: bool,
@@ -61,7 +83,11 @@ struct Writer {
     line: String,
     frames: Vec<Frame>,
     /// One entry per open list: Some(next number) for ordered lists.
-    lists: Vec<Option<u64>>,
+    lists: Vec<Option<i64>>,
+    /// Cached indentation buffer for the currently open lists (up to `MAX_LIST_INDENT`).
+    indent_cache: String,
+    /// Prefix lengths of `indent_cache` at each list nesting level for O(1) pop/lookup.
+    indent_lens: Vec<usize>,
     /// The marker for the next block when a list item just started.
     marker: Option<String>,
     quotes: usize,
@@ -80,54 +106,59 @@ pub fn markdown(html: &str) -> Option<String> {
 }
 
 pub(crate) fn weighted_markdown(html: &str, bold: bool) -> Option<String> {
-    let out = render_text(html, false, false, bold, MAX_LEN)?;
-    (!out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES).then_some(out)
+    let (out, truncated) = render_text(html, false, false, bold, MAX_LEN, false);
+    (!truncated && !out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES)
+        .then_some(out)
 }
 
 /// Readable plain text, for search, previews and quoting in replies. Very
-/// long text is cut off.
+/// long text is cut off directly during rendering so output allocation stays
+/// bounded even for hostile HTML (e.g. a huge link wrapped around many blocks).
 pub fn plain(html: &str) -> String {
-    render(html, true, MAX_PLAIN).unwrap_or_else(|| {
-        let mut cut = render_prefix(html, MAX_PLAIN);
-        cut.push_str("\n\n[…]");
-        cut
-    })
-}
-
-/// The plain text of as much of `html` as fits in `limit` bytes.
-fn render_prefix(html: &str, limit: usize) -> String {
-    let mut end = html.len().min(limit);
-    while !html.is_char_boundary(end) {
-        end -= 1;
+    let (mut out, truncated) = render_bounded(html, true, MAX_PLAIN, true);
+    if truncated {
+        let mut keep = out.len().min(MAX_PLAIN);
+        while !out.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        out.truncate(keep);
+        out.push_str("\n\n[…]");
     }
-    let mut out = render(&html[..end], true, usize::MAX).unwrap_or_default();
-    let mut keep = out.len().min(limit);
-    while !out.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    out.truncate(keep);
     out
 }
 
-/// Converts `html`, or gives up with None as soon as the output passes `limit`.
-fn render(html: &str, plain: bool, limit: usize) -> Option<String> {
-    render_text(html, plain, false, false, limit)
+/// Converts `html` up to `limit` bytes. When `keep_prefix` is false, returns
+/// `(String::new(), true)` as soon as output passes `limit`; when true, stops
+/// emitting at `limit` and returns the bounded prefix with `truncated = true`.
+fn render_bounded(html: &str, plain: bool, limit: usize, keep_prefix: bool) -> (String, bool) {
+    render_text(html, plain, false, false, limit, keep_prefix)
 }
 
 /// Visible link text for the reader. Replies and search retain destinations.
 pub(crate) fn caption(html: &str) -> String {
-    render_text(html, true, true, false, MAX_PLAIN).unwrap_or_default()
+    render_text(html, true, true, false, MAX_PLAIN, true).0
 }
 
-fn render_text(html: &str, plain: bool, caption: bool, bold: bool, limit: usize) -> Option<String> {
-    let mut w = Writer { plain, caption, bold, ..Writer::default() };
+fn render_text(html: &str, plain: bool, caption: bool, bold: bool, limit: usize, keep_prefix: bool) -> (String, bool) {
+    let mut w = Writer { plain, caption, bold, limit, ..Writer::default() };
     let mut rest = html;
+    let mut truncated = false;
     while !rest.is_empty() {
         let Some(open) = rest.find('<') else {
             w.text(&decode(rest));
+            if w.size() > limit {
+                truncated = true;
+            }
             break;
         };
         w.text(&decode(&rest[..open]));
+        if w.size() > limit {
+            truncated = true;
+            if !keep_prefix {
+                return (String::new(), true);
+            }
+            break;
+        }
         rest = &rest[open..];
         if let Some(comment) = rest.strip_prefix("<!--") {
             rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
@@ -144,27 +175,55 @@ fn render_text(html: &str, plain: bool, caption: bool, bold: bool, limit: usize)
             w.start(&name.to_ascii_lowercase(), attrs);
         }
         if w.size() > limit {
-            return None;
+            truncated = true;
+            if !keep_prefix {
+                return (String::new(), true);
+            }
+            break;
         }
     }
     w.flush();
     if w.size() > limit {
-        return None;
+        truncated = true;
+        if !keep_prefix {
+            return (String::new(), true);
+        }
     }
     let mut out = String::new();
     let mut previous: Option<Kind> = None;
     for (kind, block) in w.blocks {
-        if let Some(p) = previous {
-            out.push_str(match (p == kind && kind != Kind::Paragraph, plain) {
-                (true, _) => "\n",
-                (false, true) => "\n\n",
-                (false, false) => GAP,
-            });
+        let sep = previous.map(|p| match (p == kind && kind != Kind::Paragraph, plain) {
+            (true, _) => "\n",
+            (false, true) => "\n\n",
+            (false, false) => GAP,
+        });
+        if let Some(s) = sep {
+            if out.len().saturating_add(s.len()) > limit {
+                truncated = true;
+                if !keep_prefix {
+                    return (String::new(), true);
+                }
+                break;
+            }
+            out.push_str(s);
+        }
+        if out.len().saturating_add(block.len()) > limit {
+            truncated = true;
+            if !keep_prefix {
+                return (String::new(), true);
+            }
+            let room = limit.saturating_sub(out.len());
+            let mut end = block.len().min(room);
+            while !block.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&block[..end]);
+            break;
         }
         out.push_str(&block);
         previous = Some(kind);
     }
-    Some(out)
+    (out, truncated)
 }
 
 impl Writer {
@@ -173,19 +232,36 @@ impl Writer {
             "br" => self.line_break(),
             "hr" => {
                 self.flush();
-                self.blocks.push((Kind::Paragraph, "———".into()));
+                if self.size() <= self.limit {
+                    self.written = self.written.saturating_add("———".len() + GAP.len());
+                    self.blocks.push((Kind::Paragraph, "———".into()));
+                }
             }
             "ul" | "ol" => {
                 self.flush();
-                self.lists.push((name == "ol").then_some(1));
+                let start = if name == "ol" {
+                    Some(
+                        attribute(attrs, "start")
+                            .and_then(|v| v.trim().parse::<i64>().ok())
+                            .unwrap_or(1),
+                    )
+                } else {
+                    None
+                };
+                self.lists.push(start);
+                self.indent_lens.push(self.indent_cache.len());
+                if self.lists.len() <= MAX_LIST_INDENT {
+                    self.indent_cache.push_str(if start.is_some() { "    " } else { "  " });
+                }
             }
             "li" => {
                 self.flush();
-                let indent = self.list_indent(self.lists.len().saturating_sub(1));
+                let indent = self.list_indent(self.lists.len().saturating_sub(1)).to_owned();
                 let marker = match self.lists.last_mut() {
                     Some(Some(n)) => {
-                        *n += 1;
-                        format!("{}.", *n - 1)
+                        let cur = *n;
+                        *n = cur.saturating_add(1);
+                        format!("{cur}.")
                     }
                     _ if self.plain => "•".into(),
                     _ => "-".into(),
@@ -209,20 +285,21 @@ impl Writer {
                     cell.push_str("  ·  ");
                 }
                 if name == "th" {
-                    self.open(Style::Strong, String::new());
+                    self.open(Style::Strong, None);
                 }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "dt" => {
                 self.flush();
-                self.open(Style::Strong, String::new());
+                self.open(Style::Strong, None);
             }
-            "b" | "strong" => self.open(Style::Strong, String::new()),
-            "i" | "em" => self.open(Style::Emphasis, String::new()),
-            "s" => self.open(Style::Strike, String::new()),
-            "u" => self.open(Style::Underline, String::new()),
+            "b" | "strong" => self.open(Style::Strong, None),
+            "i" | "em" => self.open(Style::Emphasis, None),
+            "s" => self.open(Style::Strike, None),
+            "u" => self.open(Style::Underline, None),
             "a" => {
-                let href = attribute(attrs, "href").unwrap_or_default();
-                self.open(Style::Link, href);
+                let link = attribute(attrs, "href")
+                    .and_then(|raw| url(&raw).map(|u| std::rc::Rc::new((u, bare_target(&raw)))));
+                self.open(Style::Link, link);
             }
             _ if BLOCKS.contains(&name) => self.flush(),
             _ => {}
@@ -253,6 +330,9 @@ impl Writer {
             "ul" | "ol" => {
                 self.flush();
                 self.lists.pop();
+                if let Some(prev_len) = self.indent_lens.pop() {
+                    self.indent_cache.truncate(prev_len);
+                }
             }
             "blockquote" => {
                 self.flush();
@@ -280,29 +360,52 @@ impl Writer {
     }
 
     fn text(&mut self, text: &str) {
+        if self.size() > self.limit {
+            return;
+        }
+        let budget = self.limit.saturating_sub(self.size()).saturating_add(16);
         if self.pre > 0 {
             let mut lines = text.split('\n');
             let plain = self.plain;
             let line_text = |line: &str| {
-                let line = line.replace('\t', "    ");
+                let line = crate::bidi::strip_bidi_controls(line).replace('\t', "    ");
                 if plain { line } else { escape(&line) }
             };
             if let Some(first) = lines.next() {
                 let text = line_text(first);
-                self.current().push_str(&text);
+                let mut end = text.len().min(budget);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.current().push_str(&text[..end]);
             }
             for line in lines {
+                if self.size() > self.limit {
+                    break;
+                }
                 self.line_break();
+                let rem = self.limit.saturating_sub(self.size()).saturating_add(16);
                 let text = line_text(line);
-                self.current().push_str(&text);
+                let mut end = text.len().min(rem);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.current().push_str(&text[..end]);
             }
             return;
         }
         let at_start = self.at_line_start();
         let plain = self.plain;
         let out = self.current();
+        let start_len = out.len();
         let mut space = at_start || out.ends_with(' ');
         for c in text.chars() {
+            if out.len().saturating_sub(start_len) >= budget {
+                break;
+            }
+            if crate::bidi::is_bidi_control(c) {
+                continue;
+            }
             if c.is_whitespace() && c != '\u{a0}' {
                 if !space {
                     out.push(' ');
@@ -329,12 +432,18 @@ impl Writer {
 
     /// Roughly how much output there is, written and pending.
     fn size(&self) -> usize {
-        self.written + self.line.len() + self.frames.iter().map(|f| f.text.len() + f.href.len()).sum::<usize>()
+        self.written
+            + self.line.len()
+            + self
+                .frames
+                .iter()
+                .map(|f| f.text.len() + f.link.as_ref().map_or(0, |l| l.0.len()))
+                .sum::<usize>()
     }
 
-    fn open(&mut self, style: Style, href: String) {
+    fn open(&mut self, style: Style, link: Option<std::rc::Rc<(String, String)>>) {
         if self.frames.len() < MAX_SPANS {
-            self.frames.push(Frame { style, href, text: String::new() });
+            self.frames.push(Frame { style, link, text: String::new() });
         }
     }
 
@@ -352,8 +461,8 @@ impl Writer {
         let trail = if frame.text.ends_with(' ') { " " } else { "" };
         let span = match frame.style {
             // Plain text keeps where a link goes, unless the label already says it.
-            Style::Link if self.plain && !self.caption => match url(&frame.href) {
-                Some(url) if !same_target(inner, &frame.href) => format!("{inner} ({url})"),
+            Style::Link if self.plain && !self.caption => match frame.link.as_deref() {
+                Some((url, bare_href)) if bare_target(inner) != *bare_href => format!("{inner} ({url})"),
                 _ => inner.to_owned(),
             },
             _ if self.plain => inner.to_owned(),
@@ -362,17 +471,21 @@ impl Writer {
             Style::Emphasis => format!("*{inner}*"),
             Style::Strike => format!("~~{inner}~~"),
             Style::Underline => format!("<u>{inner}</u>"),
-            Style::Link => match url(&frame.href) {
-                Some(url) => format!("[{inner}]({url})"),
+            Style::Link => match frame.link.as_deref() {
+                Some((url, _)) => format!("[{inner}]({url})"),
                 None => inner.to_owned(),
             },
         };
+        let cap = self.limit.saturating_sub(self.written).saturating_add(16);
         let parent = self.current();
-        if !lead.is_empty() && !parent.is_empty() && !parent.ends_with([' ', '\n']) {
-            parent.push(' ');
+        if parent.len() >= cap {
+            return;
         }
-        parent.push_str(&span);
-        parent.push_str(trail);
+        if !lead.is_empty() && !parent.is_empty() && !parent.ends_with([' ', '\n']) {
+            let _ = push_bounded(parent, " ", cap);
+        }
+        let _ = push_bounded(parent, &span, cap);
+        let _ = push_bounded(parent, trail, cap);
     }
 
     /// Closes every open span and reopens it empty, so no span crosses the
@@ -380,16 +493,19 @@ impl Writer {
     fn around_open_spans(&mut self, f: impl FnOnce(&mut Self)) {
         let mut reopen = vec![];
         while let Some(frame) = self.frames.pop() {
-            reopen.push((frame.style, frame.href.clone()));
+            reopen.push((frame.style, frame.link.clone()));
             self.close(frame);
         }
         f(self);
-        for (style, href) in reopen.into_iter().rev() {
-            self.open(style, href);
+        for (style, link) in reopen.into_iter().rev() {
+            self.open(style, link);
         }
     }
 
     fn line_break(&mut self) {
+        if self.size() > self.limit {
+            return;
+        }
         self.around_open_spans(|w| {
             let trimmed = w.line.trim_end_matches(' ').len();
             w.line.truncate(trimmed);
@@ -397,12 +513,12 @@ impl Writer {
         });
     }
 
-    fn list_indent(&self, depth: usize) -> String {
-        let mut indent = String::new();
-        for list in &self.lists[..depth.min(self.lists.len())] {
-            indent.push_str(if list.is_some() { "    " } else { "  " });
+    fn list_indent(&self, depth: usize) -> &str {
+        if depth >= self.lists.len() {
+            &self.indent_cache
+        } else {
+            &self.indent_cache[..self.indent_lens[depth]]
         }
-        indent
     }
 
     fn flush(&mut self) {
@@ -411,35 +527,61 @@ impl Writer {
 
     fn flush_line(&mut self) {
         let text = std::mem::take(&mut self.line);
-        let lines: Vec<String> = text
-            .split('\n')
-            .map(|l| if self.plain { l.trim().to_owned() } else { start_safe(l.trim()) })
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
+        if self.written > self.limit {
+            self.marker = None;
             return;
         }
         let quote = "│ ".repeat(self.quotes.min(MAX_QUOTES));
-        let continuation = match &self.marker {
-            Some(m) => " ".repeat(m.chars().count()),
-            None if self.lists.is_empty() => String::new(),
+        let marker_spaces = self.marker.as_ref().map(|m| " ".repeat(m.chars().count()));
+        let continuation: &str = match marker_spaces.as_deref() {
+            Some(s) => s,
+            None if self.lists.is_empty() => "",
             None => self.list_indent(self.lists.len()),
         };
+        let cap = self.limit.saturating_sub(self.written).saturating_add(1);
         let mut block = String::new();
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                block.push('\n');
+        let mut any_line = false;
+        let mut hit_limit = false;
+        for raw in text.split('\n') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            match (i, &self.marker) {
-                (0, Some(marker)) => block.push_str(marker),
-                _ => block.push_str(&continuation),
+            let escaped;
+            let line: &str = if self.plain {
+                trimmed
+            } else {
+                escaped = start_safe(trimmed);
+                &escaped
+            };
+            if any_line && push_bounded(&mut block, "\n", cap) {
+                hit_limit = true;
+                break;
             }
-            block.push_str(&quote);
+            let prefix = match (!any_line, &self.marker) {
+                (true, Some(marker)) => marker.as_str(),
+                _ => continuation,
+            };
+            any_line = true;
             // Apply a block weight inside the list/quote prefix. Link
             // destinations and escaped literal asterisks stay untouched.
-            if self.bold { block.push_str("**"); }
-            block.push_str(line);
-            if self.bold { block.push_str("**"); }
+            let weighted;
+            let line: &str = if self.bold {
+                weighted = format!("**{line}**");
+                &weighted
+            } else {
+                line
+            };
+            if push_bounded(&mut block, prefix, cap)
+                || push_bounded(&mut block, &quote, cap)
+                || push_bounded(&mut block, line, cap)
+            {
+                hit_limit = true;
+                break;
+            }
+        }
+        if !any_line {
+            return;
         }
         let kind = if self.marker.is_some() || !self.lists.is_empty() {
             Kind::Item
@@ -449,7 +591,11 @@ impl Writer {
             Kind::Paragraph
         };
         self.marker = None;
-        self.written += block.len() + GAP.len();
+        if hit_limit {
+            self.written = self.limit.saturating_add(1);
+        } else {
+            self.written = self.written.saturating_add(block.len() + GAP.len());
+        }
         self.blocks.push((kind, block));
     }
 }
@@ -471,8 +617,10 @@ pub(crate) fn attribute(attrs: &str, name: &str) -> Option<String> {
 /// A link target StyledText can hold: http, https or mailto, with the
 /// characters that would end a markdown link destination percent-encoded.
 pub(crate) fn url(href: &str) -> Option<String> {
-    let lower = href.to_ascii_lowercase();
-    if !["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+    let ok = href.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || href.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || href.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"));
+    if !ok {
         return None;
     }
     let mut out = String::new();
@@ -491,15 +639,18 @@ pub(crate) fn url(href: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether a link's label already shows where it goes ("example.com" for
-/// "https://example.com/", "ann@x.test" for "mailto:ann@x.test").
-fn same_target(label: &str, href: &str) -> bool {
-    let bare = |s: &str| {
-        let s = s.trim().to_ascii_lowercase();
-        let s = ["mailto:", "https://", "http://"].iter().fold(s, |s, p| s.strip_prefix(p).map(str::to_owned).unwrap_or(s));
-        s.strip_prefix("www.").map(str::to_owned).unwrap_or(s).trim_end_matches('/').to_owned()
-    };
-    bare(label) == bare(href)
+/// Normalizes a link label or target for `same_target` comparison
+/// ("example.com" for "https://example.com/", "ann@x.test" for "mailto:ann@x.test").
+fn bare_target(s: &str) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    let s = ["mailto:", "https://", "http://"]
+        .iter()
+        .fold(s, |s, p| s.strip_prefix(p).map(str::to_owned).unwrap_or(s));
+    s.strip_prefix("www.")
+        .map(str::to_owned)
+        .unwrap_or(s)
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 fn decode(text: &str) -> String {
@@ -592,6 +743,13 @@ mod tests {
         assert_eq!(styled("<div>one<br>two<br/><br>three</div>"), "one\ntwo\nthree");
         assert_eq!(styled("<b>a<br>b</b>"), "**a**\n**b**");
         assert_eq!(styled(r#"<a href="javascript:alert(1)">x</a>"#), "x");
+        assert_eq!(styled(r#"<a href="JaVaScRiPt:alert(1)">x</a>"#), "x");
+        assert_eq!(styled(r#"<a href=" https://x.test">x</a>"#), "x");
+        assert_eq!(styled("<a href=\"\thttps://x.test\">x</a>"), "x");
+        assert_eq!(styled("<a href=\"\0https://x.test\">x</a>"), "x");
+        assert_eq!(styled("<a href=\"\0javascript:alert(1)\">x</a>"), "x");
+        assert_eq!(styled(r#"<a href="&#106;avascript:alert(1)">x</a>"#), "x");
+        assert_eq!(styled(r#"<a href="HTTPS://X.TEST/Path">x</a>"#), "[x](HTTPS://X.TEST/Path)");
     }
 
     #[test]
@@ -657,6 +815,41 @@ mod tests {
         assert!(markdown(&deep).is_some_and(|md| md.len() < 1_000));
         let text = super::plain(&"<p>long paragraph of text</p>".repeat(100_000));
         assert!(text.len() <= super::MAX_PLAIN + 10 && text.ends_with("[…]"));
+        // Deeply nested list with tens of thousands of `<br>` lines must charge
+        // indentation against the budget per write without allocating hundreds of MB.
+        let nested_br = format!(
+            "{}{}{}",
+            "<ul><li>".repeat(400),
+            "x<br>".repeat(50_000),
+            "</li></ul>".repeat(400)
+        );
+        assert_eq!(markdown(&nested_br), None);
+        let nested_plain = super::plain(&nested_br);
+        assert!(
+            nested_plain.len() <= super::MAX_PLAIN + 16 && nested_plain.ends_with("[…]"),
+            "nested list plain length={}",
+            nested_plain.len()
+        );
+        // Repeated `<hr>` tags must increment `written` and hit the budget.
+        let hrs = "<hr>".repeat(100_000);
+        assert_eq!(markdown(&hrs), None);
+        let hr_plain = super::plain(&hrs);
+        assert!(
+            hr_plain.len() <= super::MAX_PLAIN + 16 && hr_plain.ends_with("[…]"),
+            "hr plain length={}",
+            hr_plain.len()
+        );
+        // Huge unsupported href wrapping tens of thousands of `<br>` lines must be
+        // rejected once on `<a>` open instead of re-lowercased on every span close.
+        let unsupported_href = format!(
+            r#"<a href="javascript:{}">{}</a>"#,
+            "A".repeat(50_000),
+            "x<br>".repeat(50_000)
+        );
+        assert_eq!(markdown(&unsupported_href), None);
+        let unsup_plain = super::plain(&unsupported_href);
+        assert!(unsup_plain.starts_with("x\nx"), "text preserved without unsupported href");
+        assert!(!unsup_plain.contains("javascript:"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 

@@ -74,8 +74,12 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
-            _ if calendar && shiftless && is(t, Key::LeftArrow) => Some("Previous day"),
-            _ if calendar && shiftless && is(t, Key::RightArrow) => Some("Next day"),
+            _ if calendar && shiftless && is(t, Key::LeftArrow) => {
+                Some(if crate::i18n::is_rtl() { "Next day" } else { "Previous day" })
+            }
+            _ if calendar && shiftless && is(t, Key::RightArrow) => {
+                Some(if crate::i18n::is_rtl() { "Previous day" } else { "Next day" })
+            }
             _ if calendar && shiftless && is(t, Key::UpArrow) => Some("Previous week"),
             _ if calendar && shiftless && is(t, Key::DownArrow) => Some("Next week"),
             _ if calendar && shiftless && is(t, Key::PageUp) => Some("Previous period"),
@@ -186,30 +190,35 @@ pub fn step(current: Option<usize>, len: usize, command: &str) -> Option<usize> 
 
 /// The shortcuts list shown from Settings or with F1 / "?": keys and what they do.
 pub fn help(mac: bool) -> Vec<(String, &'static str)> {
+    use crate::i18n::tr;
     let k = |s: &str| if mac { s.replace("Ctrl+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥") } else { s.to_owned() };
     let mut rows: Vec<(String, &'static str)> = vec![
-        (k("Ctrl+N"), "New message (new event, contact or task in those views)"),
-        (k("Ctrl+R"), "Reply"),
-        (k("Ctrl+Shift+R"), "Reply all"),
-        (k(if mac { "Ctrl+J" } else { "Ctrl+F" }), "Forward"),
-        (k(if mac { "Ctrl+T" } else { "Ctrl+Q" }), "Mark as read"),
-        (k(if mac { "Ctrl+Shift+T" } else { "Ctrl+U" }), "Mark as unread"),
-        (if mac { "Delete or ⌘⌫".into() } else { "Delete".into() }, "Delete (moves mail to Deleted Items)"),
-        (k(if mac { "Ctrl+Shift+M" } else { "Ctrl+Shift+V" }), "Move to folder"),
-        (if mac { k("Ctrl+Shift+G") } else { "Insert or Ctrl+Shift+G".into() }, "Flag or unflag"),
-        (k("Ctrl+Enter"), "Send (in a new message)"),
-        ("Esc".into(), "Close the dialog, or leave search"),
-        ("↑ ↓ Home End PgUp PgDn".into(), "Move through the list"),
-        ("Enter".into(), "Open the row; expands a conversation"),
-        (k("Ctrl+1  2  3  4"), "Mail, Calendar, People, Tasks"),
-        (k("1..5 or Ctrl+Alt+1..5"), "Calendar views: Day, Work week, Week, Month, Agenda"),
-        ("← → ↑ ↓ PgUp PgDn T".into(), "Calendar: move day, week, period, or jump to Today"),
-        (k("Ctrl+P"), "Print"),
-        (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, "Search"),
-        (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, "Sync now"),
-        (if mac { "?".into() } else { "F1 or ?".into() }, "This list"),
+        (k("Ctrl+N"), tr("New message (new event, contact or task in those views)")),
+        (k("Ctrl+R"), tr("Reply")),
+        (k("Ctrl+Shift+R"), tr("Reply all")),
+        (k(if mac { "Ctrl+J" } else { "Ctrl+F" }), tr("Forward")),
+        (k(if mac { "Ctrl+T" } else { "Ctrl+Q" }), tr("Mark as read")),
+        (k(if mac { "Ctrl+Shift+T" } else { "Ctrl+U" }), tr("Mark as unread")),
+        (if mac { "Delete or ⌘⌫".into() } else { "Delete".into() }, tr("Delete (moves mail to Deleted Items)")),
+        (k(if mac { "Ctrl+Shift+M" } else { "Ctrl+Shift+V" }), tr("Move to folder")),
+        (if mac { k("Ctrl+Shift+G") } else { "Insert or Ctrl+Shift+G".into() }, tr("Flag or unflag")),
+        (k("Ctrl+Enter"), tr("Send (in a new message)")),
+        ("Esc".into(), tr("Close the dialog, or leave search")),
+        ("↑ ↓ Home End PgUp PgDn".into(), tr("Move through the list")),
+        ("Enter".into(), tr("Open the row; expands a conversation")),
+        (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),
+        (k("1..5 or Ctrl+Alt+1..5"), tr("Calendar views: Day, Work week, Week, Month, Agenda")),
+        if crate::i18n::is_rtl() {
+            ("→ ← ↑ ↓ PgUp PgDn T".into(), tr("Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"))
+        } else {
+            ("← → ↑ ↓ PgUp PgDn T".into(), tr("Calendar: move day, week, period, or jump to Today"))
+        },
+        (k("Ctrl+P"), tr("Print")),
+        (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, tr("Search")),
+        (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, tr("Sync now")),
+        (if mac { "?".into() } else { "F1 or ?".into() }, tr("This list")),
     ];
-    rows.push(("Search terms".into(), "from: to: subject: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
+    rows.push((tr("Search terms").into(), "from: to: subject: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
     rows
 }
 

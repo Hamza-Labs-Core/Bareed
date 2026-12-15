@@ -282,8 +282,9 @@ impl Client {
                         "Invalid signature"
                     };
                     verification.push(format!(
-                        "{} — {status}.",
-                        crate::attachments::safe_name(&val(file, "/Name"))
+                        "{} — {}.",
+                        crate::attachments::safe_name(&val(file, "/Name")),
+                        crate::i18n::tr_str(status)
                     ));
                 }
                 let cid = file["Headers"].as_object().and_then(|h| {

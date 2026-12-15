@@ -6,7 +6,69 @@
 //! Parsing is cheap and pure; the store runs the parsed filter on the reader
 //! thread (see `Store::search_mail`). The filter row in the list pane edits
 //! the query text with `apply`, so typed and clicked filters are one query.
+use crate::i18n;
 use chrono::{Datelike, NaiveDate};
+
+/// Normalizes a category name for search matching: applies Unicode case folding
+/// (so `Straße` matches `STRASSE`) and Arabic/multilingual search normalization
+/// (so `مدرسة` matches `مدرسه` and diacritics/alef variants match).
+pub fn normalize_category(text: &str) -> String {
+    let folded: String = unicode_casefold::UnicodeCaseFold::case_fold(text.trim()).collect();
+    normalize(&folded)
+}
+
+/// Maps Arabic-Indic (`٠`–`٩`) and Extended Arabic-Indic / Persian (`۰`–`۹`)
+/// digits to ASCII `'0'`–`'9'`, leaving every other character unchanged.
+pub fn normalize_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{0660}'..='\u{0669}' => out.push((b'0' + (c as u32 - 0x0660) as u8) as char),
+            '\u{06F0}'..='\u{06F9}' => out.push((b'0' + (c as u32 - 0x06F0) as u8) as char),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Normalizes text for multilingual and Arabic-aware search indexing and matching:
+/// - Strips Arabic diacritics / tashkeel and tatweel (kashida).
+/// - Folds Arabic / Persian / Urdu letter variants (`أ إ آ ٱ` → `ا`, `ى ی ے` → `ي`,
+///   `ة` → `ه`, `ؤ` → `و`, `ئ` → `ي`, `ک` → `ك`).
+/// - Normalizes Arabic-Indic and Persian digits to ASCII `0`–`9`.
+/// - Lowercases all other Unicode characters identically to `.to_lowercase()`.
+pub fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let lower = text.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    for c in lower.chars() {
+        match c {
+            // Arabic diacritics (tashkeel), Qur'anic annotation marks, and tatweel.
+            '\u{0610}'..='\u{061A}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}' => {}
+            // Alef variants → bare Alef
+            '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => out.push('\u{0627}'),
+            // Alef Maksura, Farsi Yeh, Urdu Yeh Barree, Yeh with Hamza → Yeh
+            '\u{0649}' | '\u{06CC}' | '\u{06D2}' | '\u{0626}' => out.push('\u{064A}'),
+            // Ta Marbuta → Ha
+            '\u{0629}' => out.push('\u{0647}'),
+            // Waw with Hamza → Waw
+            '\u{0624}' => out.push('\u{0648}'),
+            // Persian Keheh → Arabic Kaf
+            '\u{06A9}' => out.push('\u{0643}'),
+            // Arabic-Indic & Extended Arabic-Indic digits → ASCII digits
+            '\u{0660}'..='\u{0669}' => out.push((b'0' + (c as u32 - 0x0660) as u8) as char),
+            '\u{06F0}'..='\u{06F9}' => out.push((b'0' + (c as u32 - 0x06F0) as u8) as char),
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
@@ -28,6 +90,9 @@ pub struct Filter {
     pub before: Option<NaiveDate>,
     /// Received on or after this day, in local time.
     pub after: Option<NaiveDate>,
+    /// Un-normalized lowercased indexed terms (free words, `from:`, `subject:`),
+    /// preserved for legacy v1 `"search"` posting lookup while v2 backfill runs.
+    pub raw_indexed: Vec<String>,
 }
 impl Filter {
     /// Text terms whose index trigrams narrow the candidates: free words,
@@ -35,14 +100,20 @@ impl Filter {
     pub fn indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.words.iter().chain(&self.from).chain(&self.subject)
     }
+    /// Un-normalized lowercased terms for legacy v1 `"search"` index lookups.
+    pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
+        self.raw_indexed.iter()
+    }
 }
 
 /// One whitespace-separated term of a query, as typed (`raw`), with its
-/// `key:` (lowercase; empty for free text) and unquoted value.
+/// `key:` (lowercase; empty for free text), unquoted original value
+/// (`raw_value`), and normalized value (`value`).
 #[derive(Clone, Debug, PartialEq)]
 struct Term {
     raw: String,
     key: String,
+    raw_value: String,
     value: String,
 }
 const KEYS: &[&str] = &["from", "to", "subject", "category", "has", "is", "before", "after"];
@@ -78,17 +149,24 @@ fn terms(query: &str) -> Vec<Term> {
             }
             _ => (String::new(), text),
         };
-        out.push(Term { raw, key, value: value.trim().to_lowercase() });
+        let raw_value = value.trim().to_lowercase();
+        out.push(Term { raw, key, value: normalize(&raw_value), raw_value });
     }
 }
 
 fn date(key: &str, value: &str) -> Result<NaiveDate, String> {
+    let value = normalize_digits(value);
     let shaped = value.len() == 10
         && value.char_indices().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
     shaped
-        .then(|| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+        .then(|| NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok())
         .flatten()
-        .ok_or_else(|| format!("{key}: needs a real date written YYYY-MM-DD, like {key}:2026-12-31. \"{value}\" is not one."))
+        .ok_or_else(|| {
+            i18n::tr_fmt(
+                "{0}: needs a real date written YYYY-MM-DD, like {0}:2026-12-31. \"{1}\" is not one.",
+                &[&key, &value],
+            )
+        })
 }
 
 /// Parses a search query. Unknown `word:` terms (like "re:" or a web
@@ -102,20 +180,29 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             continue;
         }
         match t.key.as_str() {
-            "" => f.words.push(t.value),
-            "from" => f.from.push(t.value),
+            "" => {
+                f.raw_indexed.push(t.raw_value);
+                f.words.push(t.value);
+            }
+            "from" => {
+                f.raw_indexed.push(t.raw_value);
+                f.from.push(t.value);
+            }
             "to" => f.to.push(t.value),
-            "subject" => f.subject.push(t.value),
-            "category" => f.categories.push(t.value),
+            "subject" => {
+                f.raw_indexed.push(t.raw_value);
+                f.subject.push(t.value);
+            }
+            "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,
-                other => return Err(format!("has: takes has:attachment, not \"{other}\".")),
+                other => return Err(i18n::tr1("has: takes has:attachment, not \"{}\".", &other)),
             },
             "is" => match t.value.as_str() {
                 "unread" => f.read = Some(false),
                 "read" => f.read = Some(true),
                 "flagged" | "starred" => f.flagged = true,
-                other => return Err(format!("is: takes is:unread, is:read or is:flagged, not \"{other}\".")),
+                other => return Err(i18n::tr1("is: takes is:unread, is:read or is:flagged, not \"{}\".", &other)),
             },
             "before" => f.before = Some(date("before", &t.value)?),
             "after" => f.after = Some(date("after", &t.value)?),
@@ -124,7 +211,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
     }
     if let (Some(after), Some(before)) = (f.after, f.before) {
         if after >= before {
-            return Err(format!("No day is both on or after {after} and before {before}."));
+            return Err(i18n::tr2("No day is both on or after {} and before {}.", &after, &before));
         }
     }
     Ok(f)
@@ -186,7 +273,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
     let toggle = |ts: &mut Vec<Term>, was: bool, key: &str, values: &[&str], add: &str| {
         ts.retain(|t| !(t.key == key && values.contains(&t.value.as_str())));
         if !was {
-            ts.push(Term { raw: add.into(), key: key.into(), value: String::new() });
+            ts.push(Term { raw: add.into(), key: key.into(), raw_value: String::new(), value: String::new() });
         }
     };
     match choice {
@@ -206,7 +293,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         c if DATES.contains(&c) => {
             ts.retain(|t| t.key != "after" && t.key != "before");
             if let Some(d) = date_start(c, today) {
-                ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), value: String::new() });
+                ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), raw_value: String::new(), value: String::new() });
             }
         }
         _ => {}

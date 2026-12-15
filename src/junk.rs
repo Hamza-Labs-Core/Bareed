@@ -254,15 +254,22 @@ impl PagedSenders {
         self.safe[s..e].join("\n")
     }
     pub fn label(base: &str, total: usize, page: usize, pages: usize) -> String {
+        let base_t = crate::i18n::tr_str(base);
         if pages <= 1 {
-            return base.to_owned();
+            return base_t;
         }
         let start = (page * PAGE_SIZE).min(total);
         let end = (start + PAGE_SIZE).min(total);
         if start == end {
-            format!("{base} (page {} of {pages}, {total} total)", page + 1)
+            crate::i18n::tr_fmt(
+                "{} (page {} of {}, {} total)",
+                &[&base_t, &(page + 1), &pages, &total],
+            )
         } else {
-            format!("{base} ({}–{} of {total}, page {} of {pages})", start + 1, end, page + 1)
+            crate::i18n::tr_fmt(
+                "{} ({}–{} of {}, page {} of {})",
+                &[&base_t, &(start + 1), &end, &total, &(page + 1), &pages],
+            )
         }
     }
     fn splice_list(
