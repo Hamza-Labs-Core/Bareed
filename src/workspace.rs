@@ -750,7 +750,9 @@ impl Workspace {
             provider,
             &html,
         );
-        if crate::pictures::evaluate_auth(&pi.auth_headers, provider)
+        let trusted_host = (!self.current().trusted_auth_host.is_empty())
+            .then_some(self.current().trusted_auth_host.as_str());
+        if crate::pictures::evaluate_auth_with_host(&pi.auth_headers, provider, trusted_host)
             == crate::pictures::AuthOutcome::Fail
         {
             return true;
@@ -773,28 +775,31 @@ impl Workspace {
         false
     }
 
-    /// Called by `pictures::install_with_banner` once the real picture policy verdict for
-    /// the open reading-pane message is known: recomputes `reading_avatar_policy`, records
-    /// the per-message verdict, and re-queues visible avatars cleanly.
-    pub fn on_picture_verdict(&mut self, ui: &Desktop) {
+    /// Called by `pictures::install_with_banner` once a picture decision arrives for the
+    /// open reading-pane message. If `enrichment_pending` is true (Microsoft/Proton policy
+    /// headers are still in flight), remote avatar lookups stay held until
+    /// `on_policy_enrichment_settled` fires.
+    pub fn on_picture_verdict(&mut self, ui: &Desktop, enrichment_pending: bool) {
         if self.kind() != "Mail" || !self.selected.is_object() {
             return;
         }
-        self.reading_verdict_known = true;
         let folder = val(&self.selected, "/folder");
         let role = self.folder_role_of(&folder).to_owned();
         let reason = ui.get_picture_block_reason().to_string();
         let record_susp = self.record_is_suspicious(&self.selected);
         let suspicious =
             ui.get_junk_message() || matches!(reason.as_str(), "suspicious" | "junk") || record_susp;
-        let pictures_allowed = !ui.get_blocked_pictures() && !suspicious;
+        self.reading_verdict_known = !enrichment_pending || suspicious;
+        let pictures_allowed = self.reading_verdict_known && !ui.get_blocked_pictures() && !suspicious;
+        let authorship = avatar::AuthorshipVerdict::parse(&val(&self.selected, "/authorship"));
         self.reading_avatar_policy = avatar::AvatarPolicy {
             folder,
             folder_role: role,
             suspicious,
             pictures_allowed,
+            authorship,
         };
-        if !self.selected_id.is_empty() {
+        if !self.selected_id.is_empty() && self.reading_verdict_known {
             if self.message_verdicts.len() >= 512 {
                 self.message_verdicts.clear();
             }
@@ -802,6 +807,20 @@ impl Workspace {
                 .insert(self.selected_id.clone(), (suspicious, pictures_allowed));
         }
         self.request_visible_avatars();
+    }
+
+    /// Called by `pictures::spawn_policy_headers_fetch` when asynchronous policy-header
+    /// enrichment settles without tightening (or fails). Releases held remote avatar
+    /// lookups only when enrichment succeeded and the reconciled record is clean.
+    pub fn on_policy_enrichment_settled(&mut self, ui: &Desktop, succeeded: bool) {
+        if self.kind() != "Mail" || !self.selected.is_object() {
+            return;
+        }
+        if !succeeded {
+            // Enrichment failed (network/auth error): keep remote lookup held safely.
+            return;
+        }
+        self.on_picture_verdict(ui, false);
     }
 
     pub fn request_visible_avatars(&self) {
@@ -865,6 +884,7 @@ impl Workspace {
                         folder_role: role,
                         suspicious,
                         pictures_allowed,
+                        ..Default::default()
                     }
                 };
                 targets.push(avatar::AvatarRequest {
@@ -930,6 +950,7 @@ impl Workspace {
                                         folder_role: r,
                                         suspicious,
                                         pictures_allowed,
+                                        ..Default::default()
                                     }
                                 }
                             } else {
@@ -2993,6 +3014,14 @@ impl Workspace {
         self.selected = Value::Null;
         self.selected_id.clear();
         if !same_body {
+            // Reset reading-pane avatar policy & verdict hold BEFORE show_thread runs
+            // so switching from an allowed message A to a suspicious message B can never
+            // leak A's permissive policy onto B's sender.
+            self.reading_avatar_account.clear();
+            self.reading_avatar_addr.clear();
+            self.reading_avatar_name.clear();
+            self.reading_avatar_policy = Default::default();
+            self.reading_verdict_known = false;
             self.picture_version = None;
             self.structured_text = None;
             ui.set_body_blocks(model(vec![]));
@@ -3037,7 +3066,7 @@ impl Workspace {
                 if sender.is_empty() {
                     sender = val(&v, "/from/emailAddress/address");
                 }
-                self.show_thread(&row.conversation, &v, ui);
+                self.show_thread_inner(&row.conversation, &v, ui, false);
             }
             if self.section == "Accounts" {
                 self.picked_account = row.id.clone();
@@ -3227,15 +3256,15 @@ impl Workspace {
                 .find(|f| f.0 == folder)
                 .map(|f| f.2.clone())
                 .unwrap_or_default();
-            let has_picture_job = !val(&self.selected, "/pictureKey").is_empty();
+            // Only hold for an asynchronous picture verdict when a real picture job was
+            // submitted (`pictureJobPending == true`), or in legacy fixtures that set
+            // `pictureKey` without `pictureJobPending`. Layout failures and plain-text
+            // mail without a picture job evaluate policy explicitly right away.
+            let has_picture_job = self.selected["pictureJobPending"] == true
+                || (self.selected["pictureJobPending"].is_null()
+                    && !val(&self.selected, "/pictureKey").is_empty());
             if !same_body {
-                // Hold reading-pane remote lookups until `install_with_banner` delivers the
-                // real picture policy verdict whenever a picture job is pending, or until
-                // policy evidence is present for plain-text mail.
-                self.reading_verdict_known = !has_picture_job
-                    && (self.selected["policyEvidenceVersion"].as_u64()
-                        == Some(crate::pictures::POLICY_EVIDENCE_VERSION)
-                        || crate::pictures::is_own_mail_folder(&folder, &role));
+                self.reading_verdict_known = !has_picture_job;
             }
             let record_susp = self.record_is_suspicious(&self.selected);
             let reason = ui.get_picture_block_reason().to_string();
@@ -3246,6 +3275,7 @@ impl Workspace {
                 folder_role: role,
                 suspicious,
                 pictures_allowed: self.reading_verdict_known && !ui.get_blocked_pictures() && !suspicious,
+                ..Default::default()
             }
         } else {
             self.reading_verdict_known = true;
@@ -3766,12 +3796,21 @@ impl Workspace {
                 if acc.provider != "outlook" {
                     return Err("Organisation directory photos are only available for Microsoft accounts.".into());
                 }
+                // Open a visible reconnect dialog so browser sign-in status, errors, and
+                // Cancel are always visible to the user.
+                self.dialog(ui, "Enable directory photos", vec![], None, &["Cancel"]);
+                ui.set_form_title(format!("Enable directory photos for {}", acc.email).into());
+                ui.set_status(
+                    "Sign in with this Microsoft account in your browser to allow organisation directory photos."
+                        .into(),
+                );
                 return Ok(Some(json!({
                     "op": "account",
                     "body": {
                         "provider": "outlook",
                         "loginHint": acc.email,
-                        "directoryConsent": true
+                        "directoryConsent": true,
+                        "expectedHomeId": acc.home_id
                     }
                 })));
             }
@@ -4541,12 +4580,21 @@ impl Workspace {
                 if acc.provider != "outlook" {
                     return Err("Organisation directory photos are only available for Microsoft accounts.".into());
                 }
+                // Open a visible reconnect dialog so browser sign-in status, errors, and
+                // Cancel are always visible to the user.
+                self.dialog(ui, "Enable directory photos", vec![], None, &["Cancel"]);
+                ui.set_form_title(format!("Enable directory photos for {}", acc.email).into());
+                ui.set_status(
+                    "Sign in with this Microsoft account in your browser to allow organisation directory photos."
+                        .into(),
+                );
                 return Ok(Some(json!({
                     "op": "account",
                     "body": {
                         "provider": "outlook",
                         "loginHint": acc.email,
-                        "directoryConsent": true
+                        "directoryConsent": true,
+                        "expectedHomeId": acc.home_id
                     }
                 })));
             }
@@ -5429,6 +5477,9 @@ impl Workspace {
     }
     /// Lists the conversation of the message shown, newest first, around it.
     fn show_thread(&mut self, tag: &str, shown: &Value, ui: &Desktop) {
+        self.show_thread_inner(tag, shown, ui, true);
+    }
+    fn show_thread_inner(&mut self, tag: &str, shown: &Value, ui: &Desktop, queue_avatars: bool) {
         let items = shown["thread"].as_array().cloned().unwrap_or_default();
         if tag != self.thread_tag {
             self.thread_open.clear();
@@ -5480,7 +5531,9 @@ impl Workspace {
         ui.set_thread_focus(at as i32);
         ui.set_focus_open(self.focus_open);
         self.thread = items;
-        self.request_visible_avatars();
+        if queue_avatars {
+            self.request_visible_avatars();
+        }
     }
     /// A click on message `j` of the conversation in the reading pane: the
     /// message shown in full folds or unfolds; another one opens, the first
@@ -7467,6 +7520,7 @@ mod view_tests {
                 is_junk: false,
                 failed_pictures: false,
                 enriched_policy: None,
+                enrichment_pending: false,
             },
         );
         let blocks = v.ui.get_body_blocks();
@@ -7495,6 +7549,7 @@ mod view_tests {
                     "authHeaders": [{"kind": "auth", "value": "spf=pass; dmarc=pass; compauth=pass"}],
                     "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
                 })),
+                enrichment_pending: false,
             },
         );
         assert!(v.ui.get_body_blocks() == blocks, "policy-only change must not reinstall body_blocks");
@@ -7520,6 +7575,7 @@ mod view_tests {
                 is_junk: false,
                 failed_pictures: true,
                 enriched_policy: None,
+                enrichment_pending: false,
             },
         );
         assert!(v.ui.get_body_blocks() == blocks, "trust/failed update must not reinstall body_blocks");

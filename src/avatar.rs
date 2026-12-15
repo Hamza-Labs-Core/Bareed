@@ -62,12 +62,55 @@ pub type BrandLogoLookup = Arc<dyn Fn(&str, &str) -> Option<DecodedAvatar> + Sen
 /// Picture-policy context passed with an avatar request so junk, suspicious, and
 /// blocked-picture senders never trigger remote photo fetches (while local contact
 /// photos stored in Bareed still display).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvatarPolicy {
     pub folder: String,
     pub folder_role: String,
     pub suspicious: bool,
     pub pictures_allowed: bool,
+    pub authorship: AuthorshipVerdict,
+}
+
+/// Authorship verdict hook for the `t3/authorship` branch.
+/// Once `t3/authorship` populates verdicts on messages, a same-tenant
+/// organisation directory photo is ONLY looked up for `Signed` senders
+/// (`PathOnly` and `ForeignTenant` are refused).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthorshipVerdict {
+    #[default]
+    Unknown,
+    Signed,
+    PathOnly,
+    ForeignTenant,
+}
+
+impl AuthorshipVerdict {
+    /// Parses an optional persisted authorship verdict (populated by `t3/authorship`).
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "signed" => Self::Signed,
+            "path_only" | "pathonly" => Self::PathOnly,
+            "foreign_tenant" | "foreigntenant" => Self::ForeignTenant,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Strictest-wins merge when multiple requests share an address.
+    pub fn merge_conservative(self, other: Self) -> Self {
+        let rank = |v: Self| match v {
+            Self::Signed => 0,
+            Self::Unknown => 1,
+            Self::PathOnly => 2,
+            Self::ForeignTenant => 3,
+        };
+        if rank(self) >= rank(other) { self } else { other }
+    }
+
+    /// Whether a same-tenant Microsoft directory photo lookup is allowed.
+    /// `PathOnly` and `ForeignTenant` are always blocked; `Signed` is allowed.
+    pub fn allows_same_tenant_directory(self) -> bool {
+        matches!(self, Self::Signed | Self::Unknown)
+    }
 }
 
 impl Default for AvatarPolicy {
@@ -77,6 +120,7 @@ impl Default for AvatarPolicy {
             folder_role: String::new(),
             suspicious: false,
             pictures_allowed: true,
+            authorship: AuthorshipVerdict::Unknown,
         }
     }
 }
@@ -169,14 +213,20 @@ pub enum FetchOutcome {
     /// Transient failure (5xx, 429, network timeout): short in-memory backoff only, never disk-cached.
     TransientError,
     /// Disabled setting, cancelled, picture-policy blocked, no eligible remote source,
-    /// or missing directory consent: NEVER cached as negative in memory or on disk.
-    Skipped { avatar: ResolvedAvatar },
+    /// or missing directory consent. `cacheable` is true ONLY when there is definitively
+    /// no eligible remote photo source for this account/address (never for temporary
+    /// policy holds, disable, or missing consent — so a policy-held BrandLogo never
+    /// blocks a later Contact/Directory lookup).
+    Skipped {
+        avatar: ResolvedAvatar,
+        cacheable: bool,
+    },
 }
 
 impl FetchOutcome {
     pub fn into_resolved(self, name: &str, address: &str) -> ResolvedAvatar {
         match self {
-            FetchOutcome::Photo { avatar, .. } | FetchOutcome::Skipped { avatar } => avatar,
+            FetchOutcome::Photo { avatar, .. } | FetchOutcome::Skipped { avatar, .. } => avatar,
             FetchOutcome::NoPhoto { .. } | FetchOutcome::TransientError => {
                 ResolvedAvatar::initials_only(name, address)
             }
@@ -570,9 +620,12 @@ fn local_contact_photo(contact: &Value) -> Option<DecodedAvatar> {
 }
 
 impl AvatarPolicy {
-    /// Combines two policies for the same address conservatively: strictest wins.
-    /// If either surface marks the address suspicious, in a junk folder, or
-    /// pictures-blocked, the merged policy blocks remote fetches.
+    /// Combines two policies for the same address conservatively (order-independent,
+    /// strictest wins on EVERY dimension):
+    /// - Any junk folder wins over non-junk;
+    /// - Any non-own-mail folder (e.g. Inbox) wins over an own-mail folder (Sent/Drafts/Outbox),
+    ///   so merging `[Sent, Inbox]` or `[Inbox, Sent]` never bypasses `ask_before_pictures`;
+    /// - `suspicious` ORs, `pictures_allowed` ANDs, and `authorship` takes the strictest verdict.
     pub fn merge_conservative(&self, other: &Self) -> Self {
         let self_junk = pictures::is_junk_folder(
             &self.folder,
@@ -584,9 +637,15 @@ impl AvatarPolicy {
             &other.folder_role,
             ReceivingProvider::Generic,
         );
+        let self_own = pictures::is_own_mail_folder(&self.folder, &self.folder_role);
+        let other_own = pictures::is_own_mail_folder(&other.folder, &other.folder_role);
         let (folder, folder_role) = if self_junk {
             (self.folder.clone(), self.folder_role.clone())
         } else if other_junk {
+            (other.folder.clone(), other.folder_role.clone())
+        } else if !self_own && other_own {
+            (self.folder.clone(), self.folder_role.clone())
+        } else if self_own && !other_own {
             (other.folder.clone(), other.folder_role.clone())
         } else if !self.folder.is_empty() || !self.folder_role.is_empty() {
             (self.folder.clone(), self.folder_role.clone())
@@ -598,6 +657,7 @@ impl AvatarPolicy {
             folder_role,
             suspicious: self.suspicious || other.suspicious,
             pictures_allowed: self.pictures_allowed && other.pictures_allowed,
+            authorship: self.authorship.merge_conservative(other.authorship),
         }
     }
 }
@@ -706,6 +766,7 @@ pub fn resolve_avatar(
     if norm.is_empty() {
         return Ok(FetchOutcome::Skipped {
             avatar: ResolvedAvatar::initials_only(name, address),
+            cacheable: false,
         });
     }
 
@@ -722,8 +783,14 @@ pub fn resolve_avatar(
         trace_avatar(account, &norm, "skipped=disabled-or-cancelled");
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     }
+
+    // Snapshot the account's persisted purge revision BEFORE reading contacts or
+    // hitting the provider so any concurrent contact save/delete/account purge
+    // aborts our cache commit transactionally in RocksDB.
+    let start_purge_rev = store.avatar_purge_rev(account)?;
 
     // Priority 1a: Local contact photo or vCard PHOTO stored in Bareed (works for ALL accounts,
     // including Proton, and even when remote pictures are blocked by policy).
@@ -741,6 +808,7 @@ pub fn resolve_avatar(
     let Some(config) = store.try_config(account)? else {
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     };
 
@@ -750,6 +818,7 @@ pub fn resolve_avatar(
         trace_avatar(account, &norm, "skipped=picture-policy");
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     }
 
@@ -789,6 +858,7 @@ pub fn resolve_avatar(
     let req = match provider.as_str() {
         "outlook" => {
             let directory_upn = if is_same_tenant_sender(&config, &norm)
+                && policy.authorship.allows_same_tenant_directory()
                 && config["directoryConsentMissing"] != true
             {
                 Some(norm.clone())
@@ -796,9 +866,12 @@ pub fn resolve_avatar(
                 None
             };
             if contact_id.is_none() && directory_upn.is_none() {
+                let consent_held = is_same_tenant_sender(&config, &norm)
+                    && config["directoryConsentMissing"] == true;
                 trace_avatar(account, &norm, "skipped=outlook-no-eligible-remote");
                 return Ok(FetchOutcome::Skipped {
                     avatar: brand_or_initials(),
+                    cacheable: !consent_held && policy.authorship.allows_same_tenant_directory(),
                 });
             }
             json!({
@@ -813,6 +886,7 @@ pub fn resolve_avatar(
                 trace_avatar(account, &norm, "skipped=google-no-contacts-scope");
                 return Ok(FetchOutcome::Skipped {
                     avatar: brand_or_initials(),
+                    cacheable: true,
                 });
             }
             json!({"op": "contact-photo", "email": norm})
@@ -824,6 +898,7 @@ pub fn resolve_avatar(
             trace_avatar(account, &norm, "skipped=no-remote-source");
             return Ok(FetchOutcome::Skipped {
                 avatar: brand_or_initials(),
+                cacheable: true,
             });
         }
     };
@@ -833,6 +908,7 @@ pub fn resolve_avatar(
         trace_avatar(account, &norm, "cancelled-before-dispatch");
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     }
 
@@ -848,6 +924,7 @@ pub fn resolve_avatar(
         trace_avatar(account, &norm, "cancelled-after-dispatch");
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     }
 
@@ -855,11 +932,12 @@ pub fn resolve_avatar(
         trace_avatar(account, &norm, "skipped=needs-consent-or-auth-error");
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     }
 
-    if reply["malformed"] == true || reply["rejected"] == true {
-        trace_avatar(account, &norm, "remote=malformed-or-rejected");
+    if reply["malformed"] == true || reply["rejected"] == true || reply["collectionMissing"] == true {
+        trace_avatar(account, &norm, "remote=malformed-rejected-or-collection-missing");
         return Ok(FetchOutcome::TransientError);
     }
 
@@ -867,9 +945,24 @@ pub fn resolve_avatar(
         if cancelled() || !store.show_contact_photos()? {
             return Ok(FetchOutcome::Skipped {
                 avatar: brand_or_initials(),
+                cacheable: false,
             });
         }
-        let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now, had_contact));
+        let committed = store
+            .put_cached_avatar_if_rev(
+                account,
+                &norm,
+                &AvatarCacheEntry::no_photo(now, had_contact),
+                start_purge_rev,
+            )
+            .unwrap_or(false);
+        if !committed {
+            trace_avatar(account, &norm, "aborted=purge-rev-changed");
+            return Ok(FetchOutcome::Skipped {
+                avatar: brand_or_initials(),
+                cacheable: false,
+            });
+        }
         trace_avatar(account, &norm, "remote=no-photo");
         return Ok(FetchOutcome::NoPhoto { fetched_at: now });
     }
@@ -885,6 +978,7 @@ pub fn resolve_avatar(
                 if cancelled() || !store.show_contact_photos()? {
                     return Ok(FetchOutcome::Skipped {
                         avatar: brand_or_initials(),
+                        cacheable: false,
                     });
                 }
                 if let Ok(png) = encode_png(&decoded) {
@@ -894,7 +988,16 @@ pub fn resolve_avatar(
                         fetched_at: now,
                         had_contact,
                     };
-                    let _ = store.put_cached_avatar(account, &norm, &entry);
+                    let committed = store
+                        .put_cached_avatar_if_rev(account, &norm, &entry, start_purge_rev)
+                        .unwrap_or(false);
+                    if !committed {
+                        trace_avatar(account, &norm, "aborted=purge-rev-changed");
+                        return Ok(FetchOutcome::Skipped {
+                            avatar: brand_or_initials(),
+                            cacheable: false,
+                        });
+                    }
                 }
                 trace_avatar(account, &norm, &format!("remote-ok={source:?}"));
                 return Ok(FetchOutcome::Photo {
@@ -911,9 +1014,23 @@ pub fn resolve_avatar(
     if cancelled() || !store.show_contact_photos()? {
         return Ok(FetchOutcome::Skipped {
             avatar: brand_or_initials(),
+            cacheable: false,
         });
     }
-    let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now, had_contact));
+    let committed = store
+        .put_cached_avatar_if_rev(
+            account,
+            &norm,
+            &AvatarCacheEntry::no_photo(now, had_contact),
+            start_purge_rev,
+        )
+        .unwrap_or(false);
+    if !committed {
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+            cacheable: false,
+        });
+    }
     Ok(FetchOutcome::NoPhoto { fetched_at: now })
 }
 
@@ -931,6 +1048,7 @@ struct PendingJob {
     name: String,
     policy: AvatarPolicy,
     gen: u64,
+    policy_rev: u64,
 }
 
 struct LoaderState {
@@ -939,13 +1057,16 @@ struct LoaderState {
     gen: u64,
     mem_cache: HashMap<(String, String), MemEntry>,
     mem_order: VecDeque<(String, String)>,
-    /// Active workers keyed by `(account, address, job_gen, purge_ver)` so
-    /// disabling/re-enabling or purging an account never blocks fresh fetches.
-    in_flight: HashSet<(String, String, u64, u64)>,
+    /// Active workers keyed by `(account, address, job_gen, purge_ver, policy_rev)` so
+    /// disabling/re-enabling, purging an account, or changing policy never drops fresh fetches.
+    in_flight: HashSet<(String, String, u64, u64, u64)>,
     pending: VecDeque<PendingJob>,
     pending_set: HashSet<(String, String)>,
     purged_accounts: HashMap<String, u64>,
     purge_atoms: HashMap<String, Arc<AtomicU64>>,
+    /// Per-`(account, address)` latest policy + monotonic revision + atomic for instant
+    /// cancellation of superseded in-flight workers when policy tightens or relaxes.
+    policy_state: HashMap<(String, String), (AvatarPolicy, u64, Arc<AtomicU64>)>,
     active_workers: usize,
 }
 
@@ -956,6 +1077,37 @@ impl LoaderState {
             .entry(account.to_owned())
             .or_insert_with(|| Arc::new(AtomicU64::new(initial)))
             .clone()
+    }
+
+    fn policy_entry(
+        &mut self,
+        key: &(String, String),
+        policy: &AvatarPolicy,
+    ) -> (u64, Arc<AtomicU64>, bool) {
+        if let Some((prev_pol, rev, atom)) = self.policy_state.get_mut(key) {
+            if prev_pol != policy {
+                *prev_pol = policy.clone();
+                *rev = rev.wrapping_add(1);
+                atom.store(*rev, Ordering::Release);
+                return (*rev, atom.clone(), true);
+            }
+            return (*rev, atom.clone(), false);
+        }
+        if self.policy_state.len() > MAX_MEMORY_CACHE * 2 {
+            self.policy_state.clear();
+        }
+        let atom = Arc::new(AtomicU64::new(0));
+        self.policy_state
+            .insert(key.clone(), (policy.clone(), 0, atom.clone()));
+        (0, atom, false)
+    }
+
+    fn policy_atom_for(&mut self, key: &(String, String), policy: &AvatarPolicy) -> (u64, Arc<AtomicU64>) {
+        let entry = self
+            .policy_state
+            .entry(key.clone())
+            .or_insert_with(|| (policy.clone(), 0, Arc::new(AtomicU64::new(0))));
+        (entry.1, entry.2.clone())
     }
 
     fn touch_mem(&mut self, key: &(String, String)) {
@@ -991,12 +1143,14 @@ impl LoaderState {
         self.mem_order.retain(|(a, _)| a != account);
         self.pending.retain(|j| j.account != account);
         self.pending_set.retain(|(a, _)| a != account);
+        self.policy_state.retain(|(a, _), _| a != account);
     }
 }
 
 /// Bounded background avatar loader with per-address deduplication, cancellation on
 /// disable/account removal, and strict viewport-limited queuing.
 pub struct AvatarLoader {
+    store: Arc<Store>,
     shared: Arc<(Mutex<LoaderState>, Condvar)>,
     enabled_flag: Arc<AtomicBool>,
     gen_flag: Arc<AtomicU64>,
@@ -1055,6 +1209,7 @@ impl AvatarLoader {
                 pending_set: HashSet::new(),
                 purged_accounts: HashMap::new(),
                 purge_atoms: HashMap::new(),
+                policy_state: HashMap::new(),
                 active_workers: 0,
             }),
             Condvar::new(),
@@ -1069,7 +1224,7 @@ impl AvatarLoader {
             let gen_flag = gen_flag.clone();
             std::thread::spawn(move || {
                 loop {
-                    let (job, purge_ver, purge_atom) = {
+                    let (job, purge_ver, purge_atom, policy_atom) = {
                         let (lock, cv) = &*shared;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
@@ -1083,14 +1238,24 @@ impl AvatarLoader {
                                     if job.gen != st.gen {
                                         continue;
                                     }
+                                    let (cur_pol_rev, pol_atom) = st.policy_atom_for(&key, &job.policy);
+                                    if job.policy_rev != cur_pol_rev {
+                                        continue;
+                                    }
                                     let pv = st.purged_accounts.get(&job.account).copied().unwrap_or(0);
-                                    let flight_key = (job.account.clone(), job.address.clone(), job.gen, pv);
+                                    let flight_key = (
+                                        job.account.clone(),
+                                        job.address.clone(),
+                                        job.gen,
+                                        pv,
+                                        job.policy_rev,
+                                    );
                                     if !st.in_flight.insert(flight_key) {
                                         continue;
                                     }
                                     let atom = st.purge_atom(&job.account);
                                     st.active_workers += 1;
-                                    break (job, pv, atom);
+                                    break (job, pv, atom, pol_atom);
                                 }
                             }
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -1098,13 +1263,16 @@ impl AvatarLoader {
                     };
 
                     let job_gen = job.gen;
+                    let job_pol_rev = job.policy_rev;
                     let ef = enabled_flag.clone();
                     let gf = gen_flag.clone();
                     let pa = purge_atom.clone();
+                    let poa = policy_atom.clone();
                     let cancel_check = move || {
                         !ef.load(Ordering::Acquire)
                             || gf.load(Ordering::Acquire) != job_gen
                             || pa.load(Ordering::Acquire) != purge_ver
+                            || poa.load(Ordering::Acquire) != job_pol_rev
                     };
 
                     let now = chrono::Utc::now().timestamp();
@@ -1124,10 +1292,24 @@ impl AvatarLoader {
                         let (lock, _) = &*shared;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         let key = (job.account.clone(), job.address.clone());
-                        st.in_flight.remove(&(job.account.clone(), job.address.clone(), job_gen, purge_ver));
+                        st.in_flight.remove(&(
+                            job.account.clone(),
+                            job.address.clone(),
+                            job_gen,
+                            purge_ver,
+                            job_pol_rev,
+                        ));
                         let cur_pv = st.purged_accounts.get(&job.account).copied().unwrap_or(0);
-                        let still_valid =
-                            st.enabled && !st.shutdown && st.gen == job_gen && cur_pv == purge_ver;
+                        let cur_pol_rev = st
+                            .policy_state
+                            .get(&key)
+                            .map(|(_, r, _)| *r)
+                            .unwrap_or(job_pol_rev);
+                        let still_valid = st.enabled
+                            && !st.shutdown
+                            && st.gen == job_gen
+                            && cur_pv == purge_ver
+                            && cur_pol_rev == job_pol_rev;
                         if still_valid {
                             match outcome {
                                 FetchOutcome::Photo { avatar, fetched_at } => {
@@ -1167,19 +1349,22 @@ impl AvatarLoader {
                                     );
                                     None
                                 }
-                                FetchOutcome::Skipped { avatar } => {
-                                    // Preserve BrandLogo in memory so viewport refreshes don't re-resolve it.
-                                    // Never cache disabled/policy-blocked Initials-only skips.
+                                FetchOutcome::Skipped { avatar, cacheable } => {
+                                    // Only cache BrandLogo for 7 days when definitively non-remote
+                                    // (`cacheable: true`). Policy-held BrandLogos are delivered
+                                    // without blocking a later Contact/Directory lookup.
                                     if avatar.photo.is_some() {
-                                        st.insert_mem(
-                                            key,
-                                            MemEntry {
-                                                expires_at: now.saturating_add(CACHE_TTL_SECS),
-                                                source: avatar.source,
-                                                photo: avatar.photo.clone(),
-                                                transient_backoff: false,
-                                            },
-                                        );
+                                        if cacheable {
+                                            st.insert_mem(
+                                                key,
+                                                MemEntry {
+                                                    expires_at: now.saturating_add(CACHE_TTL_SECS),
+                                                    source: avatar.source,
+                                                    photo: avatar.photo.clone(),
+                                                    transient_backoff: false,
+                                                },
+                                            );
+                                        }
                                         Some((avatar, now))
                                     } else {
                                         None
@@ -1205,6 +1390,7 @@ impl AvatarLoader {
             });
         }
         Self {
+            store,
             shared,
             enabled_flag,
             gen_flag,
@@ -1236,8 +1422,10 @@ impl AvatarLoader {
         cv.notify_all();
     }
 
-    /// Purges all cached and pending avatar entries for a removed or refreshed account.
+    /// Purges all cached and pending avatar entries for a removed or refreshed account,
+    /// and bumps the persisted RocksDB purge revision so concurrent fetches cannot commit stale cache.
     pub fn purge_account(&self, account: &str) {
+        let _ = self.store.bump_avatar_purge_rev(account);
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.purge_account_locked(account);
@@ -1323,6 +1511,13 @@ impl AvatarLoader {
         // Iterate in reverse and push_front so the first visible item sits at the front.
         for (norm, name, policy) in merged.into_iter().rev() {
             let key = (account.to_owned(), norm.clone());
+            let (policy_rev, _, policy_changed) = st.policy_entry(&key, &policy);
+            if policy_changed {
+                // Policy tightened or relaxed: invalidate stale in-memory entry so the
+                // new policy takes effect immediately (and supersedes any in-flight worker).
+                st.mem_cache.remove(&key);
+                st.mem_order.retain(|k| k != &key);
+            }
             let fresh_mem = st
                 .mem_cache
                 .get(&key)
@@ -1333,7 +1528,7 @@ impl AvatarLoader {
             }
             if st
                 .in_flight
-                .contains(&(account.to_owned(), norm.clone(), gen, cur_pv))
+                .contains(&(account.to_owned(), norm.clone(), gen, cur_pv, policy_rev))
             {
                 continue;
             }
@@ -1349,6 +1544,7 @@ impl AvatarLoader {
                 name,
                 policy,
                 gen,
+                policy_rev,
             });
             while st.pending.len() > MAX_PENDING_QUEUE {
                 if let Some(evicted) = st.pending.pop_back() {

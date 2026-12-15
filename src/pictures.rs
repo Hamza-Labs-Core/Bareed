@@ -2262,6 +2262,7 @@ pub fn decide_pictures(
     Decision::Allow
 }
 
+#[derive(Default)]
 pub(crate) struct BannerState {
     pub blocked: bool,
     pub trusted: bool,
@@ -2271,6 +2272,9 @@ pub(crate) struct BannerState {
     pub is_junk: bool,
     pub failed_pictures: bool,
     pub enriched_policy: Option<Value>,
+    /// True while an asynchronous policy-header enrichment (Graph/Proton) is still
+    /// in flight; remote avatar lookups stay held until enrichment settles.
+    pub enrichment_pending: bool,
 }
 
 fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
@@ -2343,8 +2347,9 @@ pub(crate) fn install_with_banner(
         ui.set_junk_message(true);
         ui.set_ribbon_junk(true);
     }
+    let enrichment_pending = banner.enrichment_pending;
     install(w, ui, version, structured, blocks);
-    w.on_picture_verdict(ui);
+    w.on_picture_verdict(ui, enrichment_pending);
 }
 
 #[cfg(test)]
@@ -2380,6 +2385,7 @@ pub(crate) fn render_local(w: &mut crate::workspace::Workspace, ui: &Desktop, ht
             is_junk: false,
             failed_pictures: blocks.iter().any(|b| b.failed),
             enriched_policy: None,
+            enrichment_pending: false,
         };
         install_with_banner(w, ui, banner, version(html, &blocks), structured, blocks);
     }
@@ -2503,6 +2509,20 @@ fn spawn_policy_headers_fetch(
         let Ok(updated) =
             crate::jobs::policy_headers(&store, &account, &id, (&epoch, generation))
         else {
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                if epoch.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                crate::with_state(|w| {
+                    if w.current().id == account
+                        && w.selected_id() == id
+                        && w.section == "Mail"
+                        && !w.detail_pending()
+                    {
+                        w.on_policy_enrichment_settled(&ui, false);
+                    }
+                });
+            });
             return;
         };
         if epoch.load(Ordering::Acquire) != generation {
@@ -2591,6 +2611,7 @@ fn spawn_policy_headers_fetch(
                                 is_junk: false,
                                 failed_pictures: false,
                                 enriched_policy: Some(Value::Object(reconciled)),
+                                enrichment_pending: false,
                             },
                             ver,
                             structured,
@@ -2604,6 +2625,7 @@ fn spawn_policy_headers_fetch(
                         selected.insert(k, v);
                     }
                 }
+                w.on_policy_enrichment_settled(&ui, true);
             });
         });
     });
@@ -2663,6 +2685,16 @@ impl Worker {
             completed,
         )
     }
+    #[cfg(test)]
+    pub(crate) fn start_with_banner_sink(
+        store: Arc<Store>,
+        ui: slint::Weak<Desktop>,
+        epoch: Arc<AtomicU64>,
+        picture_epoch: Arc<AtomicU64>,
+        on_banner: impl Fn(bool, bool, bool) + Send + 'static,
+    ) -> (Self, std::thread::JoinHandle<()>) {
+        Self::start_with_epochs_and_enrichment(store, ui, epoch, picture_epoch, |_| None, on_banner)
+    }
     fn start_with_epochs(
         store: Arc<Store>,
         ui: slint::Weak<Desktop>,
@@ -2670,6 +2702,23 @@ impl Worker {
         picture_epoch: Arc<AtomicU64>,
         download: fn(&str) -> Option<Vec<u8>>,
         completed: impl Fn(bool, bool) + Send + 'static,
+    ) -> (Self, std::thread::JoinHandle<()>) {
+        Self::start_with_epochs_and_enrichment(
+            store,
+            ui,
+            epoch,
+            picture_epoch,
+            download,
+            move |blocked, failed, _| completed(blocked, failed),
+        )
+    }
+    fn start_with_epochs_and_enrichment(
+        store: Arc<Store>,
+        ui: slint::Weak<Desktop>,
+        epoch: Arc<AtomicU64>,
+        picture_epoch: Arc<AtomicU64>,
+        download: fn(&str) -> Option<Vec<u8>>,
+        completed: impl Fn(bool, bool, bool) + Send + 'static,
     ) -> (Self, std::thread::JoinHandle<()>) {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
@@ -2773,7 +2822,14 @@ impl Worker {
                     let mut policy_once = false;
                     let mut explicitly_allowed_sender = false;
                     let mut own_mail_folder = false;
-                    let (allowed, blocked, trusted, block_reason, is_junk_decision) = if !has_remote
+                    let (
+                        allowed,
+                        blocked,
+                        trusted,
+                        block_reason,
+                        is_junk_decision,
+                        enrichment_spawned,
+                    ) = if !has_remote
                     {
                         // Short-circuit before any policy or DB lookups when the message has no
                         // remote HTTPS images (only inline cid:/data: images may still decode).
@@ -2804,6 +2860,7 @@ impl Worker {
                             false,
                             if junk { BlockReason::Junk.ui_code() } else { "" },
                             junk,
+                            false,
                         )
                     } else {
                         let mut read_error = None::<String>;
@@ -2921,7 +2978,7 @@ impl Worker {
                         // headers asynchronously in the background (never blocking initial
                         // rendering). Scoped to this exact `(account, id, generation)` and skips
                         // tightening when a one-time "Download pictures" grant is active.
-                        if !hard_junk
+                        let enrichment_spawned = !hard_junk
                             && !sender_blocked
                             && !own_mail_folder
                             && matches!(
@@ -2929,8 +2986,8 @@ impl Worker {
                                 ReceivingProvider::Microsoft | ReceivingProvider::Proton
                             )
                             && !policy.has_policy_evidence
-                            && !stale()
-                        {
+                            && !stale();
+                        if enrichment_spawned {
                             spawn_policy_headers_fetch(
                                 store.clone(),
                                 ui.clone(),
@@ -2968,7 +3025,14 @@ impl Worker {
                         let is_junk_decision =
                             matches!(decision, Decision::Block(BlockReason::Junk));
                         let trusted = explicitly_allowed && allowed;
-                        (allowed, blocked, trusted, block_reason, is_junk_decision)
+                        (
+                            allowed,
+                            blocked,
+                            trusted,
+                            block_reason,
+                            is_junk_decision,
+                            enrichment_spawned,
+                        )
                     };
                     // Old Outlook attachment caches may predate Content-ID.
                     if blocks.iter().any(|b| {
@@ -3103,7 +3167,9 @@ impl Worker {
                         b.failed |= allowed && b.pixels.is_none() && https(&b.src);
                     }
                     let failed_pictures = blocks.iter().any(|b| b.failed);
-                    completed(blocked, failed_pictures);
+                    let enrichment_pending =
+                        enrichment_spawned && !tightened.load(Ordering::Acquire);
+                    completed(blocked, failed_pictures, enrichment_pending);
                     // A CID can gain pixels without any change to the message HTML.
                     let version = version(&job.html, &blocks);
                     let current = epoch.clone();
@@ -3138,6 +3204,7 @@ impl Worker {
                                     is_junk: is_junk_decision,
                                     failed_pictures,
                                     enriched_policy: None,
+                                    enrichment_pending,
                                 },
                                 version,
                                 structured,
@@ -3147,7 +3214,7 @@ impl Worker {
                     });
                 }));
                 if outcome.is_err() {
-                    completed(false, true);
+                    completed(false, true, false);
                     let _ = ui.upgrade_in_event_loop(|ui| {
                         ui.set_status("Could not display picture.".into())
                     });

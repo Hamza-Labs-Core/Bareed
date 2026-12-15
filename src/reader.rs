@@ -461,11 +461,14 @@ fn read_selected(
                                 .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                             let html = pictures;
                             use sha2::{Digest, Sha256};
-                            fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                             let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
                             // Install the text in the same event-loop turn as the
                             // detail. Never wait for permission I/O or a decoder.
+                            // Only mark `pictureJobPending = true` when `layout(&html)` actually
+                            // produces a job so layout failures never hold avatars forever.
                             if let Some(prepared) = crate::pictures::layout(&html) {
+                                fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
+                                fields.insert("pictureJobPending".into(), Value::Bool(true));
                                 interim = prepared.interim();
                                 *job = Some(crate::pictures::Request {
                                     prepared,
@@ -480,7 +483,11 @@ fn read_selected(
                                     policy,
                                     once: permission,
                                 });
+                            } else {
+                                fields.insert("pictureJobPending".into(), Value::Bool(false));
                             }
+                        } else {
+                            fields.insert("pictureJobPending".into(), Value::Bool(false));
                         }
                     }
                     let html = fields.remove("html");

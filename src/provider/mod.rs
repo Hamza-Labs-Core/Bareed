@@ -1002,15 +1002,25 @@ enum CardDavDiscovery {
     Absent,
     AuthError,
     OriginMismatch,
+    Malformed,
 }
 
 /// Outcome of a CardDAV contact-photo query.
+/// Only an authoritative 2xx/207 DAV response with no matching photo produces `Absent`
+/// (cacheable for 7 days); 404/410 collection-level misses produce `CollectionMissing`.
 enum CardDavOutcome {
     Found(Vec<u8>),
     Absent,
     AuthError,
     Malformed,
+    CollectionMissing,
 }
+
+const DAV_NS: &str = "DAV:";
+const CARDDAV_NS: &str = "urn:ietf:params:xml:ns:carddav";
+const MAX_DAV_NODES: usize = 4096;
+const MAX_DAV_DEPTH: usize = 16;
+const CARDDAV_REDISCOVER_COOLDOWN_SECS: i64 = 3600;
 
 static CARDDAV_BOOK_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
@@ -1018,6 +1028,14 @@ static CARDDAV_BOOK_CACHE: std::sync::OnceLock<
 
 fn carddav_book_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), String>> {
     CARDDAV_BOOK_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub fn clear_carddav_cache_for_test() {
+    carddav_book_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 fn carddav_agent(env: &Env) -> ureq::Agent {
@@ -1064,53 +1082,144 @@ fn dav_propfind(
     Ok(Ok(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-fn xml_href_inside(doc: &roxmltree::Document<'_>, parent_local: &str) -> Option<String> {
-    for node in doc.descendants() {
-        if node.tag_name().name().eq_ignore_ascii_case(parent_local) {
-            for child in node.descendants() {
-                if child.tag_name().name().eq_ignore_ascii_case("href") {
-                    if let Some(t) = child.text().map(str::trim).filter(|s| !s.is_empty()) {
-                        return Some(t.to_owned());
-                    }
+fn is_xml_tag(node: roxmltree::Node<'_, '_>, ns: &str, local: &str) -> bool {
+    node.is_element()
+        && node.tag_name().namespace() == Some(ns)
+        && node.tag_name().name().eq_ignore_ascii_case(local)
+}
+
+fn dav_status_is_200(text: &str) -> bool {
+    let mut parts = text.split_ascii_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    proto.starts_with("HTTP/") && code == "200"
+}
+
+fn check_xml_bounds(doc: &roxmltree::Document<'_>) -> bool {
+    let mut visited = 0usize;
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DAV_NODES || depth > MAX_DAV_DEPTH {
+            return false;
+        }
+        for child in node.children() {
+            if child.is_element() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    true
+}
+
+/// Visits every `<D:response>` -> `<D:propstat>` whose `<D:status>` is HTTP 200
+/// inside a `<D:multistatus>` document, passing `(response_href, prop_node)` once
+/// per valid 200 propstat under strict DAV namespace and node/depth bounds.
+fn visit_dav_200_props<'a>(
+    doc: &'a roxmltree::Document<'a>,
+    mut f: impl FnMut(Option<&'a str>, roxmltree::Node<'a, 'a>) -> bool,
+) -> bool {
+    if !check_xml_bounds(doc) {
+        return false;
+    }
+    let root = doc.root_element();
+    if !is_xml_tag(root, DAV_NS, "multistatus") {
+        return false;
+    }
+    for resp in root.children().filter(|n| is_xml_tag(*n, DAV_NS, "response")) {
+        let resp_href = resp
+            .children()
+            .find(|c| is_xml_tag(*c, DAV_NS, "href"))
+            .and_then(|c| c.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        for ps in resp.children().filter(|n| is_xml_tag(*n, DAV_NS, "propstat")) {
+            let ok_200 = ps
+                .children()
+                .find(|c| is_xml_tag(*c, DAV_NS, "status"))
+                .and_then(|c| c.text())
+                .is_some_and(dav_status_is_200);
+            if !ok_200 {
+                continue;
+            }
+            for prop in ps.children().filter(|n| is_xml_tag(*n, DAV_NS, "prop")) {
+                if f(resp_href, prop) {
+                    return true;
                 }
             }
         }
     }
-    None
+    true
 }
 
-fn xml_has_addressbook_resourcetype(node: roxmltree::Node<'_, '_>) -> bool {
-    node.descendants().any(|n| {
-        n.tag_name().name().eq_ignore_ascii_case("resourcetype")
-            && n.descendants()
-                .any(|c| c.tag_name().name().eq_ignore_ascii_case("addressbook"))
-    })
-}
-
-fn xml_find_addressbook_href(doc: &roxmltree::Document<'_>) -> Option<String> {
-    for resp in doc.descendants() {
-        if !resp.tag_name().name().eq_ignore_ascii_case("response") {
-            continue;
-        }
-        if xml_has_addressbook_resourcetype(resp) {
-            if let Some(href) = resp
+fn dav_prop_href(
+    doc: &roxmltree::Document<'_>,
+    parent_ns: &str,
+    parent_local: &str,
+) -> std::result::Result<Option<String>, ()> {
+    let mut found = None;
+    let valid = visit_dav_200_props(doc, |_, prop| {
+        for item in prop.children().filter(|c| is_xml_tag(*c, parent_ns, parent_local)) {
+            if let Some(href) = item
                 .children()
-                .find(|c| c.tag_name().name().eq_ignore_ascii_case("href"))
+                .find(|c| is_xml_tag(*c, DAV_NS, "href"))
                 .and_then(|c| c.text())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                return Some(href.to_owned());
+                found = Some(href.to_owned());
+                return true;
             }
         }
+        false
+    });
+    if !valid {
+        return Err(());
     }
-    None
+    Ok(found)
+}
+
+fn dav_has_addressbook_resourcetype(doc: &roxmltree::Document<'_>) -> std::result::Result<bool, ()> {
+    let mut found = false;
+    let valid = visit_dav_200_props(doc, |_, prop| {
+        for rt in prop.children().filter(|c| is_xml_tag(*c, DAV_NS, "resourcetype")) {
+            if rt.children().any(|c| is_xml_tag(c, CARDDAV_NS, "addressbook")) {
+                found = true;
+                return true;
+            }
+        }
+        false
+    });
+    if !valid {
+        return Err(());
+    }
+    Ok(found)
+}
+
+fn dav_find_addressbook_href(doc: &roxmltree::Document<'_>) -> std::result::Result<Option<String>, ()> {
+    let mut found = None;
+    let valid = visit_dav_200_props(doc, |resp_href, prop| {
+        let Some(href) = resp_href else {
+            return false;
+        };
+        for rt in prop.children().filter(|c| is_xml_tag(*c, DAV_NS, "resourcetype")) {
+            if rt.children().any(|c| is_xml_tag(c, CARDDAV_NS, "addressbook")) {
+                found = Some(href.to_owned());
+                return true;
+            }
+        }
+        false
+    });
+    if !valid {
+        return Err(());
+    }
+    Ok(found)
 }
 
 /// Full RFC 6764 / RFC 6352 CardDAV discovery:
 /// `/.well-known/carddav` -> same-origin context path -> PROPFIND `current-user-principal`
 /// -> PROPFIND `addressbook-home-set` -> PROPFIND Depth:1 `<addressbook/>`.
-/// Strictly enforces exact same origin (scheme, host, port) at every step.
+/// Strictly enforces exact same origin (scheme, host, port) and DAV XML namespaces + 200 propstat.
 fn discover_carddav_addressbook(
     host_or_url: &str,
     username: &str,
@@ -1135,7 +1244,7 @@ fn discover_carddav_addressbook(
     };
     let start_url = match url::Url::parse(&start_str) {
         Ok(u) => u,
-        Err(_) => return Ok(CardDavDiscovery::Absent),
+        Err(_) => return Ok(CardDavDiscovery::Malformed),
     };
     if env.https_only && start_url.scheme() != "https" {
         return Ok(CardDavDiscovery::OriginMismatch);
@@ -1194,13 +1303,17 @@ fn discover_carddav_addressbook(
         Err(st) => return Err(format!("CardDAV principal PROPFIND returned HTTP {st}.").into()),
     };
     let Ok(doc2) = roxmltree::Document::parse(&principal_body) else {
-        return Err("CardDAV principal PROPFIND returned invalid XML.".into());
+        return Ok(CardDavDiscovery::Malformed);
     };
-    if xml_has_addressbook_resourcetype(doc2.root()) {
-        return Ok(CardDavDiscovery::AddressBook(context_url.to_string()));
+    match dav_has_addressbook_resourcetype(&doc2) {
+        Ok(true) => return Ok(CardDavDiscovery::AddressBook(context_url.to_string())),
+        Ok(false) => {}
+        Err(()) => return Ok(CardDavDiscovery::Malformed),
     }
-    let Some(principal_href) = xml_href_inside(&doc2, "current-user-principal") else {
-        return Ok(CardDavDiscovery::Absent);
+    let principal_href = match dav_prop_href(&doc2, DAV_NS, "current-user-principal") {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(CardDavDiscovery::Absent),
+        Err(()) => return Ok(CardDavDiscovery::Malformed),
     };
     let Ok(principal_url) = context_url.join(&principal_href) else {
         return Ok(CardDavDiscovery::OriginMismatch);
@@ -1223,10 +1336,12 @@ fn discover_carddav_addressbook(
         Err(st) => return Err(format!("CardDAV home-set PROPFIND returned HTTP {st}.").into()),
     };
     let Ok(doc3) = roxmltree::Document::parse(&home_body) else {
-        return Err("CardDAV home-set PROPFIND returned invalid XML.".into());
+        return Ok(CardDavDiscovery::Malformed);
     };
-    let Some(home_href) = xml_href_inside(&doc3, "addressbook-home-set") else {
-        return Ok(CardDavDiscovery::Absent);
+    let home_href = match dav_prop_href(&doc3, CARDDAV_NS, "addressbook-home-set") {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(CardDavDiscovery::Absent),
+        Err(()) => return Ok(CardDavDiscovery::Malformed),
     };
     let Ok(home_url) = principal_url.join(&home_href) else {
         return Ok(CardDavDiscovery::OriginMismatch);
@@ -1249,10 +1364,12 @@ fn discover_carddav_addressbook(
         Err(st) => return Err(format!("CardDAV addressbook list PROPFIND returned HTTP {st}.").into()),
     };
     let Ok(doc4) = roxmltree::Document::parse(&books_body) else {
-        return Err("CardDAV addressbook list PROPFIND returned invalid XML.".into());
+        return Ok(CardDavDiscovery::Malformed);
     };
-    let Some(book_href) = xml_find_addressbook_href(&doc4) else {
-        return Ok(CardDavDiscovery::Absent);
+    let book_href = match dav_find_addressbook_href(&doc4) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(CardDavDiscovery::Absent),
+        Err(()) => return Ok(CardDavDiscovery::Malformed),
     };
     let Ok(book_url) = home_url.join(&book_href) else {
         return Ok(CardDavDiscovery::OriginMismatch);
@@ -1306,6 +1423,7 @@ fn fetch_imap_contact_photo(
             CardDavOutcome::Absent => io.emit(&json!({"noPhoto":true})),
             CardDavOutcome::AuthError => io.emit(&json!({"authError":true})),
             CardDavOutcome::Malformed => io.emit(&json!({"malformed":true})),
+            CardDavOutcome::CollectionMissing => io.emit(&json!({"collectionMissing":true})),
         };
     }
     io.emit(&json!({"noPhoto":true}))
@@ -1330,7 +1448,7 @@ fn carddav_contact_photo(
     let url_str = val(config, "/carddavUrl");
     let url_str = url_str.trim();
     if url_str.is_empty() {
-        return Ok(CardDavOutcome::Absent);
+        return Ok(CardDavOutcome::CollectionMissing);
     }
     let target = crate::avatar::normalize_email(email);
     if target.is_empty() {
@@ -1353,16 +1471,32 @@ fn carddav_contact_photo(
         return Ok(CardDavOutcome::AuthError);
     }
     let cache_key = (url_str.to_owned(), user.clone());
+    let cache_for = format!("{url_str}|{user}");
+    let now = chrono::Utc::now().timestamp();
+    let mut freshly_discovered = false;
     let mut target_url = if needs_discovery {
-        let cached = val(config, "/carddavDiscoveredUrl");
-        let cached = if !cached.is_empty() {
-            Some(cached)
+        // Only reuse `carddavDiscoveredUrl` if it was discovered for THIS exact
+        // `(carddavUrl, username)`. Changing `carddavUrl` (even only its path)
+        // invalidates any stale discovered URL.
+        let stored_for = val(config, "/carddavDiscoveredFor");
+        let cached = if !stored_for.is_empty() && stored_for == cache_for {
+            let c = val(config, "/carddavDiscoveredUrl");
+            if !c.is_empty() {
+                Some(c)
+            } else {
+                carddav_book_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .cloned()
+            }
         } else {
+            // `carddavUrl` or `username` changed: drop stale discovered URL.
             carddav_book_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&cache_key)
-                .cloned()
+                .remove(&cache_key);
+            None
         };
         if let Some(c) = cached.filter(|u| {
             url::Url::parse(u)
@@ -1381,13 +1515,21 @@ fn carddav_contact_photo(
                         map.insert(cache_key.clone(), found.clone());
                     }
                     config["carddavDiscoveredUrl"] = json!(found);
-                    let _ = io.emit(&json!({"credentials":{"carddavDiscoveredUrl":found}}));
+                    config["carddavDiscoveredFor"] = json!(cache_for);
+                    config["carddavRediscoveredAt"] = Value::Null;
+                    freshly_discovered = true;
+                    let _ = io.emit(&json!({"credentials":{
+                        "carddavDiscoveredUrl": found,
+                        "carddavDiscoveredFor": cache_for,
+                        "carddavRediscoveredAt": null
+                    }}));
                     found
                 }
-                CardDavDiscovery::Absent => return Ok(CardDavOutcome::Absent),
+                CardDavDiscovery::Absent => return Ok(CardDavOutcome::CollectionMissing),
                 CardDavDiscovery::AuthError | CardDavDiscovery::OriginMismatch => {
                     return Ok(CardDavOutcome::AuthError);
                 }
+                CardDavDiscovery::Malformed => return Ok(CardDavOutcome::Malformed),
             }
         }
     } else {
@@ -1432,38 +1574,71 @@ fn carddav_contact_photo(
     };
     let mut resp = send_report(&target_url)?;
     let mut status = resp.status().as_u16();
-    if matches!(status, 404 | 410) && needs_discovery {
-        // Cached discovered URL may have moved; invalidate and re-discover once.
-        carddav_book_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&cache_key);
-        let _ = io.emit(&json!({"credentials":{"carddavDiscoveredUrl":null}}));
-        if let CardDavDiscovery::AddressBook(fresh) =
-            discover_carddav_addressbook(url_str, &user, &pass, env)?
-        {
-            if fresh != target_url
-                && url::Url::parse(&fresh)
-                    .map(|u| same_origin(&allowed_origin, &u))
-                    .unwrap_or(false)
-            {
-                target_url = fresh.clone();
-                carddav_book_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, fresh.clone());
-                config["carddavDiscoveredUrl"] = json!(fresh);
-                let _ = io.emit(&json!({"credentials":{"carddavDiscoveredUrl":fresh}}));
-                resp = send_report(&target_url)?;
-                status = resp.status().as_u16();
+    if matches!(status, 404 | 410) && needs_discovery && !freshly_discovered {
+        // Respect cooldown if we already rediscovered the same unchanged URL recently
+        // so REPORT 404 never triggers 3 PROPFINDs on every single lookup.
+        let recent_rediscover = config["carddavRediscoveredAt"]
+            .as_i64()
+            .is_some_and(|ts| now.saturating_sub(ts) < CARDDAV_REDISCOVER_COOLDOWN_SECS);
+        if !recent_rediscover {
+            carddav_book_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cache_key);
+            match discover_carddav_addressbook(url_str, &user, &pass, env)? {
+                CardDavDiscovery::AddressBook(fresh) => {
+                    if !url::Url::parse(&fresh)
+                        .map(|u| same_origin(&allowed_origin, &u))
+                        .unwrap_or(false)
+                    {
+                        return Ok(CardDavOutcome::AuthError);
+                    }
+                    carddav_book_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(cache_key, fresh.clone());
+                    config["carddavDiscoveredUrl"] = json!(fresh);
+                    config["carddavDiscoveredFor"] = json!(cache_for);
+                    if fresh == target_url {
+                        config["carddavRediscoveredAt"] = json!(now);
+                        let _ = io.emit(&json!({"credentials":{
+                            "carddavDiscoveredUrl": fresh,
+                            "carddavDiscoveredFor": cache_for,
+                            "carddavRediscoveredAt": now
+                        }}));
+                    } else {
+                        target_url = fresh.clone();
+                        let _ = io.emit(&json!({"credentials":{
+                            "carddavDiscoveredUrl": fresh,
+                            "carddavDiscoveredFor": cache_for,
+                            "carddavRediscoveredAt": null
+                        }}));
+                        resp = send_report(&target_url)?;
+                        status = resp.status().as_u16();
+                    }
+                }
+                CardDavDiscovery::AuthError | CardDavDiscovery::OriginMismatch => {
+                    return Ok(CardDavOutcome::AuthError);
+                }
+                CardDavDiscovery::Malformed => return Ok(CardDavOutcome::Malformed),
+                CardDavDiscovery::Absent => {
+                    let _ = io.emit(&json!({"credentials":{
+                        "carddavDiscoveredUrl": null,
+                        "carddavDiscoveredFor": null,
+                        "carddavRediscoveredAt": now
+                    }}));
+                    return Ok(CardDavOutcome::CollectionMissing);
+                }
             }
         }
     }
     if matches!(status, 401 | 403) {
         return Ok(CardDavOutcome::AuthError);
     }
-    if status == 404 {
-        return Ok(CardDavOutcome::Absent);
+    if matches!(status, 404 | 410) {
+        // Collection missing/gone is NOT an authoritative per-email "no photo" answer;
+        // never cache it for 7 days and never treat 410 after rediscovery as a generic error.
+        return Ok(CardDavOutcome::CollectionMissing);
     }
     if !(200..300).contains(&status) {
         return Err(format!("CardDAV server returned HTTP {status}.").into());
@@ -1478,19 +1653,30 @@ fn carddav_contact_photo(
         Ok(d) => d,
         Err(_) => return Ok(CardDavOutcome::Malformed),
     };
-    for node in doc.descendants() {
-        if node.tag_name().name().eq_ignore_ascii_case("address-data") {
-            if let Some(vcard) = node.text() {
+    let mut found_photo: Option<std::result::Result<Vec<u8>, ()>> = None;
+    let valid = visit_dav_200_props(&doc, |_, prop| {
+        for ad in prop.children().filter(|c| is_xml_tag(*c, CARDDAV_NS, "address-data")) {
+            if let Some(vcard) = ad.text() {
                 if crate::avatar::vcard_has_email(vcard, &target) {
                     if let Some(photo) = crate::avatar::parse_vcard_photo(vcard) {
                         if photo.len() <= max_bytes {
-                            return Ok(CardDavOutcome::Found(photo));
+                            found_photo = Some(Ok(photo));
+                        } else {
+                            found_photo = Some(Err(()));
                         }
-                        return Ok(CardDavOutcome::Malformed);
+                        return true;
                     }
                 }
             }
         }
+        false
+    });
+    if !valid {
+        return Ok(CardDavOutcome::Malformed);
     }
-    Ok(CardDavOutcome::Absent)
+    match found_photo {
+        Some(Ok(photo)) => Ok(CardDavOutcome::Found(photo)),
+        Some(Err(())) => Ok(CardDavOutcome::Malformed),
+        None => Ok(CardDavOutcome::Absent),
+    }
 }

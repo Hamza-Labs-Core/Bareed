@@ -64,6 +64,13 @@ fn people_warmed() -> &'static std::sync::Mutex<std::collections::HashSet<String
     PEOPLE_WARMED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+#[cfg(test)]
+pub fn clear_warmup_cache_for_test() {
+    people_warmed().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+const PEOPLE_WARMUP_TTL_SECS: i64 = 86_400;
+
 /// Fetches a contact's photo from the Google People API ONLY when the account's
 /// already-granted OAuth scopes include Contacts access.
 pub fn contact_photo(
@@ -90,15 +97,21 @@ pub fn contact_photo(
         PEOPLE_API.to_owned()
     };
     let warm_key = format!("{}|{}", people_base, val(config, "/email").to_lowercase());
-    with_auth(io, config, env, |cfg| {
+    let now = chrono::Utc::now().timestamp();
+    let persisted_warm = config["googlePeopleWarmedAt"]
+        .as_i64()
+        .is_some_and(|ts| now.saturating_sub(ts) < PEOPLE_WARMUP_TTL_SECS);
+    let did_warm = std::cell::Cell::new(false);
+    let outcome = with_auth(io, config, env, |cfg| {
         use std::io::Read;
         let token = val(cfg, "/oauth/accessToken");
         let agent = net::http(10, env.https_only);
         let search_url = format!("{people_base}/v1/people:searchContacts");
 
         // Google People API requires an initial warm-up call with `query=""` so
-        // the server populates its search cache; otherwise early lookups return `{}`.
-        let needs_warmup = {
+        // the server populates its search cache; persist `googlePeopleWarmedAt`
+        // across fresh provider child processes so warm-up doesn't repeat on every lookup.
+        let needs_warmup = !persisted_warm && {
             let set = people_warmed().lock().unwrap_or_else(|e| e.into_inner());
             !set.contains(&warm_key)
         };
@@ -124,6 +137,7 @@ pub fn contact_photo(
                 set.clear();
             }
             set.insert(warm_key.clone());
+            did_warm.set(true);
         }
 
         let mut resp = agent
@@ -208,7 +222,12 @@ pub fn contact_photo(
             return Ok(PhotoLookup::Malformed);
         }
         Ok(PhotoLookup::Found(bytes))
-    })
+    })?;
+    if did_warm.get() {
+        config["googlePeopleWarmedAt"] = json!(now);
+        let _ = io.emit(&json!({"credentials":{"googlePeopleWarmedAt":now}}));
+    }
+    Ok(outcome)
 }
 
 fn registration(id: &str, secret: &str) -> Result<(String, String)> {

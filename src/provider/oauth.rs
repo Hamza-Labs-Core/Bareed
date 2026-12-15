@@ -516,19 +516,32 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     if email.is_empty() {
         return Err("Microsoft did not share this account's address.".into());
     }
+    let expected_home = val(config, "/expectedHomeId");
+    if !expected_home.trim().is_empty() && !home.eq_ignore_ascii_case(expected_home.trim()) {
+        return Err(
+            "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos."
+                .into(),
+        );
+    }
     let requested_dir = config["directoryConsent"] == true;
     let creds = credentials_with_scope(&token, None, None)?;
     let mut out = config.clone();
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;
     o.remove("loginHint");
     o.remove("directoryConsent");
+    o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
     o.insert("homeId".into(), json!(home));
     o.insert("oauth".into(), creds);
-    if requested_dir || has_directory_scope(&out) {
+    let granted_dir = has_directory_scope(&out);
+    if granted_dir {
         if let Some(map) = out.as_object_mut() {
             map.remove("directoryConsentMissing");
         }
+    } else if requested_dir {
+        return Err(
+            "Microsoft did not grant organisation directory permission (User.ReadBasic.All).".into(),
+        );
     }
     Ok(out)
 }

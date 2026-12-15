@@ -1273,6 +1273,7 @@ fn review_02_picture_policy_blocks_remote_photos_for_junk_suspicious_and_blocked
         folder_role: "junk".into(),
         suspicious: false,
         pictures_allowed: true,
+        ..Default::default()
     };
     let r_junk_folder = resolve_avatar(
         &store,
@@ -2442,6 +2443,7 @@ fn r2_p1_reading_pane_holds_remote_lookup_until_picture_verdict() {
             is_junk: false,
             failed_pictures: false,
             enriched_policy: None,
+            enrichment_pending: false,
         },
         [1u8; 32],
         false,
@@ -2490,6 +2492,7 @@ fn r2_p1_reading_pane_holds_remote_lookup_until_picture_verdict() {
             is_junk: false,
             failed_pictures: false,
             enriched_policy: None,
+            enrichment_pending: false,
         },
         [2u8; 32],
         false,
@@ -2530,6 +2533,7 @@ fn r2_p2_strict_policy_wins_on_duplicate_address_and_suspicious_list_row_never_f
                     folder_role: "inbox".into(),
                     suspicious: true,
                     pictures_allowed: false,
+                    ..Default::default()
                 },
             },
             AvatarRequest {
@@ -2541,6 +2545,7 @@ fn r2_p2_strict_policy_wins_on_duplicate_address_and_suspicious_list_row_never_f
                     folder_role: "inbox".into(),
                     suspicious: false,
                     pictures_allowed: true,
+                    ..Default::default()
                 },
             },
         ],
@@ -3827,4 +3832,1701 @@ fn r2_q8_loader_lru_eviction_google_warmup_and_odata_apostrophe_filter() {
             "Q8: LRU cache must evict least-recently-used u1@x.test"
         );
     }
+}
+
+// =========================================================================
+// Round 3 real-boundary TDD tests (Astra + Claude on 710114d): Items 1–12
+// and LOW. Written first against production boundaries using example.test.
+// =========================================================================
+
+fn r3_work_outlook_cfg(id: &str, url: &str) -> Value {
+    json!({
+        "id": id,
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111",
+        "email": "me@example.test",
+        "homeId": "u1.tenant-example-1234",
+        "folders": [
+            {"id": "inbox", "name": "Inbox", "role": "inbox"},
+            {"id": "sentitems", "name": "Sent Items", "role": "sent"},
+            {"id": "junkemail", "name": "Junk Email", "role": "junk"}
+        ],
+        "oauth": {
+            "accessToken": "fixture-token",
+            "refreshToken": "fixture-refresh",
+            "expiresAt": chrono::Utc::now().timestamp() + 3600,
+            "scope": crate::provider::oauth::DIRECTORY_SCOPES
+        },
+        "testEnv": {
+            "graph": format!("{url}/v1.0"),
+            "authority": url
+        }
+    })
+}
+
+/// Item 1 (Claude F1): Switching from an allowed message to a 2-message suspicious
+/// conversation must NOT leak message A's reading_avatar_policy through show_thread.
+#[test]
+fn r3_01_switching_from_allowed_message_leaks_previous_policy_to_new_selection() {
+    ensure_headless_slint();
+    let png = solid_png(64, 64, [40, 120, 230]);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = seen.clone();
+    let server = MockServer::start(move |method, path, query| {
+        seen_h.lock().unwrap().push(format!("{method} {path}?{query}"));
+        match (method, path) {
+            ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u1"}]})),
+            ("GET", p) if p.ends_with("/$value") => BinaryReply::ok("image/png", png.clone()),
+            _ => BinaryReply::not_found(),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-hold";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.conversations = false;
+    let clean = crate::store::Entry {
+        id: "m-clean".into(),
+        title: "Hi".into(),
+        subtitle: "Clean".into(),
+        address: "clean@example.test".into(),
+        sender_name: "Clean".into(),
+        folder: "inbox".into(),
+        verdict_known: true,
+        ..Default::default()
+    };
+    let susp = crate::store::Entry {
+        id: "m-susp".into(),
+        title: "Wire".into(),
+        subtitle: "Boss".into(),
+        address: "spoofed@example.test".into(),
+        sender_name: "Boss".into(),
+        folder: "inbox".into(),
+        suspicious: true,
+        verdict_known: true,
+        ..Default::default()
+    };
+    w.present(vec![clean, susp], accounts, vec![], (0, 0), &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    w.show_detail(
+        0,
+        json!({
+            "id": "m-clean", "folder": "inbox", "subject": "Hi", "pictureKey": "k1",
+            "from": {"emailAddress": {"name": "Clean", "address": "clean@example.test"}},
+            "receivedDateTime": "2026-06-01T10:00:00Z", "body": {"content": "x"}
+        }),
+        &ui,
+    )
+    .unwrap();
+    crate::pictures::install_with_banner(
+        &mut w,
+        &ui,
+        crate::pictures::BannerState {
+            blocked: false,
+            trusted: true,
+            known_sender: true,
+            sender: "clean@example.test".into(),
+            block_reason: "",
+            is_junk: false,
+            failed_pictures: false,
+            enriched_policy: None,
+            enrichment_pending: false,
+        },
+        [1u8; 32],
+        false,
+        vec![],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        seen.lock().unwrap().iter().any(|r| r.contains("clean")),
+        "sanity: clean verdict fetched"
+    );
+    seen.lock().unwrap().clear();
+
+    // Open the suspicious 2-message conversation; its verdict has not arrived yet.
+    w.show_detail(
+        1,
+        json!({
+            "id": "m-susp", "folder": "inbox", "subject": "Wire", "pictureKey": "k2",
+            "from": {"emailAddress": {"name": "Boss", "address": "spoofed@example.test"}},
+            "receivedDateTime": "2026-06-01T11:00:00Z", "body": {"content": "y"},
+            "thread": [
+                {"id": "m-old", "sender": "Me", "address": "me@example.test", "folder": "sentitems", "date": "2026-06-01T10:30:00Z", "text": "a", "read": true},
+                {"id": "m-susp", "sender": "Boss", "address": "spoofed@example.test", "folder": "inbox", "date": "2026-06-01T11:00:00Z", "text": "y", "read": true}
+            ]
+        }),
+        &ui,
+    )
+    .unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    let leaked: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("spoofed"))
+        .cloned()
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "R3-1: suspicious sender looked up before its verdict: {leaked:?}"
+    );
+}
+
+/// Item 2 (Astra 1): Generic IMAP auth failures from the account's trusted IMAP host
+/// must mark briefs & reading-pane records suspicious and block remote avatar lookups.
+#[test]
+fn r3_02_generic_imap_auth_fail_blocks_remote_avatar() {
+    ensure_headless_slint();
+    let png = solid_png(64, 64, [20, 180, 150]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let dav_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response><D:href>/dav/s.vcf</D:href><D:propstat><D:prop><C:address-data>BEGIN:VCARD
+VERSION:3.0
+FN:Spoof IMAP
+EMAIL:spoof-imap@example.test
+PHOTO;ENCODING=b;TYPE=PNG:{b64}
+END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>"#
+    );
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("REPORT", "/dav/contacts") => BinaryReply {
+            status: 207,
+            content_type: "application/xml",
+            body: dav_xml.clone().into_bytes(),
+        },
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-imap-auth";
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct,
+                "provider": "imap",
+                "email": "me@example.test",
+                "username": "me@example.test",
+                "password": "pw",
+                "imapHost": "mail.example.test",
+                "imapPort": 993,
+                "smtpHost": "smtp.example.test",
+                "smtpPort": 465,
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}],
+                "carddavUrl": format!("{}/dav/contacts", server.url)
+            }),
+        )
+        .unwrap();
+
+    store
+        .ingest(
+            acct,
+            "m-imap-fail",
+            json!({
+                "folder": "INBOX",
+                "subject": "Spoofed Generic IMAP",
+                "from": {"emailAddress": {"name": "Spoof IMAP", "address": "spoof-imap@example.test"}},
+                "receivedDateTime": "2026-06-01T10:00:00Z",
+                "policyEvidenceVersion": 2,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "aboveBoundary": true,
+                    "value": "mail.example.test; spf=fail; dkim=fail; dmarc=fail"
+                }],
+                "body": {"content": "Pay now"},
+                "internetMessageId": "<m-imap-fail@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let entries = store.mail(acct, "INBOX", "", 0, false, false, &|| false).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0].suspicious,
+        "R3-2: Generic IMAP message with failing Authentication-Results from imapHost must set Entry.suspicious=true"
+    );
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.conversations = false;
+    w.refresh(&ui).unwrap();
+    r2_pump_reader(&mut w, &store, &ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "R3-2: Generic IMAP auth-failed sender must make 0 remote CardDAV photo lookups"
+    );
+
+    // Also verify the authorship verdict plug-in hook for t3/authorship:
+    // PathOnly and ForeignTenant MUST block same-tenant directory photo lookups; Signed allows them.
+    let dir_png = solid_png(64, 64, [20, 120, 220]);
+    let dir_srv = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-auth"}]})),
+        ("GET", "/v1.0/users/u-auth/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+    let dir_acct = "r3-authorship";
+    store.save_config(dir_acct, &r3_work_outlook_cfg(dir_acct, &dir_srv.url)).unwrap();
+    for bad_verdict in [AuthorshipVerdict::PathOnly, AuthorshipVerdict::ForeignTenant] {
+        let pol = AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: bad_verdict,
+        };
+        let out = resolve_avatar(
+            &store,
+            dir_acct,
+            "Colleague",
+            "colleague@example.test",
+            1_700_000_000,
+            &pol,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(out.into_resolved("Colleague", "colleague@example.test").source, AvatarSource::Initials);
+    }
+    assert_eq!(
+        dir_srv.count(),
+        0,
+        "R3-2: PathOnly and ForeignTenant authorship verdicts must make 0 same-tenant directory lookups"
+    );
+    let signed_pol = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: false,
+        pictures_allowed: true,
+        authorship: AuthorshipVerdict::Signed,
+    };
+    let signed_out = resolve_avatar(
+        &store,
+        dir_acct,
+        "Colleague",
+        "colleague@example.test",
+        1_700_000_001,
+        &signed_pol,
+        None,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(
+        signed_out.into_resolved("Colleague", "colleague@example.test").source,
+        AvatarSource::DirectoryPhoto,
+        "R3-2: Signed authorship verdict must allow same-tenant directory photo lookup"
+    );
+}
+
+/// Item 3 (Astra 2): A preliminary picture decision while Microsoft policy-header
+/// enrichment is still pending must NOT release remote avatar lookups until enrichment settles.
+#[test]
+fn r3_03_preliminary_picture_verdict_holds_avatar_until_policy_headers_enrichment_settles() {
+    let dir_png = solid_png(64, 64, [30, 130, 230]);
+    let headers_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let headers_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let he = headers_entered.clone();
+    let hr = headers_release.clone();
+    let dir_calls = Arc::new(AtomicUsize::new(0));
+    let dc = dir_calls.clone();
+
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/remote-delayed") => {
+            {
+                let mut e = he.0.lock().unwrap();
+                *e = true;
+                he.1.notify_all();
+            }
+            let mut go = hr.0.lock().unwrap();
+            while !*go {
+                go = hr.1.wait(go).unwrap();
+            }
+            BinaryReply::json_ok(json!({
+                "internetMessageHeaders": [
+                    {"name": "Authentication-Results", "value": "mx.protection.outlook.com; spf=fail; dkim=fail; dmarc=fail"},
+                    {"name": "X-Forefront-Antispam-Report", "value": "SCL:9;"}
+                ]
+            }))
+        }
+        ("GET", "/v1.0/users") => {
+            dc.fetch_add(1, Ordering::SeqCst);
+            BinaryReply::json_ok(json!({"value": [{"id": "u-delay"}]}))
+        }
+        ("GET", "/v1.0/users/u-delay/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-p3-enrich";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+    store
+        .ingest(
+            acct,
+            "m-delay",
+            json!({
+                "remote": "remote-delayed",
+                "folder": "inbox",
+                "subject": "Delayed header check",
+                "from": {"emailAddress": {"name": "Delayed Spoof", "address": "delayed@example.test"}},
+                "receivedDateTime": "2026-06-01T10:00:00Z",
+                "body": {"content": "Hello"},
+                "html": "<p>Hello</p><img src=\"https://cdn.example.test/x.png\">",
+                "internetMessageId": "<m-delay@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // Real reader::read produces the real pictures::Request (without policyEvidenceVersion).
+    let mut pic_job = None;
+    let data = crate::reader::read(
+        &store,
+        crate::reader::Query::Detail {
+            account: acct.into(),
+            kind: "Mail".into(),
+            id: "m-delay".into(),
+            index: 0,
+            part: 0,
+            consent: None,
+            selection: 1,
+            thread: String::new(),
+        },
+        1,
+        &mut pic_job,
+        || false,
+    )
+    .unwrap();
+    let req = pic_job.expect("HTML message must emit a real pictures::Request");
+    assert!(!req.policy.has_policy_evidence, "sanity: message lacks policyEvidenceVersion");
+
+    let detail_record = match data {
+        crate::reader::Data::Detail(_, v, _) => v,
+        _ => panic!("expected Detail"),
+    };
+
+    ensure_headless_slint();
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.conversations = false;
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    w.show_detail(0, detail_record, &ui).unwrap();
+
+    // Run the REAL pictures::Worker and capture the exact `enrichment_pending` flag it emits
+    // while `spawn_policy_headers_fetch` is STILL blocked on the delayed Graph server!
+    let (banner_tx, banner_rx) = std::sync::mpsc::channel::<(bool, bool, bool)>();
+    let (worker, _handle) = crate::pictures::Worker::start_with_banner_sink(
+        store.clone(),
+        Default::default(),
+        Arc::new(AtomicU64::new(1)),
+        Arc::new(AtomicU64::new(0)),
+        move |blocked, failed, enrich_pending| {
+            let _ = banner_tx.send((blocked, failed, enrich_pending));
+        },
+    );
+    worker.request(req);
+
+    // Wait until the real worker has spawned policy-headers fetch and hit our delayed server.
+    {
+        let mut e = headers_entered.0.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !*e {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, _) = headers_entered.1.wait_timeout(e, rem).unwrap();
+            e = guard;
+        }
+        assert!(*e, "real pictures::Worker must have dispatched policy-headers fetch");
+    }
+
+    let (prelim_blocked, prelim_failed, prelim_enrichment_pending) = banner_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("real pictures::Worker must emit preliminary banner");
+    assert!(
+        prelim_enrichment_pending,
+        "R3-3: real pictures::Worker must mark enrichment_pending=true while policy-headers is in flight"
+    );
+
+    // Deliver the exact preliminary banner produced by the real worker to Workspace.
+    crate::pictures::install_with_banner(
+        &mut w,
+        &ui,
+        crate::pictures::BannerState {
+            blocked: prelim_blocked,
+            trusted: false,
+            known_sender: true,
+            sender: "delayed@example.test".into(),
+            block_reason: "",
+            is_junk: false,
+            failed_pictures: prelim_failed,
+            enriched_policy: None,
+            enrichment_pending: prelim_enrichment_pending,
+        },
+        [9u8; 32],
+        false,
+        vec![],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    let calls_before_enrichment = dir_calls.load(Ordering::SeqCst);
+
+    // Release delayed policy-headers so background thread finishes cleanly.
+    {
+        let mut go = headers_release.0.lock().unwrap();
+        *go = true;
+        headers_release.1.notify_all();
+    }
+    drop(worker);
+
+    assert_eq!(
+        calls_before_enrichment, 0,
+        "R3-3: preliminary install_with_banner while policy-headers enrichment is pending must NOT fire remote /users lookup"
+    );
+}
+
+/// Item 4 (Astra 3): merge_conservative must keep non-own-mail folder restriction
+/// regardless of order ([Sent, Inbox] vs [Inbox, Sent]) under ask_before_pictures.
+#[test]
+fn r3_04_merge_conservative_keeps_inbox_restriction_regardless_of_order() {
+    let dir_png = solid_png(64, 64, [20, 120, 220]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-ord"}]})),
+        ("GET", "/v1.0/users/u-ord/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-order";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+    store.set_ask_before_pictures(true).unwrap();
+
+    let sent_policy = AvatarPolicy {
+        folder: "sentitems".into(),
+        folder_role: "sent".into(),
+        suspicious: false,
+        pictures_allowed: true,
+        ..Default::default()
+    };
+    let inbox_policy = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: false,
+        pictures_allowed: true,
+        ..Default::default()
+    };
+
+    let loader = AvatarLoader::new(store.clone(), true, |_, _, _, _| {});
+    // Order A: Sent FIRST, Inbox SECOND -> must NOT keep Sent and bypass ask_before_pictures!
+    loader.set_visible(
+        acct,
+        &[
+            AvatarRequest {
+                account: acct.into(),
+                name: "Untrusted".into(),
+                address: "untrusted-a@example.test".into(),
+                policy: sent_policy.clone(),
+            },
+            AvatarRequest {
+                account: acct.into(),
+                name: "Untrusted".into(),
+                address: "untrusted-a@example.test".into(),
+                policy: inbox_policy.clone(),
+            },
+        ],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "R3-4: [Sent, Inbox] merge must preserve Inbox restriction under ask_before_pictures"
+    );
+
+    // Order B: Inbox FIRST, Sent SECOND -> must also block!
+    loader.set_visible(
+        acct,
+        &[
+            AvatarRequest {
+                account: acct.into(),
+                name: "Untrusted".into(),
+                address: "untrusted-b@example.test".into(),
+                policy: inbox_policy,
+            },
+            AvatarRequest {
+                account: acct.into(),
+                name: "Untrusted".into(),
+                address: "untrusted-b@example.test".into(),
+                policy: sent_policy,
+            },
+        ],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        server.count(),
+        0,
+        "R3-4: [Inbox, Sent] merge must preserve Inbox restriction under ask_before_pictures"
+    );
+}
+
+/// Item 5 (Astra 5): In-flight dedup must track per-address policy revisions,
+/// supersede stale in-flight workers, and requeue when policy changes.
+#[test]
+fn r3_05_in_flight_dedup_supersedes_and_requeues_when_policy_changes() {
+    let dir_png = solid_png(64, 64, [20, 200, 100]);
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let en = entered.clone();
+    let rl = release.clone();
+
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => {
+            {
+                let mut e = en.0.lock().unwrap();
+                *e = true;
+                en.1.notify_all();
+            }
+            let mut go = rl.0.lock().unwrap();
+            while !*go {
+                go = rl.1.wait(go).unwrap();
+            }
+            BinaryReply::json_ok(json!({"value": [{"id": "u-pol"}]}))
+        }
+        ("GET", "/v1.0/users/u-pol/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-polrev";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::new(store.clone(), true, move |_, _, av, _| {
+        if av.photo.is_some() {
+            del_ref.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Start an allowed fetch for policy-change@example.test.
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "Policy User".into(),
+            address: "policy-change@example.test".into(),
+            policy: AvatarPolicy {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                suspicious: false,
+                pictures_allowed: true,
+                ..Default::default()
+            },
+        }],
+    );
+
+    // Wait until worker is in-flight inside mock Graph.
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+
+    // Policy tightens to suspicious=true, pictures_allowed=false WHILE worker is in-flight!
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "Policy User".into(),
+            address: "policy-change@example.test".into(),
+            policy: AvatarPolicy {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                suspicious: true,
+                pictures_allowed: false,
+                ..Default::default()
+            },
+        }],
+    );
+
+    // Release old worker: it MUST be superseded (0 delivered photos, 0 disk cache writes).
+    {
+        let mut go = release.0.lock().unwrap();
+        *go = true;
+        release.1.notify_all();
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        0,
+        "R3-5: stale in-flight worker must be superseded when address policy tightens"
+    );
+    assert!(
+        store.cached_avatar(acct, "policy-change@example.test").unwrap().is_none(),
+        "R3-5: superseded worker must not write to disk cache"
+    );
+}
+
+/// Item 6 (Astra 4, Claude F4): Legacy briefs without `suspicious`/`verdictKnown`
+/// must NOT leak suspicious senders into autocomplete, and resumable backfill must classify them.
+#[test]
+fn r3_06_legacy_briefs_excluded_until_classified_and_backfilled_resumably() {
+    let dir_png = solid_png(64, 64, [50, 150, 230]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-leg"}]})),
+        ("GET", "/v1.0/users/u-leg/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-legacy";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Ingest one suspicious message and one clean message, then overwrite their `brief`
+    // records with legacy format (omitting `suspicious`, `verdictKnown`, `policyClassified`)
+    // just like a mailbox upgraded from <= 0.6.29!
+    store
+        .ingest(
+            acct,
+            "m-leg-susp",
+            json!({
+                "folder": "inbox",
+                "subject": "Old Phish",
+                "from": {"emailAddress": {"name": "Legacy Phish", "address": "leg-phish@example.test"}},
+                "receivedDateTime": "2026-05-01T10:00:00Z",
+                "exchangeScl": 9,
+                "body": {"content": "Click"},
+                "internetMessageId": "<m-leg-susp@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    store
+        .ingest(
+            acct,
+            "m-leg-clean",
+            json!({
+                "folder": "inbox",
+                "subject": "Old Clean",
+                "from": {"emailAddress": {"name": "Legacy Clean", "address": "leg-clean@example.test"}},
+                "receivedDateTime": "2026-05-02T10:00:00Z",
+                "policyEvidenceVersion": 2,
+                "body": {"content": "Hi"},
+                "internetMessageId": "<m-leg-clean@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // Strip the new policy fields from briefs to simulate legacy on-disk briefs.
+    for (id, name, addr) in [
+        ("m-leg-susp", "Legacy Phish", "leg-phish@example.test"),
+        ("m-leg-clean", "Legacy Clean", "leg-clean@example.test"),
+    ] {
+        let legacy_brief = json!({
+            "id": id,
+            "title": "Old",
+            "sender": name,
+            "address": addr,
+            "date": "2026-05-01T10:00:00Z",
+            "read": true,
+            "flagged": false,
+            "preview": "Old",
+            "categories": [],
+            "tab": "focused",
+            "folder": "inbox"
+        });
+        store.put_raw_brief_for_test(acct, id, &legacy_brief).unwrap();
+    }
+
+    // BEFORE backfill: autocomplete MUST exclude unclassified legacy suspicious sender!
+    let hits = store.autocomplete_people(acct, "leg-phish", 10).unwrap();
+    assert!(
+        hits.is_empty(),
+        "R3-6: unclassified legacy brief must NOT appear in remote-eligible autocomplete; got {hits:?}"
+    );
+    let before_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    assert!(
+        before_entries.iter().all(|e| !e.verdict_known),
+        "R3-6: legacy briefs have verdict_known=false before backfill"
+    );
+
+    // Run bounded, resumable backfill 1 batch of 1 at a time until complete!
+    store.reset_brief_policy_index_for_test().unwrap();
+    assert!(store.index_brief_policy_in(1, 1).unwrap(), "batch 1 must classify 1 legacy brief");
+    assert!(store.index_brief_policy_in(1, 1).unwrap(), "batch 2 must resume and classify remaining brief");
+    let _ = store.index_brief_policy_in(1, 1).unwrap();
+
+    // AFTER backfill: suspicious brief stays excluded from autocomplete & marked suspicious=true;
+    // clean brief now has verdict_known=true and is eligible for remote photos & autocomplete!
+    assert!(
+        store.autocomplete_people(acct, "leg-phish", 10).unwrap().is_empty(),
+        "R3-6: classified suspicious legacy sender must stay excluded from autocomplete"
+    );
+    let clean_hits = store.autocomplete_people(acct, "leg-clean", 10).unwrap();
+    assert_eq!(clean_hits.len(), 1, "R3-6: classified clean legacy sender must appear in autocomplete");
+
+    let after_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    let clean_e = after_entries.iter().find(|e| e.id == "m-leg-clean").unwrap();
+    let susp_e = after_entries.iter().find(|e| e.id == "m-leg-susp").unwrap();
+    assert!(clean_e.verdict_known && !clean_e.suspicious, "R3-6: clean legacy row must be classified clean");
+    assert!(susp_e.suspicious, "R3-6: suspicious legacy row must be classified suspicious");
+}
+
+/// Item 7 (Astra 6, Claude F3): Store::thread() must populate `suspicious` and
+/// `verdictKnown` so a clean thread participant with ONLY a remote photo gets fetched.
+#[test]
+fn r3_07_store_thread_populates_suspicious_and_verdict_known_for_remote_participant() {
+    ensure_headless_slint();
+    let bob_png = solid_png(64, 64, [30, 175, 220]);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = seen.clone();
+    let server = MockServer::start(move |method, path, query| {
+        seen_h.lock().unwrap().push(format!("{method} {path}?{query}"));
+        match (method, path) {
+            ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-bob"}]})),
+            ("GET", "/v1.0/users/u-bob/photos/96x96/$value") => BinaryReply::ok("image/png", bob_png.clone()),
+            _ => BinaryReply::not_found(),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-thread";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Ingest a real 2-message conversation through Store::ingest (same thread tag!).
+    store
+        .ingest(
+            acct,
+            "m-t1",
+            json!({
+                "folder": "inbox",
+                "subject": "Project",
+                "conversation": "conv-r3",
+                "policyEvidenceVersion": 2,
+                "from": {"emailAddress": {"name": "Bob Remote", "address": "bob-remote@example.test"}},
+                "receivedDateTime": "2026-06-01T09:00:00Z",
+                "body": {"content": "First"},
+                "internetMessageId": "<m-t1@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    store
+        .ingest(
+            acct,
+            "m-t2",
+            json!({
+                "folder": "inbox",
+                "subject": "Re: Project",
+                "conversation": "conv-r3",
+                "policyEvidenceVersion": 2,
+                "from": {"emailAddress": {"name": "Alice Focus", "address": "alice-focus@example.test"}},
+                "receivedDateTime": "2026-06-01T10:00:00Z",
+                "body": {"content": "Second"},
+                "internetMessageId": "<m-t2@example.test>",
+                "inReplyTo": "<m-t1@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let conv_entries = store.conversations(acct, "inbox", 0, "", &|| false).unwrap();
+    assert_eq!(conv_entries.len(), 1);
+    let real_conv_tag = conv_entries[0].conversation.clone();
+    let thread_items = store.thread(acct, &real_conv_tag).unwrap();
+    assert_eq!(thread_items.len(), 2);
+    let bob_item = thread_items
+        .iter()
+        .find(|m| m["address"] == "bob-remote@example.test")
+        .expect("bob in Store::thread()");
+    assert_eq!(
+        bob_item["verdictKnown"],
+        json!(true),
+        "R3-7: Store::thread() must populate verdictKnown=true for clean evidence message; got {bob_item}"
+    );
+    assert_eq!(bob_item["suspicious"], json!(false));
+
+    // Flow through real reader::read(Detail) -> Workspace::show_detail -> AvatarLoader!
+    let mut pic_job = None;
+    let data = crate::reader::read(
+        &store,
+        crate::reader::Query::Detail {
+            account: acct.into(),
+            kind: "Mail".into(),
+            id: "m-t2".into(),
+            index: 0,
+            part: 0,
+            consent: None,
+            selection: 1,
+            thread: real_conv_tag,
+        },
+        1,
+        &mut pic_job,
+        || false,
+    )
+    .unwrap();
+    let detail = match data {
+        crate::reader::Data::Detail(_, v, _) => v,
+        _ => panic!("expected Detail"),
+    };
+
+    let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, move |_, addr, av, _| {
+        del_ref.lock().unwrap().push((addr, av.source));
+    }));
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    w.show_detail(0, detail, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    let got = delivered.lock().unwrap().clone();
+    assert!(
+        got.iter()
+            .any(|(addr, src)| addr == "bob-remote@example.test" && *src == AvatarSource::DirectoryPhoto),
+        "R3-7: clean remote-only participant from Store::thread() must get DirectoryPhoto; got {got:?}"
+    );
+}
+
+/// Item 8 (Astra 7, Claude F5): A pictures::layout() failure and plain-text Outlook mail
+/// without policyEvidenceVersion must NOT hold the reading-pane avatar forever.
+#[test]
+fn r3_08_layout_failure_and_plain_text_outlook_do_not_hold_avatar_forever() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [20, 160, 210]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-r38"}]})),
+        ("GET", "/v1.0/users/u-r38/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-layout";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // (a) HTML where pictures::layout() returns None (e.g. empty/comment-only HTML with no pictures/blocks).
+    let unlayoutable_html = "<!-- no renderable picture layout -->";
+    assert!(
+        crate::pictures::layout(unlayoutable_html).is_none(),
+        "sanity: pictures::layout must return None for comment-only HTML"
+    );
+    store
+        .ingest(
+            acct,
+            "m-nolayout",
+            json!({
+                "folder": "inbox",
+                "subject": "No Layout",
+                "policyEvidenceVersion": 2,
+                "from": {"emailAddress": {"name": "No Layout", "address": "nolayout@example.test"}},
+                "receivedDateTime": "2026-06-01T10:00:00Z",
+                "body": {"content": "Text fallback"},
+                "html": unlayoutable_html,
+                "internetMessageId": "<m-nolayout@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // (b) Plain-text Outlook mail without policyEvidenceVersion and without HTML.
+    store
+        .ingest(
+            acct,
+            "m-plain",
+            json!({
+                "folder": "inbox",
+                "subject": "Plain Outlook",
+                "from": {"emailAddress": {"name": "Plain User", "address": "plainuser@example.test"}},
+                "receivedDateTime": "2026-06-01T11:00:00Z",
+                "body": {"content": "Just plain text"},
+                "internetMessageId": "<m-plain@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, move |_, addr, av, _| {
+        del_ref.lock().unwrap().push((addr, av.source));
+    }));
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.conversations = false;
+
+    // Test (a): real reader::read -> Workspace::show_detail for layout-failed HTML.
+    let mut job_a = None;
+    let data_a = crate::reader::read(
+        &store,
+        crate::reader::Query::Detail {
+            account: acct.into(),
+            kind: "Mail".into(),
+            id: "m-nolayout".into(),
+            index: 0,
+            part: 0,
+            consent: None,
+            selection: 1,
+            thread: String::new(),
+        },
+        1,
+        &mut job_a,
+        || false,
+    )
+    .unwrap();
+    assert!(job_a.is_none(), "sanity: layout failure submits no picture job");
+    let detail_a = match data_a {
+        crate::reader::Data::Detail(_, v, _) => v,
+        _ => panic!("expected Detail"),
+    };
+    w.present(
+        vec![crate::store::Entry {
+            id: "m-nolayout".into(),
+            title: "No Layout".into(),
+            address: "nolayout@example.test".into(),
+            sender_name: "No Layout".into(),
+            folder: "inbox".into(),
+            ..Default::default()
+        }],
+        accounts.clone(),
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.show_detail(0, detail_a, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, s)| a == "nolayout@example.test" && *s == AvatarSource::DirectoryPhoto),
+        "R3-8a: layout() failure must NOT hold reading-pane avatar forever"
+    );
+
+    // Test (b): plain-text Outlook mail without policyEvidenceVersion.
+    delivered.lock().unwrap().clear();
+    let mut job_b = None;
+    let data_b = crate::reader::read(
+        &store,
+        crate::reader::Query::Detail {
+            account: acct.into(),
+            kind: "Mail".into(),
+            id: "m-plain".into(),
+            index: 0,
+            part: 0,
+            consent: None,
+            selection: 2,
+            thread: String::new(),
+        },
+        2,
+        &mut job_b,
+        || false,
+    )
+    .unwrap();
+    let detail_b = match data_b {
+        crate::reader::Data::Detail(_, v, _) => v,
+        _ => panic!("expected Detail"),
+    };
+    w.present(
+        vec![crate::store::Entry {
+            id: "m-plain".into(),
+            title: "Plain Outlook".into(),
+            address: "plainuser@example.test".into(),
+            sender_name: "Plain User".into(),
+            folder: "inbox".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.show_detail(0, detail_b, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, s)| a == "plainuser@example.test" && *s == AvatarSource::DirectoryPhoto),
+        "R3-8b: plain-text Outlook mail without picture job must evaluate policy and resolve avatar"
+    );
+}
+
+/// Item 9 (Astra 8, Claude F6): Directory reconnect must open a visible form, bind
+/// returned homeId to the selected account, and clear directoryConsentMissing ONLY
+/// when User.ReadBasic.All was actually granted.
+#[test]
+fn r3_09_directory_reconnect_visible_form_home_id_binding_and_scope_check() {
+    ensure_headless_slint();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r3-reconn";
+    let mut cfg = r3_work_outlook_cfg(acct, "http://127.0.0.1:9");
+    cfg["directoryConsentMissing"] = json!(true);
+    store.save_config(acct, &cfg).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.section = "Accounts".into();
+    w.present(
+        vec![crate::store::Entry {
+            id: acct.into(),
+            title: "me@example.test".into(),
+            subtitle: "outlook".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.show_detail(0, Value::Null, &ui).unwrap();
+    let req = w
+        .command("Enable directory photos", &ui)
+        .unwrap()
+        .expect("must emit account reconnect op");
+
+    // (a) Visible form MUST be open so sign_in_status errors and Cancel are shown to user!
+    assert!(
+        !ui.get_form().is_empty(),
+        "R3-9a: Enable directory photos must open a visible form so sign-in errors are visible"
+    );
+    assert_eq!(
+        req["body"]["expectedHomeId"], "u1.tenant-example-1234",
+        "R3-9b: reconnect request must carry expectedHomeId bound to the selected account"
+    );
+
+    // (b) Mock token server returning a DIFFERENT account's homeId -> oauth::sign_in MUST reject it!
+    let make_b64 = |v: Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
+    };
+    let wrong_client_info = make_b64(json!({"uid": "u-other", "utid": "tenant-other"}));
+    let wrong_id_token = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({"preferred_username": "other@example.test", "oid": "u-other", "tid": "tenant-other"}))
+    );
+    let right_client_info = make_b64(json!({"uid": "u1", "utid": "tenant-example-1234"}));
+    let right_id_token = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({"preferred_username": "me@example.test", "oid": "u1", "tid": "tenant-example-1234"}))
+    );
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_h = mode.clone();
+    let auth_server = MockServer::start(move |method, path, _| match (method, path) {
+        ("POST", "/token") => match mode_h.load(Ordering::SeqCst) {
+            0 => BinaryReply::json_ok(json!({
+                "access_token": "tok-other",
+                "refresh_token": "ref-other",
+                "expires_in": 3600,
+                "scope": crate::provider::oauth::DIRECTORY_SIGN_IN_SCOPES,
+                "client_info": wrong_client_info,
+                "id_token": wrong_id_token
+            })),
+            _ => BinaryReply::json_ok(json!({
+                "access_token": "tok-no-dir",
+                "refresh_token": "ref-same",
+                "expires_in": 3600,
+                "scope": crate::provider::oauth::SCOPES,
+                "client_info": right_client_info,
+                "id_token": right_id_token
+            })),
+        },
+        _ => BinaryReply::not_found(),
+    });
+    let env = crate::provider::Env {
+        authority: auth_server.url.clone(),
+        graph: format!("{}/v1.0", auth_server.url),
+        https_only: false,
+        ..Default::default()
+    };
+    let grant = || -> crate::provider::oauth::Grant {
+        serde_json::from_value(json!({
+            "code": "fixture-code",
+            "redirect": "http://localhost:12345",
+            "verifier": "fixture-verifier"
+        }))
+        .unwrap()
+    };
+
+    let mut reconn_cfg = req["body"].clone();
+    reconn_cfg["clientId"] = json!("11111111-1111-1111-1111-111111111111");
+    reconn_cfg["directoryConsentMissing"] = json!(true);
+
+    // Wrong homeId must fail instead of adding a different account!
+    let wrong_res = crate::provider::oauth::sign_in(&reconn_cfg, &env, grant());
+    assert!(
+        wrong_res.is_err(),
+        "R3-9b: signing into a different Microsoft account during directory reconnect must be rejected"
+    );
+
+    // (c) Same account, but Microsoft did NOT grant User.ReadBasic.All -> must NOT clear directoryConsentMissing!
+    mode.store(1, Ordering::SeqCst);
+    let no_scope_res = crate::provider::oauth::sign_in(&reconn_cfg, &env, grant());
+    let still_missing = match no_scope_res {
+        Err(_) => true,
+        Ok(out) => out["directoryConsentMissing"] == true,
+    };
+    assert!(
+        still_missing,
+        "R3-9c: directoryConsentMissing must NOT be cleared when User.ReadBasic.All was not actually granted"
+    );
+}
+
+/// Item 10 (Astra 9): Purge/invalidation vs cache commit race must serialize inside
+/// RocksDB transaction so stale positive AND negative cache writes are rejected.
+#[test]
+fn r3_10_purge_vs_cache_commit_race_rejects_stale_positive_and_negative_writes() {
+    let dir_png = solid_png(64, 64, [230, 60, 60]);
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let en = entered.clone();
+    let rl = release.clone();
+
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => {
+            {
+                let mut e = en.0.lock().unwrap();
+                *e = true;
+                en.1.notify_all();
+            }
+            let mut go = rl.0.lock().unwrap();
+            while !*go {
+                go = rl.1.wait(go).unwrap();
+            }
+            BinaryReply::json_ok(json!({"value": []}))
+        }
+        ("GET", p) if p.ends_with("/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-race";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Start fetch_avatar_at on a background thread (no AvatarLoader cancel token — pure Store race!).
+    let s2 = store.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = fetch_avatar_at(&s2, acct, "Race Person", "race@example.test", 1_700_000_000);
+    });
+
+    // Wait until provider call is in-flight, then save a contact with a local photo in Store!
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+    store
+        .save_item(
+            acct,
+            "people",
+            json!({
+                "id": "c-race",
+                "displayName": "Race Person",
+                "emailAddresses": [{"address": "race@example.test"}]
+            }),
+        )
+        .unwrap();
+
+    // Release the in-flight negative-result fetch; its commit MUST be rejected by persisted purge rev!
+    {
+        let mut go = release.0.lock().unwrap();
+        *go = true;
+        release.1.notify_all();
+    }
+    let _ = handle.join().unwrap();
+
+    assert!(
+        store.cached_avatar(acct, "race@example.test").unwrap().is_none(),
+        "R3-10: stale negative cache write racing against contact save must be rejected inside RocksDB transaction"
+    );
+}
+
+/// Item 11 (Astra 10, Claude F2): Google warm-up and CardDAV discovery must persist
+/// across fresh provider processes (verified by persisting timestamps/URLs and clearing statics).
+#[test]
+fn r3_11_google_warmup_and_carddav_discovery_persist_across_fresh_provider_processes() {
+    let g_png = solid_png(64, 64, [150, 60, 210]);
+    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let q_ref = queries.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let p_stop = stop.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if p_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let q_ref = q_ref.clone();
+            let png = g_png.clone();
+            let b = base_srv.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                if target.starts_with("/v1/people:searchContacts") {
+                    let parsed = url::Url::parse(&format!("http://localhost{target}")).unwrap();
+                    let qval = parsed
+                        .query_pairs()
+                        .find(|(k, _)| k == "query")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    q_ref.lock().unwrap().push(qval.clone());
+                    let body = if qval.is_empty() {
+                        json!({"results": []}).to_string()
+                    } else {
+                        json!({"results": [{"person": {
+                            "emailAddresses": [{"value": qval}],
+                            "photos": [{"url": format!("{b}/p/pic.png"), "default": false}]
+                        }}]})
+                        .to_string()
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                } else if target == "/p/pic.png" {
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(&png);
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r3-goog-persist";
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct,
+                "provider": "imap",
+                "google": true,
+                "email": "persist-me@example.test",
+                "username": "persist-me@example.test",
+                "imapHost": "imap.gmail.com",
+                "imapPort": 993,
+                "smtpHost": "smtp.gmail.com",
+                "smtpPort": 465,
+                "oauth": {
+                    "accessToken": "tok",
+                    "refreshToken": "ref",
+                    "expiresAt": chrono::Utc::now().timestamp() + 3600,
+                    "scope": "https://mail.google.com/ https://www.googleapis.com/auth/contacts.readonly"
+                },
+                "testEnv": {"people": base}
+            }),
+        )
+        .unwrap();
+
+    let first = fetch_avatar_at(&store, acct, "One", "one@example.test", 1_700_000_000).unwrap();
+    assert_eq!(first.source, AvatarSource::ContactPhoto);
+    let saved_cfg = store.config(acct).unwrap();
+    assert!(
+        saved_cfg["googlePeopleWarmedAt"].is_i64(),
+        "R3-11: Google People warm-up timestamp must be persisted in account credentials across provider processes; got {}",
+        saved_cfg["googlePeopleWarmedAt"]
+    );
+    // Clear in-process static to simulate a fresh `--provider` child process!
+    crate::provider::google::clear_warmup_cache_for_test();
+    crate::provider::clear_carddav_cache_for_test();
+    let second = fetch_avatar_at(&store, acct, "Two", "two@example.test", 1_700_000_001).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    assert_eq!(second.source, AvatarSource::ContactPhoto);
+    let seen_q = queries.lock().unwrap().clone();
+    assert_eq!(
+        seen_q.iter().filter(|q| q.is_empty()).count(),
+        1,
+        "R3-11: after clearing in-process statics, Google warm-up must NOT repeat on call 2; got {seen_q:?}"
+    );
+}
+
+/// Item 12 (Astra 11, 12; Claude F8): CardDAV rediscovery errors must not cache 7-day Absent,
+/// REPORT 404 must not rediscover every lookup, changed carddavUrl path must invalidate cache,
+/// and DAV XML must enforce namespaces, 200 propstat, and bounded traversal.
+#[test]
+fn r3_12_carddav_rediscovery_errors_404_410_changed_path_and_strict_dav_xml() {
+    let png = solid_png(64, 64, [45, 190, 140]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let propfind_hits = Arc::new(AtomicUsize::new(0));
+    let pf_h = propfind_hits.clone();
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=401 on rediscovery, 1=bogus 404 propstat XML
+    let mode_h = mode.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let p_stop = stop.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if p_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let pf = pf_h.clone();
+            let m = mode_h.clone();
+            let b64 = b64.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut s = stream;
+                match (m.load(Ordering::SeqCst), method.as_str(), target.as_str()) {
+                    // Mode 0: cached discovered book returns 404, rediscovery returns 401!
+                    (0, "REPORT", "/dav/old-book/") => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    (0, "GET", "/.well-known/carddav") => {
+                        pf.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    // Mode 1: PROPFIND returns a 404 propstat with fake addressbook AND a 200 propstat with real addressbook.
+                    (1, "GET", "/.well-known/carddav") => {
+                        let _ = s.write_all(b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav2/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    (1, "PROPFIND", "/dav2/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav2/</D:href>
+    <D:propstat><D:prop><D:current-user-principal><D:href>/dav2/wrong-404/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+    <D:propstat><D:prop><D:current-user-principal><D:href>/dav2/real-principal/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    (1, "PROPFIND", "/dav2/real-principal/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/dav2/real-principal/</D:href>
+    <D:propstat><D:prop><C:addressbook-home-set><D:href>/dav2/books/</D:href></C:addressbook-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    (1, "PROPFIND", "/dav2/books/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:X="urn:bogus">
+  <D:response>
+    <D:href>/dav2/books/wrong-ns/</D:href>
+    <D:propstat><D:prop><D:resourcetype><X:addressbook/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav2/books/real/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    (1, "REPORT", "/dav2/books/real/") => {
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response><D:href>/dav2/books/real/a.vcf</D:href><D:propstat><D:prop><C:address-data>BEGIN:VCARD
+VERSION:3.0
+FN:Real DAV
+EMAIL:realdav@example.test
+PHOTO;ENCODING=b;TYPE=PNG:{b64}
+END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>"#
+                        );
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    // Mode 2: REPORT 404 on unchanged discovered URL (rediscovery returns same URL).
+                    (2, "REPORT", "/dav2/books/real/") => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    (2, "GET", "/.well-known/carddav") => {
+                        pf.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav2/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    (2, "PROPFIND", "/dav2/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav2/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/dav2/real-principal/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    (2, "PROPFIND", "/dav2/real-principal/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/dav2/real-principal/</D:href><D:propstat><D:prop><C:addressbook-home-set><D:href>/dav2/books/</D:href></C:addressbook-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    (2, "PROPFIND", "/dav2/books/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/dav2/books/real/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    // Mode 3: REPORT 410 Gone after rediscovery -> CollectionMissing (not generic error or 7-day Absent).
+                    (3, "REPORT", "/dav2/books/gone/") => {
+                        let _ = s.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    (3, "GET", "/alt/.well-known/carddav") => {
+                        pf.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav2/books/gone/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    (3, "PROPFIND", "/dav2/books/gone/") => {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/dav2/books/gone/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                        let resp = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml.len(), xml);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    _ => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r3-dav12";
+    let wk_url = format!("{base}/.well-known/carddav");
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct, "provider": "imap", "email": "me@example.test",
+                "username": "me@example.test", "password": "pw",
+                "imapHost": "127.0.0.1", "imapPort": 993, "smtpHost": "127.0.0.1", "smtpPort": 465,
+                "carddavUrl": wk_url,
+                "carddavDiscoveredUrl": format!("{base}/dav/old-book/"),
+                "carddavDiscoveredFor": format!("{wk_url}|me@example.test")
+            }),
+        )
+        .unwrap();
+
+    // (a) REPORT 404 -> rediscovery 401 MUST NOT write a 7-day Absent cache entry!
+    let _ = fetch_avatar_at(&store, acct, "Redisc", "redisc@example.test", 1_700_000_000).unwrap();
+    assert!(
+        store.cached_avatar(acct, "redisc@example.test").unwrap().is_none(),
+        "R3-12a: CardDAV rediscovery 401 after REPORT 404 must NOT cache a 7-day Absent entry"
+    );
+
+    // (b) Strict DAV namespace + 200 propstat validation (ignores 404 propstat & bogus namespace!).
+    mode.store(1, Ordering::SeqCst);
+    crate::provider::clear_carddav_cache_for_test();
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct, "provider": "imap", "email": "me@example.test",
+                "username": "me@example.test", "password": "pw",
+                "imapHost": "127.0.0.1", "imapPort": 993, "smtpHost": "127.0.0.1", "smtpPort": 465,
+                "carddavUrl": wk_url
+            }),
+        )
+        .unwrap();
+    let real = fetch_avatar_at(&store, acct, "Real DAV", "realdav@example.test", 1_700_000_001).unwrap();
+    assert_eq!(
+        real.source,
+        AvatarSource::ContactPhoto,
+        "R3-12b: DAV XML parser must ignore 404 propstat and non-CardDAV namespaces to find the real addressbook"
+    );
+    let persisted = store.config(acct).unwrap();
+    assert_eq!(
+        persisted["carddavDiscoveredUrl"].as_str(),
+        Some(format!("{base}/dav2/books/real/").as_str()),
+        "R3-11/12: discovered CardDAV addressbook URL must be persisted across provider processes"
+    );
+
+    // (c) Repeated REPORT 404 on unchanged discovered URL must respect cooldown (at most 1 rediscovery).
+    mode.store(2, Ordering::SeqCst);
+    propfind_hits.store(0, Ordering::SeqCst);
+    crate::provider::clear_carddav_cache_for_test();
+    let _ = fetch_avatar_at(&store, acct, "Missing1", "miss1@example.test", 1_700_000_002).unwrap();
+    let _ = fetch_avatar_at(&store, acct, "Missing2", "miss2@example.test", 1_700_000_003).unwrap();
+    assert_eq!(
+        propfind_hits.load(Ordering::SeqCst),
+        1,
+        "R3-12c: repeated REPORT 404 on unchanged URL must NOT rediscover on every lookup"
+    );
+    assert!(
+        store.cached_avatar(acct, "miss1@example.test").unwrap().is_none(),
+        "R3-12c: REPORT 404 must NOT cache a 7-day Absent entry"
+    );
+
+    // (d) Changing carddavUrl path on same origin invalidates stale carddavDiscoveredUrl;
+    //     REPORT 410 after rediscovery is handled cleanly (not generic Err and not 7-day Absent).
+    mode.store(3, Ordering::SeqCst);
+    propfind_hits.store(0, Ordering::SeqCst);
+    crate::provider::clear_carddav_cache_for_test();
+    let mut cfg = store.config(acct).unwrap();
+    cfg["carddavUrl"] = json!(format!("{base}/alt/.well-known/carddav"));
+    store.save_config(acct, &cfg).unwrap();
+    let gone_out = resolve_avatar(
+        &store,
+        acct,
+        "Gone",
+        "gone@example.test",
+        1_700_000_004,
+        &AvatarPolicy::default(),
+        None,
+        &|| false,
+    )
+    .expect("R3-12d: REPORT 410 must not bubble up as a generic error");
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    assert!(
+        matches!(gone_out, FetchOutcome::TransientError),
+        "R3-12d: REPORT 410 after rediscovery must produce TransientError (CollectionMissing), not Absent"
+    );
+    assert_eq!(
+        propfind_hits.load(Ordering::SeqCst),
+        1,
+        "R3-12d: changing carddavUrl path on same origin must drop stale carddavDiscoveredUrl and rediscover"
+    );
+    assert!(
+        store.cached_avatar(acct, "gone@example.test").unwrap().is_none(),
+        "R3-12d: REPORT 410 must NOT write a 7-day Absent entry"
+    );
+}
+
+/// LOW (Claude F7): A policy-held Skipped result carrying a BrandLogo must NOT be cached
+/// for 7 days in loader memory and block the real DirectoryPhoto lookup once policy allows it.
+#[test]
+fn r3_13_low_policy_held_skipped_brand_logo_does_not_block_later_real_lookup() {
+    let dir_png = solid_png(64, 64, [20, 110, 235]);
+    let bimi_img = decode_photo(&solid_png(64, 64, [245, 200, 30])).unwrap();
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-bimi"}]})),
+        ("GET", "/v1.0/users/u-bimi/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r3-low-bimi";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let hook: BrandLogoLookup = Arc::new(move |_, addr| {
+        (addr == "sender@example.test").then(|| bimi_img.clone())
+    });
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+
+    // 1. First request is policy-held (pictures_allowed=false): resolves BrandLogo via Skipped.
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "Sender".into(),
+            address: "sender@example.test".into(),
+            policy: AvatarPolicy {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                suspicious: false,
+                pictures_allowed: false,
+                ..Default::default()
+            },
+        }],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(server.count(), 0, "sanity: held policy makes 0 remote calls");
+
+    // 2. Now verdict settles clean (pictures_allowed=true): MUST run the real DirectoryPhoto lookup!
+    loader.set_visible(
+        acct,
+        &[AvatarRequest {
+            account: acct.into(),
+            name: "Sender".into(),
+            address: "sender@example.test".into(),
+            policy: AvatarPolicy {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                suspicious: false,
+                pictures_allowed: true,
+                ..Default::default()
+            },
+        }],
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        delivered.lock().unwrap().contains(&AvatarSource::DirectoryPhoto),
+        "R3-LOW: policy-held BrandLogo must NOT be cached for 7 days and block the real DirectoryPhoto lookup; got {:?}",
+        *delivered.lock().unwrap()
+    );
 }

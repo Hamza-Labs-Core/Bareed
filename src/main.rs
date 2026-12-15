@@ -1116,7 +1116,7 @@ fn start() -> Result<()> {
                         if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
-                        match indexer.index_focused() {
+                        match indexer.index_focused().and_then(|_| indexer.index_brief_policy()) {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
                                 let message = e.to_string();
