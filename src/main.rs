@@ -35,6 +35,7 @@ mod tray;
 mod unix;
 mod update;
 mod vault;
+mod window_theme;
 mod workspace;
 mod zones;
 #[cfg(windows)]
@@ -51,7 +52,6 @@ use std::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::{
-    System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
     UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
 };
 use workspace::Workspace;
@@ -62,26 +62,36 @@ slint::include_modules!();
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-#[cfg(windows)]
-fn windows_dark() -> bool {
-    let mut value = 1u32;
-    let mut size = 4;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize").as_ptr(),
-            wide("AppsUseLightTheme").as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut size,
-        ) == 0
-            && value == 0
+fn theme_hint(root: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let path = root.join("theme.txt");
+    if !security::plain(root, true).ok()? || !security::plain(&path, false).ok()? {
+        return None;
     }
+    let mut mode = String::new();
+    std::fs::File::open(path).ok()?.take(7).read_to_string(&mut mode).ok()?;
+    matches!(mode.as_str(), "Light" | "Dark" | "System").then_some(mode)
 }
+
+fn save_theme_hint(root: &std::path::Path, mode: &str) -> Result<()> {
+    use std::io::Write;
+    if matches!(mode, "Light" | "Dark" | "System") && theme_hint(root).as_deref() != Some(mode) {
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        file.write_all(mode.as_bytes())?;
+        file.persist(root.join("theme.txt"))?;
+    }
+    Ok(())
+}
+
+fn is_dark(mode: &str) -> bool {
+    mode == "Dark" || (mode == "System" && SYSTEM_DARK.with(Cell::get))
+}
+
 fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
-    ui.set_dark(mode == "Dark" || (mode == "System" && SYSTEM_DARK.with(Cell::get)));
+    ui.set_dark(is_dark(mode));
+    #[cfg(windows)]
+    window_theme::apply(ui.window(), ui.get_dark());
 }
 fn set_shortcut_help(ui: &Desktop) {
     ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
@@ -163,7 +173,35 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
         }
     })
 }
+// Count queued and executing user changes, including preferences on
+// their separate FIFO. A failed enqueue drops its guard immediately.
+static SAVE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct Pending;
+impl Pending {
+    fn new() -> Self {
+        PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+fn pending_writes() -> bool {
+    PENDING.load(std::sync::atomic::Ordering::Acquire) != 0
+        || STATE.with(|c| c.borrow().as_ref().is_some_and(|w| w.writes_pending != 0))
+}
+#[derive(Clone)]
+struct SettingsSender(mpsc::Sender<(String, Pending)>);
+impl SettingsSender {
+    fn send(&self, value: String) -> std::result::Result<(), mpsc::SendError<(String, Pending)>> {
+        self.0.send((value, Pending::new()))
+    }
+}
 struct Work {
+    pending: Option<Pending>,
     sign_in: Option<jobs::SignIn>,
     account: String,
     view: u64,
@@ -273,6 +311,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 return;
             }
             let work = Work {
+                pending: Some(Pending::new()),
                 sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
                 account: account.clone(),
@@ -530,6 +569,10 @@ fn workers(
             let result = result.map_err(|e| e.to_string());
             let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if work.pending.is_some() && result.as_ref().map_or(true, |v| v["error"].is_string()) {
+                    SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                drop(work.pending);
                 if op == "due" {
                     due_finished(&account);
                 }
@@ -1042,18 +1085,17 @@ fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>
     });
 }
 
-fn start() -> Result<()> {
-    #[cfg(unix)]
-    let mut root = unix::profile()?;
-    let mut args = env::args_os().skip(1);
-    #[cfg(windows)]
-    let mut root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
-        .join("Bareed")
-        .join("Desktop");
+fn launch_options(
+    mut root: PathBuf,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(PathBuf, bool, Option<String>, bool)> {
+    let mut update_failed = false;
     let mut custom = false;
     let mut cli_lang: Option<String> = None;
     while let Some(arg) = args.next() {
-        if arg == "--data-dir" {
+        if arg == install_paths::UPDATE_FAILED {
+            update_failed = true;
+        } else if arg == "--data-dir" {
             custom = true;
             root = PathBuf::from(args.next().ok_or("Missing profile directory")?);
         } else if arg == "--lang" {
@@ -1069,15 +1111,54 @@ fn start() -> Result<()> {
             return Err("Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]".into());
         }
     }
+    Ok((root, custom, cli_lang, update_failed))
+}
+
+#[test]
+fn update_failure_flag_is_not_a_profile_or_a_command() {
+    let parse = |args: &[&str]| launch_options(PathBuf::new(), args.iter().map(std::ffi::OsString::from));
+    assert_eq!(parse(&["--update-failed", "--data-dir", "test", "--lang=ar"]).unwrap(),
+               (PathBuf::from("test"), true, Some("ar".into()), true));
+    assert!(!parse(&["--data-dir", "--update-failed"]).unwrap().3);
+    assert!(parse(&["--update"]).is_err());
+}
+
+#[test]
+fn theme_hint_is_bounded_and_profile_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(theme_hint(root), None);
+    for mode in ["Dark", "Light", "System"] {
+        save_theme_hint(root, mode).unwrap();
+        assert_eq!(theme_hint(root).as_deref(), Some(mode));
+    }
+    std::fs::write(root.join("theme.txt"), "System!").unwrap();
+    assert_eq!(theme_hint(root), None);
+}
+
+fn start() -> Result<()> {
+    #[cfg(unix)]
+    let root = unix::profile()?;
+    let args = env::args_os().skip(1);
+    #[cfg(windows)]
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
+        .join("Bareed")
+        .join("Desktop");
+    let (root, custom, cli_lang, update_failed) = launch_options(root, args)?;
     i18n::set_lang(i18n::resolve_lang(cli_lang.as_deref()));
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select().map_err(|_| "Cannot initialize display")?;
+    let dark = window_theme::system_dark();
+    SYSTEM_DARK.with(|c| c.set(dark));
+    let hint = theme_hint(&root);
+    // Existing profiles from before the hint was introduced may override
+    // the system. Keep the window hidden until their first store read.
+    let defer_show = hint.is_none() && root.join("vault").is_file();
+    let initial = hint.as_deref().unwrap_or("System");
+    window_theme::select(is_dark(initial)).map_err(|_| "Cannot initialize display")?;
     i18n::register_bundled_fonts();
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
+    apply_theme(&ui, initial);
     i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());
@@ -1105,7 +1186,8 @@ fn start() -> Result<()> {
     let (sign_in, sign_in_rx) = mpsc::sync_channel::<Work>(16);
     let send = WorkQueues { local, provider, toggles, sign_in };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
-    let (theme_tx, theme_rx) = mpsc::channel::<String>();
+    let (theme_tx, theme_rx) = mpsc::channel();
+    let theme_tx = SettingsSender(theme_tx);
     let live_store: Arc<Mutex<Option<Arc<store::Store>>>> = Arc::new(Mutex::new(None));
     let startup_store = live_store.clone();
     ui.set_status(i18n::tr("Opening mailbox...").into());
@@ -1126,6 +1208,7 @@ fn start() -> Result<()> {
             let accounts = store.accounts()?;
             let local_categories = store.categories(calendar::LOCAL)?;
             let theme = store.theme()?;
+            let _ = save_theme_hint(&resolved_root, &theme);
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
@@ -1133,10 +1216,6 @@ fn start() -> Result<()> {
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
-            #[cfg(windows)]
-            let dark = windows_dark();
-            #[cfg(unix)]
-            let dark = false;
             Ok((
                 resolved_root,
                 store,
@@ -1148,8 +1227,16 @@ fn start() -> Result<()> {
             ))
         })()
         .map_err(|e| startup_message(e.as_ref()));
+        let reveal = move |ui: &Desktop| {
+            if defer_show && ui.show().is_err() {
+                let _ = slint::quit_event_loop();
+            }
+        };
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
-            Err(e) => ui.set_status(e.into()),
+            Err(e) => {
+                ui.set_status(e.into());
+                reveal(&ui);
+            }
             Ok((
                 resolved_root,
                 store,
@@ -1160,7 +1247,9 @@ fn start() -> Result<()> {
                 (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
             )) => {
                 *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
-                update::bind(&ui, installed, resolved_root);
+                apply_theme(&ui, &theme);
+                reveal(&ui);
+                update::bind(&ui, installed, resolved_root, update_failed);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
@@ -1279,7 +1368,7 @@ fn start() -> Result<()> {
                     let print_sweep_interval = Duration::from_secs(10 * 60);
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
-                            Ok(mode) => {
+                            Ok((mode, _pending)) => {
                                 // Settings writes stay off the UI thread; prefixed keys name specific settings.
                                 let saved = if let Some(n) = mode.strip_prefix("sync:") {
                                     n.parse()
@@ -1301,9 +1390,10 @@ fn start() -> Result<()> {
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_ask_before_pictures(on, rev)
                                 } else {
-                                    settings_store.set_theme(&mode)
+                                    settings_store.set_theme(&mode).and_then(|_| save_theme_hint(&settings_store.root, &mode))
                                 };
                                 if let Err(error) = saved {
+                                    SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
                                     let message = error.to_string();
                                     let _ = settings_ui.upgrade_in_event_loop(move |ui| {
                                         ui.set_status(message.into())
@@ -1321,7 +1411,7 @@ fn start() -> Result<()> {
                                     }
                                 }
                                 #[cfg(windows)]
-                                let dark = windows_dark();
+                                let dark = window_theme::system_dark();
                                 #[cfg(windows)]
                                 if dark != previous {
                                     previous = dark;
@@ -1377,7 +1467,6 @@ fn start() -> Result<()> {
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
                         w.hijri_dates = hijri;
-                        apply_theme(&ui, &theme);
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
@@ -2163,6 +2252,7 @@ fn start() -> Result<()> {
                             }
                             if !send.submit(
                                 Work {
+                                    pending: None,
                                     sign_in: None,
                                     account: account.clone(),
                                     view: u64::MAX,
@@ -2189,6 +2279,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
+                if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
                 if !ui.get_form().is_empty() && !ui.get_busy() {
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
@@ -2225,7 +2316,7 @@ fn start() -> Result<()> {
     };
     #[cfg(unix)]
     let _platform = unix::install(&ui);
-    let ran = ui.run();
+    let ran = if defer_show { slint::run_event_loop() } else { ui.run() };
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock before the window and tray go away.
     if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
@@ -2254,9 +2345,7 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
             let request = request.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 // Wait for saves and sends already started to finish.
-                let idle = ui.get_form().is_empty()
-                    && !ui.get_busy()
-                    && STATE.with(|c| c.borrow().as_ref().is_none_or(|w| w.writes_pending == 0));
+                let idle = workspace_available(&ui) && !ui.get_busy() && !pending_writes();
                 if idle && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
                 } else if !idle && tell && setup_waiting(&request) {
@@ -2281,7 +2370,7 @@ fn setup_waiting(request: &std::path::Path) -> bool {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
+            q.submit(Work { pending: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
         })
     })
 }

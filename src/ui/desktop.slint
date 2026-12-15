@@ -715,7 +715,8 @@ export component Desktop inherits Window {
     in property <string> update-status;
     in property <string> available;
     in property <bool> update-busy;
-    in-out property <bool> update-confirm;
+    in property <bool> update-blocked;
+    out property <bool> restarting: update-busy && available != "";
     in property <bool> has-account;
     in property <bool> show-folders: true;
     in property <string> cal-title; in property <string> cal-account;
@@ -837,7 +838,6 @@ export component Desktop inherits Window {
         }
     }
     // A confirmation is for the version it named.
-    changed available => { root.update-confirm = false; }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     pure function tr-action(id: string) -> string {
         if (id == "Mail") { return @tr("Mail"); }
@@ -965,7 +965,15 @@ export component Desktop inherits Window {
                     hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-                if root.available!="": Action { text: @tr("Update"); primary:true; trigger=>{ root.cmd("Settings"); } }
+                if root.available != "" || root.update-blocked: Action {
+                    ribbon: true; width: self.ribbon-width; height: 28px;
+                    icon: @image-url("icons/refresh.svg"); selected: true;
+                    text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
+                        : root.update-blocked ? @tr("Finish saving") : @tr("Update ready");
+                    hint: root.update-blocked || root.restarting ? root.update-status : @tr("Restart to update Bareed");
+                    enabled: !root.update-busy;
+                    trigger => { root.update(root.available != ""); }
+                }
                 Rectangle { horizontal-stretch: 1; }
                 search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                     horizontal-alignment: Dir.start;
@@ -2102,19 +2110,12 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:@tr("Updates"); note: root.update-confirm ? @tr("Bareed will close to finish the update. Save your work first.") : root.update-status=="" ? @tr("Installed copies check for signed updates at startup.") : root.update-status;
+                        Section { title:@tr("Updates"); note: root.update-status=="" ? @tr("Installed copies check for signed updates at startup.") : root.update-status;
                             Label{text:@tr("Bareed {}", root.release-version);color:Colors.body;height:22px;}
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
-                                Action{text:root.update-busy ? @tr("Please wait...") : root.available=="" ? @tr("Check for updates") : root.update-confirm ? @tr("Close Bareed and update") : @tr("Install {}", root.available);
-                                    primary:root.available!="";trigger=>{
-                                        if (root.update-busy) { return; }
-                                        if (root.available=="") { root.update(false); return; }
-                                        // Updating closes Bareed: ask once before starting.
-                                        if (!root.update-confirm) { root.update-confirm = true; return; }
-                                        root.update-confirm = false;
-                                        root.update(true);
-                                    }}
-                                if root.update-confirm && !root.update-busy: Action{text:@tr("Cancel");trigger=>{root.update-confirm = false;}}
+                                Action{text:root.update-busy ? @tr("Please wait...") : root.available=="" ? @tr("Check for updates") : @tr("Restart to update Bareed");
+                                    primary:root.available!="";enabled:!root.update-busy;
+                                    trigger=>{root.update(root.available!="");}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
@@ -2471,5 +2472,11 @@ export component Desktop inherits Window {
         y:index==2||index==3 ? 7px : index==1||index==6||index==7 ? parent.height - self.height : 0px;
         mouse-cursor:index<2 ? ns-resize : index<4 ? ew-resize : index==4||index==7 ? nwse-resize : nesw-resize;
         pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.chrome("resize"+index);}}
+    }
+    // Keep the submitted compose snapshot stable until its worker replies.
+    if root.restarting: FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { return accept; }
+        TouchArea { mouse-cursor: wait; }
     }
 }

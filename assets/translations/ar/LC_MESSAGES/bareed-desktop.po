@@ -3406,3 +3406,24 @@ msgstr "{} محظور عبر إدخال النطاق {}. أزِله من الح�
 
 msgid "{} is still blocked. Remove it in Accounts → Junk email or More → Junk email options…"
 msgstr "{} لا يزال محظورًا. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"
+
+msgid "Update ready"
+msgstr "التحديث جاهز"
+
+msgid "Restart to update Bareed"
+msgstr "أعد التشغيل لتحديث بريد"
+
+msgid "Restarting..."
+msgstr "جارٍ إعادة التشغيل..."
+
+msgid "Update failed"
+msgstr "فشل التحديث"
+
+msgid "Finish saving"
+msgstr "أكمل الحفظ"
+
+msgid "Finish saving before updating."
+msgstr "أكمل الحفظ قبل التحديث."
+
+msgid "Setup failed. Check for updates to retry."
+msgstr "فشل التثبيت. تحقق من وجود تحديثات لإعادة المحاولة."

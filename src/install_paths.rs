@@ -50,3 +50,5 @@ pub fn installed_lock() -> io::Result<Option<fs::File>> {
     })?;
     Ok(Some(guard))
 }
+
+pub const UPDATE_FAILED: &str = "--update-failed";

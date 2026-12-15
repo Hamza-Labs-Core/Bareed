@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 mod install;
+#[path = "../src/window_theme.rs"]
+mod window_theme;
 #[path = "../src/install_paths.rs"]
 mod paths;
 #[cfg(not(windows))]
@@ -35,14 +37,24 @@ fn start() -> Result<()> {
         }
         return Ok(());
     }
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
+    if mode == "--update" {
+        let result = install::run(&dir, PAYLOAD, &cancel, true, |_, _| {});
+        let mut launch = Command::new(paths::executable(&dir));
+        if result.is_err() {
+            launch.arg(paths::UPDATE_FAILED);
+        }
+        launch.spawn()?;
+        return result.map(|_| ());
+    }
+    let dark = window_theme::system_dark();
+    window_theme::select(dark)?;
     let ui = Setup::new()?;
+    ui.set_dark(dark);
+    #[cfg(windows)]
+    window_theme::apply(ui.window(), dark);
     ui.set_version(VERSION.into());
     ui.set_location(dir.display().to_string().into());
-    ui.set_updating(dir.exists() || mode == "--update");
+    ui.set_updating(dir.exists());
     let weak = ui.as_weak();
     ui.on_drag(move || {
         if let Some(ui) = weak.upgrade() {
@@ -152,11 +164,6 @@ fn start() -> Result<()> {
             });
         });
     });
-    if mode == "--update" {
-        // Bareed already asked before it started this update.
-        ui.set_confirm(true);
-        ui.invoke_go();
-    }
     #[cfg(windows)]
     center(&ui);
     ui.run()?;
