@@ -356,6 +356,53 @@ impl Graph {
         }
         Ok((Some(value), read))
     }
+    pub(super) fn message_headers(&self, remote: &str) -> Result<Value> {
+        let msg = self.header_properties(remote, "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x0E08')")?;
+        let mut size = None;
+        let mut wire = None;
+        for prop in msg["singleValueExtendedProperties"].as_array().into_iter().flatten() {
+            let id = prop["id"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            match id.as_str() {
+                "integer 0x0e08" | "integer 0xe08" =>
+                    size = prop["value"].as_u64().or_else(|| prop["value"].as_str()?.trim().parse().ok()),
+                "string 0x007d" | "string 0x7d" =>
+                    wire = prop["value"].as_str().filter(|s| !s.trim().is_empty()),
+                _ => {}
+            }
+        }
+        if let Some(raw) = wire {
+            return Ok(json!({"headers":format!("{}\r\n\r\n",raw.trim_end()),"size":size}));
+        }
+        let mut headers = String::new();
+        for field in msg["internetMessageHeaders"].as_array().into_iter().flatten() {
+            let (Some(name), Some(value)) = (field["name"].as_str(), field["value"].as_str()) else { continue };
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_graphic() && c != b':') { continue; }
+            headers.push_str(name);
+            headers.push_str(": ");
+            // A value with embedded line breaks must not inject another header.
+            for line in value.split(['\r', '\n']).filter(|s| !s.is_empty()) {
+                headers.push_str(line);
+                headers.push(' ');
+            }
+            headers.push_str("\r\n");
+        }
+        headers.push_str("\r\n");
+        Ok(json!({"headers":headers,"size":size}))
+    }
+
+    pub(super) fn source(&self, io: &mut super::Io, remote: &str, export: bool) -> Result<()> {
+        let path = format!("/me/messages/{}/$value", quote(remote));
+        let mut response = self.call("GET", &path, &[], None)??;
+        if response.status().as_u16() != 200 {
+            return Err(crate::i18n::tr1("Could not download message source (HTTP {}).", &response.status()).into());
+        }
+        if !export && response.headers().get("content-length")
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > super::SOURCE_LIMIT as u64) {
+            return io.emit(&json!({"tooLarge":true}));
+        }
+        super::emit_source(io, response.body_mut().as_reader(), export)
+    }
+
     pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {
         let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
             Some(&json!({"destinationId":destination})))?;
@@ -992,22 +1039,17 @@ impl Graph {
     /// Fetches bounded picture-policy evidence (transport headers `String 0x007D`,
     /// MAPI SCL `Integer 0x4076`, and `internetMessageHeaders`) for one message on demand.
     /// Falls back to `internetMessageHeaders` alone if the server rejects `$expand`.
-    pub fn policy_headers(&self, remote: &str) -> Result<Value> {
+    fn header_properties(&self, remote: &str, expand: &str) -> Result<Value> {
         let path = format!("/me/messages/{}", quote(remote));
-        let query = [
-            ("$select", "id,internetMessageHeaders"),
-            (
-                "$expand",
-                "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x4076')",
-            ),
-        ];
-        let msg = match self.req("GET", &path, &query, None) {
-            Ok(v) => v,
-            Err(e) if status_of(e.as_ref()) == Some(400) => {
-                self.req("GET", &path, &[("$select", "id,internetMessageHeaders")], None)?
-            }
-            Err(e) => return Err(e),
-        };
+        let select = ("$select", "id,internetMessageHeaders");
+        match self.req("GET", &path, &[select, ("$expand",expand)], None) {
+            Err(e) if status_of(e.as_ref()) == Some(400) => self.req("GET", &path, &[select], None),
+            result => result,
+        }
+    }
+
+    pub fn policy_headers(&self, remote: &str) -> Result<Value> {
+        let msg = self.header_properties(remote, "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x4076')")?;
         let mut patch = json!({});
         if !extract_policy_headers(&msg, &mut patch) {
             // Graph returned HTTP 200 with no policy headers (e.g. intra-tenant/draft);

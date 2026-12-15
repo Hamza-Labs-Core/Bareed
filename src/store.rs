@@ -2363,51 +2363,123 @@ impl Store {
         self.db.put(key(&["brief", account, id]), self.pack(brief))?;
         Ok(())
     }
-    /// Seeds `count` legacy `(Mail, brief)` pairs lacking `policyClassified`/`authorship`
-    /// in fast RocksDB batches for large-profile backfill benchmarks.
+    /// Seeds `count` varied legacy `(Mail, brief)` pairs lacking `policyClassified`/`authorship`
+    /// across Inbox/Junk/Sent folders and Signed/PathOnly/Failed/Unknown headers for
+    /// large-profile backfill benchmarks.
     #[cfg(test)]
-    pub fn seed_legacy_briefs_for_test(&self, account: &str, count: usize) -> Result<()> {
-        let mut msg = json!({
-            "folder": "inbox",
-            "subject": "Legacy Benchmark",
-            "from": {"emailAddress": {"name": "Bench", "address": "bench@example.test"}},
-            "receivedDateTime": "2026-06-01T10:00:00Z",
-            "body": {"content": "Hi"},
-            "internetMessageId": "<bench@example.test>"
-        });
-        crate::pictures::apply_policy_headers(
-            &mut msg,
-            [(
-                "Authentication-Results",
-                "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
-            )],
-        );
-        let packed_msg = self.pack(&msg);
-        let legacy_brief = json!({
-            "id": "bench",
-            "title": "Legacy Benchmark",
-            "sender": "Bench",
-            "address": "bench@example.test",
-            "date": "2026-06-01T10:00:00Z",
-            "read": true,
-            "flagged": false,
-            "preview": "Hi",
-            "categories": [],
-            "tab": "focused",
-            "folder": "inbox"
-        });
-        let packed_brief = self.pack(&legacy_brief);
+    pub fn seed_varied_legacy_briefs_for_test(&self, account: &str, count: usize) -> Result<()> {
+        let make_msg = |folder: &str, addr: &str, auth_hdr: Option<&str>| {
+            let mut msg = json!({
+                "folder": folder,
+                "subject": "Legacy Benchmark",
+                "from": {"emailAddress": {"name": "Bench", "address": addr}},
+                "receivedDateTime": "2026-06-01T10:00:00Z",
+                "body": {"content": "Hi"},
+                "internetMessageId": format!("<bench-{folder}@example.test>")
+            });
+            if let Some(h) = auth_hdr {
+                crate::pictures::apply_policy_headers(&mut msg, [("Authentication-Results", h)]);
+            }
+            self.pack(&msg)
+        };
+        let make_brief = |folder: &str, addr: &str| {
+            self.pack(&json!({
+                "id": "bench",
+                "title": "Legacy Benchmark",
+                "sender": "Bench",
+                "address": addr,
+                "date": "2026-06-01T10:00:00Z",
+                "read": true,
+                "flagged": false,
+                "preview": "Hi",
+                "categories": [],
+                "tab": "focused",
+                "folder": folder
+            }))
+        };
+        let variants = [
+            (
+                make_msg(
+                    "inbox",
+                    "signed@example.test",
+                    Some("spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"),
+                ),
+                make_brief("inbox", "signed@example.test"),
+            ),
+            (
+                make_msg(
+                    "inbox",
+                    "pathonly@example.test",
+                    Some("spf=pass smtp.mailfrom=relay.example.test; dkim=none"),
+                ),
+                make_brief("inbox", "pathonly@example.test"),
+            ),
+            (
+                make_msg(
+                    "inbox",
+                    "failed@example.test",
+                    Some("spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test"),
+                ),
+                make_brief("inbox", "failed@example.test"),
+            ),
+            (
+                make_msg(
+                    "junkemail",
+                    "junk@example.test",
+                    Some("spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"),
+                ),
+                make_brief("junkemail", "junk@example.test"),
+            ),
+            (
+                make_msg("sentitems", "me@example.test", None),
+                make_brief("sentitems", "me@example.test"),
+            ),
+        ];
         for chunk_start in (0..count).step_by(2000) {
             let tx = self.tx();
             let end = (chunk_start + 2000).min(count);
             for i in chunk_start..end {
                 let id = format!("m-bench-{i:06}");
-                tx.put(Self::record_key(account, "Mail", &id), &packed_msg)?;
-                tx.put(key(&["brief", account, &id]), &packed_brief)?;
+                let (ref packed_msg, ref packed_brief) = variants[i % variants.len()];
+                tx.put(Self::record_key(account, "Mail", &id), packed_msg)?;
+                tx.put(key(&["brief", account, &id]), packed_brief)?;
             }
             tx.commit()?;
         }
         Ok(())
+    }
+    /// Returns `(total_classified, clean_signed, clean_path_only, failed_suspicious, junk_suspicious, sent_unknown)`
+    /// across classified briefs for `account`.
+    #[cfg(test)]
+    pub fn count_classified_briefs_breakdown_for_test(
+        &self,
+        account: &str,
+    ) -> Result<(usize, usize, usize, usize, usize, usize)> {
+        let (mut total, mut signed, mut path_only, mut failed, mut junk, mut sent_unknown) =
+            (0, 0, 0, 0, 0, 0);
+        for row in self.rows(key(&["brief", account])) {
+            let (_, raw) = row?;
+            let b = self.unpack(&raw)?;
+            if b["policyClassified"] != true {
+                continue;
+            }
+            total += 1;
+            let folder = b["folder"].as_str().unwrap_or("");
+            let susp = b["suspicious"] == true;
+            let auth = b["authorship"].as_str().unwrap_or("");
+            if folder == "junkemail" && susp {
+                junk += 1;
+            } else if folder == "sentitems" && !susp && auth == "unknown" {
+                sent_unknown += 1;
+            } else if !susp && auth == "signed" {
+                signed += 1;
+            } else if !susp && auth == "path_only" {
+                path_only += 1;
+            } else if susp && auth == "failed" {
+                failed += 1;
+            }
+        }
+        Ok((total, signed, path_only, failed, junk, sent_unknown))
     }
     #[cfg(test)]
     pub fn count_classified_briefs_for_test(&self, account: &str) -> Result<usize> {

@@ -1171,6 +1171,8 @@ struct LoaderState {
     policy_order: VecDeque<(String, String)>,
     next_policy_rev: u64,
     active_workers: usize,
+    #[cfg(test)]
+    observed_submissions: Vec<(String, String, AvatarPolicy)>,
 }
 
 impl LoaderState {
@@ -1277,7 +1279,8 @@ impl LoaderState {
     }
 }
 
-type ReadyCallback = Arc<dyn Fn(String, String, ResolvedAvatar, i64, u64, u64, u64) + Send + Sync>;
+type ReadyCallback =
+    Arc<dyn Fn(String, String, ResolvedAvatar, i64, u64, u64, u64, bool) + Send + Sync>;
 
 /// Bounded background avatar loader with per-address deduplication, cancellation on
 /// disable/account removal, and strict viewport-limited queuing.
@@ -1303,7 +1306,10 @@ impl AvatarLoader {
     pub fn new_stamped(
         store: Arc<Store>,
         enabled: bool,
-        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64, u64) + Send + Sync + 'static,
+        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64, u64, bool)
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self::with_brand_logo_stamped(store, enabled, None, on_ready)
     }
@@ -1319,7 +1325,9 @@ impl AvatarLoader {
             store,
             enabled,
             brand_logo,
-            move |acct, addr, resolved, fetched_at, _, _, _| on_ready(acct, addr, resolved, fetched_at),
+            move |acct, addr, resolved, fetched_at, _, _, _, _| {
+                on_ready(acct, addr, resolved, fetched_at)
+            },
         )
     }
 
@@ -1327,7 +1335,10 @@ impl AvatarLoader {
         store: Arc<Store>,
         enabled: bool,
         brand_logo: Option<BrandLogoLookup>,
-        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64, u64) + Send + Sync + 'static,
+        on_ready: impl Fn(String, String, ResolvedAvatar, i64, u64, u64, u64, bool)
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
         let gen_flag = Arc::new(AtomicU64::new(0));
@@ -1347,6 +1358,8 @@ impl AvatarLoader {
                 policy_order: VecDeque::new(),
                 next_policy_rev: 0,
                 active_workers: 0,
+                #[cfg(test)]
+                observed_submissions: Vec::new(),
             }),
             Condvar::new(),
         ));
@@ -1458,7 +1471,7 @@ impl AvatarLoader {
                                             transient_backoff: false,
                                         },
                                     );
-                                    Some((avatar, fetched_at, job_pol_rev))
+                                    Some((avatar, fetched_at, job_pol_rev, false))
                                 }
                                 FetchOutcome::NoPhoto { fetched_at } => {
                                     st.insert_mem(
@@ -1474,6 +1487,7 @@ impl AvatarLoader {
                                         ResolvedAvatar::initials_only(&job.name, &job.address),
                                         fetched_at,
                                         job_pol_rev,
+                                        true,
                                     ))
                                 }
                                 FetchOutcome::TransientError => {
@@ -1502,11 +1516,11 @@ impl AvatarLoader {
                                                 },
                                             );
                                         }
-                                        Some((avatar, now, job_pol_rev))
+                                        Some((avatar, now, job_pol_rev, false))
                                     } else if !job.policy.allows_photo() {
                                         // Policy denied this address: emit initials replacement so
                                         // the UI never retains a previously displayed photo.
-                                        Some((avatar, now, job_pol_rev))
+                                        Some((avatar, now, job_pol_rev, false))
                                     } else {
                                         None
                                     }
@@ -1528,13 +1542,15 @@ impl AvatarLoader {
                                 ResolvedAvatar::initials_only(&job.name, &job.address),
                                 now,
                                 cur_pol_rev,
+                                false,
                             ))
                         } else {
                             None
                         }
                     };
 
-                    if let Some((resolved, fetched_at, stamp_pol_rev)) = notify_payload {
+                    if let Some((resolved, fetched_at, stamp_pol_rev, evict_cache)) = notify_payload
+                    {
                         on_ready(
                             job.account,
                             job.address,
@@ -1543,6 +1559,7 @@ impl AvatarLoader {
                             job_gen,
                             purge_ver,
                             stamp_pol_rev,
+                            evict_cache,
                         );
                     }
 
@@ -1675,6 +1692,12 @@ impl AvatarLoader {
             .map(|(_, rev, _)| *rev)
     }
 
+    #[cfg(test)]
+    pub fn take_observed_submissions(&self) -> Vec<(String, String, AvatarPolicy)> {
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.observed_submissions)
+    }
+
     /// Replaces the viewport queue for `account` with `entries`:
     /// - Cancels pending jobs for `account` that are no longer visible;
     /// - Promotes pending jobs that are visible to the front of the queue;
@@ -1751,6 +1774,9 @@ impl AvatarLoader {
 
             // Iterate in reverse and push_front so the first visible item sits at the front.
             for (norm, name, policy) in merged.into_iter().rev() {
+                #[cfg(test)]
+                st.observed_submissions
+                    .push((account.to_owned(), norm.clone(), policy.clone()));
                 let key = (account.to_owned(), norm.clone());
                 let (policy_rev, _, policy_changed) = st.policy_entry(&key, &policy);
                 if policy_changed {
@@ -1823,6 +1849,7 @@ impl AvatarLoader {
                 gen,
                 cur_pv,
                 policy_rev,
+                false,
             );
         }
     }
@@ -1911,6 +1938,13 @@ impl WorkspaceAvatarCache {
         }
         self.order.push_back(key.clone());
         self.entries.insert(key, (fetched_at, resolved));
+    }
+
+    pub fn remove(&mut self, account: &str, norm_addr: &str) {
+        let key = (account.to_owned(), norm_addr.to_owned());
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|k| k != &key);
+        }
     }
 
     pub fn purge_account(&mut self, account: &str) {

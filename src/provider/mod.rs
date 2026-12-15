@@ -21,6 +21,33 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
+pub(crate) const SOURCE_LIMIT: usize = 32 * 1024 * 1024;
+
+// Bound each IPC line independently of message size. The receiver commits
+// an export only after the final byte count has been verified.
+fn source_chunk(io: &mut Io, bytes: &[u8]) -> Result<()> {
+    use base64::Engine;
+    for chunk in bytes.chunks(48 * 1024) {
+        io.emit(&json!({"source":base64::engine::general_purpose::STANDARD.encode(chunk)}))?;
+    }
+    Ok(())
+}
+
+fn emit_source(io: &mut Io, mut input: impl std::io::Read, export: bool) -> Result<()> {
+    let mut buf = vec![0; 48 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        total += n as u64;
+        if !export && total > SOURCE_LIMIT as u64 {
+            return io.emit(&json!({"tooLarge":true}));
+        }
+        source_chunk(io, &buf[..n])?;
+    }
+    io.emit(&json!({"done":total}))
+}
+
 /// The provider may have delivered a message even though the call failed.
 #[derive(Debug)]
 pub struct Uncertain(pub String);
@@ -664,7 +691,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers" {
                 // One background picture worker serves the whole reading pane.
                 graph::Graph::with_timeout(&token, env, 10)
-            } else if matches!(op.as_str(), "send" | "attachments") {
+            } else if matches!(op.as_str(), "send" | "attachments" | "message-source") {
                 graph::Graph::with_timeout(&token, env, 900)
             } else {
                 graph::Graph::new(&token, env)
@@ -686,6 +713,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
+                "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
+                "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),
                 "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
@@ -827,6 +856,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 google::with_auth(io, &mut config, env, imap::open)?
             };
             let result = match op.as_str() {
+                "message-headers" => {
+                    let uid = imap::select_source(&mut c, &val(&data, "/remote"))?;
+                    let headers = c.fetch(&[uid], "(UID BODY.PEEK[HEADER])")?.remove(&uid)
+                        .and_then(|f| f.body).ok_or(crate::i18n::tr("Missing IMAP message headers."))?;
+                    io.emit(&json!({"headers":String::from_utf8_lossy(&headers)}))
+                }
+                "message-source" => imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true),
                 "copy-message" => {
                     let result = imap::apply(&config, &mut c, &val(&data, "/remote"),
                         &json!({"type":"copy","value":data["destination"]}), |_| Ok(()))?;

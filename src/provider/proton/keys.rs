@@ -240,61 +240,171 @@ impl Client {
         }
         Ok((kind, keys))
     }
+    fn file_bytes(&self, file: &Value, keys: &Keys, total: &mut usize, preview_budget: Option<usize>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let path = format!("/mail/v4/attachments/{}", quote(&required(file, "/ID")?));
+        let (status, data) = self.raw("GET", &path, "application/octet-stream", &[])?;
+        if status != 200 {
+            return Err(crate::i18n::tr("Could not download Proton attachment.").into());
+        }
+        if preview_budget.is_some_and(|budget| data.len() > budget) { return Ok(None); }
+        let mut packet = B64.decode(required(file, "/KeyPackets")?)?;
+        packet.extend(data);
+        let mut msg = decrypt(Message::from_bytes(&packet[..])?, &keys.addresses)?;
+        let bytes = if let Some(limit) = preview_budget {
+            let mut bytes = Zeroizing::new(Vec::new());
+            msg.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > limit { return Ok(None); }
+            bytes
+        } else {
+            read(&mut msg)?
+        };
+        *total += bytes.len();
+        if *total > 64 * 1024 * 1024 {
+            return Err(crate::i18n::tr("Attachments too large.").into());
+        }
+        Ok(Some(bytes))
+    }
+
+    fn files(&self, m: &Value, keys: &Keys) -> Result<Value> {
+        let mut out = vec![];
+        let mut total = 0;
+        let mut verification = vec![];
+        let mut sender_keys = None;
+        for file in list(m, "Attachments")? {
+            let bytes = self.file_bytes(file, keys, &mut total, None)?.ok_or(crate::i18n::tr("Attachments too large."))?;
+            let mut status = "Unsigned";
+            if ["EncSignature", "Signature"]
+                .iter()
+                .any(|field| !val(file, &format!("/{field}")).is_empty())
+            {
+                let public = sender_keys.get_or_insert_with(|| {
+                    self.lookup(&val(m, "/Sender/Address"), false)
+                        .map(|(_, keys)| keys)
+                        .unwrap_or_default()
+                });
+                let signature = attachment_signature(file, &keys.addresses);
+                status = if public.is_empty() {
+                    "Signature could not be verified"
+                } else if signature.is_ok_and(|s| detached(public, &s, &bytes)) {
+                    "Signature verified"
+                } else {
+                    "Invalid signature"
+                };
+                verification.push(format!(
+                    "{} — {}.",
+                    crate::attachments::safe_name(&val(file, "/Name")),
+                    crate::i18n::tr_str(status)
+                ));
+            }
+            let cid = file["Headers"].as_object().and_then(|h| {
+                h.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))
+                    .map(|(_, v)| v)
+            });
+            out.push(json!({"protonSignature":status,"name":file["Name"],"contentType":file["MIMEType"],"contentBytes":B64.encode(&*bytes),"size":bytes.len(),"isInline":file["Disposition"]=="inline","contentId":cid}));
+        }
+        Ok(json!({"attachments":out,"verification":verification}))
+    }
+
+    // Proton may return an intact encrypted MIME entity, or separate encrypted
+    // body and file packets. Keep the decrypted entity inside its envelope.
+    pub(super) fn source(&self, users: &Value, id: &str, export: bool) -> Result<Option<Vec<u8>>> {
+        use mail_builder::mime::MimePart;
+        let response = self.get(&format!("/mail/v4/messages/{}", quote(id)))?;
+        let m = &response["Message"];
+        if !export && m["Size"].as_u64().is_some_and(|n| n > super::super::SOURCE_LIMIT as u64) {
+            return Ok(None);
+        }
+        let keys = self.unlock(users)?;
+        let armored = m["Body"].as_str().ok_or(crate::i18n::tr("Missing encrypted body."))?;
+        let mut msg = decrypt(Message::from_string(armored)?.0, &keys.addresses)?;
+        let bytes = read(&mut msg)?;
+        if !export && bytes.len() > super::super::SOURCE_LIMIT { return Ok(None); }
+        let kind = val(m, "/MIMEType").to_ascii_lowercase();
+        let mut out = Vec::new();
+        // Keep trace, identity and authentication headers, excluding the
+        // encrypted envelope's MIME framing (including continuation lines).
+        let mut content_type = String::new();
+        let mut reading_type = false;
+        let mut skip = false;
+        for line in m["Header"].as_str().unwrap_or_default().lines() {
+            if line.is_empty() { break; }
+            if !line.starts_with([' ', '\t']) {
+                let (name, value) = line.split_once(':').unwrap_or_default();
+                let name = name.trim().to_ascii_lowercase();
+                reading_type = name == "content-type";
+                if reading_type { content_type = value.to_owned(); }
+                skip = matches!(name.as_str(), "content-type" | "content-transfer-encoding" | "content-length");
+            } else if reading_type {
+                content_type.push_str(line);
+            }
+            if !skip {
+                out.extend_from_slice(line.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        // Decrypted headers belong to the inner entity. Never let them
+        // replace the envelope identity or append fabricated transport hops.
+        if kind.starts_with("multipart/") || kind == "message/rfc822" {
+            let inner = if kind == "message/rfc822" {
+                MimePart::new("message/rfc822", bytes.as_slice())
+                    .header("Content-Transfer-Encoding", mail_builder::headers::raw::Raw::new("binary"))
+            } else {
+                MimePart::raw(bytes.as_slice())
+            };
+            MimePart::new("multipart/mixed", vec![inner]).write_part(&mut out);
+            return Ok(Some(out));
+        }
+        let kind = if kind == "text/html" { "text/html" } else { "text/plain" };
+        let charset = content_type.split(';').skip(1).find_map(|param| {
+            let (key, value) = param.split_once('=')?;
+            let value = value.trim().trim_matches('"');
+            (key.trim().eq_ignore_ascii_case("charset") && !value.is_empty() && value.len() <= 64
+                && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))).then_some(value)
+        });
+        let body = match (charset, std::str::from_utf8(&bytes)) {
+            (None, Ok(text)) => MimePart::new(kind, text),
+            _ => MimePart::new(mail_builder::headers::content_type::ContentType::new(kind)
+                .attribute("charset",charset.unwrap_or("iso-8859-1")), bytes.as_slice()),
+        };
+        if m["Attachments"].as_array().is_some_and(|files| !files.is_empty()) {
+            let mut decrypted = Vec::new();
+            // Keep raw decrypted packets for MIME encoding. Going through
+            // files() would retain a second base64 copy of every attachment.
+            let mut total = 0;
+            for file in list(m, "Attachments")? {
+                let name = crate::attachments::safe_name(&val(file, "/Name"));
+                let kind = crate::attachments::content_type_or(file["MIMEType"].as_str().unwrap_or(""), &name);
+                let remaining = super::super::SOURCE_LIMIT.saturating_sub(total + bytes.len());
+                if !export && file["Size"].as_u64().is_some_and(|n| n > remaining as u64) {
+                    return Ok(None);
+                }
+                let Some(data) = self.file_bytes(file, &keys, &mut total, (!export).then_some(remaining))? else { return Ok(None); };
+                decrypted.push((file, kind.to_owned(), name, data));
+            }
+            // Borrow the Zeroizing buffers until the encoder has finished.
+            let mut parts = vec![body];
+            for (file, kind, name, data) in &decrypted {
+                let mut part = MimePart::new(kind.as_str(), data.as_slice()).attachment(name.as_str());
+                let cid = file["Headers"].as_object().and_then(|h| h.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-id")).map(|(_, v)| v));
+                let metadata = json!({"contentId":cid,"isInline":file["Disposition"]=="inline"});
+                if let Some(cid) = crate::pictures::inline_id(&metadata) { part = part.cid(cid.to_owned()); }
+                parts.push(part);
+            }
+            MimePart::new("multipart/mixed", parts).write_part(&mut out);
+        } else {
+            body.write_part(&mut out);
+        }
+        Ok(Some(out))
+    }
+
     pub(super) fn fetch(&self, users: &Value, id: &str, files: bool) -> Result<Value> {
         let keys = self.unlock(users)?;
         let res = self.get(&format!("/mail/v4/messages/{}", quote(id)))?;
         let m = &res["Message"];
         if files {
-            let mut out = vec![];
-            let mut total = 0;
-            let mut verification = vec![];
-            let mut sender_keys = None;
-            for file in list(m, "Attachments")? {
-                let path = format!("/mail/v4/attachments/{}", quote(&required(file, "/ID")?));
-                let (status, data) = self.raw("GET", &path, "application/octet-stream", &[])?;
-                if status != 200 {
-                    return Err("Could not download Proton attachment.".into());
-                }
-                let mut packet = B64.decode(required(file, "/KeyPackets")?)?;
-                packet.extend(data);
-                let mut msg = decrypt(Message::from_bytes(&packet[..])?, &keys.addresses)?;
-                let bytes = read(&mut msg)?;
-                total += bytes.len();
-                if total > 64 * 1024 * 1024 {
-                    return Err("Attachments too large.".into());
-                }
-                let mut status = "Unsigned";
-                if ["EncSignature", "Signature"]
-                    .iter()
-                    .any(|field| !val(file, &format!("/{field}")).is_empty())
-                {
-                    let public = sender_keys.get_or_insert_with(|| {
-                        self.lookup(&val(m, "/Sender/Address"), false)
-                            .map(|(_, keys)| keys)
-                            .unwrap_or_default()
-                    });
-                    let signature = attachment_signature(file, &keys.addresses);
-                    status = if public.is_empty() {
-                        "Signature could not be verified"
-                    } else if signature.is_ok_and(|s| detached(public, &s, &bytes)) {
-                        "Signature verified"
-                    } else {
-                        "Invalid signature"
-                    };
-                    verification.push(format!(
-                        "{} — {}.",
-                        crate::attachments::safe_name(&val(file, "/Name")),
-                        crate::i18n::tr_str(status)
-                    ));
-                }
-                let cid = file["Headers"].as_object().and_then(|h| {
-                    h.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))
-                        .map(|(_, v)| v)
-                });
-                out.push(json!({"protonSignature":status,"name":file["Name"],"contentType":file["MIMEType"],"contentBytes":B64.encode(&*bytes),"size":bytes.len(),"isInline":file["Disposition"]=="inline","contentId":cid}));
-            }
-            return Ok(json!({"attachments":out,"verification":verification}));
+            return self.files(m, &keys);
         }
         let armored = required(m, "/Body")?;
         let mut msg = decrypt(Message::from_string(&armored)?.0, &keys.addresses)?;

@@ -2203,6 +2203,10 @@ fn strip_rfc822_comments(input: &str) -> String {
 /// Splits an RFC 8601 header value on `;` outside double-quoted strings
 /// (honoring `\"` escapes).
 fn split_clauses_quoted(input: &str) -> Vec<&str> {
+    split_outside_quotes(input, |ch| ch == ';')
+}
+
+fn split_outside_quotes(input: &str, separator: impl Fn(char) -> bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut in_quotes = false;
@@ -2220,7 +2224,7 @@ fn split_clauses_quoted(input: &str) -> Vec<&str> {
             in_quotes = !in_quotes;
             continue;
         }
-        if ch == ';' && !in_quotes {
+        if !in_quotes && separator(ch) {
             out.push(&input[start..idx]);
             start = idx + 1;
         }
@@ -2436,7 +2440,9 @@ pub(crate) fn trusted_host_name(raw: &str) -> Option<String> {
         .unwrap_or(&host);
     if inner.is_empty()
         || inner == "localhost"
-        || inner.parse::<std::net::IpAddr>().is_ok()
+        || inner.split('%').next().unwrap_or_default().parse::<std::net::IpAddr>().is_ok()
+        || inner.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || inner.contains('%')
         || inner.contains(['[', ']', ':'])
     {
         return None;
@@ -2647,7 +2653,10 @@ fn auth_clauses(value: &str) -> Vec<AuthClause> {
             if method.is_empty() || method.contains(char::is_whitespace) {
                 return None;
             }
-            let mut words = rhs.split_whitespace();
+            // A quoted reason may contain spaces and text resembling header.d.
+            let mut words = split_outside_quotes(rhs, |ch| ch.is_ascii_whitespace())
+                .into_iter()
+                .filter(|word| !word.is_empty());
             let result = words
                 .next()?
                 .chars()
@@ -2663,6 +2672,49 @@ fn auth_clauses(value: &str) -> Vec<AuthClause> {
             Some(AuthClause { method, result, props })
         })
         .collect()
+}
+
+/// Show the receiver's checks, keeping the signed domain exclusively from
+/// the same authorship verdict used by the reading pane.
+pub(crate) fn authentication_results(input: &PolicyInput) -> Value {
+    let verdict = authorship(input);
+    let mut results = serde_json::json!({});
+    if let Some(domain) = verdict.signed_domain() {
+        // A signed verdict means the aligned DKIM clause passed. An unrelated
+        // signature's failure must not replace that result in the details.
+        results["signedDomain"] = Value::from(domain);
+        results["dkim"] = Value::from("pass");
+    }
+    let host = Some(input.trusted_auth_host.as_str());
+    let rank = |s: &str| match s {
+        "fail" => 5,
+        "pass" => 4,
+        "none" => 1,
+        "" => 0,
+        _ => 2,
+    };
+    for header in provider_auth_headers(&input.auth_headers, input.provider, host) {
+        for clause in auth_clauses(&header.value) {
+            let method = clause.method.as_str();
+            match method {
+                "dkim" if verdict.signed_domain().is_some() => continue,
+                "spf" | "dkim" | "dmarc" => {}
+                "compauth" if input.provider == ReceivingProvider::Microsoft => {}
+                _ => continue,
+            }
+            // This label only explains an unrelated signature. It cannot grant trust.
+            if method == "dkim" && clause.result == "pass"
+                && clause.domain(&["header.d", "header.i"]).zip(address_domain(&input.sender))
+                    .is_some_and(|(signer, sender)| signer != sender)
+            {
+                results["otherSigner"] = Value::Bool(true);
+            }
+            if rank(&clause.result) > rank(results[method].as_str().unwrap_or("")) {
+                results[method] = Value::String(clause.result);
+            }
+        }
+    }
+    results
 }
 
 /// Free and shared mailbox provider domains, vendored as data. The file's
@@ -3374,15 +3426,9 @@ fn tenant_warning(input: &PolicyInput, authorship: &Authorship) -> Option<Warnin
     })
 }
 
-/// Single source of truth for message suspicion and sender authorship.
-/// Evaluates hard junk, provider auth failure, relayed foreign tenant,
-/// display-name impersonation, link-domain mismatch (exempting only the
-/// sender's signed registrable domain when not a shared mailbox domain),
-/// and provider spam flags.
-pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship) {
-    let authorship = authorship(input);
+fn is_hard_junk_input(input: &PolicyInput) -> bool {
     let in_junk_folder = is_junk_folder(&input.folder, &input.folder_role, input.provider);
-    let hard_junk = in_junk_folder
+    in_junk_folder
         || (!input.not_junk_override
             && is_hard_junk(
                 input.is_junk,
@@ -3390,21 +3436,60 @@ pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship)
                 &input.folder_role,
                 input.provider,
                 &input.labels,
-            ));
+            ))
+}
+
+/// Shared ordered suspicion rules used by both `classify_message_policy` (briefs/avatars)
+/// and `decide_pictures_with_authorship` (picture banner). Returns the highest-priority
+/// non-junk suspicion reason (if any) plus its optional warning detail.
+fn suspicion_reason(
+    input: &PolicyInput,
+    authorship: &Authorship,
+) -> Option<(BlockReason, Option<WarningDetail>)> {
+    if *authorship == Authorship::Failed {
+        return Some((BlockReason::AuthFailure, None));
+    }
+    // A path-only pass does not block by itself: legitimate SPF-only senders exist.
+    if let Some(tenant) = tenant_warning(input, authorship) {
+        return Some((BlockReason::ForeignTenant, Some(tenant)));
+    }
+    if display_name_impersonates(&input.from_name, &input.sender) {
+        return Some((BlockReason::DisplayNameImpersonation, None));
+    }
+    // A brand may route its own links through a tracker, but only a message the
+    // brand's domain signed earns that exception. A path-only pass or missing
+    // authentication says nothing about who wrote the link text, and a mailbox
+    // provider's signature covers every one of its users.
     let own_domain = authorship
         .signed_domain()
         .filter(|domain| !is_shared_mailbox_domain(domain));
-    let suspicious = hard_junk
-        || authorship == Authorship::Failed
-        || tenant_warning(input, &authorship).is_some()
-        || display_name_impersonates(&input.from_name, &input.sender)
-        || (!input.html.is_empty() && first_link_mismatch(&input.html, own_domain).is_some())
-        || (!input.not_junk_override
-            && has_provider_spam_flag(
-                input.spam_flag.as_deref(),
-                input.exchange_scl,
-                &input.labels,
+    if !input.html.is_empty() {
+        if let Some(link) = first_link_mismatch(&input.html, own_domain) {
+            return Some((
+                BlockReason::LinkDomainMismatch,
+                Some(WarningDetail::Link(link)),
             ));
+        }
+    }
+    if !input.not_junk_override
+        && has_provider_spam_flag(
+            input.spam_flag.as_deref(),
+            input.exchange_scl,
+            &input.labels,
+        )
+    {
+        return Some((BlockReason::ProviderSpamFlag, None));
+    }
+    None
+}
+
+/// Single source of truth for message suspicion and sender authorship.
+/// Shares `is_hard_junk_input` and `suspicion_reason` verbatim with
+/// `decide_pictures_with_authorship`.
+pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship) {
+    let authorship = authorship(input);
+    let suspicious =
+        is_hard_junk_input(input) || suspicion_reason(input, &authorship).is_some();
     (suspicious, authorship)
 }
 
@@ -3414,17 +3499,7 @@ fn decide_pictures_with_authorship(
     trusted_sender: impl FnOnce(&str, &str) -> bool,
 ) -> (Decision, Option<WarningDetail>) {
     // Hard blocks cannot be bypassed by one-time consent.
-    let in_junk_folder = is_junk_folder(&input.folder, &input.folder_role, input.provider);
-    let hard_junk = in_junk_folder
-        || (!input.not_junk_override
-            && is_hard_junk(
-                input.is_junk,
-                &input.folder,
-                &input.folder_role,
-                input.provider,
-                &input.labels,
-            ));
-    if hard_junk {
+    if is_hard_junk_input(input) {
         return (Decision::Block(BlockReason::Junk), None);
     }
     if input.sender_blocked {
@@ -3436,37 +3511,8 @@ fn decide_pictures_with_authorship(
     if input.picture_blocked {
         return (Decision::Block(BlockReason::PictureBlocked), None);
     }
-    if *authorship == Authorship::Failed {
-        return (Decision::Block(BlockReason::AuthFailure), None);
-    }
-    // A path-only pass does not block by itself: legitimate SPF-only senders exist.
-    if let Some(tenant) = tenant_warning(input, authorship) {
-        return (Decision::Block(BlockReason::ForeignTenant), Some(tenant));
-    }
-    if display_name_impersonates(&input.from_name, &input.sender) {
-        return (Decision::Block(BlockReason::DisplayNameImpersonation), None);
-    }
-    // A brand may route its own links through a tracker, but only a message the
-    // brand's domain signed earns that exception. A path-only pass or missing
-    // authentication says nothing about who wrote the link text, and a mailbox
-    // provider's signature covers every one of its users.
-    let own_domain = authorship
-        .signed_domain()
-        .filter(|domain| !is_shared_mailbox_domain(domain));
-    if let Some(link) = first_link_mismatch(&input.html, own_domain) {
-        return (
-            Decision::Block(BlockReason::LinkDomainMismatch),
-            Some(WarningDetail::Link(link)),
-        );
-    }
-    if !input.not_junk_override
-        && has_provider_spam_flag(
-            input.spam_flag.as_deref(),
-            input.exchange_scl,
-            &input.labels,
-        )
-    {
-        return (Decision::Block(BlockReason::ProviderSpamFlag), None);
+    if let Some((reason, detail)) = suspicion_reason(input, authorship) {
+        return (Decision::Block(reason), detail);
     }
     // Global "Ask before downloading pictures" toggle:
     // - Sent, Drafts, and Outbox stay trusted.

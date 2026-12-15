@@ -3349,7 +3349,7 @@ fn conversation_snooze_covers_the_list_row_and_waking_keeps_member_order() {
 fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (local, _rx) = mpsc::sync_channel(1);
     let (provider, rx) = mpsc::sync_channel(2);
-    let queues = WorkQueues { sign_in: local.clone(), toggles: local.clone(), local, provider };
+    let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, provider };
     let submit = |account: &str, op: &str| queues.submit(Work {
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
@@ -8804,7 +8804,7 @@ fn imap_first_sync_reads_sent_before_inbox_so_correspondents_land_in_focused() {
 fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provider_for_outlook() {
     let (local_tx, local_rx) = std::sync::mpsc::sync_channel(4);
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
-    let q = crate::WorkQueues { sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
+    let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
     let mk = || crate::Work {
         sign_in: None,
         account: "a".into(),
@@ -16678,7 +16678,7 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let (local, _local_rx) = mpsc::sync_channel(8);
     let (provider, _provider_rx) = mpsc::sync_channel(8);
     let (toggles, rx) = mpsc::sync_channel(8);
-    let queues = WorkQueues { sign_in: local.clone(), local, provider, toggles };
+    let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
         assert!(queues.submit(Work { sign_in: None, account:"sample".into(), view:0, form:0,
             request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
@@ -18199,6 +18199,17 @@ fn tdd_direct_mail_write_note_meeting_clears_legacy_not_junk_override_in_junk() 
         updated.get("notJunkOverride").is_none(),
         "direct Mail write (note_meeting) must clear legacy notJunkOverride on Junk records"
     );
+}
+
+
+#[test]
+fn inspection_source_does_not_block_send() {
+    let (local,_l) = std::sync::mpsc::sync_channel(4);
+    let (provider,_p) = std::sync::mpsc::sync_channel(1);
+    let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,provider };
+    for op in ["message-source","send"] {
+        assert!(q.submit(Work {sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
+    }
 }
 
 #[test]
