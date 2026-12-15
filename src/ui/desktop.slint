@@ -1,4 +1,4 @@
-import { LineEdit, TextEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 
 export struct CategoryChip { name: string, swatch: color, has-color: bool }
 export struct CategoryOption { id: string, name: string, color-code: string, swatch: color, has-color: bool, checked: bool }
@@ -833,6 +833,10 @@ export component Desktop inherits Window {
     callback shortcut(string, bool, bool, bool, bool) -> string;
     property <string> key-result;
     in-out property <bool> help-open;
+    // The open-source licences (Settings, About Bareed), one line of THIRD-PARTY-NOTICES.txt per row.
+    in-out property <bool> notices-open;
+    in property <[string]> notices;
+    callback open-notices();
     in property <[KeyHelp]> shortcut-help;
     // The list scrolls to show a row moved to with the keyboard.
     in property <length> reveal-top; in property <length> reveal-height; in property <int> reveal;
@@ -2194,6 +2198,20 @@ export component Desktop inherits Window {
                             }
                             if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("About Bareed"); note:@tr("Bareed is free and open-source software under the Mozilla Public License 2.0. It is built with Slint and other open-source components.");
+                            Label{text:@tr("Bareed {}", root.release-version);color:Colors.body;height:22px;}
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:6px; height:32px;
+                                Label{text:@tr("Licence: MPL-2.0");color:Colors.body;}
+                                Action{text:@tr("Read the licence");hint:@tr("Open the Mozilla Public License 2.0 in your browser");trigger=>{root.open-link("https://mozilla.org/MPL/2.0/");}}
+                                Action{text:@tr("Open-source licences");hint:@tr("Show the licences of the open-source software in Bareed");trigger=>{root.open-notices();}}
+                            }
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; height:120px;
+                                Rectangle{width:300px; border-radius:8px; border-width:1px; border-color:Colors.edge; background:Colors.list;
+                                    about-slint := AboutSlint { width:100%; height:100%; }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2542,6 +2560,41 @@ export component Desktop inherits Window {
                             Text{text:k.action;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-stretch:1;horizontal-alignment:Dir.start;}
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // The open-source licences, read-only. Escape, Close or a click outside closes them.
+    if root.notices-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;
+        TouchArea { clicked => { root.notices-open = false; shortcuts.focus(); } }
+        Rectangle { width:min(760px,parent.width - 60px);height:parent.height - 60px;background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            TouchArea {}
+            notice-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { root.notices-open = false; shortcuts.focus(); return accept; }
+                    if (e.text == Key.PageDown || e.text == Key.DownArrow || e.text == Key.End) {
+                        notice-list.content-y = max(notice-list.visible-height - notice-list.content-height,
+                            e.text == Key.End ? -1000000000px : notice-list.content-y - (e.text == Key.PageDown ? notice-list.visible-height - 40px : 40px));
+                        return accept;
+                    }
+                    if (e.text == Key.PageUp || e.text == Key.UpArrow || e.text == Key.Home) {
+                        notice-list.content-y = min(0px, e.text == Key.Home ? 0px : notice-list.content-y + (e.text == Key.PageUp ? notice-list.visible-height - 40px : 40px));
+                        return accept;
+                    }
+                    // Keys do not reach the window behind the licences.
+                    return e.text == Key.Tab || e.text == Key.Backtab ? reject : accept;
+                }
+            }
+            VerticalLayout{padding:20px;spacing:10px;
+                FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:38px;spacing:8px;
+                    Label{text:@tr("Open-source licences");font-size:20px;font-weight:600;horizontal-stretch:1;}
+                    Action{text:@tr("Close");hint:@tr("Close open-source licences");trigger=>{root.notices-open = false;shortcuts.focus();}}
+                }
+                // The texts are English, so they read left to right in every language.
+                notice-list := ListView { vertical-stretch:1; accessible-label:@tr("Open-source licences");
+                    for line in root.notices: Text{text:line;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-alignment:left;min-height:4px;}
                 }
             }
         }
