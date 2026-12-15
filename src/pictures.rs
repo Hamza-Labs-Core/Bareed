@@ -1616,8 +1616,14 @@ impl PathHints {
                 }
             }
             // A HELO host name cannot be compared with an address offline, so
-            // only a literal HELO address that differs counts.
-            if matches!((cip, helo), (Some(c), Some(h)) if c != h) {
+            // only a literal HELO address that differs counts. Exchange Online
+            // writes 255.255.255.255 as the connecting address of mail it
+            // sends itself, and an unspecified address names no one either.
+            let placeholder = |ip: std::net::IpAddr| match ip {
+                std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_broadcast(),
+                std::net::IpAddr::V6(v6) => v6.is_unspecified(),
+            };
+            if matches!((cip, helo), (Some(c), Some(h)) if c != h && !placeholder(c)) {
                 self.helo_mismatch = true;
             }
         }
@@ -2577,9 +2583,10 @@ pub enum Authorship {
     PathOnly { relay: String },
     /// A path-only message whose Microsoft 365 headers show a sending
     /// organization unrelated to the From domain; `org` is empty when they
-    /// do not name it. `relayed` is set when the headers also carry relay
-    /// markers: only then is the message warned about and its pictures
-    /// blocked. Without them it gets a neutral note.
+    /// do not name it. `relayed` is set when the headers also show an
+    /// on-premises relay (`HybridOnPrem` with `SFP:1501` or a mismatched
+    /// HELO address): only then is the message warned about and its pictures
+    /// blocked. Without that it gets a neutral note.
     ForeignTenant { org: String, relayed: bool },
     /// The receiving provider reported an authentication failure.
     Failed,
@@ -2751,11 +2758,17 @@ fn foreign_tenant(input: &PolicyInput, from_domain: &str) -> Option<(String, boo
     });
     // The receiving organization's own stamps: it took the message as its
     // own internal mail, although the From domain is not one of its domains.
+    // A hybrid organization that receives outside mail through its own
+    // servers stamps every such message this way, so it earns the note only.
     let taken_as_internal = microsoft && (hints.hybrid || hints.internal);
     if org.is_none() && !hints.more_orgs && !foreign_id && !taken_as_internal {
         return None;
     }
-    let relayed = hints.sfp_1501 || hints.helo_mismatch || hints.hybrid || taken_as_internal;
+    // A relay is an on-premises submission together with a sign that it did
+    // not come from the organization's own servers. Either alone is ordinary:
+    // security gateways hand mail back as `HybridOnPrem`, and bounces and
+    // outbound spam carry `SFP:1501`.
+    let relayed = hints.hybrid && (hints.sfp_1501 || hints.helo_mismatch);
     Some((org.cloned().unwrap_or_default(), relayed))
 }
 
@@ -8135,16 +8148,25 @@ Subject: Spoofed flags\r\n\r\nHello";
     #[test]
     fn authorship_each_relay_marker_strengthens_an_unrelated_tenant() {
         let org = "X-OriginatorOrg: relay-example.onmicrosoft.com\r\n";
+        const HYBRID: &str = "X-MS-Exchange-CrossTenant-FromEntityHeader: HybridOnPrem\r\n";
+        let with_hybrid = |report: &str| format!("{HYBRID}{report}");
         for (marker, relayed) in [
-            ("", false),
-            ("X-MS-Exchange-CrossTenant-FromEntityHeader: Hosted\r\n", false),
-            ("X-MS-Exchange-CrossTenant-FromEntityHeader: HybridOnPrem\r\n", true),
-            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;SFP:1501;\r\n", true),
-            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:[198.51.100.77];\r\n", true),
+            (String::new(), false),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader: Hosted\r\n".to_owned(), false),
+            // Each marker alone is ordinary; together they are a relay.
+            (HYBRID.to_owned(), false),
+            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;SFP:1501;\r\n".to_owned(), false),
+            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:[198.51.100.77];\r\n".to_owned(), false),
+            (with_hybrid("X-Forefront-Antispam-Report: CIP:192.0.2.10;SFP:1501;\r\n"), true),
+            (with_hybrid("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:[198.51.100.77];\r\n"), true),
+            // Exchange Online's placeholder for its own connections is no address to compare.
+            (with_hybrid("X-Forefront-Antispam-Report: CIP:255.255.255.255;H:[198.51.100.77];\r\n"), false),
+            (with_hybrid("X-Forefront-Antispam-Report: CIP:0.0.0.0;H:[198.51.100.77];\r\n"), false),
+            (with_hybrid("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:mail.sender-example.test;SFP:1102;\r\n"), false),
             // A HELO name cannot be compared with an address, and a matching
             // literal is no mismatch.
-            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:mail.sender-example.test;SFP:1102;\r\n", false),
-            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:[192.0.2.10];\r\n", false),
+            ("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:mail.sender-example.test;SFP:1102;\r\n".to_owned(), false),
+            (with_hybrid("X-Forefront-Antispam-Report: CIP:192.0.2.10;H:[192.0.2.10];\r\n"), false),
         ] {
             let p = gmail_policy(&relayed_message("", &format!("{marker}{org}"), ""));
             assert_eq!(
@@ -8275,7 +8297,9 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert_eq!(authorship(&p), foreign("relay-example.onmicrosoft.com", false));
         assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
         // A second, conflicting stamp does not hide the relay marker.
-        let both = format!("{receiver}X-MS-Exchange-CrossTenant-FromEntityHeader: HybridOnPrem\r\n");
+        let both = format!(
+            "{receiver}X-MS-Exchange-CrossTenant-FromEntityHeader: HybridOnPrem\r\nX-Forefront-Antispam-Report: CIP:192.0.2.10;SFP:1501;\r\n"
+        );
         let p = gmail_policy(&relayed_message("", &both, ""));
         assert_eq!(authorship(&p), foreign("relay-example.onmicrosoft.com", true));
 
@@ -8756,6 +8780,7 @@ mod authorship_review {
         // And another tenant counts as an unrelated organization.
         let hints = scan_policy_headers([
             ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+            ("X-Forefront-Antispam-Report", "CIP:198.51.100.7;SFP:1501;"),
             ("X-OriginatorOrg", "attacker.onmicrosoft.com"),
         ])
         .hints;
@@ -9019,19 +9044,19 @@ mod authorship_review {
         }
 
         // Taken as the organization's own internal mail, although the From
-        // domain is not one of its domains: the strongest sign.
+        // domain is not one of its domains. These are the mailbox's own
+        // stamps, and a hybrid organization puts them on all outside mail:
+        // a note, never a warning.
         for hints in [
             PathHints { internal: true, ..own.clone() },
             PathHints { hybrid: true, ..own.clone() },
+            PathHints { hybrid: true, internal: true, ..own.clone() },
         ] {
             let p = microsoft("ceo@harbor-example.test", hints.clone());
-            assert_eq!(authorship(&p), foreign("", true), "{hints:?}");
+            assert_eq!(authorship(&p), foreign("", false), "{hints:?}");
             let verdict = judge_pictures(&p, |_, _| false);
-            assert_eq!(verdict.decision, TENANT_BLOCK);
-            assert!(matches!(
-                verdict.detail,
-                Some(WarningDetail::Tenant { ref org, ref domain }) if org.is_empty() && domain == "harbor-example.test"
-            ));
+            assert_eq!(verdict.decision, Decision::Allow);
+            assert!(verdict.detail.is_none());
             // The organization's own mail is internal by right.
             for sender in ["boss@my-org-example.test", "boss@brand-two-example.test", "boss@myorg.onmicrosoft.com"] {
                 let p = microsoft(sender, hints.clone());
@@ -9074,8 +9099,11 @@ mod authorship_review {
             let mut q = p.clone();
             q.path_hints.orgs = vec![org.into()];
             assert_eq!(authorship(&q), foreign(org, false));
-            // With a relay marker the same organization is warned about.
+            // One marker alone changes nothing: bounces carry `SFP:1501`.
             q.path_hints.sfp_1501 = true;
+            assert_eq!(authorship(&q), foreign(org, false));
+            // As a relay the same organization is warned about.
+            q.path_hints.hybrid = true;
             assert_eq!(authorship(&q), foreign(org, true));
             assert_eq!(decide_pictures(&q, |_, _| false), TENANT_BLOCK);
         }
@@ -9301,5 +9329,525 @@ mod authorship_review {
         let mut once = relayed(&[]);
         once.once = true;
         assert_eq!(decide_pictures(&once, |_, _| false), Decision::Allow);
+    }
+}
+
+/// Second-round review fixtures: the round-one findings again, and header
+/// shapes from published samples (the Guardio relay write-up, the dmarc-ietf
+/// list, Microsoft Q&A, security gateways, Exchange Online bounces).
+#[cfg(test)]
+mod authorship_published {
+    use super::*;
+    use serde_json::json;
+
+    const OWN_TENANT: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    const SENDER_TENANT: &str = "cccccccc-1111-2222-3333-444444444444";
+
+    fn auth(value: &str) -> AuthHeader {
+        AuthHeader { kind: AuthHeaderKind::Auth, value: value.into(), above_boundary: true }
+    }
+    fn input(provider: ReceivingProvider, sender: &str, ar: &[AuthHeader], hints: PathHints) -> PolicyInput {
+        PolicyInput {
+            account: "acct".into(),
+            sender: sender.into(),
+            folder_role: "inbox".into(),
+            provider,
+            own_domain: "gmail.com".into(),
+            auth_headers: ar.to_vec(),
+            path_hints: hints,
+            has_policy_evidence: true,
+            ..Default::default()
+        }
+    }
+    fn gmail(sender: &str, ar: &str) -> PolicyInput {
+        input(ReceivingProvider::Gmail, sender, &[auth(ar)], PathHints::default())
+    }
+    fn softseal_headers(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        let mut h = vec![
+            ("Delivered-To", "me@gmail.com"),
+            ("Received", "by 2002:a05:6000:1::1 with SMTP id x; Mon, 14 Dec 2026 10:00:00 -0800"),
+            ("Received", "from EUR05-AM6-obe.outbound.protection.outlook.com (mail-am6eur05on2101.outbound.protection.outlook.com. [40.107.22.101]) by mx.google.com with ESMTPS id y"),
+            ("Received-SPF", "pass (google.com: domain of billing@harbor-example.test designates 40.107.22.101 as permitted sender)"),
+            ("Authentication-Results", "mx.google.com; spf=pass smtp.mailfrom=billing@harbor-example.test; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=harbor-example.test"),
+            ("From", "Harbor <billing@harbor-example.test>"),
+        ];
+        h.extend_from_slice(extra);
+        h.extend_from_slice(&[
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+            ("X-Forefront-Antispam-Report", "CIP:198.51.100.7;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:198.51.100.9;SFP:1501;"),
+            ("X-OriginatorOrg", "relay-attacker.onmicrosoft.com"),
+        ]);
+        h
+    }
+    fn softseal(extra: &[(&'static str, &'static str)]) -> PolicyInput {
+        let scan = scan_policy_headers(softseal_headers(extra));
+        input(ReceivingProvider::Gmail, "billing@harbor-example.test", &scan.auth_headers, scan.hints)
+    }
+    fn own_tenant() -> OwnTenant {
+        OwnTenant::from_config(&json!({
+            "provider": "outlook",
+            "homeId": format!("00000000-0000-0000-0000-000000000001.{OWN_TENANT}"),
+            "email": "me@my-org-example.test",
+            "tenant": {"id": OWN_TENANT, "domains": ["my-org-example.test", "myorg.onmicrosoft.com"]},
+        }))
+        .unwrap()
+    }
+
+    // ======================= E. round-1 findings, inverted =======================
+
+    #[test]
+    fn e1_receiver_dmarc_fail_is_never_signed() {
+        let mut p = gmail(
+            "ceo@harbor-example.test",
+            "mx.google.com; dkim=pass header.i=@esp.harbor-example.test; spf=pass smtp.mailfrom=bounce.esp-example.net; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=harbor-example.test",
+        );
+        let a = authorship(&p);
+        assert!(!a.is_verified(), "{a:?}");
+        p.html = r#"<a href="https://login.evil-example.net/x">https://harbor-example.test/account</a>"#.into();
+        assert_ne!(decide_pictures(&p, |_, _| false), Decision::Allow, "{a:?}");
+    }
+
+    #[test]
+    fn e2_onmicrosoft_tenants_do_not_alias() {
+        let p = gmail(
+            "it@victim.onmicrosoft.com",
+            "mx.google.com; dkim=pass header.d=attacker.onmicrosoft.com; spf=pass smtp.mailfrom=attacker.onmicrosoft.com",
+        );
+        assert!(!authorship(&p).is_verified(), "{:?}", authorship(&p));
+    }
+
+    #[test]
+    fn e3_dmarc_header_from_mismatch_is_failed() {
+        let p = gmail(
+            "ceo@harbor-example.test",
+            "mx.google.com; dkim=pass header.i=@evil-example.net; spf=pass smtp.mailfrom=evil-example.net; dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=evil-example.net",
+        );
+        assert_eq!(authorship(&p), Authorship::Failed);
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::AuthFailure));
+    }
+
+    #[test]
+    fn e4_forged_orgs_cannot_evict_the_tenant_stamp() {
+        let mut forged = vec![];
+        for org in ["harbor-example.test", "mail.harbor-example.test", "corp.harbor-example.test", "gmail.com",
+                    "a.harbor-example.test", "b.harbor-example.test", "c.harbor-example.test", "d.harbor-example.test",
+                    "e.harbor-example.test", "f.harbor-example.test"] {
+            forged.push(("X-OriginatorOrg", org));
+        }
+        let p = softseal(&forged);
+        assert!(matches!(authorship(&p), Authorship::ForeignTenant { relayed: true, .. }), "{:?}", authorship(&p));
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::ForeignTenant));
+    }
+
+    #[test]
+    fn e5_forged_internet_entities_cannot_suppress() {
+        let p = softseal(&[
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Internet"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "INTERNET"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "internet"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "iNTERNET"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Hosted"),
+        ]);
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::ForeignTenant));
+    }
+
+    #[test]
+    fn e6_microsoft_recipient_gets_the_check_once_tenant_known() {
+        let hints = PathHints {
+            orgs: vec!["relay-attacker.onmicrosoft.com".into()],
+            hybrid: true,
+            sfp_1501: true,
+            ..Default::default()
+        };
+        let mut p = input(
+            ReceivingProvider::Microsoft,
+            "ceo@harbor-example.test",
+            &[auth("spf=pass (sender IP is 198.51.100.7) smtp.mailfrom=harbor-example.test; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from=harbor-example.test;compauth=pass reason=100")],
+            hints,
+        );
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::ForeignTenant));
+    }
+
+    #[test]
+    fn e7_parent_tenant_without_markers_is_a_note() {
+        let scan = scan_policy_headers([
+            ("Received", "from EUR05-AM6-obe.outbound.protection.outlook.com (mail-am6eur05on2101.outbound.protection.outlook.com. [40.107.22.101]) by mx.google.com with ESMTPS id y"),
+            ("Authentication-Results", "mx.google.com; dkim=pass header.i=@parentco.onmicrosoft.com; spf=pass smtp.mailfrom=news@brand-example.test; dmarc=pass (p=QUARANTINE sp=QUARANTINE dis=NONE) header.from=brand-example.test"),
+            ("From", "Brand <news@brand-example.test>"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Hosted"),
+            ("X-Forefront-Antispam-Report", "CIP:255.255.255.255;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:AM6PR05MB1234.eurprd05.prod.outlook.com;"),
+            ("X-OriginatorOrg", "parentco-example.com"),
+        ]);
+        let p = input(ReceivingProvider::Gmail, "news@brand-example.test", &scan.auth_headers, scan.hints);
+        let j = judge_pictures(&p, |_, _| false);
+        assert_eq!(j.authorship, Authorship::ForeignTenant { org: "parentco-example.com".into(), relayed: false });
+        assert_eq!(j.decision, Decision::Allow);
+    }
+
+    #[test]
+    fn e8_relay_note_names_the_verified_domain() {
+        let scan = scan_policy_headers([
+            ("Received", "from mx.evil-example.net (mail.harbor-example.test. [203.0.113.5]) by mx.google.com with ESMTPS id y"),
+            ("Authentication-Results", "mx.google.com; dkim=pass header.i=@evil-example.net; spf=pass smtp.mailfrom=evil-example.net; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=harbor-example.test"),
+        ]);
+        let p = input(ReceivingProvider::Gmail, "billing@harbor-example.test", &scan.auth_headers, scan.hints);
+        let a = authorship(&p);
+        assert!(
+            a == Authorship::PathOnly { relay: "evil-example.net".into() } || a == Authorship::Failed,
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn e9_missing_evidence_is_held_then_released_both_ways() {
+        let html = r#"<a href="https://harbor.list-manage-example.com/track?u=1">www.harbor-example.test/offers</a><img src="https://cdn.x.test/a.png">"#;
+        let mut first = input(ReceivingProvider::Microsoft, "news@harbor-example.test", &[], PathHints::default());
+        first.has_policy_evidence = false;
+        first.html = html.into();
+        let d = decide_pictures(&first, |_, _| false);
+        assert_eq!(d, Decision::Block(BlockReason::LinkDomainMismatch));
+        assert!(awaits_evidence(&first, d));
+        let mut late = first.clone();
+        late.has_policy_evidence = true;
+        late.auth_headers = vec![auth("spf=pass smtp.mailfrom=harbor-example.test; dkim=pass (signature was verified) header.d=harbor-example.test;dmarc=pass action=none header.from=harbor-example.test;compauth=pass reason=100")];
+        assert!(matches!(late_verdict(&late, true), LateVerdict::Release));
+        // Late headers that confirm nothing keep the warning.
+        let mut unsigned = first.clone();
+        unsigned.has_policy_evidence = true;
+        unsigned.auth_headers = vec![auth("spf=pass smtp.mailfrom=esp-example.net; dkim=pass header.d=esp-example.net;dmarc=none action=none header.from=harbor-example.test;compauth=pass reason=100")];
+        assert!(matches!(late_verdict(&unsigned, true), LateVerdict::Warn(BlockReason::LinkDomainMismatch, _)));
+        // A display-name impersonation is not held: it does not depend on headers.
+        let mut imp = first.clone();
+        imp.from_name = "support@bank-example.test".into();
+        let d = decide_pictures(&imp, |_, _| false);
+        assert!(!awaits_evidence(&imp, d), "{d:?}");
+    }
+
+    #[test]
+    fn e10_shared_mailbox_domains_lose_the_allowance() {
+        for (sender, shown) in [
+            ("someone@qq.com", "https://mail.qq.com/login"),
+            ("someone@fastmail.com", "https://www.fastmail.com/login"),
+            ("someone@web.de", "https://web.de/login"),
+            ("group@googlegroups.com", "https://groups.googlegroups.com/x"),
+            ("someone@gmail.com", "https://accounts.gmail.com/"),
+        ] {
+            let domain = sender.split('@').nth(1).unwrap();
+            let mut p = gmail(sender, &format!("mx.google.com; dkim=pass header.i=@{domain}; dmarc=pass header.from={domain}"));
+            p.html = format!(r#"<a href="https://login.evil-example.net/x">{shown}</a>"#);
+            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Block(BlockReason::LinkDomainMismatch), "{sender}");
+        }
+    }
+
+    #[test]
+    fn e11_round1_false_positive_signed_forged_org_still_allows() {
+        let mut hints = PathHints::default();
+        hints.orgs.push("relay-attacker.onmicrosoft.com".into());
+        hints.hybrid = true;
+        hints.internal = true;
+        hints.sfp_1501 = true;
+        hints.helo_mismatch = true;
+        for provider in [ReceivingProvider::Gmail, ReceivingProvider::Microsoft] {
+            let mut p = input(
+                provider,
+                "a@harbor-example.test",
+                &[auth("mx.google.com; dkim=pass header.i=@harbor-example.test; spf=pass smtp.mailfrom=harbor-example.test; dmarc=pass header.from=harbor-example.test")],
+                hints.clone(),
+            );
+            if provider == ReceivingProvider::Microsoft {
+                p.auth_headers = vec![auth("spf=pass smtp.mailfrom=harbor-example.test; dkim=pass (signature was verified) header.d=harbor-example.test;dmarc=pass action=none header.from=harbor-example.test;compauth=pass reason=100")];
+                p.own_tenant = Some(own_tenant());
+            }
+            assert_eq!(authorship(&p), Authorship::Signed("harbor-example.test".into()), "{provider:?}");
+            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow, "{provider:?}");
+        }
+    }
+
+    // ======================= realistic fixtures (A, B) =======================
+
+
+
+
+    /// B. M365 recipient, ordinary M365 sender in another tenant without custom
+    /// DKIM. Worst case: the sender tenant's outbound stamps survive below the
+    /// recipient's own inbound stamps.
+    fn m365_cross_tenant(sender_stamps: bool, recipient_auth_as: &'static str) -> PolicyInput {
+        let mut headers = vec![
+            ("Received", "from SN6PR01MB1111.namprd01.prod.outlook.com (2603:10b6:805::1) by SN6PR01MB2222.namprd01.prod.outlook.com with HTTPS"),
+            ("Received", "from BN9P221CA0001.NAMP221.PROD.OUTLOOK.COM (2603:10b6:408::1) by SN6PR01MB1111.namprd01.prod.outlook.com (2603:10b6:805::1) with Microsoft SMTP Server"),
+            ("Authentication-Results", "spf=pass (sender IP is 40.107.243.101) smtp.mailfrom=contoso-example.com; dkim=pass (signature was verified) header.d=contoso.onmicrosoft.com;dmarc=pass action=none header.from=contoso-example.com;compauth=pass reason=100"),
+            ("Received-SPF", "Pass (protection.outlook.com: domain of contoso-example.com designates 40.107.243.101 as permitted sender) receiver=protection.outlook.com; client-ip=40.107.243.101; helo=NAM12-DM6-obe.outbound.protection.outlook.com; pr=C"),
+            ("Received", "from NAM12-DM6-obe.outbound.protection.outlook.com (40.107.243.101) by BN1PEPF00000001.mail.protection.outlook.com (10.167.243.1) with Microsoft SMTP Server"),
+            ("DKIM-Signature", "v=1; a=rsa-sha256; c=relaxed/relaxed; d=contoso.onmicrosoft.com; s=selector1-contoso-onmicrosoft-com; b=x"),
+            ("From", "Jane <jane@contoso-example.com>"),
+            ("To", "me@my-org-example.test"),
+        ];
+        if sender_stamps {
+            headers.extend_from_slice(&[
+                ("X-OriginatorOrg", "contoso-example.com"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Internal"),
+                ("X-MS-Exchange-CrossTenant-fromentityheader", "Hosted"),
+                ("X-MS-Exchange-CrossTenant-id", SENDER_TENANT),
+                ("x-forefront-antispam-report", "CIP:255.255.255.255;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:SA1PR12MB1234.namprd12.prod.outlook.com;PTR:;CAT:NONE;DIR:OUT;SFP:1101;"),
+            ]);
+        }
+        headers.extend_from_slice(&[
+            ("X-MS-Exchange-Organization-AuthAs", "Anonymous"),
+            ("X-Forefront-Antispam-Report", "CIP:40.107.243.101;CTRY:US;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:NAM12-DM6-obe.outbound.protection.outlook.com;PTR:mail-dm6nam12on2101.outbound.protection.outlook.com;CAT:NONE;SFS:(13230040);DIR:INB;"),
+            ("X-OriginatorOrg", "my-org-example.test"),
+            ("X-MS-Exchange-CrossTenant-AuthAs", recipient_auth_as),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Internet"),
+            ("X-MS-Exchange-CrossTenant-Id", OWN_TENANT),
+            ("X-MS-Exchange-Transport-CrossTenantHeadersStamped", "SN6PR01MB2222"),
+        ]);
+        let scan = scan_policy_headers(headers);
+        let mut p = input(ReceivingProvider::Microsoft, "jane@contoso-example.com", &scan.auth_headers, scan.hints);
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        p.html = r#"<p>Hi</p><img src="https://cdn.contoso-example.com/logo.png">"#.into();
+        p
+    }
+
+
+    #[test]
+    fn b2_m365_cross_tenant_with_surviving_sender_stamps() {
+        let p = m365_cross_tenant(true, "Anonymous");
+        let j = judge_pictures(&p, |_, _| false);
+        assert_eq!(j.decision, Decision::Allow, "ordinary cross-tenant mail blocked: {:?}", j.authorship);
+    }
+
+    /// B. Hybrid org with MX on-premises (centralized inbound): external mail
+    /// reaches Exchange Online through the on-prem connector, so the
+    /// recipient's OWN stamps say HybridOnPrem / AuthAs Internal.
+    #[test]
+    fn b3_hybrid_centralized_inbound_external_path_only_mail() {
+        let hints = PathHints {
+            orgs: vec!["my-org-example.test".into()],
+            tenants: vec![OWN_TENANT.into()],
+            hybrid: true,
+            internal: true,
+            ..Default::default()
+        };
+        let mut p = input(
+            ReceivingProvider::Microsoft,
+            "orders@supplier-example.com",
+            &[auth("spf=pass (sender IP is 203.0.113.5) smtp.mailfrom=supplier-example.com; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from=supplier-example.com;compauth=pass reason=100")],
+            hints,
+        );
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        let j = judge_pictures(&p, |_, _| false);
+        assert_eq!(j.decision, Decision::Allow, "hybrid org: every SPF-only external sender blocked: {:?}", j.authorship);
+    }
+
+    /// B. Microsoft service notifications are DKIM-signed by their From domain:
+    /// never blocked whatever stamps they carry.
+    #[test]
+    fn b4_signed_microsoft_notifications_never_block() {
+        for (from, d) in [
+            ("msonlineservicesteam@microsoftonline.com", "microsoftonline.com"),
+            ("no-reply@sharepointonline.com", "sharepointonline.com"),
+            ("noreply@email.teams.microsoft.com", "microsoft.com"),
+            ("account-security-noreply@accountprotection.microsoft.com", "accountprotection.microsoft.com"),
+        ] {
+            let hints = PathHints {
+                orgs: vec!["microsoft.onmicrosoft.com".into()],
+                tenants: vec![OWN_TENANT.into(), "72f988bf-86f1-41af-91ab-2d7cd011db47".into()],
+                hybrid: true,
+                internal: true,
+                sfp_1501: true,
+                helo_mismatch: true,
+                ..Default::default()
+            };
+            let mut p = input(
+                ReceivingProvider::Microsoft,
+                from,
+                &[auth(&format!("spf=pass smtp.mailfrom={d}; dkim=pass (signature was verified) header.d={d};dmarc=pass action=none header.from={d};compauth=pass reason=100"))],
+                hints,
+            );
+            p.own_domain = "my-org-example.test".into();
+            p.own_tenant = Some(own_tenant());
+            assert!(authorship(&p).is_verified(), "{from}: {:?}", authorship(&p));
+            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow, "{from}");
+        }
+    }
+
+    /// B. Unsigned Microsoft notification (e.g. a Forms/Planner mail sent
+    /// "on behalf" with SPF only) to an M365 recipient.
+    #[test]
+    fn b5_unsigned_microsoft_notification_to_m365() {
+        let hints = PathHints {
+            orgs: vec!["my-org-example.test".into()],
+            tenants: vec![OWN_TENANT.into()],
+            internal: true,
+            ..Default::default()
+        };
+        let mut p = input(
+            ReceivingProvider::Microsoft,
+            "noreply@planner.office365.com",
+            &[auth("spf=pass (sender IP is 40.107.1.1) smtp.mailfrom=planner.office365.com; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from=planner.office365.com;compauth=pass reason=100")],
+            hints,
+        );
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        let j = judge_pictures(&p, |_, _| false);
+        assert_eq!(j.authorship, Authorship::ForeignTenant { org: String::new(), relayed: false });
+        assert_eq!(j.decision, Decision::Allow);
+    }
+
+
+
+    // ======================= fixtures from published header samples =======================
+
+    fn hints_of(headers: &[(&str, &str)]) -> PathHints {
+        let mut h = PathHints::default();
+        for (n, v) in headers {
+            h.observe(n, v);
+        }
+        h
+    }
+
+
+    struct Shape {
+        name: &'static str,
+        malicious: bool,
+        headers: Vec<(&'static str, &'static str)>,
+    }
+
+    fn shapes() -> Vec<Shape> {
+        vec![
+            // Guardio SoftSeal write-up: HybridOnPrem, H != CIP, SFP:1501.
+            Shape { name: "softseal-guardio", malicious: true, headers: vec![
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Anonymous"),
+                ("X-Forefront-Antispam-Report", "CIP:51.104.243.34;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:166.78.71.131;DIR:OUT;SFP:1501;"),
+                ("X-OriginatorOrg", "unicefusa11.onmicrosoft.com"),
+            ]},
+            // dmarc-ietf 2024-11-13 example 1: H == CIP literal, SFP:1501, HybridOnPrem.
+            Shape { name: "ietf-example1", malicious: true, headers: vec![
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Anonymous"),
+                ("X-Forefront-Antispam-Report", "CIP:88.214.21.123;CTRY:;LANG:en;SCL:9;SRV:;IPV:NLI;SFV:SPM;H:[88.214.21.123];CAT:OSPM;DIR:OUT;SFP:1501;"),
+                ("X-OriginatorOrg", "attacker.onmicrosoft.com"),
+            ]},
+            // Microsoft Q&A 5298364: on-prem connector relay, hostname HELO, SFP:1501.
+            Shape { name: "qa-5298364", malicious: true, headers: vec![
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Anonymous"),
+                ("X-Forefront-Antispam-Report", "CIP:45.156.26.107;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:mail.elabgids.nl;DIR:OUT;SFP:1501;"),
+                ("X-OriginatorOrg", "tlbcamsf.onmicrosoft.com"),
+            ]},
+            // Legitimate: ordinary cloud mailbox (cisco/hpe/rayacorp samples).
+            Shape { name: "ordinary-1101", malicious: false, headers: vec![
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Hosted"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Internal"),
+                ("X-Forefront-Antispam-Report", "CIP:255.255.255.255;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:BYAPR11MB2725.namprd11.prod.outlook.com;PTR:;CAT:NONE;DIR:OUT;SFP:1101;"),
+                ("X-OriginatorOrg", "parent-example.com"),
+            ]},
+            // Legitimate: relay back through a security gateway (Inky / Symantec DLP shapes).
+            Shape { name: "gateway-inky", malicious: false, headers: vec![
+                ("X-Forefront-Antispam-Report", "CIP:255.255.255.255;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:PH0PR08MB8446.namprd08.prod.outlook.com;DIR:OUT;SFP:1102;"),
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Anonymous"),
+                ("X-Forefront-Antispam-Report", "CIP:44.224.15.38;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:obx-outbound.inkyphishfence.com;DIR:OUT;SFP:1102;"),
+                ("X-OriginatorOrg", "parent-example.com"),
+            ]},
+            Shape { name: "gateway-symantec", malicious: false, headers: vec![
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "HybridOnPrem"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Anonymous"),
+                ("X-Forefront-Antispam-Report", "CIP:144.49.247.101;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:mail.ds.dlp.protect.symantec.com;DIR:OUT;SFP:1101;"),
+                ("X-OriginatorOrg", "parent-example.com"),
+            ]},
+            // Legitimate: Exchange Online NDR (SFP:1501, Hosted, empty H).
+            Shape { name: "ndr-1501", malicious: false, headers: vec![
+                ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Hosted"),
+                ("X-MS-Exchange-CrossTenant-AuthAs", "Internal"),
+                ("X-Forefront-Antispam-Report", "CIP:255.255.255.255;CTRY:;LANG:;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:;PTR:;CAT:NONE;DIR:OUT;SFP:1501;"),
+                ("X-OriginatorOrg", "parent-example.com"),
+            ]},
+        ]
+    }
+
+    /// The decision over the published shapes, as Gmail recipients see them for
+    /// a multi-brand, path-only sender (org != From domain).
+    #[test]
+    fn a4_decision_over_published_shapes() {
+        let mut wrong = vec![];
+        for s in shapes() {
+            let h = hints_of(&s.headers);
+            let p = input(
+                ReceivingProvider::Gmail,
+                "news@brand-example.com",
+                &[auth("mx.google.com; dkim=pass header.i=@parent.onmicrosoft.com; spf=pass smtp.mailfrom=brand-example.com; dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=brand-example.com")],
+                h,
+            );
+            let blocked = decide_pictures(&p, |_, _| false) == Decision::Block(BlockReason::ForeignTenant);
+            if blocked != s.malicious {
+                wrong.push(s.name);
+            }
+        }
+        assert!(wrong.is_empty(), "misjudged: {wrong:?}");
+    }
+
+    #[test]
+    fn a5_relay_rule_over_published_shapes() {
+        for s in shapes() {
+            let h = hints_of(&s.headers);
+            let relayed = h.hybrid && (h.sfp_1501 || h.helo_mismatch);
+            assert_eq!(relayed, s.malicious, "{}: {h:?}", s.name);
+        }
+    }
+
+    /// B. Hybrid org, MX on-premises: external mail enters the cloud mailbox
+    /// through the hybrid connector, own stamps HybridOnPrem + Anonymous.
+    #[test]
+    fn b6_hybrid_centralized_inbound_anonymous() {
+        let hints = PathHints {
+            orgs: vec!["my-org-example.test".into()],
+            tenants: vec![OWN_TENANT.into()],
+            hybrid: true,
+            ..Default::default()
+        };
+        let mut p = input(
+            ReceivingProvider::Microsoft,
+            "orders@supplier-example.com",
+            &[auth("spf=pass (sender IP is 203.0.113.5) smtp.mailfrom=supplier-example.com; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from=supplier-example.com;compauth=pass reason=100")],
+            hints,
+        );
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        let j = judge_pictures(&p, |_, _| false);
+        assert_eq!(j.decision, Decision::Allow, "hybrid MX-on-prem org: SPF-only supplier mail blocked as {:?}", j.authorship);
+    }
+
+    /// Item 2 as built: on an M365 recipient the sender tenant's stamps are
+    /// stripped by Exchange (CrossTenantHeadersStripped) and survive only as
+    /// X-Forefront-Antispam-Report-Untrusted, which is not read. A SoftSeal
+    /// message therefore shows the recipient's own Internet/Anonymous stamps.
+    #[test]
+    fn b7_softseal_to_m365_recipient_as_delivered() {
+        let headers = [
+            ("X-Forefront-Antispam-Report-Untrusted", "CIP:51.104.243.34;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:166.78.71.131;DIR:OUT;SFP:1501;"),
+            ("X-MS-Exchange-Organization-AuthAs", "Anonymous"),
+            ("X-Forefront-Antispam-Report", "CIP:40.107.22.101;CTRY:;LANG:en;SCL:1;SRV:;IPV:NLI;SFV:NSPM;H:EUR05-AM6-obe.outbound.protection.outlook.com;DIR:INB;"),
+            ("X-MS-Exchange-CrossTenant-AuthAs", "Anonymous"),
+            ("X-MS-Exchange-CrossTenant-FromEntityHeader", "Internet"),
+            ("X-MS-Exchange-CrossTenant-Id", OWN_TENANT),
+            ("X-MS-Exchange-Transport-CrossTenantHeadersStripped", "AM6PEPF0000001.eurprd05.prod.outlook.com"),
+        ];
+        let h = hints_of(&headers);
+        let mut p = input(
+            ReceivingProvider::Microsoft,
+            "noreply@github-example.com",
+            &[auth("spf=pass (sender IP is 40.107.22.101) smtp.mailfrom=github-example.com; dkim=none (message not signed) header.d=none;dmarc=pass action=none header.from=github-example.com;compauth=pass reason=100")],
+            h.clone(),
+        );
+        p.own_domain = "my-org-example.test".into();
+        p.own_tenant = Some(own_tenant());
+        assert!(!h.hybrid && !h.sfp_1501 && !h.helo_mismatch, "{h:?}");
+        assert!(matches!(authorship(&p), Authorship::PathOnly { .. }), "{:?}", authorship(&p));
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
     }
 }

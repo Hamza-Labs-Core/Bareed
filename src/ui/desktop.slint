@@ -117,9 +117,9 @@ export component Desktop inherits Window {
         : @tr("This message may be suspicious. Pictures were blocked to help protect your privacy.");
     in property <AuthorshipNote> authorship-note;
     out property <string> authorship-message:
-        root.authorship-note.kind == "relay" ? @tr("Sent through {} servers; not signed by {}.", root.authorship-note.relay, root.authorship-note.domain)
+        root.authorship-note.kind == "relay" ? @tr("This message came through {}'s mail servers, but we couldn't confirm {} sent it.", root.authorship-note.relay, root.authorship-note.domain)
         : root.authorship-note.kind == "path" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}.", root.authorship-note.domain)
-        : root.authorship-note.kind == "tenant" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}. It was sent by the Microsoft 365 organization {}.", root.authorship-note.domain, root.authorship-note.relay)
+        : root.authorship-note.kind == "tenant" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}. It arrived through the Microsoft 365 organization {}.", root.authorship-note.domain, root.authorship-note.relay)
         : "";
     in property <bool> junk-message;
     in property <bool> ask-before-pictures;

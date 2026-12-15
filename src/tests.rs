@@ -15336,6 +15336,7 @@ mod toolbar {
                     orgs,
                     more_orgs,
                     hybrid: true,
+                    sfp_1501: true,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -15378,7 +15379,7 @@ mod toolbar {
         let note = desktop.get_authorship_message();
         assert!(
             note.starts_with("We checked how this message arrived, but couldn't confirm it came from ")
-                && note.contains("It was sent by the Microsoft 365 organization"),
+                && note.contains("It arrived through the Microsoft 365 organization"),
             "{note}"
         );
         assert!(note.contains(&crate::bidi::safe_address("parent-example.test")), "{note}");
@@ -15396,8 +15397,13 @@ mod toolbar {
         let domain = crate::bidi::safe_address("harbor-example.test");
         pictures::set_authorship_note(&desktop, &Authorship::PathOnly { relay: "outlook.com".into() }, sender);
         let note = desktop.get_authorship_message();
-        assert!(note.starts_with("Sent through ") && note.contains("servers; not signed by"), "{note}");
-        assert!(note.contains(&crate::bidi::safe_address("outlook.com")) && note.contains(&domain), "{note}");
+        assert_eq!(
+            note,
+            format!(
+                "This message came through {}'s mail servers, but we couldn't confirm {domain} sent it.",
+                crate::bidi::safe_address("outlook.com")
+            )
+        );
         for unnamed in [
             Authorship::PathOnly { relay: String::new() },
             Authorship::ForeignTenant { org: String::new(), relayed: false },

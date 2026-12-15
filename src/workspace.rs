@@ -7090,7 +7090,7 @@ mod view_tests {
             );
             assert_eq!(v.ui.get_picture_warning().kind, "");
             let note = v.ui.get_authorship_message();
-            let expected = if lang == crate::i18n::Lang::Ar { "أُرسلت عبر خوادم" } else { "Sent through" };
+            let expected = if lang == crate::i18n::Lang::Ar { "وصلت هذه الرسالة عبر خوادم بريد" } else { "This message came through" };
             assert!(note.contains(expected), "{lang:?}: {note}");
             assert!(note.contains(&crate::bidi::safe_address("outlook.com")), "{lang:?}: {note}");
 
@@ -7103,8 +7103,8 @@ mod view_tests {
                 ),
                 (
                     Authorship::ForeignTenant { org: "parent-example.test".into(), relayed: false },
-                    "It was sent by the Microsoft 365 organization",
-                    "أرسلتها مؤسسة",
+                    "It arrived through the Microsoft 365 organization",
+                    "وصلت عبر مؤسسة",
                 ),
             ] {
                 crate::pictures::set_authorship_note(&v.ui, &authorship, "noreply@harbor-example.test");

@@ -4115,7 +4115,13 @@ fn seed_authorship_profile_when_requested() {
             json!({"orgs": ["parent-example.test"]}),
         ),
         ("path", "Your monthly statement", "2026-12-14T08:00:00Z", Value::Null),
+        ("servers", "Your receipt from Harbor", "2026-12-14T07:00:00Z", Value::Null),
     ] {
+        let evidence = if id == "servers" {
+            "mx.bareed.example; spf=pass smtp.mailfrom=bounce@mailer-example.test; dkim=pass header.d=mailer-example.test; dmarc=none header.from=harbor-example.test"
+        } else {
+            path_only
+        };
         let html = r#"<p>Hello Sara,</p><p>Your Harbor account summary is ready.</p><img src="https://cdn.harbor-example.test/hero.png" width="320" height="80">"#;
         s.ingest(
             "demo",
@@ -4129,10 +4135,11 @@ fn seed_authorship_profile_when_requested() {
                 "isRead": true,
                 "hasAttachments": false,
                 "categories": [],
+                "bodyPreview": "Hello Sara, your Harbor account summary is ready.",
                 "body": {"contentType": "html", "content": html},
                 "html": html,
                 "pictureHtml": html,
-                "authHeaders": [{"kind": "auth", "aboveBoundary": true, "value": path_only}],
+                "authHeaders": [{"kind": "auth", "aboveBoundary": true, "value": evidence}],
                 "pathHints": hints,
                 "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
             }),
