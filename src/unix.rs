@@ -58,14 +58,33 @@ pub fn chrome(ui: &Desktop, action: &str) {
     }
 }
 
-fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
+struct TrayHandles {
+    tray: TrayIcon,
+    open: MenuItem,
+    exit: MenuItem,
+    lang: crate::i18n::Lang,
+}
+
+impl TrayHandles {
+    fn sync_lang(&mut self) {
+        let now = crate::i18n::current_lang();
+        if now != self.lang {
+            self.lang = now;
+            self.open.set_text(crate::i18n::tr("Open Bareed"));
+            self.exit.set_text(crate::i18n::tr("Quit Bareed"));
+            let _ = self.tray.set_tooltip(Some(crate::i18n::tr("Bareed")));
+        }
+    }
+}
+
+fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayHandles> {
     let mut decoder = png::Decoder::new(&include_bytes!("../website/logo.png")[..]).read_info()?;
     let mut bytes = vec![0; decoder.output_buffer_size()];
     let frame = decoder.next_frame(&mut bytes)?;
     let icon = tray_icon::Icon::from_rgba(bytes, frame.width, frame.height)?;
     let menu = Menu::new();
-    let open = MenuItem::new("Open Bareed", true, None);
-    let exit = MenuItem::new("Quit Bareed", true, None);
+    let open = MenuItem::new(crate::i18n::tr("Open Bareed"), true, None);
+    let exit = MenuItem::new(crate::i18n::tr("Quit Bareed"), true, None);
     menu.append_items(&[&open, &exit])?;
     let quit = exit.id().clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -79,11 +98,17 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
             }
         });
     })));
-    Ok(TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip("Bareed")
+        .with_tooltip(crate::i18n::tr("Bareed"))
         .with_menu(Box::new(menu))
-        .build()?)
+        .build()?;
+    Ok(TrayHandles {
+        tray,
+        open,
+        exit,
+        lang: crate::i18n::current_lang(),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -96,7 +121,13 @@ pub fn install(ui: &Desktop) -> Timer {
         let handle = weak.clone();
         std::thread::spawn(move || {
             if gtk::init().is_ok() {
-                let _tray = build_tray(handle).ok();
+                let mut tray = build_tray(handle).ok();
+                let _lang_poll = gtk::glib::timeout_add_local(Duration::from_millis(750), move || {
+                    if let Some(t) = tray.as_mut() {
+                        t.sync_lang();
+                    }
+                    gtk::glib::ControlFlow::Continue
+                });
                 GTK_RUNNING.store(true, std::sync::atomic::Ordering::Release);
                 gtk::main();
                 GTK_RUNNING.store(false, std::sync::atomic::Ordering::Release);
@@ -104,13 +135,18 @@ pub fn install(ui: &Desktop) -> Timer {
         });
     }
     #[cfg(target_os = "macos")]
-    let mut tray = None;
+    let mut tray: Option<Option<TrayHandles>> = None;
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(750), move || {
         let Some(ui) = weak.upgrade() else { return };
         #[cfg(target_os = "macos")]
-        if tray.is_none() {
-            tray = Some(build_tray(ui.as_weak()).ok());
+        {
+            if tray.is_none() {
+                tray = Some(build_tray(ui.as_weak()).ok());
+            }
+            if let Some(Some(t)) = tray.as_mut() {
+                t.sync_lang();
+            }
         }
         if let Some(Some(theme)) = ui.window().with_winit_window(|w| w.theme()) {
             let dark = theme == Theme::Dark;

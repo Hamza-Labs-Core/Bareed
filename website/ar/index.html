@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>بريد (Bareed) — بريدك على جهازك.</title>
+<meta name="description" content="بريد تطبيق بريد وتقويم لسطح المكتب يعمل على Windows وmacOS وLinux، ويحفظ بريدك على جهازك. يدعم Outlook.com وMicrosoft 365 وGmail وProton وأي صندوق بريد IMAP، بالعربية أو الإنجليزية.">
+<link rel="alternate" hreflang="en" href="https://bareed.hamzalabs.dev/">
+<link rel="alternate" hreflang="ar" href="https://bareed.hamzalabs.dev/ar/">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<link rel="preload" href="../fonts/NotoSansArabic.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+  /* Noto Sans Arabic, bundled with Bareed (SIL Open Font License 1.1, see ../fonts/OFL.txt). */
+  @font-face {
+    font-family: 'Noto Sans Arabic';
+    src: url('../fonts/NotoSansArabic.woff2') format('woff2');
+    font-weight: 100 900;
+    font-display: swap;
+    unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200F;
+  }
+</style>
+<link rel="stylesheet" href="../site.css">
+<link rel="icon" href="../bareed.ico">
+</head>
+<body>
+
+  <!-- Header -->
+  <header class="site-header">
+    <div class="header-left">
+      <img width="24" height="24" src="../logo-small.svg" alt="">
+      <span class="wordmark">بريد</span>
+    </div>
+
+    <nav class="nav-pill" aria-label="التنقل الرئيسي">
+      <a href="#why">لماذا بريد</a>
+      <a href="#features">الميزات</a>
+      <a href="#download">التنزيل</a>
+    </nav>
+
+    <div class="header-right">
+      <a href="../" hreflang="en" lang="en" class="btn-release btn-release-light lang-switch">English</a>
+      <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/tag/v0.6.29" class="btn-release btn-release-light">
+        <span class="status-dot dot-stable"></span>
+        <span class="release-label">معاينة</span>
+        <span class="mono-tag" dir="ltr">v0.6.29</span>
+      </a>
+      <a href="https://github.com/Hamza-Labs-Core/Bareed" class="btn-release btn-release-dark">GitHub</a>
+    </div>
+  </header>
+
+  <!-- Hero -->
+  <section class="hero-section">
+    <div class="hero-inner container">
+      <div class="local-badge">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="16" rx="4" fill="#9d7aed"/>
+          <path d="M5 8l7 5 7-5" stroke="#151316" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>بريد يعمل على جهازك أولاً</span>
+        <span class="status-dot dot-lavender"></span>
+      </div>
+
+      <div class="hero-title-wrap">
+        <h1 class="hero-title">بريدك على جهازك.</h1>
+      </div>
+
+      <p class="hero-subtitle">تطبيق بريد وتقويم لسطح المكتب على Windows وmacOS وLinux. يدعم Outlook.com وMicrosoft 365 وGmail وProton وأي صندوق بريد IMAP، بالعربية أو الإنجليزية.</p>
+
+      <div class="hero-actions">
+        <a href="#why" class="hero-btn hero-btn-light">
+          <span>لماذا بريد</span>
+          <svg class="chevron-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6"/>
+          </svg>
+        </a>
+        <a href="#download" class="hero-btn hero-btn-dark">
+          <span class="status-dot dot-beta"></span>
+          <span>تنزيل الإصدار <span dir="ltr">v0.6.29</span></span>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Application Window -->
+  <section class="spotlight-section" aria-label="معاينة تطبيق بريد">
+    <div class="spotlight-glow"></div>
+    <button class="shot app-window" data-enlarge="تكبير: {}" aria-label="تكبير: بريد بالعربية من اليمين إلى اليسار" style="aspect-ratio:1770/1110"><img loading="eager" src="../inbox-ar.png" alt="بريد بالعربية من اليمين إلى اليسار" style="width:100%;left:0;top:0"></button>
+  </section>
+
+  <nav class="tour container" aria-label="جولة في صور بريد">
+    <button data-shot="../inbox-ar.png" data-alt="بريد بالعربية من اليمين إلى اليسار" aria-pressed="true">البريد الوارد</button>
+    <button data-shot="../calendar-ar.png" data-alt="التقويم بالعربية مع التاريخ الهجري" aria-pressed="false">التقويم الهجري</button>
+    <button data-shot="../reading.png" data-alt="رسالة عشوائية حُجبت صورها مع شريط معلومات مختصر" aria-pressed="false">خصوصية الصور</button>
+    <button data-shot="../rules.png" data-alt="القواعد مع أحرف البدل في الموضوع" aria-pressed="false">القواعد</button>
+    <button data-shot="../search.png" data-alt="البحث مع صف عوامل التصفية" aria-pressed="false">بحث</button>
+    <button data-shot="../inbox.png" data-alt="البريد الوارد بالإنجليزية في الوضع الداكن" aria-pressed="false" lang="en">English</button>
+  </nav>
+
+  <!-- Intro Statement -->
+  <section class="intro-section container">
+    <p class="intro-copy">
+      <span class="intro-lead">Outlook الذي تعرفه، بشروطك أنت.</span> يحفظ بريد رسائلك مشفّرة على جهازك، ويرسل تغييراتك إلى مزوّد بريدك عند عودة الاتصال.
+    </p>
+  </section>
+
+  <!-- Why Bareed -->
+  <section id="why" class="feature-chapter container">
+    <div class="feature-text">
+      <h2 class="feature-headline">الصور تظهر.<br>إلا إذا وُجد<br>سبب واضح.</h2>
+      <p class="feature-body">يعرض بريد رسائلك اليومية كما أُرسلت، ولا يحجب الصور إلا بدليل حقيقي: الرسالة عشوائية، أو حظرت المرسِل، أو أفاد مزوّد بريدك بأنها فشلت في التحقق من المرسِل، أو يدّعي رابط أو اسم أنه جهة أخرى. ويوضّح شريط معلومات صغير السبب، والإجراءات بجانبه.</p>
+      <p class="feature-body">تفضّل أن يُسأل أولاً؟ فعّل «السؤال قبل تنزيل الصور» في الإعدادات.</p>
+    </div>
+    <div class="feature-panel">
+      <button class="shot" aria-label="تكبير شريط معلومات البريد العشوائي" style="aspect-ratio:852/345"><img loading="lazy" src="../reading.png" alt="رسالة عشوائية عُطّلت صورها وروابطها مع إجراء «ليس عشوائيًا»" style="width:207.7465%;left:-107.7465%;top:-36.2319%"></button>
+    </div>
+  </section>
+
+  <section class="why-section container" aria-labelledby="further">
+    <h2 id="further" class="feature-headline">حيث يتفوّق<br>بريد.</h2>
+    <div class="why-grid">
+      <article class="why-card">
+        <span class="tag">الأمان</span>
+        <h3>تحقق من المرسِل لا يمكن تزييفه</h3>
+        <p>لا يثق بريد إلا بنتائج التحقق من المرسِل التي أضافتها خوادم مزوّد بريدك أنت. ويفحص ما وراء روابط Microsoft Safe Links وروابط إعادة التوجيه من Google قبل البحث عن انتحال الهوية.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">Gmail</span>
+        <h3>أرشفة تؤرشف فعلاً</h3>
+        <p>في Gmail تنقل «أرشفة» الرسالة من البريد الوارد إلى All Mail فتزيل تصنيف البريد الوارد، حتى من المميزة بنجمة والتصنيفات الأخرى. والقواعد التي تنقل إلى All Mail تؤرشف أيضاً.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">Proton</span>
+        <h3>Proton Mail مباشرةً</h3>
+        <p>سجّل الدخول إلى Proton دون تطبيق Bridge (معاينة). يفك بريد تشفير رسائلك ويتحقق منها على جهازك، ويرسل بريداً مشفّراً من طرف إلى طرف إلى مستخدمي Proton. وما زال Proton Mail Bridge مدعوماً.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">العربية</span>
+        <h3>عربي من اليمين إلى اليسار</h3>
+        <p>تنعكس الواجهة كلها للعربية، وتصطف الفقرات العربية والإنجليزية كلٌّ في اتجاهها، ويجد البحث الكلمات العربية بالتشكيل أو دونه، ويعرض التقويم التاريخ الهجري (أم القرى) عند الطلب.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">دون اتصال</span>
+        <h3>بريدك يبقى على جهازك</h3>
+        <p>تُحفظ الرسائل وبيانات تسجيل الدخول مشفّرة، ويحمي نظام التشغيل مفتاحها. ويعمل البحث والقواعد على جهازك، فيبقى البريد المحفوظ متاحاً حتى في وضع الطيران.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">التقويم</span>
+        <h3>مناوبات تتجاوز منتصف الليل</h3>
+        <p>تظهر المناوبات الليلية والرحلات المتأخرة في اليومين اللذين تمتد عليهما. وتحترم الاجتماعات المتكررة المواعيد الملغاة والمنقولة، وتحافظ على الوقت الصحيح عند تغيير التوقيت الصيفي.</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- Everyday Outlook habits -->
+  <section class="why-section container" aria-labelledby="habits">
+    <h2 id="habits" class="feature-headline">عاداتك في Outlook<br>باقية كما هي.</h2>
+    <ul class="habits">
+      <li><strong>علبة الوارد المركزة.</strong> علامتا تبويب «المركَّز» و«أخرى». تتبع حسابات Outlook فرز Outlook، وتفرز الحسابات الأخرى الرسائل الإخبارية والبريد الآلي على جهازك.</li>
+      <li><strong>تنظيف وخطوات سريعة.</strong> أزِل بريد مرسِل دفعة واحدة، أو حدّد الرسالة كمقروءة وضع علامة عليها وردّ عليها وانقلها بنقرة واحدة.</li>
+      <li><strong>تأجيل وإرسال لاحقاً.</strong> تعود الرسالة إلى أعلى البريد الوارد في موعدها. ويُرسَل بريد Outlook المجدول في وقته حتى لو كان بريد مغلقاً.</li>
+      <li><strong>فئات ملوّنة.</strong> ألوان Outlook الخمسة والعشرون، متزامنة مع Outlook وقابلة للبحث عبر <code>category:</code>.</li>
+      <li><strong>العلامات والتثبيت والتراجع.</strong> ضع علامة لليوم أو للأسبوع القادم، وثبّت الرسائل في الأعلى، وتراجع عن عمليات النقل والحذف والتنظيف الأخيرة.</li>
+      <li><strong>المحادثات.</strong> صف واحد لكل محادثة، مع ردودك من البريد المرسل.</li>
+      <li><strong>البريد العشوائي.</strong> احظر المرسِلين أو نطاقات كاملة، وأبقِ المرسِلين الموثوقين خارج البريد العشوائي، وأبلغ عن التصيّد.</li>
+      <li><strong>اختصارات Outlook.</strong> <span dir="ltr">Ctrl+R</span> و<span dir="ltr">Ctrl+Shift+R</span> و<span dir="ltr">Ctrl+F</span> و<span dir="ltr">Ctrl+Enter</span> وغيرها، مع <code>from:</code> و<code>has:attachment</code> وعوامل التاريخ في البحث.</li>
+      <li><strong>التوقيع والردود التلقائية.</strong> توقيع لكل حساب، وردود خارج المكتب لحسابات Microsoft.</li>
+      <li><strong>مرفقات آمنة.</strong> تُفتح المستندات والصور في تطبيقاتها المعتادة، أما البرامج وملفات الماكرو فتُحفظ فقط.</li>
+    </ul>
+  </section>
+
+  <!-- Feature 1: Rules -->
+  <section id="features" class="feature-chapter container" style="margin-top:112px">
+    <div class="feature-text">
+      <h2 class="feature-headline">نظّم بريدك<br>بقواعد تعمل<br>على جهازك.</h2>
+      <p class="feature-body">استخدم <code>*حجز*</code> لنقل أي رسالة يحتوي موضوعها على هذه الكلمة. يطابق <code>?</code> حرفاً واحداً ويطابق <code>*</code> أي نص، ويمكنك مطابقة المرسِلين والمستلمين والفئات تماماً.</p>
+      <div class="try-rule">
+        <label for="pattern">جرّب نمطاً للموضوع</label>
+        <input type="text" id="pattern" maxlength="100" value="*حجز*" autocomplete="off" spellcheck="false" dir="auto">
+        <ul aria-live="polite">
+          <li>تأكيد حجز الفندق</li>
+          <li dir="ltr">Invoice-07.pdf</li>
+          <li>غداء غداً؟</li>
+        </ul>
+        <button type="button" id="example" data-pattern="invoice-??.pdf" data-label="جرّب {}" data-yes="مطابق" data-no="غير مطابق">جرّب invoice-??.pdf</button>
+      </div>
+    </div>
+
+    <div class="feature-panel">
+      <button class="shot" aria-label="تكبير القواعد" style="aspect-ratio:960/560"><img loading="lazy" src="../rules.png" alt="قائمة القواعد مع قاعدة بحرف بدل في الموضوع تنقل البريد إلى مجلد السفر" style="width:184.375%;left:-9.375%;top:-29.4643%"></button>
+    </div>
+  </section>
+
+  <!-- Feature 2: Search -->
+  <section class="feature-chapter reversed container">
+    <div class="feature-panel">
+      <button class="shot" aria-label="تكبير البحث" style="aspect-ratio:900/520"><img loading="lazy" src="../search.png" alt="البحث عن كلمة reservation مع صف عوامل التصفية" style="width:196.6667%;left:-45.5556%;top:0"></button>
+    </div>
+
+    <div class="feature-text">
+      <h2 class="feature-headline">اعثر على حجزك<br>قبل أن تهبط.</h2>
+      <p class="feature-body">ابحث في هذا المجلد أو في كل المجلدات، وضيّق النتائج بغير المقروءة وذات العلامة والمرفقات والمرسِل والمستلم والموضوع والتاريخ. والبريد المحفوظ قابل للبحث حتى في وضع الطيران.</p>
+    </div>
+  </section>
+
+  <!-- Calendar -->
+  <section class="accounts-section container">
+    <h2 class="feature-headline">تقويم حقيقي.<br>بخمس طرق للعرض.</h2>
+    <p class="feature-body">يوم وأسبوع العمل وأسبوع وشهر وجدول الأعمال، مع كل تقويم من تقويمات Outlook بلونه. ردّ على الدعوات واضبط التذكيرات واطبع يوماً أو أسبوعاً.</p>
+    <div class="bento-grid">
+      <article class="bento-tile" style="grid-column:1/-1"><button class="shot" aria-label="تكبير التقويم الهجري" style="aspect-ratio:1770/1110"><img loading="lazy" src="../calendar-ar.png" alt="التقويم بالعربية: يبدأ الأسبوع يوم الأحد مع التاريخ الهجري بجانب كل يوم" style="width:100%;left:0;top:0"></button><h3 class="card-title">يبدأ الأسبوع يوم الأحد، مع التاريخ الهجري (أم القرى) عند الطلب</h3></article>
+    </div>
+  </section>
+
+  <!-- Accounts -->
+  <section class="accounts-section container">
+    <h2 class="feature-headline">حسابات متعددة.<br>مساحة عمل هادئة واحدة.</h2>
+    <p class="feature-body">اكتب عنوان بريدك ويجد بريد الإعداد المناسب: تسجيل الدخول من Microsoft لـ Outlook.com وMicrosoft 365، وتسجيل الدخول من Google لـ Gmail، وتسجيل الدخول إلى Proton أو Proton Mail Bridge، وإعدادات جاهزة لـ iCloud وYahoo وغيرهما، والبحث التلقائي عن الإعدادات لكل ما عدا ذلك. ولكل حساب مجلداته وقواعده وتغييراته المعلّقة.</p>
+    <p class="feature-body">عند إضافة حساب Gmail، تطلب منك Google السماح لبريد بقراءة رسائل Gmail وإرسالها وتنظيمها. يستخدم بريد هذا الإذن فقط لعرض بريدك وإدارته على جهازك: يبقى بريدك وتسجيل دخولك إلى Google على جهازك ولا يُرسَلان إلينا أبداً. ويلتزم استخدام بريد للمعلومات الواردة من واجهات Google البرمجية <a href="https://developers.google.com/terms/api-services-user-data-policy" hreflang="en">بسياسة بيانات المستخدمين لخدمات Google API</a>، بما في ذلك متطلبات الاستخدام المحدود. راجع <a href="https://bareed.hamzalabs.dev/privacy" hreflang="en">بيان الخصوصية</a> (بالإنجليزية).</p>
+
+    <div class="bento-grid">
+      <article class="bento-tile"><button class="shot" aria-label="تكبير إضافة حساب" style="aspect-ratio:868/358"><img loading="lazy" src="../account-setup.png" alt="إضافة حساب: أدخل عنوان بريدك ويجد بريد الإعدادات المناسبة" style="width:100%;left:0;top:0"></button><h3 class="card-title">ابدأ بعنوان بريدك الإلكتروني</h3></article>
+      <article class="bento-tile"><button class="shot" aria-label="تكبير الإعدادات" style="aspect-ratio:1770/1110"><img loading="lazy" src="../settings.png" alt="الإعدادات: الحسابات والمظهر والمزامنة والخصوصية" style="width:100%;left:0;top:0"></button><h3 class="card-title">اختر اللغة من الإعدادات ← اللغة</h3></article>
+    </div>
+  </section>
+
+  <!-- Themes -->
+  <section class="themes-section container">
+    <h2 class="feature-headline">في الليل.<br>وفي ضوء النهار.</h2>
+    <p class="feature-body">بدّل المعاينة إلى الوضع الفاتح. ويمكن لبريد أيضاً اتباع إعدادات نظامك.</p>
+
+    <div class="themes-grid">
+      <button class="shot folder-view" aria-label="تكبير المجلدات والبريد الوارد" style="aspect-ratio:853/550"><img loading="lazy" src="../inbox.png" alt="المجلدات والبريد الوارد" style="width:207.5029%;left:-7.5029%;top:-10.7273%"></button>
+      <button class="shot theme-switch" aria-label="عرض جزء القراءة الفاتح" aria-pressed="false" style="aspect-ratio:853/550"
+        data-light-src="../inbox-light.png" data-dark-src="../inbox.png" data-light-alt="جزء القراءة الفاتح" data-dark-alt="جزء القراءة الداكن"
+        data-to-dark="عرض الوضع الداكن" data-to-light="عرض الوضع الفاتح" data-to-dark-label="عرض جزء القراءة الداكن" data-to-light-label="عرض جزء القراءة الفاتح">
+        <img loading="lazy" src="../inbox.png" alt="جزء القراءة الداكن" style="width:207.5029%;left:-107.5029%;top:-10.7273%">
+        <span class="nav-pill">عرض الوضع الفاتح</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- Downloads -->
+  <section id="download" class="downloads-section container">
+    <h2 class="feature-headline">ثبّت بريد.</h2>
+
+    <p class="feature-body">شغّل برنامج إعداد بريد لحسابك. على macOS وLinux، استخرج الأرشيف أولاً. يتحقق بريد من التحديثات عند بدء التشغيل ويسألك قبل تثبيتها.</p>
+    <div class="download-table-wrap">
+      <table class="download-table">
+        <thead>
+          <tr>
+            <th>النظام</th>
+            <th>المعمارية</th>
+            <th>الإعداد</th>
+            <th>الحالة</th>
+            <th>التنزيل</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="download-row">
+            <td>Windows</td>
+            <td>x64</td>
+            <td>EXE</td>
+            <td>
+              <span class="status-pill-btn">
+                <span class="status-dot dot-stable"></span>
+                <span>معاينة</span>
+              </span>
+            </td>
+            <td>
+              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.29/BareedSetup-0.6.29-windows-x64.exe" class="btn-download">تنزيل</a>
+            </td>
+          </tr>
+          <tr class="download-row">
+            <td>Linux</td>
+            <td>x64</td>
+            <td>tar.gz</td>
+            <td>
+              <span class="status-pill-btn">
+                <span class="status-dot dot-stable"></span>
+                <span>معاينة</span>
+              </span>
+            </td>
+            <td>
+              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.29/BareedSetup-0.6.29-linux-x64.tar.gz" class="btn-download">تنزيل</a>
+            </td>
+          </tr>
+          <tr class="download-row">
+            <td>macOS</td>
+            <td>Apple Silicon</td>
+            <td>tar.gz</td>
+            <td>
+              <span class="status-pill-btn">
+                <span class="status-dot dot-beta"></span>
+                <span>معاينة</span>
+              </span>
+            </td>
+            <td>
+              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.29/BareedSetup-0.6.29-macos-arm64.tar.gz" class="btn-download">تنزيل</a>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- FAQ -->
+  <section class="faq-section container">
+    <h2 class="feature-headline">الأسئلة الشائعة.</h2>
+
+    <div class="faq-list">
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>هل بريد مجاني؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">نعم. الإصدار التجريبي العام مجاني للتنزيل من GitHub.</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>ما مزوّدو البريد المدعومون؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">Outlook.com وMicrosoft 365 بتسجيل الدخول من Microsoft، وGmail وGoogle Workspace بتسجيل الدخول من Google أو بكلمة مرور تطبيق، وProton Mail مباشرةً (معاينة) أو عبر Proton Mail Bridge، وأي صندوق بريد IMAP وSMTP مثل iCloud أو Yahoo. وإلى أن تُنهي Google مراجعة بريد، يعمل تسجيل الدخول من Google لحسابات الاختبار المدعوّة فقط، ويمكن للجميع إضافة Gmail بكلمة مرور تطبيق. ويتصل كل فرد في Microsoft 365 Family بحسابه على حدة.</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>ما اللغات التي يدعمها بريد؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">العربية والإنجليزية. يتبع بريد لغة نظام التشغيل، أو يمكنك اختيار اللغة من الإعدادات ← اللغة. وتظهر كل فقرة من الرسالة في اتجاهها، فيُقرأ النص المختلط بالعربية والإنجليزية بشكل طبيعي.</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>هل أحتاج إلى تثبيت أي شيء آخر؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">لا. بريد برنامج واحد: ثبّته، واختر «إضافة حساب» وأدخل عنوان بريدك. ويعمل التقويم والأشخاص والمهام على جهازك فوراً، حتى قبل إضافة صندوق بريد.</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>هل تُرسَل بيانات بريدي إلى أي خادم؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">إلى مزوّد بريدك فقط. يتصل بريد به مباشرةً للمزامنة والإرسال، ويحفظ نسخته المحلية مشفّرة، ويشغّل البحث والقواعد على جهازك. لا يحتوي على أي تحليلات أو تتبّع. راجع <a href="https://bareed.hamzalabs.dev/privacy" hreflang="en">بيان الخصوصية</a> (بالإنجليزية).</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>هل يمكنني استخدام عدة حسابات بريد؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">نعم. يمكنك إضافة عدة صناديق بريد والتنقل بينها في مساحة عمل موحّدة.</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>ما أنظمة التشغيل المدعومة؟</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">Windows x64 وUbuntu 24.04 x64 وmacOS على معالجات Apple Silicon. يحتاج Linux إلى GTK 3 وسلسلة مفاتيح Secret Service غير مقفلة ودعم AppIndicator. إصدار Windows غير موقَّع، وإصدار Mac التجريبي غير موثَّق من Apple.</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer class="site-footer container">
+    <div class="footer-left">
+      <img width="24" height="24" src="../logo-small.svg" alt="">
+      <span>بريد — تطبيق بريد يعمل على جهازك أولاً.</span>
+      <a href="https://bareed.hamzalabs.dev/privacy" hreflang="en">سياسة الخصوصية</a>
+      <a href="https://bareed.hamzalabs.dev/terms" hreflang="en">شروط الخدمة</a>
+      <a href="../" hreflang="en" lang="en">English</a>
+    </div>
+
+    <div class="footer-right">
+      <a href="https://github.com/Hamza-Labs-Core/Bareed" class="btn-github">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="#f5f3f4" aria-hidden="true">
+          <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
+        </svg>
+        <span>عرض على GitHub</span>
+      </a>
+      <span dir="ltr">© 2026 Hamza Labs Core.</span>
+    </div>
+  </footer>
+
+<dialog id="viewer" aria-label="عارض الصور">
+<button type="button" aria-label="إغلاق الصورة">&times;</button><img alt="">
+</dialog>
+<script src="../site.js"></script>
+</body>
+</html>
