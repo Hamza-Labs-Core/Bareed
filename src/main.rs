@@ -91,6 +91,23 @@ fn set_shortcut_help(ui: &Desktop) {
             .collect::<Vec<_>>(),
     )));
 }
+/// The licences of the open-source software Bareed ships, written by
+/// `cargo xtask notices` from Cargo.lock. Packages also carry it as a file.
+pub const NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
+
+/// Settings → About Bareed → Open-source licences: the notices, one row per line.
+fn wire_notices(ui: &Desktop) {
+    let weak = ui.as_weak();
+    ui.on_open_notices(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        use slint::Model;
+        if ui.get_notices().row_count() == 0 {
+            let lines: Vec<slint::SharedString> = NOTICES.lines().map(Into::into).collect();
+            ui.set_notices(slint::ModelRc::new(slint::VecModel::from(lines)));
+        }
+        ui.set_notices_open(true);
+    });
+}
 fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
     i18n::set_lang(lang);
     i18n::apply_ui_lang(ui);
@@ -2031,6 +2048,7 @@ fn start() -> Result<()> {
     });
     // Keyboard shortcuts like Outlook's (see shortcuts.rs) and the filter row.
     set_shortcut_help(&ui);
+    wire_notices(&ui);
     ui.on_shortcut({
         let weak = ui.as_weak();
         let send = send.clone();

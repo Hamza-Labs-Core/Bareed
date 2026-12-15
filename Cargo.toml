@@ -1,9 +1,10 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.30"
+version = "0.6.32"
 edition = "2021"
 rust-version = "1.95"
 publish = false
+license = "MPL-2.0"
 default-run = "bareed-desktop"
 
 [workspace]
