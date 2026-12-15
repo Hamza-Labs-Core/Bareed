@@ -2705,10 +2705,10 @@ export component Desktop inherits Window {
             background:Colors.paper; border-width:1px; border-color:Colors.edge;
             TouchArea {}
             VerticalLayout {
-                padding:18px; spacing:12px; alignment:start;
+                padding:18px; spacing:12px;
                 FlexboxLayout { flex-direction:Dir.row; flex-wrap:no-wrap; alignment:stretch; cross-axis-alignment:center; spacing:10px; height:60px;
                     PersonAvatar { initials:root.person-initials; }
-                    VerticalLayout {
+                    VerticalLayout { horizontal-stretch:1; min-width:0px;
                         Label { text:root.person-name; font-size:19px; font-weight:600; horizontal-alignment:root.rtl ? right : left; }
                         card-address := PersonLink { who:{name:root.person-name,address:root.person-address,group:false}; address-only:true; }
                     }
@@ -2719,11 +2719,11 @@ export component Desktop inherits Window {
                     Action { text:@tr("Search mail"); trigger=>{root.person-action("search",0);} }
                     Action { text:root.person-contact ? @tr("Edit contact") : @tr("Add to contacts"); enabled:root.person-ready; trigger=>{root.person-action("contact",0);} }
                 }
-                if !root.person-ready: Label { text:@tr("Loading…"); horizontal-alignment:Dir.start; color:Colors.muted; }
+                if !root.person-ready: Label { text:@tr("Loading…"); horizontal-alignment:Dir.start; vertical-alignment:top; color:Colors.muted; }
                 if root.person-ready: ScrollView {
                     content-width:self.width; vertical-stretch:1;
                     VerticalLayout { spacing:9px; alignment:start;
-                        if root.person-count > 0: Label { text:@tr("{n} message" | "{n} messages" % root.person-count) + " · " + root.person-first + " – " + root.person-last; color:Colors.muted; horizontal-alignment:root.rtl ? right : left; }
+                        if root.person-count > 0: Label { text:@tr("{n} message" | "{n} messages" % root.person-count) + " · " + root.person-first + (root.person-first == root.person-last ? "" : " – " + root.person-last); color:Colors.muted; horizontal-alignment:root.rtl ? right : left; }
                         if root.person-blocked || root.person-contact || root.person-trusted: FlexboxLayout {
                             flex-direction:Dir.row; flex-wrap:no-wrap; alignment:start; spacing:5px; height:23px;
                             if root.person-blocked: PersonBadge { text:@tr("Blocked"); }

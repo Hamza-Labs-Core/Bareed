@@ -597,6 +597,35 @@ mod ui_review {
     }
 
     #[test]
+    fn card_body_is_visible_below_status() {
+        let (ui, win) = window();
+        ui.set_person_open(true);
+        ui.set_person_ready(true);
+        ui.set_person_contact(true);
+        ui.set_person_count(1);
+        ui.set_person_messages(super::model(vec![crate::PersonEntry {
+            title: "Studio samples".into(),
+            ..Default::default()
+        }]));
+        slint::platform::update_timers_and_animations();
+        let mut buf = vec![PremultipliedRgbaColor::default(); 1280 * 840];
+        win.draw_if_needed(|r| {
+            r.render(&mut buf, 1280);
+        });
+        let ink = buf
+            .chunks_exact(1280)
+            .skip(360)
+            .take(200)
+            .flat_map(|line| &line[880..1240])
+            .filter(|pixel| pixel.red < 160)
+            .count();
+        assert!(
+            ink > 50,
+            "Card body must render below the status row. Found {ink} ink pixels."
+        );
+    }
+
+    #[test]
     fn review_captures() {
         let Some(dir) = std::env::var_os("BAREED_REVIEW_CAPTURE") else {
             return;
@@ -697,6 +726,8 @@ mod ui_review {
         super::install(&ui, &card);
         capture("card-light.png", false, false);
         capture("card-dark.png", true, false);
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        super::install(&ui, &card);
         capture("card-ar.png", false, true);
         capture("card-ar-dark.png", true, true);
     }
