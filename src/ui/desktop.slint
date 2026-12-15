@@ -487,6 +487,12 @@ export component InfoBar inherits Rectangle {
     }
 }
 export global PersonLinks {
+    pure function impersonates(p: Person) -> bool {
+        return p.name != p.address && p.name.replace-all("@", "") != p.name;
+    }
+    pure function display-name(p: Person) -> string {
+        return p.name == "" || impersonates(p) ? p.address : p.name;
+    }
     callback open(Person);
     callback copy(Person,bool);
     pure callback parse(string) -> [Person];
@@ -518,7 +524,7 @@ component PersonLink inherits Rectangle {
     caption := Label {
         x:root.rtl ? 22px : root.who.group ? 16px : 0px;
         width:max(0px,parent.width - 22px - (root.who.group ? 16px : 0px));
-        text:root.address-only || root.who.name == "" ? root.who.address : root.who.name;
+        text:root.address-only ? root.who.address : PersonLinks.display-name(root.who);
         font-size:root.size; font-weight:root.strong ? 600 : 400;
         color:root.active ? Colors.accent : root.strong ? Colors.ink : Colors.body;
         horizontal-alignment:root.rtl ? right : left;
@@ -547,7 +553,7 @@ component PersonLink inherits Rectangle {
             }
         }
         Rectangle {
-            width:21px; height:21px; x:root.rtl ? 0px : parent.width - self.width;
+            width:21px; height:min(parent.height,21px); x:root.rtl ? 0px : parent.width - self.width;
             border-radius:4px; border-width:copy-key.has-focus ? 2px : 0px; border-color:Colors.accent;
             accessible-role:button; accessible-label:@tr("Copy address"); accessible-action-default => { root.copy(false); }
             Image { width:15px; height:15px; visible:root.active || copy-hit.has-hover;
@@ -1390,8 +1396,11 @@ export component Desktop inherits Window {
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
                                         if r.count > 1: Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
                                         if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
-                                        if i >= root.row-people.length || root.row-people[i].address == "": Label{text:r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;}
-                                        if i < root.row-people.length && root.row-people[i].address != "": PersonLink {who:root.row-people[i];strong:true;horizontal-stretch:1;height:18px;}
+                                        Label {
+                                            text: r.count <= 1 && i < root.row-people.length && root.row-people[i].address != ""
+                                                && PersonLinks.impersonates(root.row-people[i]) ? root.row-people[i].address : r.subtitle;
+                                            font-size:12px; font-weight:600; horizontal-stretch:1;
+                                        }
                                         if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                             count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                         }
@@ -2516,7 +2525,7 @@ export component Desktop inherits Window {
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             property <string> draft-value:field.value;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{parent.draft-value=s;root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{parent.draft-value=s;root.change-field(i,s);}}
                             if root.form == "New message" && i < 3 && draft-value != "": Recipients {
                                 rows:[{kind:i, people:PersonLinks.parse(parent.draft-value)}];
                             }

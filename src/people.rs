@@ -412,3 +412,92 @@ pub(super) fn connect(ui: &Desktop, send: crate::WorkQueues) {
         });
     });
 }
+
+#[cfg(test)]
+mod ui_review {
+    use crate::{Desktop, Row};
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        Platform, PointerEventButton, WindowAdapter, WindowEvent,
+    };
+    use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
+    use std::{cell::Cell, rc::Rc};
+
+    struct Screen(Rc<MinimalSoftwareWindow>);
+    impl Platform for Screen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+    fn window() -> (Desktop, Rc<MinimalSoftwareWindow>) {
+        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Screen(win.clone()))).unwrap();
+        let ui = Desktop::new().unwrap();
+        win.set_size(PhysicalSize::new(1280, 840));
+        ui.set_has_account(true);
+        ui.set_is_inbox(true);
+        ui.set_heading("Inbox".into());
+        ui.set_account_name("alex@studio.example".into());
+        ui.set_mode("Mail".into());
+        ui.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+            Row {
+                title: "First message".into(),
+                subtitle: "Mira".into(),
+                ..Default::default()
+            },
+            Row {
+                title: "Second message".into(),
+                subtitle: "Sam".into(),
+                ..Default::default()
+            },
+        ])));
+        ui.set_row_people(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::Person {
+                name: "Mira".into(),
+                address: "mira@studio.example".into(),
+                ..Default::default()
+            },
+            crate::Person {
+                name: "Sam".into(),
+                address: "sam@studio.example".into(),
+                ..Default::default()
+            },
+        ])));
+        ui.set_picked(0);
+        ui.show().unwrap();
+        render(&win);
+        (ui, win)
+    }
+    fn render(win: &MinimalSoftwareWindow) {
+        slint::platform::update_timers_and_animations();
+        let mut buf = vec![PremultipliedRgbaColor::default(); 1280 * 840];
+        win.draw_if_needed(|r| {
+            r.render(&mut buf, 1280);
+        });
+    }
+    fn click(ui: &Desktop, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+    #[test]
+    fn clicking_list_sender_selects_second_message() {
+        let (ui, win) = window();
+        let selected = Rc::new(Cell::new(-1));
+        let track = selected.clone();
+        ui.on_select_row(move |index| track.set(index));
+        click(&ui, 310., 248.);
+        render(&win);
+        assert_eq!(
+            selected.get(),
+            1,
+            "sender click must select the second message"
+        );
+        assert!(!ui.get_person_open());
+    }
+}
