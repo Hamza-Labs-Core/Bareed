@@ -18,6 +18,7 @@ export struct MiniDay { label: string, date-label: string, in-month: bool, today
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
 export struct BodyCell {
+    placeholder:bool,
     text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool,
     align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
     link:string, family:string, weight:int, authored-ink:bool, radius:int, stroke:color, border:int,
@@ -25,9 +26,10 @@ export struct BodyCell {
     fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
     pad-x:int, pad-y:int, pad-right:int, pad-bottom:int, image-width:float, share:float,
 }
-export struct MailGroup { surface:BodyCell, runs:[BodyCell], framed:bool }
+export struct MailStack { layers:[BodyCell], left:int, right:int, top:int, bottom:int, minimum:int, column:int, placement:int }
+export struct MailGroup { surface:BodyCell, runs:[BodyCell], stack:MailStack }
 export struct MailParts { runs:[BodyCell], groups:[MailGroup], nested:bool }
-export struct MailLine { cells:[BodyCell], parts:[MailParts], placement:int, compact:bool, spacing:int }
+export struct MailLine { stack:MailStack, cells:[BodyCell], parts:[MailParts], placement:int, compact:bool, spacing:int }
 export struct BodyBlock { radius:int, margin-left:int, margin-right:int, margin-bottom:int, lines:[MailLine], framed:bool, inset-x:int, inset-y:int, inset-right:int, inset-bottom:int, border:int, stroke:color, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
@@ -509,7 +511,7 @@ component MailCell inherits Rectangle {
     in property <bool> junk-message;
     callback open-link(string);
     min-width:0px;
-    min-height: stacked ? 0px : cell.cell-height * 1px;
+    min-height: (cell.cell-height + cell.before + cell.after) * 1px;
     preferred-height: content.preferred-height + (cell.before + cell.after) * 1px;
     preferred-width: cell.fixed > 0 && !stacked ? cell.fixed * 1px :
         compact ? content.preferred-width + (cell.left + cell.right) * 1px : 0px;
@@ -525,10 +527,10 @@ component MailCell inherits Rectangle {
         if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
         content := VerticalLayout {
             alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
-            padding-left: cell.pad-x * 1px;
-            padding-right: cell.pad-right * 1px;
-            padding-top: cell.pad-y * 1px;
-            padding-bottom: cell.pad-bottom * 1px;
+            padding-left: (cell.pad-x + cell.border) * 1px;
+            padding-right: (cell.pad-right + cell.border) * 1px;
+            padding-top: (cell.pad-y + cell.border) * 1px;
+            padding-bottom: (cell.pad-bottom + cell.border) * 1px;
             if cell.link != "" || cell.plain: Text {
                 text: cell.label;
                 color: root.junk-message && cell.link != "" ? Colors.muted : Colors.dark ? cell.dark : cell.light;
@@ -561,7 +563,7 @@ component MailCell inherits Rectangle {
                 text:cell.label == "" ? @tr("Image unavailable") : cell.label;
                 color:Colors.muted; font-size:11px; horizontal-alignment:center;
             }
-            if cell.picture.width > 0: Rectangle {
+            if cell.picture.width > 0 || cell.placeholder: Rectangle {
                 min-width:0px;
                 preferred-width:cell.image-width * 1px;
                 height:min(self.width,cell.image-width * 1px) * cell.image-height / max(1,cell.image-width);
@@ -571,7 +573,7 @@ component MailCell inherits Rectangle {
                     x:cell.align == 1 ? (parent.width - self.width) / 2 : cell.align == 2 ? parent.width - self.width : 0px;
                     border-radius:cell.radius * 1px;
                     clip:cell.radius > 0;
-                    Image { source:cell.picture; image-fit:fill; width:parent.width; height:parent.height; }
+                    if cell.picture.width > 0: Image { source:cell.picture; image-fit:fill; width:parent.width; height:parent.height; }
                 }
             }
         }
@@ -619,6 +621,35 @@ component MailRuns inherits VerticalLayout {
     }
 }
 
+// Paint the ancestor path behind a line or run group, outside the
+// layout calculation. Continued frames have open top or bottom edges.
+component MailLayers inherits Rectangle {
+    in property <MailStack> stack;
+    min-width:0px;
+    min-height:max(stack.minimum * 1px, content.min-height);
+    preferred-height:content.preferred-height;
+    Rectangle {
+        width:root.stack.column > 0 ? min(parent.width,root.stack.column * 1px) : parent.width;
+        x:root.stack.placement == 1 ? (parent.width - self.width)/2 : root.stack.placement == 2 ? parent.width - self.width : 0px;
+        height:parent.height;
+        clip:root.stack.layers.length > 0;
+        for layer in root.stack.layers: Rectangle {
+            x:layer.left * 1px; y:layer.before * 1px;
+            width:max(0px,parent.width - (layer.left + layer.right) * 1px);
+            height:max(0px,parent.height - (layer.before + layer.after) * 1px);
+            background:layer.background;
+            border-width:layer.border * 1px; border-color:layer.stroke;
+            border-radius:layer.radius * 1px; clip:layer.radius > 0;
+            if layer.backdrop.width > 0: MailBackdrop { cell:layer; width:parent.width; height:parent.height; }
+        }
+        content := VerticalLayout {
+            padding-top:root.stack.top * 1px; padding-bottom:root.stack.bottom * 1px;
+            padding-left:root.stack.left * 1px; padding-right:root.stack.right * 1px;
+            @children
+        }
+    }
+}
+
 component MailColumn inherits MailSurface {
     in property <MailParts> parts;
     in property <bool> junk-message;
@@ -627,15 +658,9 @@ component MailColumn inherits MailSurface {
         runs:root.parts.runs; nested:root.parts.nested; junk-message:root.junk-message;
         open-link(url)=>{root.open-link(url);}
     }
-    for group in parts.groups: VerticalLayout {
-        if group.framed: MailSurface {
-            cell:group.surface;
-            MailRuns {
-                runs:group.runs; nested:root.parts.nested; junk-message:root.junk-message;
-                open-link(url)=>{root.open-link(url);}
-            }
-        }
-        if !group.framed: MailRuns {
+    for group in parts.groups: MailLayers {
+        stack:group.stack;
+        MailRuns {
             runs:group.runs; nested:root.parts.nested; junk-message:root.junk-message;
             open-link(url)=>{root.open-link(url);}
         }
@@ -1947,24 +1972,27 @@ export component Desktop inherits Window {
                                             cell:block.cells[0]; width:parent.width; height:parent.height;
                                         }
                                         cells := VerticalLayout {
-                                            padding-top:block.framed ? block.inset-y * 1px : 0px;
-                                            padding-bottom:block.inset-bottom * 1px;
-                                            padding-left:block.framed ? block.inset-x * 1px : 0px;
-                                            padding-right:block.inset-right * 1px;
+                                            padding-top:(block.inset-y + block.border) * 1px;
+                                            padding-bottom:(block.inset-bottom + block.border) * 1px;
+                                            padding-left:(block.inset-x + block.border) * 1px;
+                                            padding-right:(block.inset-right + block.border) * 1px;
                                             alignment:block.cells[0].valign == 1 ? start : block.cells[0].valign == 2 ? end : center;
-                                            for line in block.lines: HorizontalLayout {
-                                                spacing:line.spacing * 1px;
-                                                alignment:!line.compact ? stretch : line.placement == 2 ? end : line.placement == 1 ? center : start;
-                                                for item[k] in line.cells: HorizontalLayout {
-                                                    min-width:0px;
-                                                    horizontal-stretch:item.share * 100;
-                                                    if line.parts[k].runs.length == 0: MailCell {
-                                                        cell:item; compact:line.compact; junk-message:root.junk-message;
-                                                        open-link(url)=>{root.open-link(url);}
-                                                    }
-                                                    if line.parts[k].runs.length > 0: MailColumn {
-                                                        cell:item; parts:line.parts[k]; compact:line.compact; junk-message:root.junk-message;
-                                                        open-link(url)=>{root.open-link(url);}
+                                            for line in block.lines: MailLayers {
+                                                stack:line.stack;
+                                                HorizontalLayout {
+                                                    spacing:line.spacing * 1px;
+                                                    alignment:!line.compact ? stretch : line.placement == 2 ? end : line.placement == 1 ? center : start;
+                                                    for item[k] in line.cells: HorizontalLayout {
+                                                        min-width:0px;
+                                                        horizontal-stretch:item.share * 100;
+                                                        if line.parts[k].runs.length == 0: MailCell {
+                                                            cell:item; compact:line.compact; junk-message:root.junk-message;
+                                                            open-link(url)=>{root.open-link(url);}
+                                                        }
+                                                        if line.parts[k].runs.length > 0: MailColumn {
+                                                            cell:item; parts:line.parts[k]; compact:line.compact; junk-message:root.junk-message;
+                                                            open-link(url)=>{root.open-link(url);}
+                                                        }
                                                     }
                                                 }
                                             }

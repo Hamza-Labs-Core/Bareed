@@ -66,6 +66,7 @@ fn property(name: &str, value: &str) -> Option<String> {
                 .min(120)
                 .to_string(),
         ),
+        "border" if v == "none" || number(v) == Some(0) => Some("0".into()),
         "border" => {
             let width = v.split_ascii_whitespace().find_map(number)?.min(8);
             let rgb = v.split_ascii_whitespace().find_map(color)?;
@@ -80,7 +81,6 @@ fn property(name: &str, value: &str) -> Option<String> {
             Some(value)
         }
         "visibility" if v == "hidden" => Some(value),
-        "mso-hide" if v == "all" => Some(value),
         "overflow" if v == "hidden" => Some(value),
         "dir" | "direction" if matches!(v, "ltr" | "rtl") => Some(value),
         "line-height" if v.ends_with("px") || v == "0" => Some(number(v)?.min(160).to_string()),
@@ -94,6 +94,7 @@ fn property(name: &str, value: &str) -> Option<String> {
                 .then(|| format!("{}%", (factor * 100.).round() as i32))
         }
         "max-height" if number(v) == Some(0) => Some("0".into()),
+        "margin-left" | "margin-right" if v == "auto" => Some(value),
         "cellpadding" | "cellspacing" | "margin-top" | "margin-bottom" | "margin-left"
         | "margin-right" | "padding-top" | "padding-bottom" | "padding-right" => {
             Some(number(v)?.min(96).to_string())
@@ -106,12 +107,17 @@ fn property(name: &str, value: &str) -> Option<String> {
         }
         "text-decoration" if matches!(v, "none" | "underline") => Some(value),
         "valign" | "vertical-align" if matches!(v, "top" | "middle" | "bottom") => Some(value),
-        "margin" if matches!(v, "auto" | "0 auto" | "0px auto" | "0 auto 0") => Some("auto".into()),
         "margin" => {
             let parts = v
                 .split_ascii_whitespace()
                 .take(4)
-                .map(|part| number(part).map(|n| n.min(96).to_string()))
+                .map(|part| {
+                    if part == "auto" {
+                        Some(part.to_owned())
+                    } else {
+                        number(part).map(|n| n.min(96).to_string())
+                    }
+                })
                 .collect::<Option<Vec<_>>>()?;
             (!parts.is_empty()).then(|| parts.join(" "))
         }

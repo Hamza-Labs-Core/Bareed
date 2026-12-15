@@ -389,6 +389,7 @@ impl Cache {
 
 #[derive(Clone)]
 pub struct Block {
+    layers: Vec<mail::Frame>,
     style: mail::Style,
     link: String,
     text: String,
@@ -433,6 +434,7 @@ impl Block {
     }
     pub fn plain(text: String) -> Self {
         Self {
+            layers: Vec::new(),
             style: Default::default(),
             link: String::new(),
             label: text.clone(),
@@ -506,11 +508,11 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// Send only textual runs in the detail answer. The worker owns the
+    /// Reserve declared image geometry without decoding. The worker owns the
     /// original layout and resolves all sources, including local images.
     pub(crate) fn interim(&self) -> Option<Vec<Block>> {
         self.structured.then(|| {
-            self.blocks.iter().filter(|b| b.style.spacer || !b.text.is_empty()).cloned().collect()
+            self.blocks.iter().filter(|b| b.style.spacer || !b.text.is_empty() || (!b.src.is_empty() && b.style.reserve())).cloned().collect()
         })
     }
 }
@@ -634,6 +636,7 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
             return None;
         }
         blocks.push(Block {
+            layers: Vec::new(),
             style: Default::default(),
             link: String::new(),
             label: crate::rich::caption(&fragment),
@@ -657,6 +660,7 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         .or_else(|| layout(html).map(|layout| layout.blocks))
         .unwrap_or_else(|| {
             vec![Block {
+                layers: Vec::new(),
                 style: Default::default(),
                 link: String::new(),
                 label: String::new(),

@@ -1,10 +1,58 @@
 # Newsletter rendering regressions
 
-These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all seventeen messages, or run the checks without writing PNGs.
+These local fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all 23 messages, or run the checks without writing PNGs.
 
 ```powershell
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
+
+## Fifth review of `055ab6d`
+
+Test commit `37481a8` ran the new reproductions and the previous round through the sanitized reader. The baseline reported `17 passed; 26 failed`. The release build produced zero Rust warnings. An initial full suite run missed the unrelated unread-count cancellation deadline (256.35ms against 250ms). The unchanged suite passed all 963 tests with `RUST_TEST_THREADS=4` and `cargo test --release --locked -j 4 -- --include-ignored`. The two checks in item 18 already passed after moving them to the final row model. The remaining results below show the failing assertions and verified values. Colors use RGBA hexadecimal. For the new corpus compare the [baseline](before/), [updated captures](after/) and [offline browser references](browser/). See [template provenance and licenses](README.md#responsive-corpus).
+
+```powershell
+cargo test --locked -j 4 -- fifth:: fourth:: render_reader_fixtures --nocapture
+```
+
+| Item | Check | Baseline | Corrected |
+| --- | --- | --- | --- |
+| 1 | `non_mso` | `["After"]` | `["Show me the button!", "After"]` |
+| 2 | `table_paper` | `(#00000000, 0, 40)` | `(#111111ff, 24, 16)` |
+| 2 | `rounded_paper` | `#00000000` | `#142d54ff` |
+| 3 | `invoice` | `[1]` | `[1, 2]` |
+| 3 | `nested_pair` | `[1, 1]` | `[1, 2]` |
+| 4 | `transparent` | `255` | `0` |
+| 4 | `transparent_border` | `(255, 48, 2)` | `(0, 0, 2)` |
+| 5 | `fixed_card` | `[120, 120, 120]` | `[0, 0, 0]` |
+| 6 | `inner_margin` | `[(16, 20), (16, 20)]` | `[(0, 36), (0, 36)]` |
+| 6 | `margin_chain` | `(20, 20)` | `(10, 20)` |
+| 7 | `pending` | `[(1, 1.0, 1.0, 1.0), (1, 1.0, 1.0, 1.0), (2, 0.5, 300.0, 200.0)]` | `[(2, 0.5, 300.0, 200.0), (2, 0.5, 300.0, 200.0), (2, 0.5, 300.0, 200.0)]` |
+| 8 | `deep_border` | `[(0, 0, 2)]` | `[(2, 6, 2)]` |
+| 9 | `card_button` | `(8, 32, 40, 40)` | `(8, 8, 16, 16)` |
+| 9 | `deep_button` | `(26, 26, 32, 32)` | `(6, 6, 12, 12)` |
+| 10 | `table_button` | `(false, 1, 32, 44, 0, #0050e0ff)` | `(true, 1, 12, 24, 6, #0050e0ff)` |
+| 10 | `outline` | `(0, 0, 0, 32)` | `(2, 12, 24, 8)` |
+| 11 | `block_gap` | `[70, 40, 26]` | `[40, 20, 20]` |
+| 12 | `auto` | `[(0, 0, 0), (0, 0, 0), (0, 0, 0)]` | `[(1, 20, 20), (1, 0, 0), (1, 0, 0)]` |
+| 12 | `border_reset` | `[2, 2]` | `[0, 0]` |
+| 13 | `badges` | `(0, 0, 0, 2, 4)` | `(2, 8, 16, 2, 0)` |
+| 15 | `vertical` | `1` | `0` |
+| 16 | `heading` | `[""]` | `["", "Headline"]` |
+| 16 | `zero` | `["Hidden gap text", "Desktop"]` | `["Desktop"]` |
+| 17 | `solid` | `48` | `0` |
+| 19 | `hybrid` | `1` | `2` |
+| 14 | Painted banner height, band and cell insets | `(60, 24, 24)` | `(100, 26, 26)` |
+
+### Visual comparison
+
+The 680px offline Edge references cover the same local templates and images. Browser and Slint font metrics, list spacing, header weights and the background beyond the message column differ. The comparison turned up additional issues in generated mail.
+
+- Inky uses table headers for structural layout. The normal-weight paragraph test returned `700` and now returns `400`.
+- MJML's button produced `(false, 1)` and a 550px blue bar. The corrected button is compact and centered at x=876-1015.
+- Cerberus initially painted a compact action at x=667-864. The release capture places it at x=847-1044, centered at x=945.5.
+- The nested selection in fixture 16 was only 19px high. Its own 60px height is now preserved inside the 120px panel.
+
+The receipt keeps the item and price in two columns inside a centered 600px card. The dark newsletter preserves a 24px margin of dark table color around the lighter card. The geometry fixture verifies the visible heights and offsets separately from the model checks.
 
 ## Fourth review of `41f3125`
 

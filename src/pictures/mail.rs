@@ -20,12 +20,15 @@ pub(super) struct Style {
     row_rtl: bool,
     zero_width: bool,
     repeat_set: bool,
-    cell_backdrop: usize,
+    parent_backdrop: usize,
     align_set: bool,
     table_padding: i32,
     spacing: i32,
     surface: Option<Frame>,
-    inner_frame: Option<Frame>,
+    underlay: Option<u32>,
+    own_bg: bool,
+    auto_left: bool,
+    auto_right: bool,
     button_align: i32,
     frame: Option<Frame>,
     column_frame: Option<Frame>,
@@ -48,11 +51,9 @@ pub(super) struct Style {
     cell_height: i32,
     valign: i32,
     max_width: i32,
-    centered: bool,
     hidden: bool,
     display_none: bool,
     zero_text: bool,
-    zero_line: bool,
     clipped: bool,
     collapsed: bool,
     weight: i32,
@@ -83,6 +84,13 @@ pub(super) struct Style {
 }
 
 impl Style {
+    pub(super) fn reserve(&self) -> bool {
+        !self.is_backdrop
+            && self.width > 0
+            && self.height > 0
+            && (self.width > 1 || self.height > 1)
+    }
+
     fn set(&mut self, key: &str, value: &str) {
         match key {
             "align" | "text-align" => {
@@ -94,9 +102,13 @@ impl Style {
                 }
             }
             "color" => self.fg = color(value),
-            "background-color" | "bgcolor" => self.bg = color(value),
+            "background-color" | "bgcolor" => {
+                self.bg = color(value);
+                self.own_bg = self.bg.is_some()
+            }
             "background" => {
                 if let Some(rgb) = color(value) {
+                    self.own_bg = true;
                     self.bg = Some(rgb)
                 }
             }
@@ -110,8 +122,14 @@ impl Style {
             "cellspacing" => self.spacing = number(value).unwrap_or(0),
             "margin-top" => self.before = number(value).unwrap_or(0),
             "margin-bottom" => self.after = number(value).unwrap_or(0),
-            "margin-left" => self.left = number(value).unwrap_or(0),
-            "margin-right" => self.right = number(value).unwrap_or(0),
+            "margin-left" => {
+                self.auto_left = value == "auto";
+                self.left = number(value).unwrap_or(0)
+            }
+            "margin-right" => {
+                self.auto_right = value == "auto";
+                self.right = number(value).unwrap_or(0)
+            }
             "padding-top" => self.vertical = number(value).unwrap_or(0),
             "padding-bottom" => self.pad_bottom = number(value).unwrap_or(0),
             "padding-right" => self.pad_right = number(value).unwrap_or(0),
@@ -129,11 +147,9 @@ impl Style {
             }
             "border-radius" => self.radius = number(value).unwrap_or(0),
             "visibility" => self.hidden |= value == "hidden",
-            "mso-hide" => self.hidden |= value == "all",
             "line-height" => {
                 self.leading = number(value).unwrap_or(0);
                 self.leading_pct = value.strip_suffix('%').and_then(number).unwrap_or(0);
-                self.zero_line = self.leading == 0 && self.leading_pct == 0;
             }
             "overflow" => self.clipped = value == "hidden",
             "max-height" => self.collapsed = number(value) == Some(0),
@@ -170,12 +186,15 @@ impl Style {
                 }
             }
             "margin" => {
-                self.centered = value == "auto";
-                let mut vals = value.split_ascii_whitespace().filter_map(number);
-                self.before = vals.next().unwrap_or(0);
-                self.right = vals.next().unwrap_or(self.before);
-                self.after = vals.next().unwrap_or(self.before);
-                self.left = vals.next().unwrap_or(self.right);
+                let mut parts = value.split_ascii_whitespace();
+                let top = parts.next().unwrap_or("0");
+                let right = parts.next().unwrap_or(top);
+                let bottom = parts.next().unwrap_or(top);
+                let left = parts.next().unwrap_or(right);
+                self.auto_left = left == "auto";
+                self.auto_right = right == "auto";
+                [self.before, self.right, self.after, self.left] =
+                    [top, right, bottom, left].map(|v| number(v).unwrap_or(0));
             }
             "max-width" => self.max_width = number(value).unwrap_or(0),
 
@@ -245,11 +264,15 @@ impl Style {
             self.pad_bottom = self.table_padding;
         }
         self.max_width = 0;
-        self.centered = false;
+        self.auto_left = false;
+        self.auto_right = false;
+        self.own_bg = false;
+        self.parent_backdrop = self.backdrop;
         self.width = 0;
         self.height = 0;
         if matches!(name, "table" | "td" | "th") {
             self.percent = 0;
+            self.valign = 0;
             self.cell_width = 0;
             self.cell_height = 0;
         }
@@ -264,6 +287,7 @@ impl Style {
             self.pad_bottom = 4;
         }
         if matches!(name, "h1" | "h2" | "h3") {
+            self.zero_text = false;
             self.size = match name {
                 "h1" => 26,
                 "h2" => 22,
@@ -293,7 +317,7 @@ impl Style {
             || self.vertical != if name == "p" { 4 } else { 0 }
             || self.pad_bottom != if name == "p" { 4 } else { 0 };
         self.hidden |= self.display_none || self.zero_width;
-        if self.bg != parent_bg {
+        if self.own_bg {
             self.backdrop = 0;
         } else if self.backdrop != 0 && !self.repeat_set {
             self.repeat = parent_repeat;
@@ -310,7 +334,7 @@ impl Style {
                     limit
                 };
             }
-            if self.centered {
+            if self.auto_left && self.auto_right {
                 self.placement = 1
             } else if let Some(align) = box_align {
                 self.placement = align
@@ -394,7 +418,10 @@ fn ink(style: Style, paper: u32) -> slint::Color {
 
 /// A cell enclosing a nested table owns a single surface behind all its rows.
 #[derive(Clone, Copy, Debug)]
-struct Frame {
+pub(super) struct Frame {
+    band: bool,
+    first: bool,
+    last: bool,
     owner: usize,
     margin: [i32; 4],
     radius: i32,
@@ -470,8 +497,16 @@ impl Flow {
             } else {
                 run.unwrap_or_else(|| self.current())
             };
-            let md =
-                crate::rich::weighted_markdown(&self.html, style.weight >= 600 && !style.button);
+            // Inky uses th for layout. An explicit normal weight overrides
+            // its default emphasis without discarding inline strong tags.
+            let normal;
+            let html = if (1..600).contains(&style.weight) && self.html.contains("<th>") {
+                normal = self.html.replace("<th>", "<td>").replace("</th>", "</td>");
+                &normal
+            } else {
+                &self.html
+            };
+            let md = crate::rich::weighted_markdown(html, style.weight >= 600 && !style.button);
             let is_markdown = md.is_some();
             let text = md.unwrap_or_else(|| label.clone());
             self.lines += 1 + text.matches('\n').count();
@@ -481,6 +516,7 @@ impl Flow {
             self.nodes.push(boxes::Node::Run(self.blocks.len()));
             self.blocks.push(Block {
                 style,
+                layers: Default::default(),
                 font_px: if style.size == 0 { 14 } else { style.size },
                 label,
                 link,
@@ -514,7 +550,7 @@ impl Flow {
         match token {
             Token::CharacterTokens(t) => {
                 let style = self.current();
-                if style.hidden || (style.zero_text && style.zero_line) {
+                if style.hidden || style.zero_text {
                     if !t.trim().is_empty() {
                         self.hidden_nodes += 1;
                     }
@@ -591,7 +627,6 @@ impl Flow {
                     if matches!(name, "td" | "th") {
                         self.cell += 1;
                         style.cell = self.cell;
-                        style.cell_backdrop = style.backdrop;
                     }
                     let boundary = matches!(
                         name,
@@ -703,7 +738,6 @@ pub(crate) fn uses_layout(html: &str) -> bool {
         && layout(html).is_some_and(|blocks| {
             [
                 "display:none",
-                "mso-hide:all",
                 "visibility:hidden",
                 "max-height:0",
                 "font-size:0",
@@ -821,6 +855,7 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         (width, height) => (width as f32, height as f32),
     };
     crate::BodyCell {
+        placeholder: style.reserve() && !block.has_text && size.width == 0 && !style.spacer,
         image_height: height,
         leading,
         plain,
@@ -867,14 +902,7 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         },
         background: style
             .bg
-            .filter(|bg| {
-                !style
-                    .inner_frame
-                    .or(style.surface)
-                    .or(style.column_frame)
-                    .or(style.frame)
-                    .is_some_and(|f| f.paper == Some(*bg))
-            })
+            .filter(|bg| style.underlay != Some(*bg))
             .map(|rgb| slint::Color::from_argb_encoded(rgb | 0xff000000))
             .unwrap_or_default(),
         light: ink(style, 0xffffff),
@@ -916,6 +944,47 @@ impl Frame {
     }
 }
 
+// Slint components cannot recursively instantiate themselves. Project the
+// whole ancestor path into concentric rectangles behind each row. Shared
+// edges are open on continuation rows, so only the first and last receive
+// vertical padding, margins and strokes.
+fn layers(path: &[Frame], images: &HashMap<usize, slint::Image>) -> crate::MailStack {
+    let mut stack = crate::MailStack::default();
+    if path.is_empty() {
+        return stack;
+    }
+    let mut layers = vec![];
+    for f in path {
+        let mut c = f.body(1., images);
+        if !f.first && matches!(f.repeat, 1 | 3) {
+            c.backdrop = Default::default();
+        }
+        if f.column > 0 && (stack.column == 0 || f.column < stack.column) {
+            stack.column = f.column;
+            stack.placement = f.placement;
+        }
+        let cap = c.radius.max(c.border);
+        c.left += stack.left;
+        c.right += stack.right;
+        c.before = if f.first { stack.top + c.before } else { -cap };
+        c.after = if f.last { stack.bottom + c.after } else { -cap };
+        stack.left = c.left + c.pad_x + c.border;
+        stack.right = c.right + c.pad_right + c.border;
+        if f.first {
+            stack.top = c.before + c.pad_y + c.border;
+        }
+        if f.last {
+            stack.bottom = c.after + c.pad_bottom + c.border;
+        }
+        if f.first && f.last {
+            stack.minimum = stack.minimum.max(c.cell_height + c.before + c.after);
+        }
+        layers.push(c);
+    }
+    stack.layers = crate::workspace::model(layers);
+    stack
+}
+
 fn render_column(
     col: Vec<Block>,
     share: f32,
@@ -927,17 +996,24 @@ fn render_column(
     // child with independent styles still needs its parent after filtering.
     let direct = col.len() == 1
         && s.column_frame.is_none()
-        && s.inner_frame.is_none()
+        && col[0].layers.iter().all(|f| f.band)
         && s.surface.is_none_or(|f| f.owner == s.owner);
     let mut runs = Vec::with_capacity(col.len());
-    let mut segments: Vec<(Option<Frame>, usize)> = vec![];
-    for b in col {
+    let mut segments: Vec<(Vec<Frame>, usize)> = vec![];
+    for mut b in col {
         let run = b.style;
+        b.layers.retain(|f| !f.band);
+        let inner = b.layers.last().copied();
         if segments
             .last()
-            .is_none_or(|(f, _)| f.map(|v| v.owner) != run.inner_frame.map(|v| v.owner))
+            .is_none_or(|(p, _)| p.last().map(|f| f.owner) != inner.map(|f| f.owner))
         {
-            segments.push((run.inner_frame, runs.len()));
+            segments.push((b.layers, runs.len()));
+            b.layers = vec![];
+        } else if let Some((path, _)) = segments.last_mut() {
+            for (a, z) in path.iter_mut().zip(&b.layers) {
+                a.last = z.last;
+            }
         }
         let mut value = cell(b, share);
         if direct {
@@ -958,25 +1034,21 @@ fn render_column(
                 value.border = run.cell_border;
                 value.stroke = paint(run.cell_stroke);
             }
-        } else if let Some(f) = run.inner_frame.or(parent) {
+        } else if let Some(f) = inner.or(parent) {
             if run.owner == f.owner {
                 value.radius = 0;
                 value.border = 0;
             }
-            if run.column_frame.is_none() && run.cell == f.cell && !runs.is_empty() {
+            if run.column_frame.is_none() && run.cell == f.cell
+                || inner.is_some_and(|frame| frame.height > 0 && run.cell_height == frame.height)
+            {
                 value.cell_height = 0;
             }
         }
         // A backdrop shared by a surface is painted once. A row's own
         // image belongs to that row even if another run came before it.
-        if ![run.frame, parent, run.inner_frame]
-            .into_iter()
-            .flatten()
-            .any(|f| f.backdrop == run.backdrop)
-        {
-            if let Some(image) = backdrops.get(&run.backdrop) {
-                value.backdrop = image.clone();
-            }
+        if let Some(image) = backdrops.get(&run.backdrop) {
+            value.backdrop = image.clone();
         }
         runs.push(value);
     }
@@ -984,11 +1056,13 @@ fn render_column(
         return (runs.pop().unwrap(), crate::MailParts::default());
     }
     let mut groups = vec![];
-    if segments.iter().any(|(frame, _)| frame.is_some()) {
-        for (i, &(frame, start)) in segments.iter().enumerate() {
+    if segments.iter().any(|(path, _)| !path.is_empty()) {
+        for (i, (path, start)) in segments.iter().enumerate() {
+            let start = *start;
+            let frame = path.last().copied();
             let end = segments.get(i + 1).map_or(runs.len(), |p| p.1);
             groups.push(crate::MailGroup {
-                framed: frame.is_some(),
+                stack: layers(path, backdrops),
                 surface: frame.map(|f| f.body(1., backdrops)).unwrap_or_default(),
                 runs: crate::workspace::model(runs[start..end].to_vec()),
             });
@@ -1020,6 +1094,29 @@ fn render_line(
     previous_bg: Option<u32>,
 ) -> (crate::BodyBlock, crate::MailLine) {
     let frame = row[0][0].style.frame;
+    let mut path: Vec<_> = row[0][0]
+        .layers
+        .iter()
+        .copied()
+        .take_while(|f| f.band)
+        .collect();
+    for (f, end) in path
+        .iter_mut()
+        .zip(&row.last().unwrap().last().unwrap().layers)
+    {
+        f.last = end.last;
+    }
+    if row.len() == 1
+        && !row[0][0].style.button
+        && path.last().is_some_and(|f| f.first && f.last)
+        && row[0][0].style.surface.is_none()
+        && row[0][0].style.column_frame.is_none()
+    {
+        let f = path.pop().unwrap();
+        for b in &mut row[0] {
+            b.style.surface = Some(f);
+        }
+    }
     let style = row[0][0].style;
     let count = row.len();
     if count > 1 && style.table_fill {
@@ -1076,10 +1173,18 @@ fn render_line(
         specified == 0 && !style.table_fill
     } else {
         style.column_frame.is_none()
-            && single_stack.is_none()
+            && (single_stack.is_none()
+                || (style.button
+                    && !style.table_fill
+                    && style.table != 0
+                    && single_stack
+                        .as_ref()
+                        .is_some_and(|runs| slint::Model::row_count(runs) == 1)))
             && (style.button || style.cell_width > 0)
     };
     let paper = if single_stack.is_some() {
+        style.table_paper
+    } else if style.frame.is_some() {
         None
     } else if count > 1 {
         style.table_paper
@@ -1100,7 +1205,16 @@ fn render_line(
     let summary = if let Some(c) = frame_cell {
         crate::workspace::model(vec![c])
     } else {
-        single_stack.unwrap_or_else(|| heads.clone())
+        single_stack
+            .map(|runs| {
+                // Preserve the legacy block summary for plain-text consumers.
+                let mut summary = slint::Model::iter(&runs).collect::<Vec<_>>();
+                if let Some(c) = summary.first_mut() {
+                    c.cell_height = style.surface.map_or(0, |f| f.height);
+                }
+                crate::workspace::model(summary)
+            })
+            .unwrap_or_else(|| heads.clone())
     };
     let band = crate::BodyBlock {
         inset_x: frame.map_or(0, |f| f.padding[3]),
@@ -1130,12 +1244,23 @@ fn render_line(
         ..Default::default()
     };
     let line = crate::MailLine {
+        stack: layers(&path, backdrops),
         cells: heads,
         parts: crate::workspace::model(parts),
         spacing: style.spacing,
         // The band stays in its containing column. Only the line positions
         // a compact button within the available width.
-        placement: if compact && count == 1 && style.button {
+        placement: if compact
+            && count == 1
+            && style.button
+            && !style.table_fill
+            && style.table != 0
+            && style.table_placement != 0
+        {
+            // The compact table positions the whole action. Its caption
+            // may still use a different alignment inside that table.
+            style.table_placement
+        } else if compact && count == 1 && style.button {
             style.button_align
         } else {
             placement
@@ -1168,27 +1293,72 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         .filter(|b| {
             !b.style.is_backdrop
                 && !(b.style.width == 1 && b.style.height == 1 && !b.src.is_empty())
-                && (b.style.spacer || !b.text.is_empty() || b.pixels.is_some() || b.failed)
+                && (b.style.spacer
+                    || !b.text.is_empty()
+                    || (b.style.reserve() && !b.src.is_empty())
+                    || b.pixels.is_some()
+                    || b.failed)
         })
         .collect();
-    // Collapse neighbouring positive block margins within the same flow.
-    // Keep table cells independent and leave explicit padding untouched.
-    let mut previous: Option<&mut Style> = None;
-    for block in &mut blocks {
-        let s = &mut block.style;
-        if let Some(prev) = previous {
-            if prev.cell == s.cell
-                && prev.row == s.row
-                && !prev.inline_box
-                && !s.inline_box
-                && prev.after > 0
-                && s.before > 0
+    // A frame's margins live outside its rows. Collapse with adjacent
+    // blocks only at a boundary between two distinct containers.
+    fn margin(s: &mut Style, side: usize) -> &mut i32 {
+        if let Some(f) = s
+            .frame
+            .as_mut()
+            .or(s.surface.as_mut())
+            .or(s.column_frame.as_mut())
+        {
+            &mut f.margin[side]
+        } else if side == 0 {
+            &mut s.before
+        } else {
+            &mut s.after
+        }
+    }
+    let mut prev: Option<(usize, Option<usize>)> = None;
+    for i in 0..blocks.len() {
+        let (left, right) = blocks.split_at_mut(i);
+        let cur = &mut right[0].style;
+        let id = cur
+            .frame
+            .or(cur.column_frame)
+            .or(cur.surface)
+            .map(|f| f.owner);
+        if let Some((j, key)) = prev {
+            let prior: &mut Block = &mut left[j];
+            let p = &mut prior.style;
+            if id.is_some() && id == key {
+                continue;
+            }
+            if !p.inline_box
+                && !cur.inline_box
+                && (p.row == 0 || p.row != cur.row || p.cell == cur.cell)
             {
-                s.before = s.before.max(prev.after);
-                prev.after = 0;
+                let a = margin(p, 2);
+                let b = margin(cur, 0);
+                if *a > 0 && *b > 0 {
+                    *b = (*a).max(*b);
+                    *a = 0;
+                }
             }
         }
-        previous = Some(s);
+        prev = Some((i, id));
+    }
+    // Derive continuation edges after filtering. Frame identity, not the
+    // first remaining run, decides whether a surface continues.
+    let mut spans = HashMap::new();
+    for (i, b) in blocks.iter().enumerate() {
+        for f in &b.layers {
+            spans.entry(f.owner).or_insert((i, i)).1 = i;
+        }
+    }
+    for (i, b) in blocks.iter_mut().enumerate() {
+        for f in &mut b.layers {
+            let (a, z) = spans[&f.owner];
+            f.first = i == a;
+            f.last = i == z;
+        }
     }
     let mut blocks = blocks.into_iter().peekable();
     while let Some(b) = blocks.next() {
@@ -1204,7 +1374,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
             }
             let badges = group
                 .iter()
-                .all(|b| b.style.inline_box && b.pixels.is_some());
+                .all(|b| b.style.inline_box && !b.src.is_empty());
             let mut cols: Vec<Vec<Block>> = Vec::new();
             for b in group {
                 if !badges {
@@ -1240,7 +1410,10 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                     out.is_empty() || previous_margin,
                     previous_bg,
                 );
-                previous_margin = style.after > 0;
+                previous_margin = frame.map_or_else(
+                    || style.surface.map_or(style.after, |f| f.margin[2]),
+                    |f| f.margin[2],
+                ) > 0;
                 lines.push(line);
                 if frame.is_none() {
                     out.push(crate::BodyBlock {
@@ -1255,7 +1428,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
             if let Some(f) = frame {
                 if blocks
                     .peek()
-                    .is_some_and(|b| b.style.frame.is_some_and(|next| next.cell == f.cell))
+                    .is_some_and(|b| b.style.frame.is_some_and(|next| next.owner == f.owner))
                 {
                     first = blocks.next();
                 }
@@ -1546,7 +1719,7 @@ mod tests {
         let html = r#"<style>@media screen and (min-width:600px){.mobile{display:none}}</style>
         <table background="https://example.test/A.png"><tr><td>
         <div class="mobile"><img src="https://example.test/hidden"></div>
-        <div style="visibility:hidden">hidden</div><div style="mso-hide:all">hidden</div>
+        <div style="visibility:hidden">hidden</div><div style="display:none">hidden</div>
         <div style="width:0">hidden</div><div style="font-size:0;line-height:0">hidden</div>
         <div style="background-image:url(cid:panel)">Visible</div></td></tr></table>"#;
         let safe = picture_html(html);
@@ -1626,7 +1799,9 @@ mod tests {
         assert_eq!(blocks[0].style.fg, Some(0x145846));
         assert_eq!(blocks[0].font_px, 24);
         assert_eq!(blocks[0].style.align, 1);
-        assert_eq!(blocks[1].style.horizontal, 16);
+        // The common padding belongs to the table band, once for both rows.
+        let band = rows(blocks.clone());
+        assert_eq!((band[0].inset_x, band[0].lines.row_count()), (16, 2));
         assert!(blocks[1].label.contains("swifts"));
         let invite = fixture("02-invite");
         assert_eq!(invite[0].style.vertical, 18);

@@ -54,6 +54,9 @@ fn invoice() {
             .collect::<Vec<_>>(),
         [1, 2]
     );
+    for l in r[0].lines.iter() {
+        assert_eq!((l.stack.column, l.stack.placement), (600, 1));
+    }
 }
 #[test]
 fn nested_pair() {
@@ -285,4 +288,27 @@ fn hybrid() {
         "<table width='600'><tr><td>{col}{col}</td></tr></table>"
     ));
     assert_eq!(l.cells.row_count(), 2);
+}
+
+#[test]
+fn generated_button() {
+    let r = render(include_str!(
+        "../../../../docs/design/rendering/fixtures/20-mjml.html"
+    ));
+    let l = r
+        .iter()
+        .flat_map(|b| b.lines.iter())
+        .find(|l| {
+            l.cells.iter().any(|c| c.label.trim() == "Open the guide")
+                || l.parts
+                    .iter()
+                    .any(|p| p.runs.iter().any(|c| c.label.trim() == "Open the guide"))
+        })
+        .unwrap();
+    assert_eq!((l.compact, l.placement), (true, 1));
+}
+#[test]
+fn inky_normal_weight() {
+    let c=head("<table><tr><th style='font-weight:normal'><p style='font-weight:normal;line-height:20px'>Body</p></th></tr></table>");
+    assert_eq!(c.weight, 400);
 }

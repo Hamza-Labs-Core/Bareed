@@ -6788,7 +6788,7 @@ mod view_tests {
                 } else {
                     1280
                 },
-                if weekly || name == "16-frames" { 1120 } else { 800 },
+                if matches!(name, "18-cerberus" | "19-foundation") { 1420 } else if weekly || name == "16-frames" { 1120 } else { 800 },
             ));
             v.ui.show().unwrap();
             let buf = v.ui.window().take_snapshot().unwrap();
@@ -6802,22 +6802,49 @@ mod view_tests {
                 )
                 .unwrap();
             }
+            if matches!(name, "18-cerberus" | "20-mjml") {
+                let (ink, start) = if name == "18-cerberus" {
+                    ([34, 34, 34], 800)
+                } else {
+                    ([0, 80, 224], 240)
+                };
+                let mut left = 1280usize;
+                let mut right = 0usize;
+                for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
+                    let (x, y) = (i % 1280, i / 1280);
+                    if x > 630 && y > start && px[..3] == ink {
+                        left = left.min(x);
+                        right = right.max(x);
+                    }
+                }
+                if (left + right).abs_diff(1892) > 6 || !(80..250).contains(&right.saturating_sub(left)) {
+                    failures.push(format!("{name} compact centered action {left}..{right}"));
+                }
+            }
             if name == "23-geometry" {
-                let bounds=|rgb:[u8;3]| {
-                    let mut b=(1280usize,800usize,0usize,0usize);
-                    for (i,p) in buf.as_bytes().chunks_exact(4).enumerate(){
-                        let (x,y)=(i%1280,i/1280);
-                        if x>630 && y>204 && p[..3]==rgb {b=(b.0.min(x),b.1.min(y),b.2.max(x),b.3.max(y));}
+                let bounds = |rgb: [u8; 3]| {
+                    let mut b = (1280usize, 800usize, 0usize, 0usize);
+                    for (i, p) in buf.as_bytes().chunks_exact(4).enumerate() {
+                        let (x, y) = (i % 1280, i / 1280);
+                        if x > 630 && y > 204 && p[..3] == rgb {
+                            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                        }
                     }
                     b
                 };
-                let banner=bounds([20,45,84]);
-                let stroke=bounds([0,42,115]);
-                let inner=bounds([170,255,153]);
-                let cell=bounds([102,34,119]);
-                let image=bounds([205,229,227]);
-                let metrics=(banner.3.saturating_sub(banner.1)+1,inner.0.saturating_sub(stroke.0),image.0.saturating_sub(cell.0));
-                if metrics!=(100,26,26){failures.push(format!("banner height and insets {metrics:?}")); }
+                let banner = bounds([20, 45, 84]);
+                let stroke = bounds([0, 42, 115]);
+                let inner = bounds([170, 255, 153]);
+                let cell = bounds([102, 34, 119]);
+                let image = bounds([205, 229, 227]);
+                let metrics = (
+                    banner.3.saturating_sub(banner.1) + 1,
+                    inner.0.saturating_sub(stroke.0),
+                    image.0.saturating_sub(cell.0),
+                );
+                if metrics != (100, 26, 26) {
+                    failures.push(format!("banner height and insets {metrics:?}"));
+                }
             }
             if name == "17-surfaces" {
                 let bounds = |color: [u8; 3]| {
@@ -6865,6 +6892,7 @@ mod view_tests {
                 let trim = bounds([0xff, 0xcc, 0x66]);
                 if outer.3 + 1 != outer.1 + 300
                     || inner.3 + 1 != inner.1 + 120
+                    || title.3 + 1 != title.1 + 60
                     || title.0 != inner.0 + 30
                     || title.1 != inner.1 + 30
                     || trim.1 != inner.1
