@@ -255,6 +255,7 @@ impl DnsResolver for DohDnsResolver {
     }
 }
 
+#[cfg(test)]
 pub fn encode_dns_txt_query(name: &str) -> std::result::Result<Vec<u8>, String> {
     encode_dns_query(name, 16)
 }
@@ -1903,7 +1904,8 @@ fn save_cached(store: &Store, cache_key: &str, entry: &ResolvedBimi) {
     }
 }
 
-/// Convenience wrapper for tests and callers without custom cancellation/network gate.
+/// Convenience wrapper for tests without custom cancellation/network gate.
+#[cfg(test)]
 pub fn resolve_domain_with(
     store: &Store,
     target: &EligibleTarget,
