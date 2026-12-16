@@ -1180,6 +1180,7 @@ impl Workspace {
     }
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
+        ui.set_profile_loaded(true);
         let acc = self.current();
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
