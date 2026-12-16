@@ -1235,14 +1235,20 @@ impl<'a> Tx<'a> {
             }
         }
         // Re-check bulk deletes in case another thread observed `(account, id)`
-        // concurrently during `inner.commit()`.
+        // concurrently during `inner.commit()`, without mutating `stamps` while
+        // `_pending` holds its borrow.
+        let mut late_observed = BTreeSet::new();
         for (account, id) in &deletes {
-            if self.store.is_bimi_message_observed(account, id) {
-                stamps.insert((account.clone(), id.clone()));
+            let key = (account.clone(), id.clone());
+            if !stamps.contains(&key) && self.store.is_bimi_message_observed(account, id) {
+                late_observed.insert(key);
             }
         }
         if !stamps.is_empty() {
             self.store.bump_bimi_message_stamps_batch(&stamps);
+        }
+        if !late_observed.is_empty() {
+            self.store.bump_bimi_message_stamps_batch(&late_observed);
         }
         Ok(())
     }
