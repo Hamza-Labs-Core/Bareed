@@ -464,6 +464,7 @@ fn read_selected(
                                 provider,
                                 check_html,
                             );
+                            policy.picture_html = pictures.clone();
                             policy.own_domain =
                                 store.account_domain(&account).ok().flatten().unwrap_or_default();
                             policy.own_tenant = store.account_tenant(&account).ok().flatten();

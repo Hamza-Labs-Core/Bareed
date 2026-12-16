@@ -8877,13 +8877,14 @@ mod view_tests {
         let (offset, ring) = (crate::pictures::mail::offset(), v.ui.get_mail_ring());
         assert!(ring.y + ring.h < offset - 100., "the link at {} is not far above the pane, which starts at {offset}", ring.y);
         assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
-        let asked = v.ui.get_mail_shift();
-        // Shift+F10: the pane is asked to bring the link back, and the menu is in the window.
+        // Shift+F10: the pane brings the link back, and the menu is in the window.
         press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
         assert!(menu_is_open(&v));
-        assert!(v.ui.get_mail_shift() < asked - 100., "the pane was not asked to scroll back: {} then {}", asked, v.ui.get_mail_shift());
-        slint::platform::update_timers_and_animations();
-        v.ui.window().take_snapshot().unwrap();
+        settled(&v);
+        // Asked and not yet done, or done: either way the pane ends on the link.
+        let (now, view, ring) = (crate::pictures::mail::offset() + v.ui.get_mail_shift(), crate::pictures::mail::view(), v.ui.get_mail_ring());
+        assert!(now < offset - 100., "the pane was not scrolled back: it started at {offset} and starts at {now}");
+        assert!(ring.y >= now && ring.y + ring.h <= now + view, "the link is at {} in a pane from {now} to {}", ring.y, now + view);
         let height = v.ui.window().size().height as f32;
         let rows: Vec<ElementHandle> = ["Copy link address", "Select all message text", "Copy message text"]
             .iter()
@@ -8968,7 +8969,12 @@ mod view_tests {
             ui.on_cmd(move |name| *cmd.borrow_mut() = name.to_string());
             ui.set_trusted_pictures(true);
             ui.show().unwrap();
+            ui.window().set_size(slint::PhysicalSize::new(1200, 810));
             ui.invoke_open_menu("More".into(), 10.);
+            update_timers_and_animations();
+            // The rows of a menu are made when it is first drawn or keyed.
+            ui.window().take_snapshot().unwrap();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Home.into() });
             update_timers_and_animations();
             let command = ui.get_picture_menu_command();
             assert_eq!(command, "Block pictures");

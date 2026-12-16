@@ -1891,6 +1891,10 @@ pub struct PolicyInput {
     #[allow(dead_code)]
     pub own_sender: bool,
     pub html: String,
+    /// The copy the page is laid out from, when it is another than `html`.
+    /// Only this one has the pictures, and so what a blocked picture inside
+    /// a link says in the place of the words of that link.
+    pub picture_html: String,
     pub is_junk: bool,
     /// Local user override set by "Not junk", suppressing stale provider spam
     /// flags (e.g. Outlook MAPI SCL >= 5 or Proton SpamScore / inbox junk mark)
@@ -2056,6 +2060,7 @@ pub fn policy_input_from_map(
         has_policy_evidence,
         own_sender: false,
         html: html.to_owned(),
+        picture_html: String::new(),
         is_junk,
         not_junk_override,
         auth_headers,
@@ -3504,7 +3509,10 @@ fn decide_pictures_with_authorship(
     let own_domain = authorship
         .signed_domain()
         .filter(|domain| !is_shared_mailbox_domain(domain));
-    if let Some(link) = first_link_mismatch(&input.html, own_domain) {
+    let pictured = Some(&input.picture_html).filter(|copy| !copy.is_empty() && **copy != input.html);
+    if let Some(link) = first_link_mismatch(&input.html, own_domain)
+        .or_else(|| first_link_mismatch(pictured?, own_domain))
+    {
         return (
             Decision::Block(BlockReason::LinkDomainMismatch),
             Some(WarningDetail::Link(link)),
@@ -3566,6 +3574,9 @@ pub(crate) fn early_block(
     policy.sender = sender.to_owned();
     if policy.html.is_empty() {
         policy.html = html.to_owned();
+    }
+    if policy.picture_html.is_empty() {
+        policy.picture_html = html.to_owned();
     }
     policy.once = once;
     // A store that cannot be read says nothing: the worker reports it.
@@ -4101,6 +4112,7 @@ fn spawn_policy_headers_fetch(
             provider,
             &check_html,
         );
+        refreshed.picture_html = picture_html.clone();
         refreshed.own_domain = store.account_domain(&account).ok().flatten().unwrap_or_default();
         refreshed.own_tenant = store.account_tenant(&account).ok().flatten();
         let mut reconciled = serde_json::Map::new();
@@ -4439,6 +4451,9 @@ impl Worker {
                         policy.sender = job.sender.clone();
                         if policy.html.is_empty() {
                             policy.html = job.html.clone();
+                        }
+                        if policy.picture_html.is_empty() {
+                            policy.picture_html = job.html.clone();
                         }
                         policy.once = false;
                         policy.sender_blocked = sender_blocked;
