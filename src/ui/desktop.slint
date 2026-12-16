@@ -50,6 +50,8 @@ export struct MailItem {
     // A surface behind a dimmed link on a sweep of colours: painted for
     // junk mail only.
     junk-veil:bool,
+    // The share a page wider than the pane is shown at. Nought: all of it.
+    backdrop-scale:float,
 }
 // `adapted`: something in the page is another colour when the dark theme adapts it.
 // `covered-shown`, `covered-target`: at the width the pane has, something
@@ -412,7 +414,8 @@ component MailCanvas inherits Rectangle {
             // the share of the room left over and the pixels after that.
             if item.backdrop.width > 0 && (item.fit == 2 || (item.fit == 0 && item.repeat == 3)): Image {
                 property <float> ratio: item.fit == 2
-                    ? min(parent.width / 1px / item.backdrop.width, parent.height / 1px / item.backdrop.height) : 1;
+                    ? min(parent.width / 1px / item.backdrop.width, parent.height / 1px / item.backdrop.height)
+                    : (item.backdrop-scale > 0 ? item.backdrop-scale : 1);
                 source:item.backdrop; image-fit:fill;
                 width:item.backdrop.width * self.ratio * 1px; height:item.backdrop.height * self.ratio * 1px;
                 x:(parent.width - self.width) * item.place-x + item.nudge-x * 1px;

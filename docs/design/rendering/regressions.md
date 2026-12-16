@@ -6,6 +6,26 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twenty-fourth review
+
+Both reviewers said FIX on `ac7e709`, whose run 49792626375 was green on all three systems. `origin/main` at v0.6.37 was merged in first: the one conflict was in `src/ui/desktop.slint`, where this branch has the canvas of a message and `main` the bounds of the maximize button at the same place, and both are kept. Nothing under `website/` differs from `main`.
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P1-1 stretches given to the links of a run in order | Inside one run the stretches of linked words were given to the run's links one by one when there were as many of each. A link broken over two lines is two stretches, two links side by side one, a link of a mark that takes no room none: the count came out even with each stretch one link off, and the covered end of a link was held against another | No order and no count. A stretch is held against every link of its run that leads where it leads; covered words that lead where no link of the run leads, against every link to that address, or every link. A character that takes no room or only turns the text (`shows`) is no word: a link of nothing else is in no run, and starts none | `twenty_fourth_1_a_stretch_is_held_*`, both shapes, in the trial and on the page at the pane's width (`covered_at`); `twenty_fourth_1_marks_that_take_no_room_are_not_words` |
+| P1-2 pictures of unknown height that were passed over | One in the line before the link; one in a cell of two rows beside the link's row, or anywhere else in the link's table; one in the link itself before its words | A picture in a line stands beside what is next to it. Every cell of a table stands beside every other, in whatever row. A picture that is the first link, or at its start, counts as after it | `twenty_fourth_2_*`, the three, and one of known room that is cleared |
+| P2 the surface behind a dimmed link | It was behind the whole run: black behind the black words around the link. And it was painted over a picture that hides the sweep | It is behind the words of the link and no others, one for each link of a run, and there is none where a picture hides the surface | `twenty_fourth_3_*` |
+| P2 a preformatted run that began in a link | It was that link all through, whatever followed | Words of another link, or of none, make it no link, as in other runs. Such a run has no link to follow at all: preformatted text is painted plain | `twenty_fourth_4_*` |
+| P3 a picture at its own size on a page shown smaller | It kept its size | It is drawn at the share the page is shown at (`backdrop-scale`) | `twenty_third_10_a_page_shown_smaller_*` |
+| P3 how wide a page is | The room a short run has over its letters counted, and could make a page that fits be shown a little smaller | A run reaches as far as its letters (`fit`) | none of its own |
+| P3 a figure | Black on `#ff6600` was given as 7.3 to 1 | 7.15 | |
+
+### Limits that are known and stay
+
+- A run with several links to one address shares what lies over any of them.
+- A link of unknown-height picture at the head of a message keeps the marks of a message that has a painted pulled box after it: it is the first link, and its own room is not known.
+- A picture laid side by side behind a box is not made smaller with a page shown smaller.
+
 ## Twenty-third review
 
 Both reviewers said FIX on `ac228f3`, whose run 49765621459 was green on all three systems.
@@ -42,7 +62,7 @@ Both reviewers said FIX on `ac228f3`, whose run 49765621459 was green on all thr
 
 ### An expectation that was wrong
 
-`twenty_second_e_*` held that on a sweep from `#1877f2` to `#ff6600` words need no surface of their own. Black is read at both ends, 4.96 and 7.3 to 1, and a quarter of the way along, on `#5273b6`, at 4.49 to 1. Read all the way, that sweep does need one. The case of two strong colours is now a sweep from `#1565c0` to `#c2410c`, which white is read on all the way, and `twenty_third_4_*` holds the first sweep to the rule.
+`twenty_second_e_*` held that on a sweep from `#1877f2` to `#ff6600` words need no surface of their own. Black is read at both ends, 4.96 and 7.15 to 1, and a quarter of the way along, on `#5273b6`, at 4.49 to 1. Read all the way, that sweep does need one. The case of two strong colours is now a sweep from `#1565c0` to `#c2410c`, which white is read on all the way, and `twenty_third_4_*` holds the first sweep to the rule.
 
 ### Limits that are known and stay
 

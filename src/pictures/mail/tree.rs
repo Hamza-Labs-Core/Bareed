@@ -1505,6 +1505,15 @@ fn preformatted(raw: &str) -> String {
     out
 }
 
+/// A character that is seen: not space, not a control, and not one of
+/// the marks that take no room or only turn the way the text runs. A
+/// link of nothing but these shows nothing.
+pub(crate) fn shows(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+}
+
 const INLINE: &[&str] = &[
     "a", "b", "strong", "i", "em", "u", "s", "strike", "del", "sub", "sup", "code", "small", "bdi",
 ];
@@ -1688,7 +1697,7 @@ impl Flow {
                     return Some(());
                 }
                 // Words inside an anchor are that anchor's own.
-                if self.anchor > 0 && t.chars().any(|c| !c.is_whitespace()) {
+                if self.anchor > 0 && t.chars().any(shows) {
                     self.worded.insert(self.anchor);
                 }
                 if style.pre && style.nowrap {
@@ -1699,8 +1708,17 @@ impl Flow {
                         self.run = Some(style);
                         self.link = self.active_link.clone();
                         self.run_anchor = self.anchor;
+                    } else if t.chars().any(shows) {
+                        // Words of another link, or of none, in a run that
+                        // began in a link: the run is not that link.
+                        if self.link != self.active_link {
+                            self.link.clear();
+                            self.run_anchor = 0;
+                        } else if self.run_anchor != self.anchor {
+                            self.run_anchor = 0;
+                        }
                     }
-                    if t.chars().any(|c| !c.is_whitespace()) {
+                    if t.chars().any(shows) {
                         self.spanned();
                     }
                     self.verbatim = true;
@@ -1733,7 +1751,7 @@ impl Flow {
                         }
                     }
                 }
-                let visible = t.chars().any(|c| !c.is_whitespace());
+                let visible = t.chars().any(shows);
                 if visible {
                     // A different size cannot share one text item. Start a new run.
                     if let Some(run) = self.run {
@@ -1772,7 +1790,8 @@ impl Flow {
                     if self.run.is_none() {
                         self.run = Some(style);
                     }
-                } else if !t.is_empty() {
+                } else if t.chars().any(char::is_whitespace) {
+                    // Marks that take no room are no space between words.
                     self.space = true;
                 }
                 self.tell(&t, &style);
