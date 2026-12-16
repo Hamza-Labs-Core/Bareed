@@ -398,15 +398,35 @@ fn turned(bg: u32) -> u32 {
     byte(r + m) << 16 | byte(g + m) << 8 | byte(b + m)
 }
 
+/// The colours of a sweep from one colour to another: its two ends and
+/// seven between them, each of red, green and blue going evenly from the
+/// one to the other, as the sweep is painted.
+pub(crate) fn sweep(a: u32, b: u32) -> [u32; 9] {
+    std::array::from_fn(|k| {
+        [16, 8, 0].iter().fold(0, |rgb, shift| {
+            let (from, to) = (((a >> shift) & 255) as f32, ((b >> shift) & 255) as f32);
+            rgb << 8 | ((from + (to - from) * k as f32 / 8.).round() as u32).min(255)
+        })
+    })
+}
+
 /// Text on a sweep from one colour to another, as the dark theme paints
-/// its two ends. Every colour of the sweep is between its ends, so a
-/// colour lighter than both, or darker than both, that can be read on
-/// each end can be read all the way. The author's is kept if it is one,
-/// then what can be read on either end, then white and black. Where none
-/// of these is read on both ends, the text gets a surface of its own
+/// its two ends. A colour that is read on both ends is not yet read all
+/// the way: a grey between black and yellow is read on each and is lost
+/// where the sweep passes it, and a sweep between two colours can be
+/// darker in its middle than at either end. So the colour is held
+/// against the sweep all along, and it is not one whose own lightness is
+/// between the darkest and the lightest of the sweep. The author's is
+/// kept if it is read so, then what can be read on either end, then white
+/// and black. Where none of these is, the text gets a surface of its own
 /// behind it, the darker end, which is the second thing given back.
 pub(crate) fn legible_between(fg: u32, a: u32, b: u32, wanted: f64) -> (u32, Option<u32>) {
-    let read = |ink: u32| contrast(ink, a) >= wanted && contrast(ink, b) >= wanted;
+    let stops = sweep(a, b);
+    let (darkest, lightest) = stops.iter().map(|stop| luminance(*stop)).fold((f64::MAX, f64::MIN), |(low, high), l| (low.min(l), high.max(l)));
+    let read = |ink: u32| {
+        let own = luminance(ink);
+        (own >= lightest || own <= darkest) && stops.iter().all(|stop| contrast(ink, *stop) >= wanted)
+    };
     for ink in [fg, legible(fg, a, wanted), legible(fg, b, wanted), 0xffffff, 0] {
         if read(ink) {
             return (ink, None);
@@ -1220,6 +1240,10 @@ pub(crate) struct Leaf {
     pub(crate) anchor: usize,
     /// That anchor has words of its own beside the picture.
     pub(crate) worded: bool,
+    /// The links that have words in this run, each as the parser counted
+    /// it, from one, in the order their words are written. A link whose
+    /// words are in two runs is in both.
+    pub(crate) spans: Vec<usize>,
 }
 
 impl Leaf {
@@ -1406,6 +1430,8 @@ struct Flow {
     link: String,
     /// The link the whole run is in, as `link` says where it leads.
     run_anchor: usize,
+    /// The links that have words in the run, in the order written.
+    spans: Vec<usize>,
     /// How many of the links, from the first, are already known as ones
     /// that something pulled out of its place may lie over.
     under: usize,
@@ -1537,6 +1563,7 @@ impl Flow {
         };
         let link = std::mem::take(&mut self.link);
         let run_anchor = std::mem::take(&mut self.run_anchor);
+        let spans = std::mem::take(&mut self.spans);
         let link_fg = self.link_fg.take();
         let run = self.run.take();
         let current = self.current();
@@ -1590,6 +1617,7 @@ impl Flow {
                 rtl,
                 anchor: if link.is_empty() { 0 } else { run_anchor },
                 worded: false,
+                spans,
                 link,
             });
             if self.trail > 0 {
@@ -1614,6 +1642,7 @@ impl Flow {
                 rtl,
                 anchor: self.anchor,
                 worded: false,
+                spans: Vec::new(),
             });
         }
         // Enough for a long newsletter with pictures, still bounded
@@ -1671,6 +1700,9 @@ impl Flow {
                         self.link = self.active_link.clone();
                         self.run_anchor = self.anchor;
                     }
+                    if t.chars().any(|c| !c.is_whitespace()) {
+                        self.spanned();
+                    }
                     self.verbatim = true;
                     self.tell(&t, &style);
                     self.raw.push_str(&t);
@@ -1717,7 +1749,12 @@ impl Flow {
                     } else if self.link != self.active_link {
                         self.link.clear();
                         self.run_anchor = 0;
+                    } else if self.run_anchor != self.anchor {
+                        // Two links to one address, one after the other:
+                        // the run leads there all through and is neither.
+                        self.run_anchor = 0;
                     }
+                    self.spanned();
                     // A link has a colour of its own when the link, or
                     // something inside it, set one. The same colour as the
                     // words around it is still the author's choice.
@@ -1822,6 +1859,7 @@ impl Flow {
                                 rtl: false,
                                 anchor: 0,
                                 worded: false,
+                                spans: Vec::new(),
                             });
                         }
                     }
@@ -1937,6 +1975,13 @@ impl Flow {
             _ => (),
         }
         Some(())
+    }
+
+    /// Words of the link that is open are in the run.
+    fn spanned(&mut self) {
+        if self.anchor > 0 && self.spans.last() != Some(&self.anchor) {
+            self.spans.push(self.anchor);
+        }
     }
 
     /// Shown text is among the words of the link it is in.
@@ -2183,6 +2228,7 @@ pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
                             rtl: false,
                             anchor: 0,
                             worded: false,
+                            spans: Vec::new(),
                         });
                     }
                 }

@@ -141,7 +141,10 @@ impl Run {
             .map(|(from, to)| {
                 let free = (item.w - (to - from)).max(0.);
                 match item.align {
-                    _ if item.nowrap || to < from => 0.,
+                    _ if to < from => 0.,
+                    // A short run whose room is before its letters.
+                    2 if item.nowrap => free - from,
+                    _ if item.nowrap => 0.,
                     1 => free / 2. - from,
                     2 => free - from,
                     _ => 0.,
@@ -324,10 +327,10 @@ impl Run {
 }
 
 /// Where the words of every link are drawn on a laid out page: which item
-/// of the page they are in, which link of the message they are when the
-/// run is one link and knows (counted from one, else zero), where the
-/// link leads as the run names it, and the box around the words.
-pub(crate) fn links_drawn(page: &Page, leaves: &[Leaf], shaped: &mut HashMap<usize, Shaped>) -> Vec<(usize, usize, String, [f32; 4])> {
+/// of the page they are in, where the link leads as the run names it, and
+/// the box around the words. The stretches of one run follow each other,
+/// in the order written.
+pub(crate) fn links_drawn(page: &Page, leaves: &[Leaf], shaped: &mut HashMap<usize, Shaped>) -> Vec<(usize, String, [f32; 4])> {
     let mut links = Links::default();
     let mut drawn = Vec::new();
     for (at, item) in page.items.iter().enumerate() {
@@ -338,10 +341,7 @@ pub(crate) fn links_drawn(page: &Page, leaves: &[Leaf], shaped: &mut HashMap<usi
         let run = Run::new(item, leaf, shaped, &mut links);
         for (link, from, to) in run.linked() {
             if let Some(rect) = run.bounds(from, to) {
-                let address = links.get(link);
-                // A run that is one link all through is that link of the message.
-                let anchor = if leaf.anchor > 0 && leaf.link == address { leaf.anchor } else { 0 };
-                drawn.push((at, anchor, address.to_owned(), rect));
+                drawn.push((at, links.get(link).to_owned(), rect));
             }
         }
     }

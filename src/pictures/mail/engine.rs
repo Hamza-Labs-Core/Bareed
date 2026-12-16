@@ -273,7 +273,7 @@ impl Held {
                 self.0.resize(c + span, 0);
             }
             for held in &mut self.0[c..c + span] {
-                *held = rows;
+                *held = (*held).max(rows);
             }
         }
     }
@@ -1071,6 +1071,21 @@ impl<'a> Engine<'a> {
             } else {
                 offset + a.left
             };
+            // A short run has a pixel or two of room over what its letters
+            // take. At the end of a line that is written from right to
+            // left, or set to the right or the middle, that room would
+            // reach past the line. It is then before the letters and not
+            // after them, and the letters are where they were: set to
+            // the right of their room. A line from the left that is full
+            // is left as it was.
+            if a.end == a.start + 1 && (style.rtl && !line.pinned || offset > 0.) {
+                let item = &mut self.items[a.start];
+                let extra = item.w - a.w;
+                if item.kind == Kind::Text && item.nowrap && item.align == 0 && extra > 0. && x + item.w > width + 0.01 {
+                    item.align = 2;
+                    item.x -= extra;
+                }
+            }
             let top = match a.valign {
                 1 => 0.,
                 2 => height - a.h,
@@ -1550,19 +1565,25 @@ impl<'a> Engine<'a> {
             rows: usize,
             natural: f32,
         }
-        let mut laid: Vec<(usize, f32, Vec<Cell>, bool)> = Vec::new();
+        // Every row paints before any cell does: a cell that stands in
+        // two rows is over the second of them, and not under it.
+        let bands: Vec<Option<usize>> = rows
+            .iter()
+            .map(|row| {
+                let at = self.items.len();
+                (row.style.display == Display::Row && self.paint(row)).then_some(at)
+            })
+            .collect();
+        let mut laid: Vec<(f32, Vec<Cell>, Option<usize>)> = Vec::new();
         let mut held = Held::default();
         for (at, row) in rows.iter().enumerate() {
             if at > 0 {
                 held.next();
             }
-            let from = self.items.len();
             let mut cells = Vec::new();
             let mut height = 0f32;
-            let mut band = false;
             match row {
                 tr if tr.style.display == Display::Row => {
-                    band = self.paint(tr);
                     if let Len::Px(h) = tr.style.height {
                         height = h;
                     }
@@ -1655,23 +1676,23 @@ impl<'a> Engine<'a> {
                     });
                 }
             }
-            laid.push((from, height, cells, band));
+            laid.push((height, cells, bands[at]));
         }
         // The rows a tall cell stands in are together as high as it is:
         // what they lack is shared between them.
         for at in 0..laid.len() {
-            let tall: Vec<(usize, f32)> = laid[at].2.iter().filter(|cell| cell.rows > 1).map(|cell| (cell.rows, cell.natural)).collect();
+            let tall: Vec<(usize, f32)> = laid[at].1.iter().filter(|cell| cell.rows > 1).map(|cell| (cell.rows, cell.natural)).collect();
             for (span, natural) in tall {
                 let end = (at + span).min(laid.len());
-                let have: f32 = laid[at..end].iter().map(|r| r.1).sum::<f32>() + s.spacing * (end - at - 1) as f32;
+                let have: f32 = laid[at..end].iter().map(|r| r.0).sum::<f32>() + s.spacing * (end - at - 1) as f32;
                 if natural > have {
                     let each = (natural - have) / (end - at) as f32;
-                    laid[at..end].iter_mut().for_each(|r| r.1 += each);
+                    laid[at..end].iter_mut().for_each(|r| r.0 += each);
                 }
             }
         }
         // Extra height a table asks for is shared between its rows.
-        let rows_h: f32 = laid.iter().map(|r| r.1).sum::<f32>() + if laid.is_empty() { 0. } else { s.spacing * (laid.len() + 1) as f32 };
+        let rows_h: f32 = laid.iter().map(|r| r.0).sum::<f32>() + if laid.is_empty() { 0. } else { s.spacing * (laid.len() + 1) as f32 };
         let vertical = b[0] + b[2] + s.padding[0] + s.padding[2];
         let mut wanted = match s.height {
             Len::Px(h) => (h - vertical).max(rows_h),
@@ -1680,13 +1701,13 @@ impl<'a> Engine<'a> {
         wanted = wanted.max(s.min_height - vertical);
         if wanted > rows_h && !laid.is_empty() {
             let each = (wanted - rows_h) / laid.len() as f32;
-            laid.iter_mut().for_each(|r| r.1 += each);
+            laid.iter_mut().for_each(|r| r.0 += each);
         }
         let mut y = if laid.is_empty() { 0. } else { s.spacing };
-        let heights: Vec<f32> = laid.iter().map(|r| r.1).collect();
-        for (at, (from, height, cells, band)) in laid.iter().enumerate() {
-            if *band {
-                let item = &mut self.items[*from];
+        let heights: Vec<f32> = laid.iter().map(|r| r.0).collect();
+        for (at, (height, cells, band)) in laid.iter().enumerate() {
+            if let Some(band) = band {
+                let item = &mut self.items[*band];
                 item.x = origin.0 + s.spacing;
                 item.y = origin.1 + y;
                 item.w = (inner - 2. * s.spacing).max(0.);

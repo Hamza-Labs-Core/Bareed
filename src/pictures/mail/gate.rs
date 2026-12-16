@@ -144,7 +144,7 @@ impl<'a> Run<'a> {
             let free = (self.item.w - width).max(0.);
             let x = self.item.x
                 + match self.item.align {
-                    _ if self.item.nowrap => 0.,
+                    _ if self.item.nowrap && self.item.align != 2 => 0.,
                     1 => free / 2.,
                     2 => free,
                     _ => 0.,

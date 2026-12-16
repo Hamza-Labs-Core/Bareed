@@ -6,6 +6,51 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twenty-third review
+
+Both reviewers said FIX on `ac228f3`, whose run 49765621459 was green on all three systems.
+
+### Links that something lies over
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P1-1 words given to links by counting | The words of links in sentences were given to the links of their address in the order written, when there were as many stretches of words as links. A link with no words drawn, two links side by side drawn as one stretch, or one link drawn as two stretches made the count come out with each stretch one link off: what lay over the words of one link was held against another, and the covered link was cleared. Leaving a link that is whole in its own run out of the count, in `ac228f3`, opened the same way on a page with such a link | Nothing is counted by address. Every run keeps the links that have words in it, each by its own number, in the order written (`Leaf::spans`). A run that draws one stretch for each of its links, each leading where its link leads, gives each stretch to that link. A run that does not gives what lies over any of its linked words to all of its links. Covered words that lead where no link of their run leads are held against every link to that address, and against every link when there is none. A link with no words drawn is never cleared. A run of two links to one address is no longer taken for the first of them | `twenty_third_1_words_are_held_against_their_own_link_and_no_other`, the three shapes; `twenty_third_1_a_run_knows_the_links_that_have_words_in_it`; `twenty_first_p3_a_link_is_cleared_for_itself_*` holds as written |
+| P1-2 a picture one pixel wide of unknown height | Where a link is judged, a picture that says one pixel one way and nothing the other was taken for one of no size | A picture is of no size there only when it says one pixel or less both ways (`speck`). **What was not found as reported:** the page gives such a picture no place, come or not (`pixel`, `Picture::Absent`), so it does not push anything down when it has loaded, and `eighth_10_*` holds that. The page is left so, and the link check no longer leans on it | `twenty_third_2_*`: one pixel wide, and one pixel both ways, which is cleared |
+| P1-2 a picture of unknown height beside the link | A picture before the first link was taken to move the link as far as the pulled box. In another cell of the link's row it does not: the row grows, the link stays at its top, and the box after the table comes down | A picture of unknown room keeps the marks as well when it is anywhere before the last painted pulled box and a link stands beside it: in another cell of its row, or next to the floated or inline box it is in | `twenty_third_2_*`: the picture in the cell before the link's, and the same with its room known, which is cleared |
+| P2-2 the bound on meetings | 100,000 was few enough to take a long newsletter for a message made to be slow | 400,000 again. The fixture has sixty links to a paragraph, 480 links and 900 boxes, inside what the parser reads and over the bound | `twenty_second_p3_a_message_of_very_many_*`, and in it 150 links and 700 boxes, which are judged link by link |
+
+### The dark theme
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P2-2 a colour between the ends of a sweep | A colour read on both ends was taken to be read between them. `#606060` in large letters is 3.35 to 1 on black and 5.85 on yellow, and is lost where the sweep is as light as it is. And a sweep can be darker in its middle than at both ends | A colour is held against nine colours of the sweep, its ends and seven between, and is not one whose lightness is between the darkest and the lightest of them (`sweep`, `legible_between`). Where no colour is read so, the words get the darker end behind them, as before | `twenty_third_4_*`, the rule and the page |
+| P2-1 a short run at the end of its line | A short run has a pixel or two of room over its letters. Set to the right, or from right to left, that room reached past the line: 301.97 in a cell of 300. The run was then not inside the picture behind its box, and its words were coloured for the surface under the picture | The room of such a run is before its letters, which are set to the right of it and stand where they stood (`finish`; the selection and the gate place its letters so too). Whether a picture hides the surface is asked of the room the letters take | `twenty_third_5_*`, set to the right and in Arabic from right to left; `twenty_second_i_*` asks half a pixel again |
+| P3 the part of a picture under the words | Whether a picture lets the surface show was asked of the whole picture | Where the picture is painted once, at its size, whole in the box or stretched over it, it is asked of the part under the words | `twenty_third_8_*`: a picture painted in one half, words on each half |
+| P3 words on a surface with a picture behind it | They were not counted as on a surface of the author's, so a dimmed link of junk mail over a picture that had not come, or that showed the surface, was the pane's dimmed colour | They are on the surface unless the picture hides it | `twenty_third_8_*` |
+| P3 a dimmed link on a sweep | It had the colour for the darker end and nothing behind it | It gets the darker end behind it, painted for junk mail only (`junk-veil`), in the message's own colours and in the adapted page | `twenty_third_10_a_dimmed_link_on_a_sweep_*` |
+| P3 where the words of a button begin | Not held by a test | | `twenty_third_9_the_words_of_a_button_*`: 13 regular, 14 regular, 13 at weight 600, 13 at weight 500 |
+
+### Layout
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P2-1 a row's colour over a cell in two rows | The second row painted its colour after the cell that stands in both, over its lower half | Every row of a table paints before any cell | `twenty_second_i_*`, with a colour on the second row, both directions |
+| P3 a column held by two cells | A wider cell that came to lie over a held column set how long it is held, also to less | The longest holds | `twenty_third_10_a_column_is_held_for_the_longest_*` |
+| P3 `right bottom/cover` and `0` | In the short way of writing, the word against a stroke was read as neither where nor how large, and a nought without a unit as nothing | What is before the stroke is where, what is after it how large, written against the words or apart from them. A nought is a place | `twenty_second_h_*`: `0 100%`, and three sizes after a stroke |
+| P3 a page shown smaller | The pixels a picture behind a box is moved by were not made smaller with the page | They are (`shrunk`) | `twenty_third_10_a_page_shown_smaller_*` |
+| P3 margins between boxes with no words | Asked for beside `twenty_second_g_*`, whose boxes have words since `ac228f3` | | `twenty_third_9_margins_that_meet_between_boxes_that_hold_no_words` |
+
+### An expectation that was wrong
+
+`twenty_second_e_*` held that on a sweep from `#1877f2` to `#ff6600` words need no surface of their own. Black is read at both ends, 4.96 and 7.3 to 1, and a quarter of the way along, on `#5273b6`, at 4.49 to 1. Read all the way, that sweep does need one. The case of two strong colours is now a sweep from `#1565c0` to `#c2410c`, which white is read on all the way, and `twenty_third_4_*` holds the first sweep to the rule.
+
+### Limits that are known and stay
+
+- A picture that covers its box, or is laid side by side, is asked as a whole whether it lets the surface show: which part of it is under the words is not worked out.
+- A picture behind a box that is drawn at its own size is not made smaller with a page that is shown smaller. Only where it stands is.
+- A run that does not draw one stretch for each of its links shares what lies over any of them. A link broken over two lines inside a sentence with other links is such a run.
+- A floated or inline box with a picture of unknown height, and a link next to it, keeps the marks of a message that has a painted pulled box after them, whether or not the link is on the picture's line.
+
 ## Twenty-second review
 
 Both reviewers said FIX on `a29bc4c`, whose run 49744037738 was green on all three systems. Both agreed that every changed expectation of round 21 was a wrong expectation. Each finding below has a test that fails on `a29bc4c`.

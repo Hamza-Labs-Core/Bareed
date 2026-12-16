@@ -706,18 +706,35 @@ fn parse_declarations(css: &str, recover: bool) -> String {
                     // Where the picture sits, from the words that say so.
                     if key == "background" {
                         let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
-                        // What follows a stroke is how large it is, not where.
-                        let words: Vec<&str> = lower
-                            .iter()
-                            .map(String::as_str)
-                            .take_while(|w| !w.contains('/'))
-                            .filter(|w| {
-                                matches!(*w, "left" | "right" | "top" | "bottom" | "center")
-                                    || w.strip_suffix('%').or_else(|| w.strip_suffix("px")).is_some_and(|n| n.parse::<f32>().is_ok())
-                            })
+                        // What follows a stroke is how large it is, not
+                        // where: `right bottom/cover`. The stroke may be
+                        // written against the words on either side of it.
+                        // One inside a colour is of the colour.
+                        let (mut places, mut sizes, mut stroke) = (Vec::new(), Vec::new(), false);
+                        for word in lower.iter().filter(|word| !word.contains('(')) {
+                            for (nth, piece) in word.split('/').enumerate() {
+                                stroke |= nth > 0;
+                                if piece.is_empty() {
+                                    continue;
+                                }
+                                if stroke {
+                                    sizes.push(piece);
+                                } else {
+                                    places.push(piece);
+                                }
+                            }
+                        }
+                        let measure = |w: &str| w.strip_suffix('%').or_else(|| w.strip_suffix("px")).is_some_and(|n| n.parse::<f32>().is_ok());
+                        let words: Vec<&str> = places
+                            .into_iter()
+                            .filter(|w| matches!(*w, "left" | "right" | "top" | "bottom" | "center" | "0") || measure(*w))
                             .collect();
                         if !words.is_empty() {
                             out.push(format!("background-position:{}", placed(&words)));
+                        }
+                        let size: Vec<&str> = sizes.into_iter().take_while(|w| matches!(*w, "cover" | "contain" | "auto") || measure(*w)).take(2).collect();
+                        if let Some(size) = property("background-size", &size.join(" ")) {
+                            out.push(format!("background-size:{size}"));
                         }
                     }
                     for part in parts.iter().take(8) {

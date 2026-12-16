@@ -47,6 +47,9 @@ export struct MailItem {
     // The text stands on a surface the author painted: a link of junk
     // mail is dimmed so that it can be read on it, in each theme.
     surfaced:bool, junk-light:color, junk-dark:color, junk-adapted:color,
+    // A surface behind a dimmed link on a sweep of colours: painted for
+    // junk mail only.
+    junk-veil:bool,
 }
 // `adapted`: something in the page is another colour when the dark theme adapts it.
 // `covered-shown`, `covered-target`: at the width the pane has, something
@@ -380,7 +383,7 @@ component MailCanvas inherits Rectangle {
     for item in page.items: Rectangle {
         x:item.x * 1px; y:item.y * 1px; width:item.w * 1px; height:item.h * 1px;
         if item.kind == 0: Rectangle {
-            background:root.adapt ? item.background-dark : item.background;
+            background:(item.junk-veil && !root.junk-message) ? #00000000 : (root.adapt ? item.background-dark : item.background);
             border-radius:item.radius * 1px;
             border-width:item.border * 1px; border-color:root.adapt ? item.stroke-dark : item.stroke;
             clip:item.backdrop.width > 0 || (item.radius > 0 && item.sweep > 0);
