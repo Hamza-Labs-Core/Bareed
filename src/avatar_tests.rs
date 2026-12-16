@@ -7762,9 +7762,10 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
                     pos.x,
                     sz.width
                 );
-                // Chip is 26px tall, centered around the 16px remove button (+/- 5px).
-                let chip_top = pos.y - 5.0;
-                let chip_bottom = pos.y + sz.height + 5.0;
+                // Chip is 26px tall, vertically centered around the remove button.
+                let pad = (26.0 - sz.height).max(0.0) / 2.0;
+                let chip_top = pos.y - pad;
+                let chip_bottom = pos.y + sz.height + pad;
                 assert!(
                     chip_top >= label_y + label_h - 0.5,
                     "R7-4 ({lang:?}): {field_key} chip ({chip_top}) overlaps field label above (bottom={})",
@@ -12850,6 +12851,8 @@ fn r11_01_imap_folder_discovery_provenance_and_own_mail_exemption() {
     let acct_b = "r11-imap-nosu";
     let acct_graph = "r11-graph";
     let acct_proton = "r11-proton";
+    cfg_with_su["id"] = json!(acct_a);
+    cfg_no_su["id"] = json!(acct_b);
     store.save_config(acct_a, &cfg_with_su).unwrap();
     store.save_config(acct_b, &cfg_no_su).unwrap();
     store
@@ -12859,6 +12862,7 @@ fn r11_01_imap_folder_discovery_provenance_and_own_mail_exemption() {
         .save_config(
             acct_proton,
             &json!({
+                "id": acct_proton,
                 "provider": "proton-native",
                 "email": "me@proton.test",
                 "folders": [
@@ -12967,7 +12971,7 @@ fn r11_03_ineligible_stored_contact_never_matches_clean_address_and_v3_migration
                 "id": "c-zwsp-alice",
                 "displayName": "Spoofed Alice",
                 "emailAddresses": [{"address": "a\u{200B}lice@corp.test"}],
-                "photoB64": evil_b64
+                "photoPng": evil_b64
             }),
         )
         .unwrap();
@@ -12979,7 +12983,7 @@ fn r11_03_ineligible_stored_contact_never_matches_clean_address_and_v3_migration
                 "id": "c-clean-bob",
                 "displayName": "Clean Bob",
                 "emailAddresses": [{"address": "bob@corp.test"}],
-                "photoB64": bob_b64
+                "photoPng": bob_b64
             }),
         )
         .unwrap();

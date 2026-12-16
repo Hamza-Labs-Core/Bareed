@@ -828,8 +828,8 @@ fn imap_connect_lists_folders_with_roles() {
     let folders = &events[0]["account"]["folders"];
     assert_eq!(
         folders,
-        &json!([{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"},
-                {"id":"Junk","name":"Junk","role":"junk","synthetic":true}])
+        &json!([{"id":"INBOX","name":"INBOX","role":"inbox","roleSource":"server"},{"id":"Archive","name":"Archive","role":"archive","roleSource":"server"},
+                {"id":"Junk","name":"Junk","role":"junk","roleSource":"name","synthetic":true}])
     );
 }
 
