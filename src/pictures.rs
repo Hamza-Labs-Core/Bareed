@@ -1853,6 +1853,7 @@ pub struct PolicyInput {
     pub from_name: String,
     pub folder: String,
     pub folder_role: String,
+    pub folder_role_source: RoleSource,
     pub provider: ReceivingProvider,
     /// For Generic IMAP accounts, the account's configured IMAP server host used to
     /// match `Authentication-Results` `authserv-id` (exact host or registered domain).
@@ -1864,7 +1865,6 @@ pub struct PolicyInput {
     pub own_tenant: Option<OwnTenant>,
     pub path_hints: PathHints,
     pub has_policy_evidence: bool,
-    #[allow(dead_code)]
     pub own_sender: bool,
     pub html: String,
     pub is_junk: bool,
@@ -2024,6 +2024,7 @@ pub fn policy_input_from_map(
         from_name,
         folder,
         folder_role: folder_role.unwrap_or("").to_owned(),
+        folder_role_source: RoleSource::NameInferred,
         provider,
         trusted_auth_host: String::new(),
         own_domain: String::new(),
@@ -2133,33 +2134,68 @@ pub fn record_is_hard_junk(
     is_hard_junk(is_junk_flag, folder, folder_role, provider, &labels)
 }
 
-/// True only for server-assigned special-use / well-known own-mail folder roles
-/// (`sent`, `sentitems`, `drafts`, `outbox`). Never falls back to user-editable display names.
-pub fn is_own_mail_role(role: &str) -> bool {
-    matches!(
-        role.trim().to_ascii_lowercase().as_str(),
-        "sent" | "sentitems" | "drafts" | "outbox"
-    )
+/// Provenance of a folder's assigned role. Only `Server` (e.g. IMAP RFC 6154 `\Sent`/`\Drafts`)
+/// and `Provider` (Graph well-known / Proton static system folders) are trusted for own-mail
+/// exemptions; `NameInferred` (display-name fallbacks or unverified IMAP configs) fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RoleSource {
+    #[default]
+    NameInferred,
+    Server,
+    Provider,
 }
 
-/// True for Sent, Drafts, or Outbox folders whose messages are authored locally
-/// and never carry receiving-server `Authentication-Results` headers.
-pub fn is_own_mail_folder(folder: &str, role: &str) -> bool {
-    if is_own_mail_role(role) {
-        return true;
+impl RoleSource {
+    pub fn parse(raw: &str, provider: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "server" => Self::Server,
+            "provider" => Self::Provider,
+            "name" => Self::NameInferred,
+            "" => {
+                if matches!(provider, "outlook" | "proton-native" | "sample") {
+                    Self::Provider
+                } else {
+                    Self::NameInferred
+                }
+            }
+            _ => Self::NameInferred,
+        }
     }
-    matches!(
-        folder.trim().to_ascii_lowercase().as_str(),
-        "sent"
-            | "sent items"
-            | "sent mail"
-            | "[gmail]/sent mail"
-            | "[google mail]/sent mail"
-            | "drafts"
-            | "[gmail]/drafts"
-            | "[google mail]/drafts"
-            | "outbox"
-    )
+
+    pub fn is_trusted_for_own_mail(self) -> bool {
+        matches!(self, Self::Server | Self::Provider)
+    }
+}
+
+/// Resolves a folder's `(role, RoleSource)` from an account config JSON object.
+pub fn folder_role_and_source_in_config(config: &Value, folder: &str) -> (String, RoleSource) {
+    let provider = val(config, "/provider");
+    let Some(entry) = config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| val(f, "/id") == folder)
+    else {
+        return (String::new(), RoleSource::NameInferred);
+    };
+    let role = val(entry, "/role").to_lowercase();
+    let src = if role.is_empty() {
+        RoleSource::NameInferred
+    } else {
+        RoleSource::parse(&val(entry, "/roleSource"), &provider)
+    };
+    (role, src)
+}
+
+/// True only for server-assigned special-use or provider well-known own-mail folder roles
+/// (`sent`, `sentitems`, `drafts`, `outbox`). Rejects `RoleSource::NameInferred` and never
+/// falls back to user-editable display names.
+pub fn is_own_mail_role(role: &str, source: RoleSource) -> bool {
+    source.is_trusted_for_own_mail()
+        && matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "sent" | "sentitems" | "drafts" | "outbox"
+        )
 }
 
 fn strip_rfc822_comments(input: &str) -> String {
@@ -3526,7 +3562,7 @@ fn decide_pictures_with_authorship(
     // - Trusted senders (explicit allow, contacts, sent-to correspondents, safe senders)
     //   are allowed.
     if input.ask_before_downloading {
-        if is_own_mail_folder(&input.folder, &input.folder_role) {
+        if input.own_sender && is_own_mail_role(&input.folder_role, input.folder_role_source) {
             return (Decision::Allow, None);
         }
         if trusted_sender(&input.account, &input.sender) {
@@ -4671,13 +4707,21 @@ impl Worker {
                                     job.policy.provider,
                                     &job.policy.labels,
                                 ));
-                        let own = is_own_mail_folder(&job.policy.folder, &job.policy.folder_role);
                         let mut policy = job.policy.clone();
                         policy.account = job.account.clone();
                         policy.sender = job.sender.clone();
                         if policy.html.is_empty() {
                             policy.html = job.html.clone();
                         }
+                        policy.folder_role_source = store
+                            .folder_role_source(&job.account, &policy.folder)
+                            .unwrap_or(RoleSource::NameInferred);
+                        policy.own_sender = crate::avatar::address_photo_eligible(&policy.sender)
+                            && store
+                                .is_own_address(&job.account, &policy.sender)
+                                .unwrap_or(false);
+                        let own =
+                            policy.own_sender && is_own_mail_role(&policy.folder_role, policy.folder_role_source);
                         let auth = if junk {
                             Authorship::Unknown
                         } else {
@@ -4776,6 +4820,13 @@ impl Worker {
                         policy.sender_blocked = sender_blocked;
                         policy.picture_blocked = picture_blocked;
                         policy.ask_before_downloading = ask_before;
+                        policy.folder_role_source = store
+                            .folder_role_source(&job.account, &policy.folder)
+                            .unwrap_or(RoleSource::NameInferred);
+                        policy.own_sender = crate::avatar::address_photo_eligible(&policy.sender)
+                            && store
+                                .is_own_address(&job.account, &policy.sender)
+                                .unwrap_or(false);
 
                         let hard_junk = is_junk_folder(
                             &policy.folder,
@@ -4789,7 +4840,8 @@ impl Worker {
                                 policy.provider,
                                 &policy.labels,
                             ));
-                        own_mail_folder = is_own_mail_folder(&policy.folder, &policy.folder_role);
+                        own_mail_folder = policy.own_sender
+                            && is_own_mail_role(&policy.folder_role, policy.folder_role_source);
 
                         let Judgement {
                             decision: base_decision,
@@ -7078,18 +7130,73 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert!(!store.is_own_address(&account, "stranger@example.test").unwrap());
 
         for (folder, role) in [("sent", "sent"), ("drafts", "drafts"), ("outbox", "outbox")] {
-            let p = PolicyInput {
+            // Genuine own mail in a provider/server-assigned own-mail role stays trusted.
+            let p_own = PolicyInput {
                 account: account.clone(),
-                sender: "stranger@example.test".into(),
+                sender: "me@outlook.com".into(),
                 folder: folder.into(),
                 folder_role: role.into(),
+                folder_role_source: RoleSource::Provider,
+                own_sender: true,
                 provider: ReceivingProvider::Microsoft,
                 has_policy_evidence: false,
                 ask_before_downloading: true,
                 ..Default::default()
             };
-            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow, "{role}");
+            assert_eq!(decide_pictures(&p_own, |_, _| false), Decision::Allow, "{role} own");
+            // Foreign sender dragged into Sent/Drafts/Outbox MUST ask before downloading!
+            let p_foreign = PolicyInput {
+                account: account.clone(),
+                sender: "stranger@example.test".into(),
+                folder: folder.into(),
+                folder_role: role.into(),
+                folder_role_source: RoleSource::Provider,
+                own_sender: false,
+                provider: ReceivingProvider::Microsoft,
+                has_policy_evidence: false,
+                ask_before_downloading: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                decide_pictures(&p_foreign, |_, _| false),
+                Decision::Block(BlockReason::AskBeforeDownloading),
+                "{role} foreign"
+            );
         }
+        // A user-created folder named "Sent Mail" with NameInferred role MUST block remote
+        // pictures under ask_before_downloading (even if From claims own address).
+        let user_sent_mail = PolicyInput {
+            account: account.clone(),
+            sender: "stranger@example.test".into(),
+            folder: "Sent Mail".into(),
+            folder_role: String::new(),
+            folder_role_source: RoleSource::NameInferred,
+            own_sender: false,
+            provider: ReceivingProvider::Generic,
+            has_policy_evidence: false,
+            ask_before_downloading: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pictures(&user_sent_mail, |_, _| false),
+            Decision::Block(BlockReason::AskBeforeDownloading)
+        );
+        let user_sent_name_inferred = PolicyInput {
+            account: account.clone(),
+            sender: "me@outlook.com".into(),
+            folder: "Sent".into(),
+            folder_role: "sent".into(),
+            folder_role_source: RoleSource::NameInferred,
+            own_sender: true,
+            provider: ReceivingProvider::Generic,
+            has_policy_evidence: false,
+            ask_before_downloading: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pictures(&user_sent_name_inferred, |_, _| false),
+            Decision::Block(BlockReason::AskBeforeDownloading)
+        );
         // Under ask_before_downloading, an incoming Inbox message that merely claims
         // the user's own address must NOT auto-trust; only Sent, Drafts and Outbox stay trusted.
         let own_inbox = PolicyInput {

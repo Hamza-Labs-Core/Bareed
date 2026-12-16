@@ -798,7 +798,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -928,6 +928,7 @@ fn workers(
                                     },
                                     "calendar-visibility" => String::new(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
+                                    "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
@@ -1892,6 +1893,24 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }
                 });
                 with_state(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
+            }
+        }
+    });
+    ui.on_add_alias({
+        let weak = ui.as_weak();
+        move |addr| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    w.add_alias(&addr, &ui);
+                });
+            }
+        }
+    });
+    ui.on_remove_alias({
+        let weak = ui.as_weak();
+        move |addr| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.remove_alias(&addr, &ui));
             }
         }
     });

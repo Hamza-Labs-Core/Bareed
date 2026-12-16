@@ -2186,6 +2186,13 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             s.change_folders(account, Some(&event["folders"]), None)?;
             junk = s.junk_folder(account)?;
             meta = s.sync_meta(account);
+        } else if let Some(list) = event["aliases"].as_array() {
+            let aliases: Vec<String> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let _ = s.merge_provider_aliases(account, &aliases);
         } else if let Some(list) = event["masterCategories"].as_array() {
             let cats: Vec<crate::categories::Category> = list
                 .iter()
@@ -3976,6 +3983,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             s.set_signature(account, &signature)?;
             return Ok(json!({"ok":true,"signature":signature}));
+        }
+        "aliases" => {
+            let aliases: Vec<String> = b["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let saved = s.set_aliases(account, &aliases)?;
+            return Ok(json!({"ok":true,"aliases":saved}));
         }
         // The blocked and safe senders lists, from the account's settings.
         "junk-senders" => {

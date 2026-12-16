@@ -127,7 +127,7 @@ impl Client {
             ("3", "Trash", "trash"),
             ("10", "Starred", "starred"),
         ] {
-            folders.push(json!({"id":id,"name":name,"role":role}))
+            folders.push(json!({"id":id,"name":name,"role":role,"roleSource":"provider"}))
         }
         for f in list(&self.get("/core/v4/labels?Type=3")?, "Labels")? {
             let name = f["Path"]
@@ -136,7 +136,7 @@ impl Client {
                 .unwrap_or(f["Name"].as_str().unwrap_or_default());
             folders.push(json!({"id":required(f,"/ID")?,"name":name,"role":""}))
         }
-        folders.push(json!({"id":"5","name":"All Mail","role":"all"}));
+        folders.push(json!({"id":"5","name":"All Mail","role":"all","roleSource":"provider"}));
         Ok((
             folders,
             list(&self.get("/core/v4/labels?Type=1")?, "Labels")?.to_vec(),
@@ -150,6 +150,26 @@ impl Client {
             .map(|l| json!({"id":l["ID"],"displayName":l["Name"],"color":l["Color"]}))
             .collect::<Vec<_>>();
         io.emit(&json!({"masterCategories":categories}))?;
+        // Best-effort refresh of Proton account aliases from `/core/v4/addresses` without
+        // failing sync if unavailable.
+        if let Ok(all) = self.get("/core/v4/addresses") {
+            let mut aliases: Vec<String> = Vec::new();
+            for a in all["Addresses"].as_array().into_iter().flatten() {
+                let addr = val(a, "/Email");
+                if a["Status"] == 1
+                    && !addr.is_empty()
+                    && crate::avatar::address_photo_eligible(&addr)
+                {
+                    let norm = crate::avatar::normalize_email(&addr);
+                    if !norm.is_empty() && !aliases.contains(&norm) {
+                        aliases.push(norm);
+                    }
+                }
+            }
+            if !aliases.is_empty() {
+                io.emit(&json!({"aliases": aliases}))?;
+            }
+        }
         Ok((folders, labels))
     }
     fn describe(

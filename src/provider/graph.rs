@@ -526,7 +526,7 @@ impl Graph {
         if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
             if let Some((id, name)) = junk_folder {
                 let name = if name.is_empty() { "Junk Email".to_owned() } else { name };
-                out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE,"verified":true}));
+                out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE,"roleSource":"provider","verified":true}));
             }
         }
         Ok(out)
@@ -542,7 +542,11 @@ impl Graph {
         self.pages(path, &[], |f| {
             let id = val(&f, "/id");
             let name = format!("{prefix}{}", val(&f, "/displayName"));
-            let mut row = json!({"id":id,"name":name,"role":roles.get(&id).copied().unwrap_or("")});
+            let role = roles.get(&id).copied().unwrap_or("");
+            let mut row = json!({"id":id,"name":name,"role":role});
+            if !role.is_empty() {
+                row["roleSource"] = json!("provider");
+            }
             if matches!(roles.get(&id), Some(&"trash" | &"junk")) {
                 row["verified"] = json!(true);
             }

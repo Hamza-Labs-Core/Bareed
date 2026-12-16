@@ -280,30 +280,33 @@ component Avatar inherits Rectangle {
         accessible-role: none;
     }
 }
-component ChipRemoveButton inherits Rectangle {
+component ChipRemoveButton inherits FocusScope {
     in property <string> label;
     callback trigger;
-    width: 18px;
-    height: 18px;
-    border-radius: 9px;
-    border-width: rc-keys.has-focus ? 2px : 0px;
-    border-color: rc-keys.has-focus ? Colors.accent : transparent;
-    background: rc-rm.has-hover || rc-keys.has-focus ? Colors.hover : transparent;
-    forward-focus: rc-keys;
+    width: 24px;
+    height: 24px;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.trigger(); }
-    Text { text: "×"; color: rc-keys.has-focus ? Colors.ink : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
-    rc-keys := FocusScope {
-        key-pressed(e) => {
-            if (e.text == Key.Return || e.text == " ") {
-                root.trigger();
-                return accept;
-            }
-            return reject;
+    key-pressed(e) => {
+        if (e.text == Key.Return || e.text == " ") {
+            root.trigger();
+            return accept;
         }
+        return reject;
     }
-    rc-rm := TouchArea { mouse-cursor: pointer; clicked => { root.trigger(); } }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: root.has-focus ? Colors.accent : transparent;
+        background: rc-rm.has-hover || root.has-focus ? Colors.hover : transparent;
+        Text { text: "×"; color: root.has-focus ? Colors.ink : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+    }
+    rc-rm := TouchArea { width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.trigger(); } }
 }
 component RecipientChipBar inherits FlexboxLayout {
     in property <[RecipientChip]> chips;
@@ -315,7 +318,7 @@ component RecipientChipBar inherits FlexboxLayout {
     alignment: start;
     for chip in root.chips: Rectangle {
         height: 26px;
-        width: min(240px, rc-lbl.preferred-width + 60px);
+        width: min(240px, rc-lbl.preferred-width + 62px);
         clip: true;
         border-radius: 13px;
         background: Colors.chip;
@@ -326,9 +329,9 @@ component RecipientChipBar inherits FlexboxLayout {
             flex-wrap: no-wrap;
             cross-axis-alignment: center;
             alignment: start;
-            padding-left: Dir.rtl ? 6px : 3px;
-            padding-right: Dir.rtl ? 3px : 6px;
-            spacing: 5px;
+            padding-left: 3px;
+            padding-right: 3px;
+            spacing: 4px;
             Avatar {
                 size: 20px;
                 photo: chip.avatar-photo;
@@ -346,7 +349,7 @@ component RecipientChipBar inherits FlexboxLayout {
                 font-size: 11.5px;
                 vertical-alignment: center;
                 overflow: elide;
-                max-width: 182px;
+                max-width: 176px;
                 horizontal-stretch: 1;
             }
             ChipRemoveButton {
@@ -757,6 +760,10 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> preview-blocks;
     in-out property <bool> has-quote;
     in-out property <string> editor-body; in property <[string]> form-actions;
+    in property <[string]> alias-chips;
+    in-out property <string> alias-input;
+    callback add-alias(string);
+    callback remove-alias(string);
     in property <string> release-version;
     in property <string> update-status;
     in property <string> available;
@@ -916,6 +923,7 @@ export component Desktop inherits Window {
         if (id == "New folder") { return @tr("New folder"); }
         if (id == "Add account") { return @tr("Add account"); }
         if (id == "Enable directory photos") { return @tr("Enable directory photos"); }
+        if (id == "Aliases") { return @tr("Aliases"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
@@ -2661,7 +2669,6 @@ export component Desktop inherits Window {
                                 border-width: 1px;
                                 border-color: Colors.edge;
                                 border-radius: 6px;
-                                opacity: root.autocomplete-stale ? 0.55 : 1.0;
                                 accessible-role: list;
                                 accessible-item-count: root.autocomplete-items.length;
                                 VerticalLayout { padding: 4px; spacing: 2px;
@@ -2674,6 +2681,8 @@ export component Desktop inherits Window {
                                         background: !root.autocomplete-stale && (self.highlighted || sug-hit.has-hover) ? Colors.hover : transparent;
                                         accessible-role: list-item;
                                         accessible-label: sug.name + " " + sug.address;
+                                        accessible-enabled: !root.autocomplete-stale;
+                                        accessible-description: root.autocomplete-stale ? @tr("Updating suggestions") : "";
                                         accessible-item-selectable: !root.autocomplete-stale;
                                         accessible-item-selected: self.highlighted;
                                         accessible-item-index: j;
@@ -2747,6 +2756,76 @@ export component Desktop inherits Window {
                                 has-photo: root.contact-has-photo;
                                 initials: root.contact-photo-initials;
                                 label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                            }
+                        }
+                        if root.form == "Aliases": VerticalLayout { spacing: 10px;
+                            Label {
+                                text: @tr("Add extra email addresses that belong to this account so replies from Sent recognize your own mail.");
+                                color: Colors.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.alias-chips.length == 0: Label {
+                                text: @tr("No aliases added yet.");
+                                color: Colors.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.alias-chips.length > 0: FlexboxLayout {
+                                flex-direction: Dir.row;
+                                flex-wrap: wrap;
+                                spacing: 6px;
+                                alignment: start;
+                                for addr in root.alias-chips: Rectangle {
+                                    height: 26px;
+                                    width: min(320px, al-lbl.preferred-width + 40px);
+                                    clip: true;
+                                    border-radius: 13px;
+                                    background: Colors.chip;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    FlexboxLayout {
+                                        flex-direction: Dir.row;
+                                        flex-wrap: no-wrap;
+                                        cross-axis-alignment: center;
+                                        alignment: start;
+                                        padding-left: Dir.rtl ? 3px : 10px;
+                                        padding-right: Dir.rtl ? 10px : 3px;
+                                        spacing: 4px;
+                                        al-lbl := Text {
+                                            text: addr;
+                                            color: Colors.chip-ink;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            max-width: 274px;
+                                            horizontal-stretch: 1;
+                                        }
+                                        ChipRemoveButton {
+                                            label: @tr("Remove {}", addr);
+                                            trigger => { root.remove-alias(addr); }
+                                        }
+                                    }
+                                }
+                            }
+                            FlexboxLayout {
+                                flex-direction: Dir.row;
+                                flex-wrap: no-wrap;
+                                alignment: stretch;
+                                spacing: 6px;
+                                height: 34px;
+                                LineEdit {
+                                    text <=> root.alias-input;
+                                    placeholder-text: "alias@example.com";
+                                    horizontal-alignment: left;
+                                    accessible-label: @tr("Alias email address");
+                                    horizontal-stretch: 1;
+                                    accepted(s) => { root.add-alias(s); }
+                                }
+                                Action {
+                                    text: @tr("Add");
+                                    trigger => { root.add-alias(root.alias-input); }
+                                }
                             }
                         }
                         if root.form-attach: VerticalLayout {spacing:5px;

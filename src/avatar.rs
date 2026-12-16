@@ -745,8 +745,9 @@ impl AvatarPolicy {
             &other.folder_role,
             ReceivingProvider::Generic,
         );
-        let self_own = pictures::is_own_mail_folder(&self.folder, &self.folder_role);
-        let other_own = pictures::is_own_mail_folder(&other.folder, &other.folder_role);
+        let self_own = pictures::is_own_mail_role(&self.folder_role, pictures::RoleSource::Server);
+        let other_own =
+            pictures::is_own_mail_role(&other.folder_role, pictures::RoleSource::Server);
         let (folder, folder_role) = if self_junk {
             (self.folder.clone(), self.folder_role.clone())
         } else if other_junk {
@@ -799,8 +800,18 @@ fn remote_photo_allowed(
     if store.is_picture_blocked(account, address).unwrap_or(false) {
         return false;
     }
+    let (cfg_role, cfg_role_source) =
+        pictures::folder_role_and_source_in_config(config, &policy.folder);
+    let eff_role = if policy.folder_role.is_empty() {
+        cfg_role.as_str()
+    } else {
+        policy.folder_role.as_str()
+    };
+    let is_trusted_own = address_photo_eligible(address)
+        && store.is_own_address(account, address).unwrap_or(false)
+        && pictures::is_own_mail_role(eff_role, cfg_role_source);
     if store.ask_before_pictures().unwrap_or(false)
-        && !pictures::is_own_mail_folder(&policy.folder, &policy.folder_role)
+        && !is_trusted_own
         && !store.trusted_sender(account, address).unwrap_or(false)
     {
         return false;

@@ -630,8 +630,10 @@ pub struct Workspace {
     shown_thread_open: std::collections::HashSet<String>,
     focus: String,
     focus_open: bool,
-    /// The account the open signature or automatic replies form is for.
+    /// The account the open signature, aliases, or automatic replies form is for.
     settings_account: String,
+    /// Editable list of alias email addresses while the Aliases dialog is open.
+    alias_edit: Vec<String>,
     /// Paged editor state while the Junk email settings dialog is open.
     junk_edit: Option<crate::junk::PagedSenders>,
     /// Accounts with an in-flight `junk-senders` save so overlapping saves are prevented.
@@ -836,6 +838,7 @@ impl Workspace {
             focus: String::new(),
             focus_open: true,
             settings_account: String::new(),
+            alias_edit: Vec::new(),
             junk_edit: None,
             junk_saving: Default::default(),
             junk_versions,
@@ -942,8 +945,9 @@ impl Workspace {
         let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
             || crate::pictures::record_is_hard_junk(&self.selected, &role, provider);
         let detail_addr = val(&self.selected, "/from/emailAddress/address");
-        let is_own =
-            self.is_own_account_address(&acct, &detail_addr) && crate::pictures::is_own_mail_role(&role);
+        let role_src = self.folder_role_source_in(&acct, &folder);
+        let is_own = self.is_own_account_address(&acct, &detail_addr)
+            && crate::pictures::is_own_mail_role(&role, role_src);
         let has_current_evidence = self.selected["policyEvidenceVersion"].as_u64()
             == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
         let needs_enrichment = !is_junk
@@ -1060,7 +1064,10 @@ impl Workspace {
                 )
             } else {
                 let susp = e.suspicious || is_junk;
-                let known = e.verdict_known || crate::pictures::is_own_mail_folder(&f, &r);
+                let role_src = self.folder_role_source_in(acct, &f);
+                let is_own = self.is_own_account_address(acct, &e.address)
+                    && crate::pictures::is_own_mail_role(&r, role_src);
+                let known = e.verdict_known || is_own;
                 (susp, known && !susp, e.authorship)
             };
         avatar::AvatarPolicy {
@@ -1085,8 +1092,11 @@ impl Workspace {
                 (s || is_junk, a && !is_junk, auth.merge_conservative(item_auth))
             } else {
                 let susp = m["suspicious"] == true || is_junk;
-                let known =
-                    m["verdictKnown"] == true || crate::pictures::is_own_mail_folder(&folder, &role);
+                let role_src = self.folder_role_source_in(acct, &folder);
+                let raw_from = val(m, "/from/emailAddress/address");
+                let is_own = self.is_own_account_address(acct, &raw_from)
+                    && crate::pictures::is_own_mail_role(&role, role_src);
+                let known = m["verdictKnown"] == true || is_own;
                 (susp, known && !susp, item_auth)
             };
         avatar::AvatarPolicy {
@@ -1115,17 +1125,26 @@ impl Workspace {
         self.accounts
             .iter()
             .find(|a| a.id == acct)
-            .is_some_and(|a| avatar::normalize_email(&a.email) == norm)
+            .is_some_and(|a| {
+                avatar::normalize_email(&a.email) == norm
+                    || a.aliases.iter().any(|al| {
+                        avatar::address_photo_eligible(al) && avatar::normalize_email(al) == norm
+                    })
+            })
     }
     /// Own-mail exemption for compose source floors: applies ONLY when the source message's
     /// normalized From is one of the account's own addresses/aliases AND it lives in a
-    /// server-assigned own-mail role (`sent`/`sentitems`/`drafts`/`outbox`), never on
-    /// arbitrary user-named folders or foreign senders dragged into Sent/Drafts.
-    fn policy_is_clean_own_mail(p: &avatar::AvatarPolicy, own_from: bool) -> bool {
+    /// trusted server- or provider-assigned own-mail role (`sent`/`sentitems`/`drafts`/`outbox`),
+    /// never on name-inferred IMAP folders or foreign senders dragged into Sent/Drafts.
+    fn policy_is_clean_own_mail(
+        p: &avatar::AvatarPolicy,
+        role_source: crate::pictures::RoleSource,
+        own_from: bool,
+    ) -> bool {
         own_from
             && !p.suspicious
             && p.pictures_allowed
-            && crate::pictures::is_own_mail_role(&p.folder_role)
+            && crate::pictures::is_own_mail_role(&p.folder_role, role_source)
     }
     fn autocomplete_avatar_policy(&self, addr: &str, avatar_eligible: bool) -> avatar::AvatarPolicy {
         let norm = avatar::normalize_email(addr);
@@ -1146,17 +1165,19 @@ impl Workspace {
         }
         let mut policy = avatar::AvatarPolicy::trusted_surface();
         if let Some(ref src) = self.compose_source {
+            let src_role_src = self.folder_role_source_in(&src.account, &src.policy.folder);
             if !src.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&src.policy, src.own_from)
+                && !Self::policy_is_clean_own_mail(&src.policy, src_role_src, src.own_from)
                 && src.addresses.iter().any(|a| a == &norm)
             {
                 policy = policy.merge_conservative(&src.policy);
             }
         }
         for ((_, a), pref) in &self.compose_prefilled_policies {
+            let pref_role_src = self.folder_role_source_in(&pref.source_account, &pref.policy.folder);
             if a == &norm
                 && !pref.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&pref.policy, pref.own_from)
+                && !Self::policy_is_clean_own_mail(&pref.policy, pref_role_src, pref.own_from)
             {
                 policy = policy.merge_conservative(&pref.policy);
             }
@@ -1171,12 +1192,13 @@ impl Workspace {
     fn source_record_avatar_policy(&self, acct: &str, id: &str, v: &Value) -> avatar::AvatarPolicy {
         let folder = val(v, "/folder");
         let role = self.folder_role_of(&folder).to_owned();
+        let role_src = self.folder_role_source_in(acct, &folder);
         let provider = self.receiving_provider();
         let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
             || crate::pictures::record_is_hard_junk(v, &role, provider);
         let raw_from = val(v, "/from/emailAddress/address");
-        let is_own =
-            self.is_own_account_address(acct, &raw_from) && crate::pictures::is_own_mail_role(&role);
+        let is_own = self.is_own_account_address(acct, &raw_from)
+            && crate::pictures::is_own_mail_role(&role, role_src);
         let record_susp = self.record_is_suspicious(v) || v["suspicious"] == true;
         let record_auth = self.record_authorship(v);
         let sender_addr = avatar::normalize_email(&raw_from);
@@ -1368,7 +1390,8 @@ impl Workspace {
             .compose_prefilled_policies
             .get(&(field_idx, norm.clone()))
             .map(|pref| {
-                if Self::policy_is_clean_own_mail(&pref.policy, pref.own_from) {
+                let pref_role_src = self.folder_role_source_in(&pref.source_account, &pref.policy.folder);
+                if Self::policy_is_clean_own_mail(&pref.policy, pref_role_src, pref.own_from) {
                     avatar::AvatarPolicy::trusted_surface()
                 } else {
                     pref.policy.clone()
@@ -1376,8 +1399,9 @@ impl Workspace {
             })
             .unwrap_or_else(avatar::AvatarPolicy::trusted_surface);
         if let Some(ref src) = self.compose_source {
+            let src_role_src = self.folder_role_source_in(&src.account, &src.policy.folder);
             if !src.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&src.policy, src.own_from)
+                && !Self::policy_is_clean_own_mail(&src.policy, src_role_src, src.own_from)
                 && src.addresses.iter().any(|a| a == &norm)
             {
                 policy = policy.merge_conservative(&src.policy);
@@ -1503,10 +1527,16 @@ impl Workspace {
                     own_from: s["ownFrom"] == true,
                 })
             });
-            // Reconcile restored provenance against BOTH the current source record on disk
-            // (surviving restarts when `message_verdicts` is empty) and any live in-memory
-            // verdict, in BOTH directions (allowed -> denied AND pending -> clean Signed).
+            // Fail closed on persisted `ownFrom`: clear `own_from = false` on both
+            // `source` and every `prefilled` entry before reconciling, and restore
+            // `true` ONLY when `src.account == acct` AND the live source record still
+            // exists on disk AND still passes `is_own_account_address` + clean trusted
+            // own-mail role checks.
+            for (_, pref) in &mut prefilled {
+                pref.own_from = false;
+            }
             if let Some(ref mut src) = source {
+                src.own_from = false;
                 if src.account == acct {
                     let current_rec = self
                         .avatars
@@ -1516,12 +1546,6 @@ impl Workspace {
                     let live_policy = if let Some(ref rec) = current_rec {
                         let raw_from = val(rec, "/from/emailAddress/address");
                         live_own_from = self.is_own_account_address(&acct, &raw_from);
-                        src.own_from = live_own_from;
-                        for (_, pref) in &mut prefilled {
-                            if pref.source_account == src.account && pref.source_id == src.id {
-                                pref.own_from = live_own_from;
-                            }
-                        }
                         let norm_from = avatar::normalize_email(&raw_from);
                         if !norm_from.is_empty() && !src.addresses.contains(&norm_from) {
                             src.addresses.push(norm_from);
@@ -1551,6 +1575,7 @@ impl Workspace {
                         }
                     };
                     if let Some(live_pol) = live_policy {
+                        let live_role_src = self.folder_role_source_in(&acct, &live_pol.folder);
                         let merged_susp = src.policy.suspicious
                             || live_pol.suspicious
                             || live_pol.authorship == avatar::AuthorshipVerdict::Failed;
@@ -1573,7 +1598,9 @@ impl Workspace {
                                     }
                                 }
                             }
-                        } else if Self::policy_is_clean_own_mail(&live_pol, live_own_from) {
+                        } else if current_rec.is_some()
+                            && Self::policy_is_clean_own_mail(&live_pol, live_role_src, live_own_from)
+                        {
                             if !src.policy.suspicious {
                                 src.own_from = true;
                                 src.policy = live_pol;
@@ -2428,6 +2455,61 @@ impl Workspace {
         }
         self.refresh_recipient_chips(ui);
     }
+    /// Validates and adds an alias email address to the open Aliases dialog.
+    /// Returns `true` when the alias was added cleanly, or `false` after setting a status error.
+    pub fn add_alias(&mut self, raw: &str, ui: &Desktop) -> bool {
+        if ui.get_form() != "Aliases" {
+            return false;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !avatar::address_photo_eligible(trimmed) {
+            ui.set_status(crate::i18n::tr("Enter a valid email address.").into());
+            return false;
+        }
+        let Some(norm) = crate::junk::normalize_address(trimmed) else {
+            ui.set_status(crate::i18n::tr("Enter a valid email address.").into());
+            return false;
+        };
+        let primary = self
+            .accounts
+            .iter()
+            .find(|a| a.id == self.settings_account)
+            .map(|a| avatar::normalize_email(&a.email))
+            .unwrap_or_default();
+        if !primary.is_empty() && norm == primary {
+            ui.set_status(
+                crate::i18n::tr("That is already the primary address for this account.").into(),
+            );
+            return false;
+        }
+        if self
+            .alias_edit
+            .iter()
+            .any(|a| avatar::normalize_email(a) == norm)
+        {
+            ui.set_status(crate::i18n::tr("That alias is already listed.").into());
+            return false;
+        }
+        self.alias_edit.push(norm);
+        ui.set_alias_chips(model(
+            self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
+        ));
+        ui.set_alias_input("".into());
+        ui.set_status("".into());
+        true
+    }
+    /// Removes an alias chip from the open Aliases dialog.
+    pub fn remove_alias(&mut self, address: &str, ui: &Desktop) {
+        if ui.get_form() != "Aliases" {
+            return;
+        }
+        let target = avatar::normalize_email(address);
+        self.alias_edit.retain(|a| avatar::normalize_email(a) != target);
+        ui.set_alias_chips(model(
+            self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
+        ));
+        ui.set_status("".into());
+    }
     /// Accepts a compose autocomplete suggestion into field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
     /// Only replaces the trailing token when it matches the active query that produced the
     /// open suggestions, preventing stale autocomplete clicks from overwriting an existing recipient.
@@ -2590,6 +2672,20 @@ impl Workspace {
             .find(|f| f.0 == folder)
             .map(|f| f.2.as_str())
             .unwrap_or("")
+    }
+    fn folder_role_source_in(&self, acct: &str, folder: &str) -> crate::pictures::RoleSource {
+        let acc = self
+            .accounts
+            .iter()
+            .find(|a| a.id == acct)
+            .unwrap_or_else(|| self.current());
+        if let Some(&src) = acc.folder_role_sources.get(folder) {
+            return src;
+        }
+        if acc.folders.iter().any(|f| f.0 == folder) {
+            return crate::pictures::RoleSource::parse("", &acc.provider);
+        }
+        crate::pictures::RoleSource::NameInferred
     }
     fn selected_is_hard_junk(&self) -> bool {
         self.selected.is_object()
@@ -4652,8 +4748,9 @@ impl Workspace {
             let provider = self.receiving_provider();
             let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
                 || crate::pictures::record_is_hard_junk(&self.selected, &role, provider);
-            let is_own =
-                self.is_own_account_address(&acct, &detail_addr) && crate::pictures::is_own_mail_role(&role);
+            let role_src = self.folder_role_source_in(&acct, &folder);
+            let is_own = self.is_own_account_address(&acct, &detail_addr)
+                && crate::pictures::is_own_mail_role(&role, role_src);
             let has_current_evidence = self.selected["policyEvidenceVersion"].as_u64()
                 == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
             let needs_enrichment = !is_junk
@@ -4788,9 +4885,9 @@ impl Workspace {
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash"],
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) if dir_consent_missing => {
-                &["Add account", "Enable directory photos", "Signature", "Automatic replies", "Junk email", "Remove account"]
+                &["Add account", "Enable directory photos", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
             }
-            ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Junk email", "Remove account"],
+            ("Accounts", true) => &["Add account", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
@@ -4995,6 +5092,9 @@ impl Workspace {
         ui.set_contact_has_photo(false);
         ui.set_contact_photo_preview(slint::Image::default());
         ui.set_contact_photo_initials("".into());
+        self.alias_edit.clear();
+        ui.set_alias_chips(model(vec![]));
+        ui.set_alias_input("".into());
     }
     pub fn close_form(&mut self, ui: &Desktop) {
         if matches!(ui.get_form().as_str(), "View message source" | "Message details") {
@@ -5011,6 +5111,9 @@ impl Workspace {
         self.fields.clear();
         self.editing.clear();
         self.junk_edit = None;
+        self.alias_edit.clear();
+        ui.set_alias_chips(model(vec![]));
+        ui.set_alias_input("".into());
         self.draft_base = Value::Null;
         self.compose_files.clear();
         self.compose_bytes = 0;
@@ -5395,7 +5498,7 @@ impl Workspace {
                     ui.set_form_title(crate::i18n::tr1("Respond to {}", &subject).into());
                 }
             }
-            "Signature" | "Automatic replies" | "Junk email" | "Junk email options…" => {
+            "Aliases" | "Signature" | "Automatic replies" | "Junk email" | "Junk email options…" => {
                 // The Accounts page acts on the account picked there; elsewhere on the one shown.
                 let target = if self.section == "Accounts" { self.picked_account.clone() } else { self.current().id.clone() };
                 let kind = if action == "Junk email options…" { "Junk email" } else { action };
@@ -6233,6 +6336,17 @@ impl Workspace {
                 if action != expected { return Err(crate::i18n::tr("Confirm the action first.").into()); }
                 return Ok(Some(self.draft_base.clone()));
             }
+            "Aliases" => {
+                let pending = ui.get_alias_input().to_string();
+                if !pending.trim().is_empty() && !self.add_alias(&pending, ui) {
+                    return Ok(None);
+                }
+                return Ok(Some(json!({
+                    "op": "aliases",
+                    "account": self.settings_account,
+                    "body": {"aliases": self.alias_edit},
+                })));
+            }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
@@ -6609,6 +6723,20 @@ impl Workspace {
             );
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
+        if action == "Aliases" {
+            self.dialog(ui, "Aliases", vec![], None, &["Cancel", "Save"]);
+            self.settings_account = acc.id.clone();
+            self.alias_edit = acc.aliases.clone();
+            ui.set_alias_chips(model(
+                self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
+            ));
+            ui.set_alias_input("".into());
+            ui.set_form_height(360.0);
+            ui.set_form_title(
+                crate::i18n::tr1("Aliases for {}", &crate::bidi::safe_address(&acc.email)).into(),
+            );
+            return Ok(None);
+        }
         if action == "Junk email" {
             if self.junk_saving.contains(&acc.id) {
                 return Err(crate::i18n::tr("Wait for the previous Junk email settings save to finish.").into());
@@ -6746,6 +6874,16 @@ impl Workspace {
                 Ok(sig) => acc.signature = sig,
                 Err(_) => return,
             },
+            "aliases" => {
+                if let Some(arr) = v["aliases"].as_array() {
+                    acc.aliases = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+                return;
+            }
             "junk-senders" | "sender" => {
                 if !newest_junk_senders(&mut self.junk_versions, account, v) {
                     return;

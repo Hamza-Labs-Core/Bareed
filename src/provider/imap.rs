@@ -1099,12 +1099,16 @@ pub fn remote_key(folder: &str, validity: u64, uid: u64) -> String {
 }
 pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
     let proton = config["provider"] == "proton";
+    let has_gmail_ext = config["provider"] == "imap" && c.has("X-GM-EXT-1");
     let (prefix, _) = c.namespace()?;
-    let mut out = vec![];
-    // Folders named like a junk folder at the top of the personal namespace,
-    // for a server that marks none \Junk.
-    let mut junk_named = vec![];
-    for (flags, delim, name) in c.list()? {
+    let listed = c.list()?;
+    // Pass 1: collect selectable folders and record which special-use roles the server
+    // explicitly advertised via RFC 6154 flags so a user-created folder named "Sent" or
+    // "Drafts" can NEVER usurp or duplicate a server-assigned role.
+    let mut parsed: Vec<(Vec<String>, HashSet<String>, String, String, String, &'static str)> =
+        Vec::with_capacity(listed.len());
+    let mut seen_server_roles: HashSet<String> = HashSet::new();
+    for (flags, delim, name) in listed {
         let tags: HashSet<String> = flags
             .iter()
             .map(|f| f.trim_start_matches('\\').to_lowercase())
@@ -1117,22 +1121,50 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             .find(|r| tags.contains(*r))
             .unwrap_or("")
             .to_owned();
-        let lower = name.to_lowercase();
+        let mut role_source: &'static str = if !role.is_empty() {
+            seen_server_roles.insert(role.clone());
+            "server"
+        } else {
+            ""
+        };
         // RFC 6154 allows read-only virtual All mailboxes. Only Gmail's
         // label model makes moving to All an Inbox removal.
-        if config["provider"] == "imap" && c.has("X-GM-EXT-1") && role.is_empty() && flags.iter().any(|f| f.eq_ignore_ascii_case(r"\All")) {
+        if has_gmail_ext && role.is_empty() && flags.iter().any(|f| f.eq_ignore_ascii_case(r"\All")) {
             role = "all".into();
+            role_source = "server";
+            seen_server_roles.insert("all".into());
         }
-        if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent"].contains(&lower.as_str()) {
+        parsed.push((flags, tags, delim, name, role, role_source));
+    }
+    let mut out = vec![];
+    // Folders named like a junk folder at the top of the personal namespace,
+    // for a server that marks none \Junk.
+    let mut junk_named = vec![];
+    // Pass 2: apply name fallbacks ONLY when no folder in the LIST carries that special-use
+    // flag, and tag them `"roleSource": "name"` so security gates fail closed on them.
+    for (_flags, tags, delim, name, mut role, mut role_source) in parsed {
+        let lower = name.to_lowercase();
+        if role.is_empty() && lower == "inbox" {
+            role = "inbox".into();
+            role_source = "server";
+        } else if role.is_empty()
+            && ["archive", "trash", "drafts", "sent"].contains(&lower.as_str())
+            && !seen_server_roles.contains(lower.as_str())
+        {
             role = lower.clone();
+            role_source = "name";
         }
         if proton && !delim.is_empty() && lower.starts_with(&format!("labels{}", delim.to_lowercase())) {
             role = "label".into();
+            role_source = "provider";
         }
         if role.is_empty() && crate::junk::junk_name(&name, &prefix) {
             junk_named.push(out.len());
         }
         let mut row = json!({"id":name,"name":name,"role":role});
+        if !role_source.is_empty() {
+            row["roleSource"] = json!(role_source);
+        }
         if tags.contains("trash") || tags.contains("junk") || tags.contains("spam") {
             row["verified"] = json!(true);
         }
@@ -1151,10 +1183,13 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
     // on the server when mail is first moved there.
     if !out.iter().any(|f| matches!(val(f, "/role").as_str(), "junk" | "spam")) {
         match junk_named.first() {
-            Some(&i) => out[i]["role"] = json!(crate::junk::ROLE),
+            Some(&i) => {
+                out[i]["role"] = json!(crate::junk::ROLE);
+                out[i]["roleSource"] = json!("name");
+            }
             None => {
                 let name = format!("{prefix}Junk");
-                out.push(json!({"id":name,"name":name,"role":crate::junk::ROLE,"synthetic":true}));
+                out.push(json!({"id":name,"name":name,"role":crate::junk::ROLE,"roleSource":"name","synthetic":true}));
             }
         }
     }

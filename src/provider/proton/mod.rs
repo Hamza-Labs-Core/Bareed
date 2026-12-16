@@ -379,9 +379,20 @@ impl Client {
         }
         let keys = self.unlock(&users)?;
         let (folders, _) = self.labels()?;
-        Ok(
-            json!({"provider":"proton-native","homeId":required(&users,"/User/ID")?,"email":keys.email,"oauth":*self.auth.borrow(),"folders":folders}),
-        )
+        let primary_norm = crate::avatar::normalize_email(&keys.email);
+        let aliases: Vec<String> = keys
+            .all_emails
+            .into_iter()
+            .filter(|a| a != &primary_norm)
+            .collect();
+        Ok(json!({
+            "provider": "proton-native",
+            "homeId": required(&users, "/User/ID")?,
+            "email": keys.email,
+            "aliases": aliases,
+            "oauth": *self.auth.borrow(),
+            "folders": folders
+        }))
     }
 }
 pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {

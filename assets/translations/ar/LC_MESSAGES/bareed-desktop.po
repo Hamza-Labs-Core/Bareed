@@ -3783,3 +3783,36 @@ msgstr "معلومات الإصدار قديمة"
 
 msgid "Missing release publication time"
 msgstr "وقت نشر الإصدار مفقود"
+
+msgid "Updating suggestions"
+msgstr "جارٍ تحديث الاقتراحات"
+
+msgid "Aliases"
+msgstr "العناوين البديلة"
+
+msgid "Aliases for {}"
+msgstr "العناوين البديلة لحساب {}"
+
+msgid "Add extra email addresses that belong to this account so replies from Sent recognize your own mail."
+msgstr "أضف عناوين بريد إلكتروني إضافية تابعة لهذا الحساب حتى تتعرف الردود من المرسلة على بريدك الخاص."
+
+msgid "No aliases added yet."
+msgstr "لم تتم إضافة عناوين بديلة بعد."
+
+msgid "Alias email address"
+msgstr "عنوان البريد الإلكتروني البديل"
+
+msgid "Add"
+msgstr "إضافة"
+
+msgid "Enter a valid email address."
+msgstr "أدخل عنوان بريد إلكتروني صالحاً."
+
+msgid "That is already the primary address for this account."
+msgstr "هذا هو بالفعل العنوان الأساسي لهذا الحساب."
+
+msgid "That alias is already listed."
+msgstr "هذا العنوان البديل مدرج بالفعل."
+
+msgid "Aliases saved."
+msgstr "تم حفظ العناوين البديلة."
