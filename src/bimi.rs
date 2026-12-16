@@ -3690,6 +3690,9 @@ pub struct UiLogoUpdate {
 #[derive(Clone)]
 pub struct CachedUiLogo {
     pub rgba_png: Option<Vec<u8>>,
+    /// Precomputed SHA-256 digest of `rgba_png` (computed once in `deliver_batch`),
+    /// avoiding per-refresh PNG cloning, decoding, and hashing on the UI thread.
+    pub png_digest: [u8; 32],
     pub verified: bool,
     pub verified_org: String,
     /// Normalized (trimmed, lowercase) sender From address this cached entry is bound to.
@@ -3702,6 +3705,15 @@ pub struct CachedUiLogo {
     pub invalidation_gen: u64,
     pub policy_epoch: u64,
     pub message_stamp: u64,
+}
+
+/// Lightweight, zero-PNG-clone metadata view of a fresh positive `CachedUiLogo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedUiLogoMeta {
+    pub png_digest: [u8; 32],
+    pub verified: bool,
+    pub verified_org: String,
+    pub expires_at: i64,
 }
 
 struct QueueState {
@@ -3742,6 +3754,8 @@ pub struct Worker {
     shutdown: Arc<AtomicBool>,
     #[cfg(test)]
     processed_probes: Arc<(Mutex<usize>, Condvar)>,
+    #[cfg(test)]
+    after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -3794,6 +3808,9 @@ impl Worker {
         let shutdown = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let processed_probes = Arc::new((Mutex::new(0usize), Condvar::new()));
+        #[cfg(test)]
+        let after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(Mutex::new(None));
 
         let mut threads = Vec::with_capacity(MAX_CONCURRENT_LOOKUPS);
         for _ in 0..MAX_CONCURRENT_LOOKUPS {
@@ -3809,6 +3826,8 @@ impl Worker {
             let shutdown = shutdown.clone();
             #[cfg(test)]
             let processed_probes = processed_probes.clone();
+            #[cfg(test)]
+            let after_dequeue_hook = after_dequeue_hook.clone();
             let on_ready = on_ready.clone();
             threads.push(std::thread::spawn(move || {
                 Self::worker_loop(
@@ -3824,6 +3843,8 @@ impl Worker {
                     shutdown,
                     #[cfg(test)]
                     processed_probes,
+                    #[cfg(test)]
+                    after_dequeue_hook,
                     on_ready,
                 );
             }));
@@ -3839,6 +3860,8 @@ impl Worker {
             shutdown,
             #[cfg(test)]
             processed_probes,
+            #[cfg(test)]
+            after_dequeue_hook,
             threads,
         }
     }
@@ -3866,6 +3889,13 @@ impl Worker {
             if !paused {
                 cv.notify_all();
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_after_dequeue_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.after_dequeue_hook.lock() {
+            *slot = Some(Box::new(hook));
         }
     }
 
@@ -3899,6 +3929,67 @@ impl Worker {
             return false;
         }
         self.store.bimi_effective_stamp(account, message_id, sender) == expected_stamp
+    }
+
+    /// Zero-PNG-clone metadata lookup for unchanged-list and unchanged-detail
+    /// UI refreshes. Returns `Some` ONLY for fresh positive entries matching
+    /// sender, generation, policy epoch, and effective stamp without cloning
+    /// or decoding `rgba_png`.
+    pub fn cached_meta_for_message_with_sender(
+        &self,
+        account: &str,
+        message_id: &str,
+        sender: &str,
+    ) -> Option<CachedUiLogoMeta> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let norm_sender = sender.trim().to_ascii_lowercase();
+        if norm_sender.is_empty() {
+            return None;
+        }
+        if self.store.is_bimi_message_pending(account, message_id) {
+            return None;
+        }
+        let gen = self.invalidation_gen.load(Ordering::Acquire);
+        let policy_epoch = self.store.bimi_policy_epoch();
+        let msg_stamp = self
+            .store
+            .bimi_effective_stamp(account, message_id, &norm_sender);
+        if self.store.is_bimi_message_pending(account, message_id)
+            || self
+                .store
+                .bimi_effective_stamp(account, message_id, &norm_sender)
+                != msg_stamp
+        {
+            return None;
+        }
+        let now = now_unix_secs();
+        let meta = {
+            let mut mc = self.message_cache.lock().ok()?;
+            let entry = mc.get(&(account.to_owned(), message_id.to_owned()))?;
+            if entry.rgba_png.is_some()
+                && !entry.sender_address.is_empty()
+                && entry.sender_address == norm_sender
+                && entry.invalidation_gen == gen
+                && entry.policy_epoch == policy_epoch
+                && entry.message_stamp == msg_stamp
+                && entry.expires_at > now
+            {
+                Some(CachedUiLogoMeta {
+                    png_digest: entry.png_digest,
+                    verified: entry.verified,
+                    verified_org: entry.verified_org.clone(),
+                    expires_at: entry.expires_at,
+                })
+            } else {
+                None
+            }
+        }?;
+        if self.store.is_bimi_message_pending(account, message_id) {
+            return None;
+        }
+        Some(meta)
     }
 
     /// Synchronous, lock-light lookup for the UI thread (zero disk I/O).
@@ -4153,22 +4244,30 @@ impl Worker {
         if q.shutdown {
             return;
         }
+        // Single O(|to_queue| + |waiters|) pass to prune stale waiters whose
+        // folder/name/role/provider/sender changed, dropping emptied Vec entries.
+        if !q.waiting_for_domain.is_empty() {
+            let incoming: HashMap<(&str, &str), &RowProbe> = to_queue
+                .iter()
+                .map(|((acct, id), p)| ((acct.as_str(), id.as_str()), p))
+                .collect();
+            q.waiting_for_domain.retain(|_, waiters| {
+                waiters.retain(|(w, _, _)| {
+                    let Some(probe) = incoming.get(&(w.account.as_str(), w.message_id.as_str()))
+                    else {
+                        return true;
+                    };
+                    !(w.folder != probe.folder
+                        || w.folder_name != probe.folder_name
+                        || w.folder_role != probe.folder_role
+                        || w.provider != probe.provider
+                        || w.sender_address != probe.sender_address)
+                });
+                !waiters.is_empty()
+            });
+        }
         let mut added = false;
         for (key, probe) in to_queue {
-            // If this message was coalesced behind an in-flight domain lookup with
-            // stale folder/role/name metadata, drop the stale waiter so it cannot
-            // deliver under the old classification.
-            for waiters in q.waiting_for_domain.values_mut() {
-                waiters.retain(|(w, _, _)| {
-                    !(w.account == key.0
-                        && w.message_id == key.1
-                        && (w.folder != probe.folder
-                            || w.folder_name != probe.folder_name
-                            || w.folder_role != probe.folder_role
-                            || w.provider != probe.provider
-                            || w.sender_address != probe.sender_address))
-                });
-            }
             if q.queued_messages.contains(&key) {
                 if let Some(existing) = q
                     .pending
@@ -4218,6 +4317,7 @@ impl Worker {
         enabled: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         #[cfg(test)] processed_probes: Arc<(Mutex<usize>, Condvar)>,
+        #[cfg(test)] after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
         on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
     ) {
         #[cfg(test)]
@@ -4258,20 +4358,27 @@ impl Worker {
                 if q.shutdown {
                     return;
                 }
-                q.pending.pop_front()
+                let p = q.pending.pop_front();
+                // Remove dedup key under the SAME queue lock as `pop_front` so a
+                // recovery probe arriving at the dequeue boundary can never see
+                // the key as queued without a pending entry to replace.
+                if let Some(ref popped) = p {
+                    q.queued_messages
+                        .remove(&(popped.account.clone(), popped.message_id.clone()));
+                }
+                p
             };
             let Some(probe) = probe else { continue };
             #[cfg(test)]
-            let _probe_done = ProbeDoneGuard(&processed_probes);
-            let msg_key = (probe.account.clone(), probe.message_id.clone());
-            // Prune `queued_messages` on dequeue so later auth header arrival or
-            // retry is never permanently blocked.
+            if let Some(hook) = after_dequeue_hook
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
             {
-                let (lock, _) = &*queue;
-                if let Ok(mut q) = lock.lock() {
-                    q.queued_messages.remove(&msg_key);
-                }
+                hook();
             }
+            #[cfg(test)]
+            let _probe_done = ProbeDoneGuard(&processed_probes);
 
             let start_gen = invalidation_gen.load(Ordering::Acquire);
             let start_policy_epoch = store.bimi_policy_epoch();
@@ -4623,6 +4730,7 @@ impl Worker {
         } else {
             return;
         };
+        let digest = png_opt.as_deref().map(png_digest).unwrap_or([0u8; 32]);
         let verified = png_opt.is_some() && resolved.verified;
         let verified_org = if verified {
             resolved.verified_org.clone()
@@ -4669,6 +4777,7 @@ impl Worker {
                     (p.account.clone(), p.message_id.clone()),
                     CachedUiLogo {
                         rgba_png: png_opt.clone(),
+                        png_digest: digest,
                         verified,
                         verified_org: verified_org.clone(),
                         sender_address: norm_auth.clone(),
@@ -8290,6 +8399,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "msg-a".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&[1, 2, 3]),
                     rgba_png: Some(vec![1, 2, 3]),
                     verified: true,
                     verified_org: "Acme".into(),
@@ -9776,6 +9886,7 @@ mod tests {
                 mc.insert(
                     (acct.into(), id.into()),
                     CachedUiLogo {
+                        png_digest: png_digest(&png),
                         rgba_png: Some(png.clone()),
                         verified: true,
                         verified_org: org.into(),
@@ -11556,6 +11667,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-junk-cached".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -12725,6 +12837,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-role".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -13006,6 +13119,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-sync".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -13020,6 +13134,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-evict".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -13034,6 +13149,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-fast".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -13229,6 +13345,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-pend".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -13382,6 +13499,7 @@ mod tests {
             mc.insert(
                 (acct.into(), "m-open".into()),
                 CachedUiLogo {
+                    png_digest: png_digest(&png),
                     rgba_png: Some(png),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -14506,22 +14624,613 @@ mod tests {
             "reading pane must regain verified logo after renaming Junk -> Projects"
         );
 
-        // 4. Also verify unchanged-list cached-positive restoration directly when
-        //    the row is blank (e.g. after toggling logos off/on or rapid UI hide/show
-        //    while worker cache still holds a fresh eligible positive).
+        // 4. Also verify unchanged-list AND unchanged-detail cached-positive restoration
+        //    directly when surfaces are blank while worker cache holds a fresh eligible
+        //    positive, AND confirm write counts stay constant across repeated refreshes.
         ui.set_show_sender_logos(false);
         ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
             .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
         assert!(!ui.get_rows().row_data(0).unwrap().has_logo);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+
+        // First test unchanged-detail fast-path restoration directly (without `present`).
         ui.set_show_sender_logos(true);
-        ws.present(entries, vec![mk_acct("Projects")], vec![], (0, 0), &ui)
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert!(
+            ui.get_sender_has_logo()
+                && ui.get_sender_verified()
+                && ui.get_sender_verified_org() == "Acme Corp",
+            "unchanged-detail fast path must restore eligible cached positive onto blank reader"
+        );
+
+        // Now run `present` to restore list row too, then verify repeated refreshes
+        // perform zero redundant reader writes.
+        ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
             .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
         assert!(
             ui.get_rows().row_data(0).unwrap().has_logo
                 && ui.get_rows().row_data(0).unwrap().verified
                 && ui.get_rows().row_data(0).unwrap().verified_org == "Acme Corp",
             "unchanged-list branch must restore eligible fresh cached positive onto unbadged row"
         );
+        assert!(
+            ui.get_sender_has_logo()
+                && ui.get_sender_verified()
+                && ui.get_sender_verified_org() == "Acme Corp",
+            "reader must remain restored with verified logo"
+        );
         assert!(ws.bimi_shown_contains(acct, "m-ren"));
+
+        let writes_before = ws.bimi_detail_write_count();
+        for _ in 0..2 {
+            ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
+                .unwrap();
+            ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        }
+        assert_eq!(
+            ws.bimi_detail_write_count(),
+            writes_before,
+            "repeated unchanged refreshes must not trigger redundant reader writes"
+        );
+    }
+
+    #[test]
+    fn tdd_r10_1_reader_cache_miss_clears_list_row_and_tracking_together() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r10-1";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-r10-1",
+                serde_json::json!({
+                    "id": "m-r10-1", "remote": "rem-r10-1", "folder": "INBOX", "subject": "Notice",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-r10-1".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-r10-1", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let entries = vec![crate::store::Entry {
+            id: "m-r10-1".into(),
+            title: "Notice".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            ..Default::default()
+        }];
+        // Step 1: List row displays the cached verified positive (before detail render).
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            ui.get_rows().row_data(0).unwrap().has_logo && ui.get_rows().row_data(0).unwrap().verified,
+            "list row must start with cached verified logo"
+        );
+        assert!(ws.bimi_shown_contains(acct, "m-r10-1"));
+
+        // Step 2: A policy-header commit enters the pending window BEFORE detail render
+        // (`apply_detail_sender_avatar`) reads the cache.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sw = store.clone();
+        let writer = std::thread::spawn(move || {
+            Store::set_after_bimi_commit_before_bump_hook(entered_tx, release_rx);
+            sw.cache_policy_headers(
+                acct,
+                "m-r10-1",
+                "rem-r10-1",
+                &serde_json::json!({
+                    "spamFlag": "YES",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                }),
+            )
+            .unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("pending commit must start between list restore and detail render");
+
+        // Step 3: Detail render misses cache while commit is pending -> MUST clear
+        // BOTH the reader AND the matching list row together with `bimi_shown`.
+        let msg_json = serde_json::json!({
+            "id": "m-r10-1",
+            "folder": "INBOX",
+            "subject": "Notice",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+        ws.show_detail(0, msg_json, &ui).unwrap();
+
+        let row0 = ui.get_rows().row_data(0).unwrap();
+        assert_eq!(row0.has_logo, ui.get_sender_has_logo());
+        assert_eq!(row0.verified, ui.get_sender_verified());
+        assert!(
+            !row0.has_logo && !row0.verified && row0.verified_org.is_empty(),
+            "reader cache miss must also clear the matching list row so no badge is stranded"
+        );
+        assert!(
+            !ui.get_sender_has_logo()
+                && !ui.get_sender_verified()
+                && ui.get_sender_verified_org().is_empty(),
+            "reader must stay unbadged on cache miss"
+        );
+        assert!(
+            !ws.bimi_shown_contains(acct, "m-r10-1"),
+            "shared bimi_shown key must be removed with nothing badged left untracked"
+        );
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn tdd_r10_3_recovery_probe_at_dequeue_boundary_is_not_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R10DequeueMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r10-3";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [
+                        ["INBOX", "Inbox", "inbox", false],
+                        ["F_DEQ", "Custom", "custom", false]
+                    ]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-deq",
+                serde_json::json!({
+                    "id": "m-deq", "remote": "rem-deq", "folder": "F_DEQ", "subject": "Dequeue",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            1003,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let vmc_server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                vmc_server.url("/acme.pem")
+            ),
+            86400,
+        );
+
+        let (del_tx, del_rx) = std::sync::mpsc::channel::<Vec<UiLogoUpdate>>();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store,
+            Arc::new(dns),
+            Arc::new(DualServer(vmc_server, crl_server)),
+            anchors,
+            Arc::new(move |upds, _| {
+                let _ = del_tx.send(upds);
+            }),
+        ));
+
+        // Hold dequeue, enqueue stale Junk probe, and fire a Normal recovery probe
+        // immediately at the post-dequeue boundary (right after `queue` lock drops).
+        worker.set_test_pause_dequeue(true);
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-deq".into(),
+            folder: "F_DEQ".into(),
+            folder_name: "Custom".into(),
+            folder_role: "junk".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+
+        let (check_tx, check_rx) = std::sync::mpsc::channel::<bool>();
+        let wh = worker.clone();
+        worker.set_after_dequeue_hook(move || {
+            // Re-pause dequeue so the newly enqueued recovery probe waits until the
+            // dequeued junk probe finishes, keeping the test 100% deterministic.
+            wh.set_test_pause_dequeue(true);
+            wh.enqueue(vec![RowProbe {
+                account: acct.into(),
+                message_id: "m-deq".into(),
+                folder: "F_DEQ".into(),
+                folder_name: "Custom".into(),
+                folder_role: "custom".into(),
+                provider: ReceivingProvider::Gmail,
+                sender_address: "a@acme.example".into(),
+            }]);
+            let queued_normal = {
+                let (lock, _) = &*wh.queue;
+                lock.lock()
+                    .unwrap()
+                    .pending
+                    .iter()
+                    .any(|p| p.message_id == "m-deq" && p.folder_role == "custom")
+            };
+            let _ = check_tx.send(queued_normal);
+        });
+
+        // Release dequeue so the junk probe pops and hits the post-dequeue hook.
+        worker.set_test_pause_dequeue(false);
+        assert!(
+            check_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("post-dequeue hook must fire"),
+            "recovery probe arriving right after dequeue must NOT be dropped as already queued"
+        );
+        // Wait for the popped junk probe to complete first, then release the queued normal probe.
+        assert!(
+            worker.wait_processed_at_least(1, Duration::from_secs(5)),
+            "popped junk probe must finish"
+        );
+        worker.set_test_pause_dequeue(false);
+        assert!(
+            worker.wait_processed_at_least(2, Duration::from_secs(5)),
+            "recovery normal probe must finish"
+        );
+
+        let mut got_positive = false;
+        let dl = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < dl {
+            let Some(rem) = dl.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if let Ok(batch) = del_rx.recv_timeout(rem) {
+                if batch
+                    .iter()
+                    .any(|u| u.message_id == "m-deq" && u.rgba_png.is_some() && u.verified)
+                {
+                    got_positive = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            got_positive,
+            "recovery probe queued at dequeue boundary must deliver verified positive"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-deq", "a@acme.example")
+                .is_some_and(|c| c.verified && !c.folder_junk),
+            "cache must hold the recovered non-junk verified positive"
+        );
+    }
+
+    #[test]
+    fn tdd_r10_6_waiter_pruned_when_requeued_as_junk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R10WaiterPruneMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r10-6";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [
+                        ["INBOX", "Inbox", "inbox", false],
+                        ["F_WAIT", "Custom", "custom", false]
+                    ]
+                }),
+            )
+            .unwrap();
+        for id in ["leader-1", "waiter-2"] {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id, "remote": format!("rem-{id}"), "folder": "F_WAIT", "subject": "Hi",
+                        "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                        "authHeaders": [{
+                            "kind": "auth",
+                            "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                            "aboveBoundary": true
+                        }]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        }
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            1006,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let vmc_server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+
+        struct GatedDns {
+            bimi_txt: String,
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl DnsResolver for GatedDns {
+            fn lookup_txt(
+                &self,
+                name: &str,
+                _cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+                if name == "_dmarc.acme.example" {
+                    self.entered.store(true, Ordering::Release);
+                    let dl = std::time::Instant::now() + Duration::from_secs(5);
+                    while !self.release.load(Ordering::Acquire) && std::time::Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Ok(vec![TxtRecord {
+                        text: "v=DMARC1; p=reject; pct=100".into(),
+                        ttl: 86400,
+                    }]);
+                }
+                if name == "default._bimi.acme.example" {
+                    return Ok(vec![TxtRecord {
+                        text: self.bimi_txt.clone(),
+                        ttl: 86400,
+                    }]);
+                }
+                Err(DnsError::NxDomain)
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let dns = Arc::new(GatedDns {
+            bimi_txt: format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                vmc_server.url("/acme.pem")
+            ),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+
+        let delivered_pos: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let del_bg = delivered_pos.clone();
+        let worker = Worker::with_backends_and_anchors(
+            store,
+            dns,
+            Arc::new(DualServer(vmc_server, crl_server)),
+            anchors,
+            Arc::new(move |upds, _| {
+                let mut g = del_bg.lock().unwrap();
+                for u in upds {
+                    if u.rgba_png.is_some() {
+                        g.push(u.message_id);
+                    }
+                }
+            }),
+        );
+
+        let mk_probe = |id: &str, role: &str| RowProbe {
+            account: acct.into(),
+            message_id: id.into(),
+            folder: "F_WAIT".into(),
+            folder_name: "Custom".into(),
+            folder_role: role.into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        };
+
+        // 1. Start leader-1 and wait until it is blocked in DNS lookup.
+        worker.enqueue(vec![mk_probe("leader-1", "custom")]);
+        let dl_enter = std::time::Instant::now() + Duration::from_secs(3);
+        while !entered.load(Ordering::Acquire) && std::time::Instant::now() < dl_enter {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::Acquire), "leader-1 must enter DNS lookup");
+
+        // 2. Park waiter-2 in `waiting_for_domain` behind leader-1.
+        worker.enqueue(vec![mk_probe("waiter-2", "custom")]);
+        let dl_park = std::time::Instant::now() + Duration::from_secs(3);
+        let mut parked = false;
+        while std::time::Instant::now() < dl_park {
+            let (lock, _) = &*worker.queue;
+            if lock
+                .lock()
+                .unwrap()
+                .waiting_for_domain
+                .get("acme.example|default|org")
+                .is_some_and(|v| v.iter().any(|(p, _, _)| p.message_id == "waiter-2"))
+            {
+                parked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(parked, "waiter-2 must park in waiting_for_domain behind leader-1");
+
+        // 3. Re-enqueue waiter-2 with a Junk role: MUST prune waiter-2 from
+        //    `waiting_for_domain` AND drop the now-empty domain entry.
+        worker.enqueue(vec![mk_probe("waiter-2", "junk")]);
+        {
+            let (lock, _) = &*worker.queue;
+            let q = lock.lock().unwrap();
+            assert!(
+                !q.waiting_for_domain.contains_key("acme.example|default|org"),
+                "pruning the sole waiter must drop the empty waiting_for_domain entry"
+            );
+        }
+
+        // 4. Release leader-1 and wait for leader-1 + parked waiter-2 + junk waiter-2.
+        release.store(true, Ordering::Release);
+        assert!(
+            worker.wait_processed_at_least(3, Duration::from_secs(5)),
+            "leader-1 and pruned junk waiter-2 must complete"
+        );
+        let dl_pos = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < dl_pos {
+            if delivered_pos.lock().unwrap().iter().any(|id| id == "leader-1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let pos = delivered_pos.lock().unwrap().clone();
+        assert!(
+            pos.iter().any(|id| id == "leader-1"),
+            "leader-1 must still receive its verified positive logo; got {pos:?}"
+        );
+        assert!(
+            !pos.iter().any(|id| id == "waiter-2"),
+            "pruned waiter-2 re-queued as Junk must NEVER receive a positive logo; got {pos:?}"
+        );
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            let c = mc
+                .get(&(acct.into(), "waiter-2".into()))
+                .expect("waiter-2 must have a cached junk negative entry");
+            assert!(c.rgba_png.is_none());
+            assert!(c.folder_junk, "waiter-2 cache entry must record folder_junk=true");
+        }
     }
 }
