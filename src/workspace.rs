@@ -15094,6 +15094,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         update_timers_and_animations();
         assert_eq!(shortcut_submits.borrow().as_slice(), ["Cancel"]);
         assert!(ui.get_form().is_empty(), "Escape must cancel in-flight non-destructive Save");
+        let _ = ui.window().take_snapshot();
 
         // 2. Escape during in-flight destructive Delete (form_lock_dismiss == true) keeps dialog open.
         shortcut_submits.borrow_mut().clear();
@@ -15421,12 +15422,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             v.command("Mail").unwrap();
             v.run(Lane::List);
             v.ui.set_status("".into());
+            let (mail_view, mail_form) = (v.w.view_version.saturating_sub(1), v.w.form_version);
             let _ = crate::complete_server_rules_job(
                 &mut v.w,
                 &v.ui,
                 "a",
-                v.w.view_version.saturating_sub(1),
-                v.w.form_version,
+                mail_view,
+                mail_form,
                 None,
                 Ok(json!({
                     "createConfirmed": true,
