@@ -2001,7 +2001,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 with_state(|w| w.set_contact_photo(None, &ui));
                 return;
             }
-            let (form_ver, photo_gen) = with_state(|w| w.begin_contact_photo_pick());
+            let mut pick_token = None;
+            with_state(|w| {
+                pick_token = Some(w.begin_contact_photo_pick());
+            });
+            let Some((form_ver, photo_gen)) = pick_token else { return };
             let dialog = rfd::AsyncFileDialog::new()
                 .set_title(i18n::tr("Choose contact photo"))
                 .add_filter("Images", &["png", "jpg", "jpeg"])
