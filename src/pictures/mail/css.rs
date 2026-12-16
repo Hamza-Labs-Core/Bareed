@@ -226,6 +226,110 @@ fn sides(v: &str, each: impl Fn(&str) -> Option<String>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// The parts of a list between its commas, outside any brackets.
+fn listed(v: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (at, c) in v.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth <= 0 => {
+                parts.push(v[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(v[start..].trim());
+    parts
+}
+
+/// `linear-gradient(to right, #111 0%, #333 100%)` as the side it runs
+/// to and its first and last colours: `1 #111111 #333333`. The side is 0
+/// for down, 1 for right, 2 for up and 3 for left; an angle is the nearest
+/// of them. The stops in between are not kept.
+fn gradient(part: &str) -> Option<String> {
+    let lower = part.trim().trim_end_matches(',').to_ascii_lowercase();
+    let (inner, old) = match lower.strip_prefix("linear-gradient(") {
+        Some(rest) => (rest, false),
+        None => (lower.strip_prefix("-webkit-linear-gradient(")?, true),
+    };
+    let inner = inner.strip_suffix(')')?;
+    let mut parts = listed(inner);
+    if parts.len() > 16 {
+        return None;
+    }
+    let mut side = 0;
+    let first = *parts.first()?;
+    let named = |words: &str| {
+        // The first side named wins: `to bottom right` runs down.
+        words.split_ascii_whitespace().find_map(|w| match w {
+            "bottom" => Some(0),
+            "right" => Some(1),
+            "top" => Some(2),
+            "left" => Some(3),
+            _ => None,
+        })
+    };
+    if let Some(to) = first.strip_prefix("to ") {
+        side = named(to)?;
+        parts.remove(0);
+    } else if let Some(angle) = first.strip_suffix("deg").and_then(|n| n.trim().parse::<f32>().ok()) {
+        if !angle.is_finite() {
+            return None;
+        }
+        // In the old form 0 runs to the right and angles turn the other way.
+        let angle = if old { 90. - angle } else { angle };
+        side = match ((angle.rem_euclid(360.) + 45.) / 90.) as i32 % 4 {
+            0 => 2,
+            1 => 1,
+            2 => 0,
+            _ => 3,
+        };
+        parts.remove(0);
+    } else if old && color(first.split_ascii_whitespace().next()?).is_none() {
+        // The old form names the side it starts from.
+        side = (named(first)? + 2) % 4;
+        parts.remove(0);
+    }
+    // A stop is a colour and then, perhaps, where it stands.
+    let stop = |part: &str| {
+        let end = match part.find('(') {
+            Some(open) if part[..open].bytes().all(|b| b.is_ascii_alphabetic()) => part.find(')')? + 1,
+            _ => part.find(|c: char| c.is_ascii_whitespace()).unwrap_or(part.len()),
+        };
+        color(&part[..end])
+    };
+    let colours: Vec<u32> = parts.iter().filter_map(|part| stop(part)).collect();
+    if colours.len() < 2 || colours.len() != parts.len() {
+        return None;
+    }
+    Some(format!("{side} #{:06x} #{:06x}", colours[0], colours[colours.len() - 1]))
+}
+
+/// Where a picture behind a box sits: `center` in its middle, `top` in
+/// the middle of its top edge, or `start` at its top left corner, which
+/// is also what any other place is read as.
+fn placed(words: &[&str]) -> &'static str {
+    let middle = |w: &str| matches!(w, "center" | "50%");
+    let named = |w: &str| matches!(w, "left" | "right" | "top" | "bottom" | "center");
+    let sideways = words.iter().any(|w| matches!(*w, "left" | "right"))
+        || words.first().is_some_and(|w| !named(w) && !middle(w));
+    let upright = words.iter().any(|w| matches!(*w, "top" | "bottom"))
+        || words.get(1).is_some_and(|w| !named(w) && !middle(w));
+    match (words.is_empty() || sideways, upright) {
+        (true, _) => "start",
+        (false, true) => "top",
+        (false, false) => "center",
+    }
+}
+
+/// The colour half way between two.
+fn between(a: u32, b: u32) -> u32 {
+    [16, 8, 0].iter().fold(0, |rgb, shift| rgb << 8 | (((a >> shift) & 255) + ((b >> shift) & 255)) / 2)
+}
+
 fn property(name: &str, value: &str) -> Option<String> {
     let value = value.trim();
     if matches!(name, "font-family" | "face") {
@@ -362,6 +466,24 @@ fn property(name: &str, value: &str) -> Option<String> {
         "background-repeat" if matches!(v, "repeat" | "repeat-x" | "repeat-y" | "no-repeat") => {
             Some(value)
         }
+        // How a picture behind a box fills it. Only the whole-box forms are
+        // kept: a size in lengths says nothing the painter can use.
+        "background-size" => {
+            let mut words = v.split_ascii_whitespace();
+            match (words.next()?, words.next()) {
+                ("cover", None) => Some("cover".into()),
+                ("contain", None) => Some("contain".into()),
+                ("100%", Some("100%")) => Some("fill".into()),
+                ("auto", _) => Some("auto".into()),
+                _ => None,
+            }
+        }
+        // A picture behind a box starts at its top left corner or sits in
+        // its middle. Nothing in between is told apart.
+        "background-position" => Some(placed(&v.split_ascii_whitespace().collect::<Vec<_>>()).into()),
+        // Word hides what says this. A browser does not, and neither does
+        // the reader: it is only kept as a sign of what the author meant.
+        "mso-hide" if v == "all" => Some(value),
         "background" | "background-color" | "bgcolor" if matches!(v, "transparent" | "none") => {
             Some("none".into())
         }
@@ -542,7 +664,32 @@ fn parse_declarations(css: &str, recover: bool) -> String {
                     if !word.is_empty() {
                         parts.push(word);
                     }
+                    // Where the picture sits, from the words that say so.
+                    if key == "background" {
+                        let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+                        let words: Vec<&str> = lower
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|w| matches!(*w, "left" | "right" | "top" | "bottom" | "center"))
+                            .collect();
+                        if !words.is_empty() {
+                            out.push(format!("background-position:{}", placed(&words)));
+                        }
+                    }
                     for part in parts.iter().take(8) {
+                        // A gradient is painted over the colour between
+                        // its ends, which is what text on it is read against.
+                        if let Some(run) = gradient(part) {
+                            let mut ends = run.split(" #").skip(1).filter_map(|c| u32::from_str_radix(c, 16).ok());
+                            if let (Some(from), Some(to)) = (ends.next(), ends.next()) {
+                                out.push(format!("background-color:#{:06x}", between(from, to)));
+                                out.push(format!("gradient:{run}"));
+                            }
+                            continue;
+                        }
+                        if key == "background" && matches!(part.to_ascii_lowercase().as_str(), "cover" | "contain") {
+                            out.push(format!("background-size:{}", part.to_ascii_lowercase()));
+                        }
                         for k in ["background-color", "background-repeat"] {
                             if let Some(v) = property(k, part) {
                                 out.push(format!("{k}:{v}"))
@@ -609,6 +756,78 @@ fn desktop_media(query: &str) -> bool {
         }
         valid
     })
+}
+
+/// `screen and (max-width:600px)`: the widest pane the rules are for, or
+/// None when the query asks anything else. Such rules are stored with
+/// that width and only take hold in a pane no wider than it.
+fn narrow_media(query: &str) -> Option<i32> {
+    let mut widest: Option<i32> = None;
+    for branch in query.split(',') {
+        let branch = branch.trim();
+        let branch = branch.strip_prefix("only ").unwrap_or(branch).trim();
+        let mut found = None;
+        let mut valid = true;
+        for (index, term) in branch.split("and").enumerate() {
+            let term = term.trim();
+            if index == 0 && matches!(term, "screen" | "all") {
+                continue;
+            }
+            let inner = term
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.split_once(':'));
+            match inner {
+                Some((name, value)) if found.is_none() && matches!(name.trim(), "max-width" | "max-device-width") => {
+                    match number(value.trim()) {
+                        Some(n) if (NARROWEST..=WIDEST).contains(&n) => found = Some(n),
+                        _ => valid = false,
+                    }
+                }
+                _ => valid = false,
+            }
+        }
+        if let (true, Some(n)) = (valid, found) {
+            widest = Some(widest.map_or(n, |w| w.max(n)));
+        }
+    }
+    widest
+}
+
+/// A rule for narrow panes is believed between these widths.
+const NARROWEST: i32 = 240;
+const WIDEST: i32 = 1024;
+
+thread_local! {
+    /// How wide the pane is that declarations are read for. Rules stored
+    /// for narrow panes take hold at or under their width. Unset, as when
+    /// a message is read before any pane is known, none of them does.
+    static PANE: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+    /// The widths the declarations read so far were stored for.
+    static BREAKS: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While this lives, declarations are read for a pane of one width.
+pub(super) struct Pane(f32);
+
+impl Pane {
+    pub(super) fn of(width: f32) -> Self {
+        BREAKS.with(|breaks| breaks.borrow_mut().clear());
+        Self(PANE.with(|pane| pane.replace(width)))
+    }
+
+    /// The widths rules were stored for in what was read, widest first.
+    pub(super) fn breaks(&self) -> Vec<i32> {
+        let mut breaks = BREAKS.with(|breaks| breaks.borrow().clone());
+        breaks.sort_unstable_by(|a, b| b.cmp(a));
+        breaks
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        PANE.with(|pane| pane.set(self.0));
+    }
 }
 
 const RULE_BYTES: usize = 768;
@@ -678,7 +897,7 @@ fn identifier(name: &str) -> bool {
 
 // Keep the desktop variant stable while the pane resizes. Narrow panes
 // shrink the desktop column. Do not leak nested mobile overrides.
-fn rules(css: &str, result: &mut Stylesheet, media: bool) {
+fn rules(css: &str, result: &mut Stylesheet, media: bool, under: Option<i32>) {
     let mut rest = css;
     while let Some((selector, body)) = rest.split_once('{') {
         let mut depth = 1;
@@ -698,11 +917,24 @@ fn rules(css: &str, result: &mut Stylesheet, media: bool) {
         let body = &body[..end];
         if let Some(query) = selector.to_ascii_lowercase().strip_prefix("@media") {
             if !media && desktop_media(query) {
-                rules(body, result, true);
+                rules(body, result, true, None);
+            } else if let (false, Some(width)) = (media, narrow_media(query)) {
+                rules(body, result, true, Some(width));
             }
             continue;
         }
         let supported = declarations(body);
+        // A rule for narrow panes says so on each of its declarations. It
+        // brings no picture: what is fetched does not depend on the pane.
+        let supported = match under {
+            Some(width) => supported
+                .split(';')
+                .filter(|d| !d.is_empty() && !d.starts_with("picture:"))
+                .map(|d| format!("@{width}/{d}"))
+                .collect::<Vec<_>>()
+                .join(";"),
+            None => supported,
+        };
         if supported.is_empty() || supported.len() > RULE_BYTES {
             continue;
         }
@@ -778,7 +1010,7 @@ pub(crate) fn classes(html: &str) -> Stylesheet {
         rest = comment.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
     }
     clean.push_str(rest);
-    rules(&clean, &mut result, false);
+    rules(&clean, &mut result, false, None);
     result
 }
 
@@ -847,11 +1079,34 @@ pub(super) fn cascade<'a>(
     tag: &'a html5ever::tokenizer::Tag,
     mut set: impl FnMut(&'a str, &'a str),
 ) {
+    let pane = PANE.with(|pane| pane.get());
     for important in [false, true] {
         for key in ["data-reader", "class", "style"] {
             if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
                 for rule in a.value.split(';') {
                     if let Some((k, v)) = rule.split_once(':') {
+                        // `@600/width`: only in a pane no wider than 600.
+                        let k = match k.strip_prefix('@') {
+                            Some(rest) => {
+                                let Some((width, k)) = rest.split_once('/') else {
+                                    continue;
+                                };
+                                let Ok(width) = width.parse::<i32>() else {
+                                    continue;
+                                };
+                                BREAKS.with(|breaks| {
+                                    let mut breaks = breaks.borrow_mut();
+                                    if !breaks.contains(&width) && breaks.len() < 16 {
+                                        breaks.push(width);
+                                    }
+                                });
+                                if pane > width as f32 {
+                                    continue;
+                                }
+                                k
+                            }
+                            None => k,
+                        };
                         if important == v.ends_with("!important") {
                             set(k, v.trim_end_matches("!important"));
                         }
@@ -885,4 +1140,105 @@ pub(crate) fn background(tag: &html5ever::tokenizer::Tag) -> Option<String> {
     .ok()?;
     picture_id(&src)?;
     Some(src)
+}
+
+/// How a browser would lay a document out, by its doctype.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    NoQuirks,
+    Limited,
+    Quirks,
+}
+
+/// Read the doctype the way the HTML standard does. A document without
+/// one, or with one of the old ones, is laid out in quirks mode.
+pub(crate) fn mode(html: &str) -> Mode {
+    let mut rest = html.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    // Comments and processing instructions may stand before the doctype.
+    loop {
+        let skipped = if rest.starts_with("<!--") {
+            rest.find("-->").map(|end| &rest[end + 3..])
+        } else if rest.starts_with("<?") {
+            rest.find('>').map(|end| &rest[end + 1..])
+        } else {
+            None
+        };
+        match skipped {
+            Some(after) => rest = after.trim_start(),
+            None => break,
+        }
+    }
+    let head = rest.get(..9).unwrap_or("");
+    if !head.eq_ignore_ascii_case("<!doctype") {
+        return Mode::Quirks;
+    }
+    let Some(end) = rest.find('>') else {
+        return Mode::Quirks;
+    };
+    let said = rest[9..end].to_ascii_lowercase();
+    let said = said.trim();
+    let (name, ids) = said.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((said, ""));
+    if name != "html" {
+        return Mode::Quirks;
+    }
+    let ids = ids.trim();
+    // The identifiers are quoted one after the other.
+    let mut quoted = Vec::new();
+    let mut tail = ids;
+    while let Some(open) = tail.find(['"', '\'']) {
+        let mark = tail[open..].chars().next().unwrap_or('"');
+        let Some(close) = tail[open + 1..].find(mark) else {
+            break;
+        };
+        quoted.push(&tail[open + 1..open + 1 + close]);
+        tail = &tail[open + close + 2..];
+    }
+    let (public, system) = if ids.starts_with("public") {
+        (quoted.first().copied(), quoted.get(1).copied())
+    } else if ids.starts_with("system") {
+        (None, quoted.first().copied())
+    } else {
+        (None, None)
+    };
+    const QUIRKY: &[&str] = &[
+        "+//silmaril//dtd html pro v0r11 19970101//",
+        "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+        "-//ietf//dtd html",
+        "-//metrius//dtd metrius presentational//",
+        "-//microsoft//dtd internet explorer",
+        "-//netscape comm. corp.//dtd",
+        "-//o'reilly and associates//dtd html",
+        "-//sq//dtd html 2.0 hotmetal + extensions//",
+        "-//softquad",
+        "-//spyglass//dtd html 2.0 extended//",
+        "-//sun microsystems corp.//dtd hotjava",
+        "-//w3c//dtd html 3",
+        "-//w3c//dtd html 4.0 frameset//",
+        "-//w3c//dtd html 4.0 transitional//",
+        "-//w3c//dtd html experimental",
+        "-//w3c//dtd w3 html//",
+        "-//w3o//dtd w3 html",
+        "-//webtechs//dtd mozilla html",
+    ];
+    const OLD: &[&str] = &["-//w3c//dtd html 4.01 frameset//", "-//w3c//dtd html 4.01 transitional//"];
+    const LIMITED: &[&str] = &["-//w3c//dtd xhtml 1.0 frameset//", "-//w3c//dtd xhtml 1.0 transitional//"];
+    if system == Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+        return Mode::Quirks;
+    }
+    match public {
+        Some(id) if matches!(id, "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en" | "html") => {
+            Mode::Quirks
+        }
+        Some(id) if QUIRKY.iter().any(|prefix| id.starts_with(prefix)) => Mode::Quirks,
+        Some(id) if OLD.iter().any(|prefix| id.starts_with(prefix)) => {
+            if system.is_some() {
+                Mode::Limited
+            } else {
+                Mode::Quirks
+            }
+        }
+        Some(id) if LIMITED.iter().any(|prefix| id.starts_with(prefix)) => Mode::Limited,
+        _ => Mode::NoQuirks,
+    }
 }

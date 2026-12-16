@@ -31,8 +31,19 @@ export struct MailItem {
     text:styled-text, label:string, link:string, family:string, size:float, weight:int,
     italic:bool, tracking:float, factor:float, nowrap:bool, charwrap:bool, align:int,
     light:color, dark:color, authored:bool, link-light:color, link-dark:color, picture:image, failed:bool,
+    // What the dark theme paints when it adapts the message: its surfaces,
+    // its lines and its text. They come with the page, so the first frame
+    // is already in the colours the reader is to see.
+    background-dark:color, stroke-dark:color, adapted:color, link-adapted:color,
+    // A gradient: 0 none, then the side it runs to: 1 down, 2 right, 3 up, 4 left.
+    sweep:int, shade-a:color, shade-b:color, shade-a-dark:color, shade-b-dark:color,
+    // The picture behind a box: 0 at its own size, 1 covering the box, 2
+    // whole inside it, 3 stretched; 0 from the top left corner, 1 in the
+    // middle, 2 in the middle of the top edge.
+    fit:int, place:int,
 }
-export struct MailPage { items:[MailItem], height:float }
+// `adapted`: something in the page is another colour when the dark theme adapts it.
+export struct MailPage { items:[MailItem], height:float, adapted:bool }
 // One line of selected text, and what is under the pointer.
 export struct MailMark { x:float, y:float, w:float, h:float }
 // What is shown for the link: `host` is the host it leads to, as a browser
@@ -282,6 +293,10 @@ component MailCanvas inherits Rectangle {
     in property <MailMark> ring;
     in property <bool> ringed;
     in property <bool> junk-message;
+    // The message is shown in the colours its sender chose, in any theme.
+    in property <bool> original;
+    // The dark theme paints the message in the colours made for it.
+    property <bool> adapt: Colors.dark && !root.original;
     callback open-link(string);
     callback resized(length);
     // Where the page is in the window, so that what is being read can be
@@ -351,15 +366,31 @@ component MailCanvas inherits Rectangle {
     for item in page.items: Rectangle {
         x:item.x * 1px; y:item.y * 1px; width:item.w * 1px; height:item.h * 1px;
         if item.kind == 0: Rectangle {
-            background:item.background;
+            background:root.adapt ? item.background-dark : item.background;
             border-radius:item.radius * 1px;
-            border-width:item.border * 1px; border-color:item.stroke;
-            clip:item.radius > 0 && item.backdrop.width > 0;
-            if item.backdrop.width > 0: Image {
+            border-width:item.border * 1px; border-color:root.adapt ? item.stroke-dark : item.stroke;
+            clip:item.radius > 0 && (item.backdrop.width > 0 || item.sweep > 0);
+            if item.sweep > 0: Rectangle {
+                property <color> a: root.adapt ? item.shade-a-dark : item.shade-a;
+                property <color> b: root.adapt ? item.shade-b-dark : item.shade-b;
+                width:parent.width; height:parent.height;
+                background:item.sweep == 1 ? @linear-gradient(180deg, self.a 0%, self.b 100%)
+                    : item.sweep == 2 ? @linear-gradient(90deg, self.a 0%, self.b 100%)
+                    : item.sweep == 3 ? @linear-gradient(0deg, self.a 0%, self.b 100%)
+                    : @linear-gradient(270deg, self.a 0%, self.b 100%);
+            }
+            if item.backdrop.width > 0 && item.fit == 0: Image {
                 source:item.backdrop; width:parent.width; height:parent.height;
                 horizontal-tiling:item.repeat == 0 || item.repeat == 1 ? repeat : none;
                 vertical-tiling:item.repeat == 0 || item.repeat == 2 ? repeat : none;
-                image-fit:preserve; horizontal-alignment:left; vertical-alignment:top;
+                image-fit:preserve;
+                horizontal-alignment:item.place > 0 && item.repeat == 3 ? center : left;
+                vertical-alignment:item.place == 1 && item.repeat == 3 ? center : top;
+            }
+            // A picture that fills its box is scaled to it, not tiled.
+            if item.backdrop.width > 0 && item.fit > 0: Image {
+                source:item.backdrop; width:parent.width; height:parent.height;
+                image-fit:item.fit == 1 ? cover : item.fit == 2 ? contain : fill;
             }
             if item.link != "": Rectangle {
                 accessible-role:button; accessible-label:item.label; accessible-description:item.link;
@@ -370,7 +401,7 @@ component MailCanvas inherits Rectangle {
         if item.kind == 1 && item.link == "": Text {
             width:parent.width; height:parent.height;
             text:item.label;
-            color:Colors.dark ? item.dark : item.light;
+            color:root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
             font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
             font-italic:item.italic; letter-spacing:item.tracking * 1px;
             line-height-factor:item.factor;
@@ -384,8 +415,8 @@ component MailCanvas inherits Rectangle {
             text:item.label;
             color:root.junk-message ? Colors.muted
                 : item.charwrap && !item.authored ? Colors.accent
-                : item.charwrap ? (Colors.dark ? item.link-dark : item.link-light)
-                : Colors.dark ? item.dark : item.light;
+                : item.charwrap ? (root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light)
+                : root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
             font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
             font-italic:item.italic; letter-spacing:item.tracking * 1px;
             line-height-factor:item.factor;
@@ -397,10 +428,10 @@ component MailCanvas inherits Rectangle {
         }
         if item.kind == 2: StyledText {
             width:parent.width; height:parent.height;
-            text:item.text; default-color:Colors.dark ? item.dark : item.light;
+            text:item.text; default-color:root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
             link-color:root.junk-message ? Colors.muted
                 : !item.authored ? Colors.accent
-                : Colors.dark ? item.link-dark : item.link-light;
+                : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
             default-font-family:item.family; default-font-size:item.size * 1px;
             horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
             vertical-alignment:center;
@@ -437,7 +468,7 @@ component MailCanvas inherits Rectangle {
         if item.kind == 5: Rectangle {
             background:root.junk-message ? Colors.muted
                 : !item.authored ? Colors.accent
-                : Colors.dark ? item.link-dark : item.link-light;
+                : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
         }
     }
     for mark in root.marks: Rectangle {
@@ -493,6 +524,14 @@ export component Desktop inherits Window {
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
     in property <[BodyBlock]> body-blocks;
+    // The dark theme adapts the colours of messages made for a light page.
+    in-out property <bool> adapt-mail: true;
+    callback toggle-adapt-mail(bool);
+    // The open message is shown in the colours its sender chose.
+    in-out property <bool> mail-original;
+    // Something in the open message is another colour when it is adapted:
+    // known with the page itself, so the bar that says so comes with it.
+    out property <bool> mail-adaptable: root.body-blocks.length > 0 && root.body-blocks[0].doc > 0 && root.body-blocks[0].page.adapted;
     // The reading pane reports its width so the message is laid out for it.
     callback mail-width(length);
     // How far the top of the open message is above the top of the pane.
@@ -2358,6 +2397,18 @@ export component Desktop inherits Window {
                                     action1 => { root.cmd("Download pictures"); }
                                 }
                             }
+                            // The dark theme turned the light surfaces of the message dark.
+                            // The bar is there with the message, in either state at one
+                            // height, so that turning the colours back moves nothing.
+                            if root.focus-open && root.dark && root.adapt-mail && root.mail-adaptable && !root.junk-message: InfoBar {
+                                icon: @image-url("icons/contrast.svg");
+                                stack: true;
+                                message: root.mail-original ? @tr("This message is shown in its original colors.") : @tr("Colors were adapted to the dark theme.");
+                                rtl: root.rtl;
+                                action1-text: root.mail-original ? @tr("Adapt colors") : @tr("Show original colors");
+                                action1-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
+                                action1 => { root.mail-original = !root.mail-original; }
+                            }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
                                 // Room kept over the message when more went from above it than
                                 // the pane was scrolled. It is inside this layout, and is no
@@ -2372,15 +2423,29 @@ export component Desktop inherits Window {
                                 property <length> above: self.absolute-position.y - reading.absolute-position.y - reading.content-y;
                                 property <length> was-above;
                                 property <length> wanted;
-                                init => { self.was-above = self.above; }
+                                // How far the pane was scrolled before what stands above the
+                                // message changed. At the foot of a message the pane itself comes
+                                // back when a bar shrinks, since it cannot be scrolled past its
+                                // end: that is not the reader's scrolling, and is not made up
+                                // for a second time.
+                                property <length> pane-y: reading.content-y;
+                                property <length> steady-y;
+                                property <length> from-y;
+                                init => { self.was-above = self.above; self.steady-y = reading.content-y; }
+                                changed pane-y => {
+                                    if (abs((self.above - self.was-above) / 1px) <= 0.5) { self.steady-y = self.pane-y; }
+                                }
                                 changed above => {
                                     if (abs((self.above - self.was-above) / 1px) > 0.5) {
-                                        if (reading.content-y < 0px || root.held-room > 0px) {
+                                        self.from-y = self.above < self.was-above && self.steady-y < reading.content-y - 0.5px
+                                            && abs((reading.content-y - min(0px, reading.visible-height - reading.content-height)) / 1px) < 1
+                                            ? self.steady-y : reading.content-y;
+                                        if (self.from-y < 0px || root.held-room > 0px) {
                                             // Where the message stands in the pane is what stands above it,
                                             // the room kept over it, and how far the pane is scrolled. The
                                             // last two make up for the first. When more went than the pane
                                             // is scrolled, the pane stops at its top and the rest is room.
-                                            self.wanted = root.held-room + reading.content-y - (self.above - self.was-above);
+                                            self.wanted = root.held-room + self.from-y - (self.above - self.was-above);
                                             if (self.wanted > 0px) {
                                                 root.held-room = self.wanted;
                                                 reading.content-y = 0px;
@@ -2390,11 +2455,13 @@ export component Desktop inherits Window {
                                             }
                                         }
                                         self.was-above = self.above;
+                                        self.steady-y = reading.content-y;
                                     }
                                 }
                                 for block in root.body-blocks: VerticalLayout {
                                     if block.doc > 0: MailCanvas {
                                         page:block.page; junk-message:root.junk-message;
+                                        original:root.mail-original || !root.adapt-mail;
                                         marks:root.mail-marks-doc == block.doc ? root.mail-marks : [];
                                         ring:root.mail-ring; ringed:root.mail-ring-doc == block.doc;
                                         open-link(url) => { root.open-link(url); }
@@ -2482,6 +2549,11 @@ export component Desktop inherits Window {
                         Section { title:@tr("Appearance"); note:@tr("Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
                                 for choice in ["System","Light","Dark"]: Action{text:root.tr-action(choice);primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                            }
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
+                                Label{text:@tr("Adapt message colors in the dark theme");color:Colors.body;}
+                                Action{text:@tr("Off");primary:!root.adapt-mail;trigger=>{root.toggle-adapt-mail(false);}}
+                                Action{text:@tr("On");primary:root.adapt-mail;trigger=>{root.toggle-adapt-mail(true);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}

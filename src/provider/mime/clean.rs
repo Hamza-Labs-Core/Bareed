@@ -181,6 +181,11 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
     for (tag, value) in &elements {
         copy.push_str(&format!(r#"<span data-reader="{tag}:{value}"></span>"#));
     }
+    // The doctype does not survive sanitization. What it says about how
+    // tables take their text does: it is one more rule ahead of the copy.
+    if remote && crate::pictures::mail::quirky(html) {
+        copy.push_str(r#"<span data-reader="quirks:1"></span>"#);
+    }
     let cleaned = ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {
             if let Some(classes) = &classes {

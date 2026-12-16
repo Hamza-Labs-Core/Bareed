@@ -84,6 +84,17 @@ pub(crate) struct Style {
     pub(crate) own_bg: Option<u32>,
     pub(crate) backdrop: usize,
     pub(crate) repeat: i32,
+    /// How the picture behind the box fills it: 0 at its own size, 1 so
+    /// that it covers the box, 2 so that all of it shows, 3 stretched.
+    pub(crate) fit: i32,
+    /// Where it sits: 0 at the top left corner, 1 in the middle, 2 in the
+    /// middle of the top edge.
+    pub(crate) place: i32,
+    /// A gradient behind the box: the side it runs to, counted from down
+    /// through right and up to left, and its first and last colours.
+    pub(crate) gradient: Option<(u8, u32, u32)>,
+    /// The author hides this from Word. Alone that hides nothing here.
+    mso: bool,
     pub(crate) is_backdrop: bool,
     pub(crate) border_box: bool,
     /// 1 left, 2 right. Set by `float` and by `align` on tables and images.
@@ -167,6 +178,10 @@ impl Default for Style {
             own_bg: None,
             backdrop: 0,
             repeat: 0,
+            fit: 0,
+            place: 0,
+            gradient: None,
+            mso: false,
             is_backdrop: false,
             border_box: false,
             float: 0,
@@ -281,6 +296,77 @@ pub(crate) fn contrast(a: u32, b: u32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// A surface the author painted, as the dark theme shows it. A light one
+/// becomes as dark as it was light: white is the reader's own dark paper,
+/// so that a white page is one with the pane around it, and a light grey
+/// is a little lighter than that. A surface that is dark already stays,
+/// and so does one of a strong colour, which is the sender's own mark.
+pub(crate) fn adapted(bg: u32) -> u32 {
+    let [r, g, b] = [16, 8, 0].map(|shift| f64::from((bg >> shift) & 255) / 255.);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let light = (max + min) / 2.;
+    let spread = max - min;
+    let saturation = if spread == 0. { 0. } else { spread / (1. - (2. * light - 1.).abs()).max(1e-6) };
+    if light <= 0.35 || saturation >= 0.45 && spread >= 0.25 && light <= 0.62 {
+        return bg;
+    }
+    let [pr, pg, pb] = [16, 8, 0].map(|shift| f64::from((DARK_PAPER >> shift) & 255) / 255.);
+    let paper = (pr.max(pg).max(pb) + pr.min(pg).min(pb)) / 2.;
+    // How far over the paper it stands: as far as it was under white.
+    let lift = (1. - light) * 0.7;
+    let byte = |v: f64| (v.clamp(0., 1.) * 255.).round() as u32;
+    if spread < 0.06 {
+        // No colour to speak of: the paper itself, lifted.
+        return byte(pr + lift) << 16 | byte(pg + lift) << 8 | byte(pb + lift);
+    }
+    let hue = if max == r {
+        ((g - b) / spread).rem_euclid(6.)
+    } else if max == g {
+        (b - r) / spread + 2.
+    } else {
+        (r - g) / spread + 4.
+    };
+    let light = paper + lift;
+    let chroma = (1. - (2. * light - 1.).abs()) * saturation.min(1.) * 0.6;
+    let x = chroma * (1. - (hue.rem_euclid(2.) - 1.).abs());
+    let (r, g, b) = match hue as u32 {
+        0 => (chroma, x, 0.),
+        1 => (x, chroma, 0.),
+        2 => (0., chroma, x),
+        3 => (0., x, chroma),
+        4 => (x, 0., chroma),
+        _ => (chroma, 0., x),
+    };
+    let m = light - chroma / 2.;
+    byte(r + m) << 16 | byte(g + m) << 8 | byte(b + m)
+}
+
+/// The same for the body, which paints the whole page: a light body with
+/// no colour to speak of is the reader's dark paper itself, whatever grey
+/// it was, so that the page around a column of fixed width is the pane.
+pub(crate) fn adapted_page(bg: u32) -> u32 {
+    let [r, g, b] = [16, 8, 0].map(|shift| (bg >> shift) & 255);
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    if adapted(bg) != bg && spread < 16 {
+        DARK_PAPER
+    } else {
+        adapted(bg)
+    }
+}
+
+/// The line around a box in the dark theme. A light line turns dark with
+/// the surface it is on. A dark one stays unless it can no longer be told
+/// from that surface, and then it turns light.
+pub(crate) fn edge_adapted(stroke: u32, under: Option<u32>) -> u32 {
+    let surface = adapted(under.unwrap_or(LIGHT_PAPER));
+    let turned = adapted(stroke);
+    if turned != stroke || contrast(stroke, surface) >= 1.25 {
+        turned
+    } else {
+        readable(stroke, surface, 1.6)
+    }
+}
+
 impl Style {
     /// The colour text is painted in. An author's colour on the author's own
     /// surface stands unless it cannot be read at all. On the reader's own
@@ -343,6 +429,26 @@ impl Style {
                 Some(fg) => readable(fg, paper, style.wanted()),
                 None => themed,
             },
+        }
+    }
+
+    /// The colour text is painted in when the dark theme adapts the
+    /// message: on a surface that turned dark the author's colour is kept
+    /// if it can be read there, 4.5 to 1 or 3 to 1 for large text, and is
+    /// otherwise the same hue made light. On a surface that stayed as it
+    /// was, and on the pane, it is what the dark theme paints anyway.
+    pub(crate) fn ink_adapted(&self, picture: bool) -> u32 {
+        match self.bg {
+            Some(bg) if !(self.over_image && picture) && adapted(bg) != bg => {
+                let fg = self.fg.unwrap_or(0);
+                if contrast(fg, bg) < UNSEEN {
+                    // Text nobody could see at all is shown, as it is in
+                    // the light theme.
+                    return 0xe0dce8;
+                }
+                readable(fg, adapted(bg), self.wanted())
+            }
+            _ => self.ink_on(DARK_PAPER, picture),
         }
     }
 
@@ -512,6 +618,7 @@ impl Style {
             "background-color" | "bgcolor" | "background" => {
                 if value == "none" {
                     self.own_bg = None;
+                    self.gradient = None;
                 } else if let Some(rgb) = color(value) {
                     self.own_bg = Some(rgb);
                 }
@@ -605,6 +712,29 @@ impl Style {
                     _ => value.parse().unwrap_or(400),
                 }
             }
+            "background-size" => {
+                self.fit = match value {
+                    "cover" => 1,
+                    "contain" => 2,
+                    "fill" => 3,
+                    _ => 0,
+                }
+            }
+            "background-position" => {
+                self.place = match value {
+                    "center" => 1,
+                    "top" => 2,
+                    _ => 0,
+                }
+            }
+            "gradient" => {
+                let mut parts = value.split_ascii_whitespace();
+                let side = parts.next().and_then(|s| s.parse::<u8>().ok()).filter(|s| *s < 4);
+                if let (Some(side), Some(from), Some(to)) = (side, parts.next().and_then(color), parts.next().and_then(color)) {
+                    self.gradient = Some((side, from, to));
+                }
+            }
+            "mso-hide" => self.mso = value == "all",
             "background-repeat" => {
                 self.repeat = match value {
                     "repeat-x" => 1,
@@ -666,7 +796,22 @@ impl Style {
 
     fn child(mut self, tag: &html5ever::tokenizer::Tag, dirs: &mut Dirs) -> Self {
         let name = &*tag.name;
-        let parent = self;
+        let mut parent = self;
+        // In a document without a doctype a table starts its text over:
+        // weight, slant, size, line height, white space and alignment are
+        // not handed down into it. The colour and the face are.
+        if name == "table" && dirs.quirks {
+            parent.weight = 0;
+            parent.italic = false;
+            parent.size = DEFAULT_SIZE;
+            parent.sized = false;
+            parent.leading = Leading::Normal;
+            parent.nowrap = false;
+            parent.pre = false;
+            parent.align = 0;
+            parent.legacy = 0;
+            parent.attributed = false;
+        }
         self = Self {
             // Inherited.
             fg: parent.fg,
@@ -845,7 +990,11 @@ impl Style {
         });
         // A clipped box with no room is the usual way to hide a preheader.
         if self.display == Display::None
-            || self.clipped && (self.collapsed || self.width == Len::Px(0.) || self.height == Len::Px(0.))
+            || self.clipped
+                && (self.collapsed
+                    || self.width == Len::Px(0.)
+                    || self.height == Len::Px(0.)
+                    || self.max_width == Len::Px(0.))
         {
             self.hidden = true;
         }
@@ -860,6 +1009,20 @@ impl Style {
         if let Some(rgb) = self.own_bg {
             self.bg = Some(rgb);
             self.over_image = false;
+        }
+        // The other way to hide a preheader: text too small to read, in
+        // the colour of what it is on. Either sign alone hides nothing, as
+        // neither does in a browser, unless the author also hides the box
+        // from Word, which says what was meant. Only a loose box of text
+        // is taken away so: a cell or a box of a set height holds a place
+        // in the page whatever is written in it.
+        if matches!(name, "div" | "span" | "p" | "font") && self.height == Len::Auto && self.min_height == 0. {
+            let tiny = self.size <= TINY || matches!(self.leading, Leading::Px(n) if n <= 1.);
+            let surface = self.bg.unwrap_or(LIGHT_PAPER);
+            let unseen = !self.over_image && self.fg.is_some_and(|fg| contrast(fg, surface) < SAME);
+            if tiny && unseen || self.mso && (tiny || unseen) {
+                self.hidden = true;
+            }
         }
         if matches!(name, "a" | "span")
             && self.display == Display::Inline
@@ -879,10 +1042,17 @@ impl Style {
     }
 }
 
+/// Text no larger than this is not there to be read.
+const TINY: f32 = 2.;
+/// Text this close to the colour of what it is on cannot be told from it.
+const SAME: f64 = 1.08;
+
 #[derive(Default)]
 struct Dirs {
     auto: Vec<Option<bool>>,
     explicit: bool,
+    /// The document has no doctype a browser would lay out by the standard.
+    quirks: bool,
 }
 
 pub(crate) enum Node {
@@ -958,6 +1128,9 @@ pub(crate) struct Tree {
     pub(crate) root: Element,
     /// What each link of the page says, in the order they open.
     pub(crate) anchors: Vec<Anchor>,
+    /// The pane widths the message has rules for, widest first: in a pane
+    /// no wider than one of them the message is another page.
+    pub(crate) breaks: Vec<f32>,
 }
 
 /// A link as the page shows it: where it leads and what it says there.
@@ -1179,10 +1352,38 @@ impl Flow {
         self.stack.last().map(|f| f.style).unwrap_or(self.body)
     }
 
+    /// In a document laid out in quirks mode a table starts its text
+    /// over: bold and slanted markup around it does not reach into it.
+    /// This is where the innermost such table is among the open elements.
+    fn cut(&self) -> Option<usize> {
+        if !self.dirs.quirks {
+            return None;
+        }
+        self.stack.iter().rposition(|open| open.name == "table" && open.boxed && !open.skipped)
+    }
+
+    /// The markup of this open element is carried into the run: it is
+    /// markup at all, and no table has cut it off.
+    fn carried(open: &Open, at: usize, cut: Option<usize>) -> bool {
+        !open.open.is_empty()
+            && !(cut.is_some_and(|table| at < table) && matches!(open.name.as_str(), "b" | "strong" | "i" | "em"))
+    }
+
+    /// Start a run with the markup that is open around it.
+    fn reopen(&mut self) {
+        let cut = self.cut();
+        for (at, open) in self.stack.iter().enumerate() {
+            if Self::carried(open, at, cut) {
+                self.html.push_str(&open.open)
+            }
+        }
+    }
+
     fn flush(&mut self, image: Option<(&str, Style, String)>) -> Option<()> {
-        for Open { name, open, .. } in self.stack.iter().rev() {
-            if !open.is_empty() {
-                self.html.push_str(&format!("</{name}>"))
+        let cut = self.cut();
+        for (at, open) in self.stack.iter().enumerate().rev() {
+            if Self::carried(open, at, cut) {
+                self.html.push_str(&format!("</{}>", open.name))
             }
         }
         self.bytes += self.html.len();
@@ -1291,9 +1492,7 @@ impl Flow {
         self.blank = false;
         self.space = false;
         self.lead = false;
-        for Open { open, .. } in &self.stack {
-            self.html.push_str(open)
-        }
+        self.reopen();
         Some(())
     }
 
@@ -1581,6 +1780,13 @@ impl Flow {
                         skipped: style.hidden,
                         id: self.boxes,
                     });
+                    // The run that starts in a table of a quirks document
+                    // starts without the bold and the slant around the
+                    // table. Nothing is in the run yet but that markup.
+                    if name == "table" && self.dirs.quirks && boxed && !style.hidden {
+                        self.html.clear();
+                        self.reopen();
+                    }
                 } else {
                     // An end tag closes its own element. A stray one closes nothing.
                     if !self.stack.iter().any(|open| open.name == name) {
@@ -1668,6 +1874,12 @@ impl Flow {
             skipped,
             id,
         } = self.stack.pop()?;
+        // The markup a table of a quirks document cut off is open again
+        // after it. Nothing is in the run yet but markup.
+        if name == "table" && self.dirs.quirks && boxed && !skipped {
+            self.html.clear();
+            self.reopen();
+        }
         if boxed && !skipped {
             self.part();
         }
@@ -1794,7 +2006,15 @@ impl Element {
 
 /// None when the message is over a budget. The caller shows rich text.
 pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
+    parse_at(html, f32::INFINITY)
+}
+
+/// The same for a pane of one width: the rules the message keeps for
+/// narrow panes take hold in a pane no wider than they say.
+pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
+    let read = css::Pane::of(pane);
     let mut flow = Flow::default();
+    flow.dirs.quirks = prelude(html).0.contains_key("quirks");
     // Browsers give the body an eight pixel margin unless the author resets it.
     flow.body.display = Display::Block;
     flow.body.margin = [Len::Px(8.); 4];
@@ -1885,5 +2105,6 @@ pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
         marker: String::new(),
         id: 0,
     };
-    Some((Tree { root, anchors: flow.said }, flow.leaves))
+    let breaks = read.breaks().into_iter().map(|width| width as f32).collect();
+    Some((Tree { root, anchors: flow.said, breaks }, flow.leaves))
 }

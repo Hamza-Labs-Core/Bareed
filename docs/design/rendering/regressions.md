@@ -6,6 +6,46 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twentieth review — Outlook parity
+
+The reader put two newsletters beside new Outlook, one from a social network and one from a games shop, and said Bareed was still bad beside it. Their screenshots were looked at and are not in the repository; the two fixtures, `mail::SOCIAL` and `mail::GAMES`, are written for this round and carry made-up names only. The build the reader compared was the released one, with the renderer of `main`; some of what they saw was already different on this branch, and is said so below.
+
+The CI run of round 19, 49723826680 on `53caf1c`, failed on every system: 1208 tests passed and 6 failed on Ubuntu. The run of round 18, 49720965386, failed too. The six are taken up at the end.
+
+| # | What the reader saw | Change | Test |
+|---|---------------------|--------|------|
+| 1 | The preheader was drawn as a first line of the message | Text meant for the list of messages and not for the page is left out, and takes no room: tiny text (2 px or less) in the colour of what is behind it, or either of those with `mso-hide:all`; a box clipped to no width (`max-width:0` with `overflow:hidden`) beside the box clipped to no height that was already left out. `display:none`, `visibility:hidden` and `opacity:0` were left out before | `mail::twentieth::twentieth_01_*` |
+| 2 | Text of a table was centred and bold where Outlook had it left and plain | The doctype is read (`css::mode`: none or an old one is quirks, a transitional one with a system identifier is limited quirks, the rest is not). In a quirks document a table starts its text over: size, weight, slant, line height, wrapping and alignment do not come in from outside it, and `<b>` or `<i>` open around it are closed at it and opened again after. `clean()` writes that into the stored copy as `data-reader="quirks:1"`, only for a whole document with a table | `twentieth_02_*`, `twentieth_03_*` |
+| 3, 4 | The column was not 600 wide in the middle, and paddings were off | Mostly the old renderer. The tests pin it down here: a column of 600 is 600 wide and centred at 900 and at 1200, and the padding of a cell is between its edge and its words | `twentieth_04_*` |
+| 5 | Two columns stood one under the other | Columns keep the widths they say. They stack only when the message has a rule for narrow panes and the pane is that narrow: rules under `@media (max-width: N)`, N from 240 to 1024, are kept apart (`@N/…` in the stored style) and take hold in a pane no wider than N. The page is parsed again for at most the two widest such widths, never fetches a picture the wide page does not, and every link of a narrow page is judged like those of the wide one | `twentieth_05_*` (two tests) |
+| 6 | A hero had no picture behind it, or no colour while pictures were blocked | `background-size` (cover, contain, stretched), `background-position` (centre, top, start) and `linear-gradient` (first and last stop, the nearest of four directions) are read; the colour of a box is under its picture, and is what shows while the picture is not there | `twentieth_06_*` |
+| 7 | Headings and fonts | `text-transform`, weight, size and letter spacing were read before; the test pins them. Helvetica, Times and Courier are found by the names the system has for them (Arial, Liberation Sans, Arimo and so on) instead of falling to the default face | `twentieth_07_*` |
+| 8 | In the dark theme the message was a white sheet | A message made for a white page is turned dark: light surfaces go dark (the page, tables, cells, boxes), and the page behind a column of fixed width is the pane's own; text is made readable on what is now behind it (4.5 to 1, or 3 to 1 for large text); pictures and dark or strongly coloured surfaces stay. A message most of whose text already stands on dark surfaces is left alone. Both sets of colours are in every item, so the first frame is right and nothing is white first. A compact bar with a side icon says "Colors were adapted to the dark theme." and offers "Show original colors" for this message; Appearance has "Adapt message colors in the dark theme", on by default | `twentieth_08_*` in `mail::twentieth`, and `view_tests::twentieth_08_*`, which counts the white pixels of the page in the window |
+
+What stays as it was: `Authorship::signed_domain()` is the only gate of trust; nothing is fetched before the picture policy decides, and a narrow page or a gradient adds no fetch; `clean()` runs where it ran; no bidi override reaches a label; the work on deceptive links is untouched but for judging the narrow pages too.
+
+Limits, said plainly:
+
+- Nothing was run here. Every line of this round is unproven until CI says so, and the tests' numbers (where a column begins, how many pixels are white) were reckoned by hand.
+- "Each assertion fails on the current code" was reasoned, not seen. On this branch before the round, items 3, 4 and 7 mostly held already: those tests pin behaviour and would have failed only on `main`'s renderer. Items 1, 2, 5, 6 and 8 are new behaviour.
+- New Outlook shows mail in a browser's standards mode whatever the doctype says. The quirks reset is what a browser does with the message as a document of its own, and is kept to whole documents with a table for that reason. Limited quirks is told apart and changes nothing: its line-height rule is not modelled.
+- `mso-hide:all` alone hides nothing, as in a browser. Text in the colour of its background is left out only when it is also tiny; otherwise the older rule stands and unseen text is made readable.
+- A block hidden for wide panes by clipping stays hidden in a narrow one: `overflow:visible` and `max-height:none` are not read.
+- Only `max-width` and `max-device-width` rules are read, and only the two widest widths of a message are kept.
+- A gradient keeps two colours and one of four directions. `background-position` knows centre, top and start. `background-repeat` is not new: a picture behind a box is not tiled.
+- The bar about colours comes when a surface or text changed, not for a border alone. The dark test asks that no pixel of the page is nearly white (every channel at 240 or more); a white logo inside a picture would fail it, and the fixture has none.
+- The window was not looked at. Whether the page is pleasant in the dark theme is for the reader to say.
+
+The six failures of round 19, and what was done:
+
+| Test | Why it failed | Change |
+|------|---------------|--------|
+| `mail::shown::fifteenth_08_*` ("a border paints") | The fixture wrote a border as an author does (`40px solid #ffffff`); the parser reads the stored form | The fixture writes it as the stored copy does. A fault of the test |
+| `tests::toolbar::sixteenth_05_*` | The inline probe has no tree of elements to look through | The lookup is gone; the labels are still held to the hints |
+| `view_tests::eighteenth_07_*`, `nineteenth_23_a_bar_that_shrinks_*` | In Arabic at 1200 the warning is one line with its link and without, so nothing grew | Each language takes the widest window in which the named link makes the bar taller, from 1200 down to 870; none is a failure that says so |
+| `view_tests::nineteenth_22_*` | The words have no line height of their own and are runs of the second kind; the test asked for the first | The test takes both. A fault of the test |
+| `view_tests::nineteenth_23_the_foot_*` | A real fault: at the foot of a message the pane cannot stay scrolled past its end, so when a bar shrank it came back by itself and the pane then made up for the bar a second time; the row moved 14 px | The pane remembers how far it was scrolled before what stands above the message changed, and makes up from there |
+
 ## Nineteenth review
 
 Both reviewers said FIX on `dcf8fba`. The CI run of round 17, 49718635898, had failed with three tests on every system; the run of round 18, 49720965386, was still running when this round was written. What changed, and the test that fails without it:

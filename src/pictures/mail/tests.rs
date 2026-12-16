@@ -34,7 +34,7 @@ fn lay_with(html: &str, width: f32, natural: &dyn Fn(&Leaf) -> Picture) -> Laid 
 /// Lay a message out in a 680 pixel pane with no margin around the body.
 fn lay(body: &str) -> Laid {
     lay_with(
-        &format!(r#"<html><body style="margin:0;padding:0;font-family:sans-serif">{body}</body></html>"#),
+        &format!(r#"<!DOCTYPE html><html><body style="margin:0;padding:0;font-family:sans-serif">{body}</body></html>"#),
         gate::WIDTH,
         &sized,
     )
@@ -273,7 +273,7 @@ fn review_01_mjml_columns_follow_their_media_rule() {
         )
     };
     let html = format!(
-        r#"<html><head><style>@media only screen and (min-width:480px) {{ .mj-column-per-50 {{ width:50% !important; max-width:50%; }} }}</style></head><body style="margin:0"><div style="margin:0 auto;max-width:600px">{TABLE} width="100%"><tr><td style="direction:ltr;font-size:0;padding:0;text-align:center">{}{}</td></tr></table></div></body></html>"#,
+        r#"<!DOCTYPE html><html><head><style>@media only screen and (min-width:480px) {{ .mj-column-per-50 {{ width:50% !important; max-width:50%; }} }}</style></head><body style="margin:0"><div style="margin:0 auto;max-width:600px">{TABLE} width="100%"><tr><td style="direction:ltr;font-size:0;padding:0;text-align:center">{}{}</td></tr></table></div></body></html>"#,
         one("Mjml one"),
         one("Mjml two")
     );
@@ -537,7 +537,7 @@ fn review_12_headings_follow_an_authored_weight() {
 fn review_12_border_none_resets_and_padding_is_not_clamped() {
     let laid = lay_with(
         &format!(
-            r##"<html><body bgcolor="#dee2e6" style="margin:0"><center style="background:#e9ecef;padding:20px 0">{TABLE} width="600" style="background:#ffffff"><tr><td style="padding:48px;text-align:left;font-size:14px;line-height:20px"><div style="border:3px solid #d00000;border:0 none;background:#ffe5d9">Reset border</div></td></tr></table></center></body></html>"##
+            r##"<!DOCTYPE html><html><body bgcolor="#dee2e6" style="margin:0"><center style="background:#e9ecef;padding:20px 0">{TABLE} width="600" style="background:#ffffff"><tr><td style="padding:48px;text-align:left;font-size:14px;line-height:20px"><div style="border:3px solid #d00000;border:0 none;background:#ffe5d9">Reset border</div></td></tr></table></center></body></html>"##
         ),
         gate::WIDTH,
         &sized,
@@ -578,7 +578,7 @@ fn review_14_a_picture_of_known_size_reserves_its_room_before_it_loads() {
     let html = format!(
         r#"{TABLE} width="600"><tr><td><img src="https://example.test/hero.png" width="600" height="" alt="" style="width:100%;max-width:600px;height:auto;display:block"></td></tr><tr><td style="font-size:14px;line-height:20px">Below the picture</td></tr></table>"#
     );
-    let body = format!(r#"<html><body style="margin:0">{html}</body></html>"#);
+    let body = format!(r#"<!DOCTYPE html><html><body style="margin:0">{html}</body></html>"#);
     // Size known from an earlier load: the text is where it will stay.
     let known = lay_with(&body, gate::WIDTH, &|_| Picture::Sized(600., 300.));
     near("text below a known picture", known.text("Below the picture").y, 300.);
@@ -612,7 +612,7 @@ fn review_14_a_picture_inside_the_message_says_its_size_in_its_first_bytes() {
 #[test]
 fn every_source_is_a_leaf_the_picture_policy_decides_about() {
     let html = format!(
-        r##"<html><body style="margin:0;background-image:url(https://example.test/body.png)">{TABLE} width="600"><tr><td background="https://example.test/cell.png" style="color:#ffffff">Words<!--[if gte mso 9]><v:rect><v:fill type="tile" src="https://vml.example.test/fill.png" /></v:rect><![endif]--></td></tr><tr><td style="background:url('https://example.test/css.png') no-repeat"><img src="https://example.test/img.png" width="20" height="20" alt="x"><img src="http://plain.example.test/insecure.png" alt=""></td></tr></table></body></html>"##
+        r##"<!DOCTYPE html><html><body style="margin:0;background-image:url(https://example.test/body.png)">{TABLE} width="600"><tr><td background="https://example.test/cell.png" style="color:#ffffff">Words<!--[if gte mso 9]><v:rect><v:fill type="tile" src="https://vml.example.test/fill.png" /></v:rect><![endif]--></td></tr><tr><td style="background:url('https://example.test/css.png') no-repeat"><img src="https://example.test/img.png" width="20" height="20" alt="x"><img src="http://plain.example.test/insecure.png" alt=""></td></tr></table></body></html>"##
     );
     let copy = crate::provider::mime::picture_html(&html);
     assert!(!copy.contains("vml.example.test"), "markup for Outlook is not carried over");
@@ -687,7 +687,7 @@ fn the_largest_newsletter_the_reader_takes_lays_out_quickly() {
     let rows: String = (0..160).map(row).collect();
     let sheet: String = (0..1_500).map(|k| format!(".unused-{k} {{ margin:0 auto; padding:{k}px; color:#333333 }}\n")).collect();
     let html = format!(
-        r##"<html><head><style>{sheet}</style></head><body style="margin:0;background:#f2f2f2">{TABLE} width="600" align="center" style="background:#ffffff">{rows}</table></body></html>"##
+        r##"<!DOCTYPE html><html><head><style>{sheet}</style></head><body style="margin:0;background:#f2f2f2">{TABLE} width="600" align="center" style="background:#ffffff">{rows}</table></body></html>"##
     );
     assert!(html.len() > 400_000 && html.len() <= crate::pictures::HTML_LIMIT, "{} bytes", html.len());
     // Anything larger is not laid out at all: the reader shows its rich text.
@@ -905,7 +905,7 @@ fn seventh_04_preformatted_text_keeps_its_lines_its_spaces_and_a_fixed_pitch() {
 
 #[test]
 fn seventh_05_text_over_a_blocked_background_picture_is_judged_against_what_is_painted() {
-    let html = r##"<html><body><table width="600"><tr><td background="https://e.test/hero.jpg" style="padding:20px;font-size:16px">Headline over a hero picture</td></tr><tr><td background="https://e.test/dark.jpg" bgcolor="#102030" style="color:#ffffff">White on a fallback colour</td></tr></table></body></html>"##;
+    let html = r##"<!DOCTYPE html><html><body><table width="600"><tr><td background="https://e.test/hero.jpg" style="padding:20px;font-size:16px">Headline over a hero picture</td></tr><tr><td background="https://e.test/dark.jpg" bgcolor="#102030" style="color:#ffffff">White on a fallback colour</td></tr></table></body></html>"##;
     let blocked = lay_with(html, gate::WIDTH, &|_| Picture::Absent);
     let headline = blocked.text("Headline");
     assert!(headline.bare, "the picture behind the headline is not painted");
@@ -993,7 +993,7 @@ fn eighth_01_a_link_inside_a_sentence_that_may_break_anywhere_stays_a_link() {
 
 /// A message with the place of every character, as the pointer finds it.
 fn pointed(body: &str) -> (Laid, super::select::Map) {
-    let html = format!(r#"<html><body style="margin:0;padding:0;font-family:sans-serif">{body}</body></html>"#);
+    let html = format!(r#"<!DOCTYPE html><html><body style="margin:0;padding:0;font-family:sans-serif">{body}</body></html>"#);
     let copy = crate::provider::mime::picture_html(&html);
     let (tree, leaves) = tree::parse(&copy).expect("the message is laid out");
     let mut shaper = gate::shaper(&root());
@@ -1251,7 +1251,7 @@ fn ninth_02_a_long_address_in_a_sentence_that_breaks_anywhere_does_not_widen_the
 /// were looked at to give every character its link.
 fn many_links(count: usize) -> (super::select::Map, usize) {
     let links: String = (0..count).map(|n| format!(r#"<a href="https://x.test/{n}">l{n}</a> "#)).collect();
-    let html = format!(r#"<html><body style="margin:0"><p style="font-size:14px;line-height:20px">{links}</p></body></html>"#);
+    let html = format!(r#"<!DOCTYPE html><html><body style="margin:0"><p style="font-size:14px;line-height:20px">{links}</p></body></html>"#);
     let copy = crate::provider::mime::picture_html(&html);
     let (tree, leaves) = tree::parse(&copy).expect("the message is laid out");
     let mut shaper = gate::shaper(&root());
@@ -1433,7 +1433,7 @@ fn ninth_14_marks_that_turn_text_around_never_reach_an_address() {
 
 #[test]
 fn ninth_15_what_is_selected_stays_on_the_same_words_when_the_page_changes() {
-    let body = r#"<html><body style="margin:0"><p style="font-size:16px;line-height:22px">Above the picture</p><img src="cid:600x300" width="600" style="display:block"><table><tr><td style="font-size:14px;line-height:20px">Blue kettle and towels</td></tr></table></body></html>"#;
+    let body = r#"<!DOCTYPE html><html><body style="margin:0"><p style="font-size:16px;line-height:22px">Above the picture</p><img src="cid:600x300" width="600" style="display:block"><table><tr><td style="font-size:14px;line-height:20px">Blue kettle and towels</td></tr></table></body></html>"#;
     let copy = crate::provider::mime::picture_html(body);
     let (tree, leaves) = tree::parse(&copy).unwrap();
     let mut shaper = gate::shaper(&root());

@@ -2484,6 +2484,8 @@ impl Workspace {
             // Another message: nothing of the last one's place or selection
             // is kept, and outside a conversation it is read from its top.
             crate::pictures::mail::forget(ui);
+            // The colours of its sender were asked for the last message only.
+            ui.set_mail_original(false);
             if ui.get_thread_focus() < 0 {
                 ui.set_mail_top_tick(ui.get_mail_top_tick().wrapping_add(1));
             }
@@ -9629,6 +9631,32 @@ mod view_tests {
         }
     }
 
+    /// The widest window in which the warning is taller with its link named
+    /// than without: in one language that is a wide window, and in another,
+    /// whose words are shorter, a narrower one.
+    fn width_where_a_named_link_makes_the_warning_taller(html: &str, rtl: bool) -> u32 {
+        use crate::pictures::BlockReason;
+        use slint::ComponentHandle;
+        let mut seen = vec![];
+        for width in (870..=1200u32).rev().step_by(30) {
+            let mut v = reading(html, (width, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            settled(&v);
+            let tall = v.ui.get_picture_bar_height();
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            settled(&v);
+            let low = v.ui.get_picture_bar_height();
+            v.ui.hide().unwrap();
+            if tall - low > 5. {
+                return width;
+            }
+            seen.push((width, tall, low));
+        }
+        panic!("right to left {rtl}: the warning is as high with its link as without at every width, and the test tests nothing: {seen:?}");
+    }
+
     /// The reader has scrolled a little: the heading is partly out of view
     /// and the bar still in it. The warning grows, and the window narrows
     /// and widens; the rows of the message stay on every frame.
@@ -9642,7 +9670,8 @@ mod view_tests {
         for rtl in [false, true] {
             let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-            let mut v = reading(&html, (1200, 700));
+            let wide = width_where_a_named_link_makes_the_warning_taller(&html, rtl);
+            let mut v = reading(&html, (wide, 700));
             dressed(&v, false, rtl);
             let job = v.picture_job.take().unwrap();
             let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
@@ -9672,7 +9701,7 @@ mod view_tests {
             held(&v, ROW, at, &format!("right to left {rtl}, the warning grown under a pane scrolled a little"));
             assert!((v.ui.get_picture_bar_height() - tall).abs() < 0.5);
             // The window narrows, the bar grows again, and it widens.
-            for width in [960, 870, 1200] {
+            for width in [960, 870, wide] {
                 v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
                 held(&v, ROW, at, &format!("right to left {rtl}, {width} wide under a pane scrolled a little"));
             }
@@ -9757,7 +9786,8 @@ mod view_tests {
         for rtl in [false, true] {
             let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-            let mut v = reading(&html, (1200, 700));
+            let wide = width_where_a_named_link_makes_the_warning_taller(&html, rtl);
+            let mut v = reading(&html, (wide, 700));
             dressed(&v, false, rtl);
             let job = v.picture_job.take().unwrap();
             let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
@@ -9861,7 +9891,8 @@ mod view_tests {
                 let v = reading(&html, (1200, 700));
                 dressed(&v, false, rtl);
                 let (origin, items) = canvas(&v);
-                let said: Vec<&str> = items.iter().filter(|i| i.kind == 1).map(|i| i.label.as_str()).collect();
+                // Words with no line height of their own are runs of the second kind.
+                let said: Vec<&str> = items.iter().filter(|i| i.kind == 1 || i.kind == 2).map(|i| i.label.as_str()).collect();
                 assert_eq!(said, ["Hello there", "Second row"], "{what}, right to left {rtl}");
                 // The first words are near the top of the page, and not under a tag written out.
                 let first = items.iter().find(|i| i.label == "Hello there").unwrap();
@@ -9869,6 +9900,101 @@ mod view_tests {
                 v.ui.hide().unwrap();
             }
         }
+    }
+
+    /// How many pixels of the page are white or nearly white in the window
+    /// as it is painted now, and how many pixels of the page there are.
+    fn white_in_page(v: &View) -> (usize, usize) {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        slint::platform::update_timers_and_animations();
+        let shot = v.ui.window().take_snapshot().unwrap();
+        let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
+        let (at, size) = (canvas.absolute_position(), canvas.size());
+        let width = shot.width() as usize;
+        let (mut white, mut all) = (0, 0);
+        for (n, px) in shot.as_bytes().chunks_exact(4).enumerate() {
+            let (x, y) = ((n % width) as f32, (n / width) as f32);
+            if x >= at.x && x < at.x + size.width && y >= at.y && y < at.y + size.height {
+                all += 1;
+                if px[..3].iter().all(|c| *c >= 0xf0) {
+                    white += 1;
+                }
+            }
+        }
+        (white, all)
+    }
+
+    /// A newsletter made for a white page, in the dark theme: no surface
+    /// of it is left white, from the first frame the theme is painted in.
+    /// The reader can have the sender's colours back for this message, on
+    /// a bar that keeps its height, and can turn the adapting off for all.
+    /// In the light theme the message is as its sender made it, and a
+    /// message made for a dark page is left alone in both.
+    #[test]
+    fn twentieth_08_the_dark_theme_leaves_no_surface_of_a_light_message_white() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        const ADAPTED: &str = "Colors were adapted to the dark theme.";
+        const ORIGINAL: &str = "This message is shown in its original colors.";
+        let bars = |v: &View, says: &str| ElementHandle::find_by_accessible_label(&v.ui, says).count();
+        let v = reading(crate::pictures::mail::SOCIAL, (1200, 900));
+        crate::i18n::apply_ui_lang(&v.ui);
+        // The light theme: a white page, and nothing said about colours.
+        let (white, all) = white_in_page(&v);
+        assert!(all > 20_000 && white * 2 > all, "light theme: {white} of {all} pixels of the page are white");
+        assert!(v.ui.get_mail_adaptable(), "the page says that the dark theme would change it");
+        assert_eq!(bars(&v, ADAPTED), 0, "the light theme has no bar about colours");
+        // The dark theme: the first frame it is painted in has no white.
+        v.ui.set_dark(true);
+        let (white, all) = white_in_page(&v);
+        assert_eq!(white, 0, "dark theme, first frame: {white} of {all} pixels of the page are white");
+        settled(&v);
+        assert_eq!(white_in_page(&v).0, 0, "dark theme, settled");
+        // The bar that says so is small, and gives the colours back.
+        let (bar, links) = bar_saying(&v, ADAPTED);
+        let high = bar.size().height;
+        assert!(high <= 36., "the bar is {high} high");
+        assert_eq!(links.len(), 1, "one button is on the bar");
+        assert_eq!(links[0].accessible_label().unwrap_or_default().as_str(), "Show this message in the colors its sender chose");
+        links[0].invoke_accessible_default_action();
+        settled(&v);
+        assert!(v.ui.get_mail_original());
+        let (white, all) = white_in_page(&v);
+        assert!(white * 2 > all, "original colours: {white} of {all} pixels of the page are white");
+        let (bar, links) = bar_saying(&v, ORIGINAL);
+        assert!((bar.size().height - high).abs() < 0.5, "the bar was {high} high and is {}", bar.size().height);
+        assert_eq!(links.len(), 1);
+        links[0].invoke_accessible_default_action();
+        settled(&v);
+        assert!(!v.ui.get_mail_original());
+        assert_eq!(white_in_page(&v).0, 0, "adapted again");
+        // Turned off in the settings: every message keeps its colours, and no bar offers them.
+        v.ui.set_adapt_mail(false);
+        settled(&v);
+        let (white, all) = white_in_page(&v);
+        assert!(white * 2 > all, "adapting is off: {white} of {all} pixels of the page are white");
+        assert_eq!(bars(&v, ADAPTED) + bars(&v, ORIGINAL), 0, "no bar when adapting is off");
+        v.ui.set_adapt_mail(true);
+        settled(&v);
+        assert_eq!(white_in_page(&v).0, 0);
+        // Back in the light theme it is white again.
+        v.ui.set_dark(false);
+        settled(&v);
+        let (white, all) = white_in_page(&v);
+        assert!(white * 2 > all, "light theme again: {white} of {all}");
+        v.ui.hide().unwrap();
+        // A message made for a dark page: nothing to adapt, and no bar.
+        let v = reading(crate::pictures::mail::GAMES, (1200, 900));
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.set_dark(true);
+        settled(&v);
+        assert!(!v.ui.get_mail_adaptable(), "a dark message is left as it is");
+        assert_eq!(bars(&v, ADAPTED) + bars(&v, ORIGINAL), 0);
+        let (white, _) = white_in_page(&v);
+        assert_eq!(white, 0, "a dark message has no white surface");
+        v.ui.hide().unwrap();
     }
 
     /// A message too long for its links to be read says that, and not that

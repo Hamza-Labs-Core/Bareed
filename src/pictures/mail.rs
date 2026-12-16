@@ -32,13 +32,73 @@ pub(crate) use tree::{reader_tokens, Anchor, Style};
 pub(crate) struct Document {
     tree: tree::Tree,
     leaves: Vec<tree::Leaf>,
+    /// The same message as a pane no wider than this shows it, widest
+    /// first: a message may keep rules for narrow panes, and with them it
+    /// is another page. Each is read apart, as the reader reads it.
+    narrow: Vec<(f32, Arc<Document>)>,
+    /// The links of this page and then of every narrow one.
+    judged: Vec<Anchor>,
 }
 
+/// How many narrow pages a message is read as. Its widest rules are kept.
+const NARROW_KEPT: usize = 2;
+
 impl Document {
-    /// What every link of the page says, as the page shows it.
+    /// What every link of the page says, as the page shows it: in a wide
+    /// pane, and in each narrow one where the message is another page.
+    /// A link is judged by every way the reader may come to see it.
     pub(crate) fn anchors(&self) -> &[Anchor] {
-        &self.tree.anchors
+        if self.narrow.is_empty() {
+            &self.tree.anchors
+        } else {
+            &self.judged
+        }
     }
+
+    /// Read a message: once as it is in a wide pane, and once more for
+    /// each of the widths it keeps other rules for.
+    fn read(html: &str) -> Option<Self> {
+        let (mut tree, leaves) = tree::parse(html)?;
+        // Once for a message: every judging of it reads the same links.
+        uncover(&mut tree, &leaves);
+        let mut narrow = Vec::new();
+        let mut judged = Vec::new();
+        for width in tree.breaks.iter().copied().take(NARROW_KEPT) {
+            // A narrow page over a budget is not shown: the wide one is,
+            // made smaller, as it was before narrow pages were read.
+            if let Some((mut tree, leaves)) = tree::parse_at(html, width) {
+                uncover(&mut tree, &leaves);
+                judged.extend(tree.anchors.iter().cloned());
+                narrow.push((width, Arc::new(Document { tree, leaves, narrow: Vec::new(), judged: Vec::new() })));
+            }
+        }
+        if !narrow.is_empty() {
+            let mut all = tree.anchors.clone();
+            all.append(&mut judged);
+            judged = all;
+        }
+        Some(Document { tree, leaves, narrow, judged })
+    }
+}
+
+/// Which of the narrow pages a pane of this width shows: the narrowest
+/// one made for a pane at least as wide. None: the wide page.
+fn narrowed<T>(narrow: &[(f32, T)], width: f32) -> Option<usize> {
+    narrow.iter().rposition(|(made_for, _)| width <= *made_for)
+}
+
+/// A browser would lay this message out in quirks mode, and it matters:
+/// it is a whole document, it has no doctype of the standard kind, and
+/// it has a table, which is where quirks mode differs for mail. The
+/// sanitizer says so in the copy it stores, since the doctype itself does
+/// not survive it. A message that is only a piece of markup is no
+/// document: it is shown inside whatever page shows it, by that page's
+/// rules, which for every mail reader of today are the standard's.
+pub(crate) fn quirky(html: &str) -> bool {
+    let has = |needle: &str| {
+        html.as_bytes().windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    };
+    css::mode(html) == css::Mode::Quirks && has("<table") && (has("<html") || has("<body"))
 }
 
 pub(crate) fn structured(html: &str) -> bool {
@@ -70,10 +130,7 @@ pub(crate) fn uses_layout(html: &str) -> bool {
 /// Text and picture leaves of a message in document order, or None when the
 /// message is over a budget and the reader should show rich text instead.
 pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
-    let (mut tree, leaves) = tree::parse(html)?;
-    // Once for a message: every judging of it reads the same links.
-    uncover(&mut tree, &leaves);
-    let doc = Arc::new(Document { tree, leaves });
+    let doc = Arc::new(Document::read(html)?);
     Some(
         doc.leaves
             .iter()
@@ -119,9 +176,19 @@ struct Shown {
     /// The text as shaped for one window scale. Shaping does not depend on
     /// the width, so a pane being resized only breaks the lines again.
     shaped: RefCell<(f32, HashMap<usize, text::Shaped>)>,
+    /// The message as narrow panes show it, widest first.
+    narrow: Vec<(f32, Rc<Shown>)>,
 }
 
 impl Shown {
+    /// The page a pane of this width shows.
+    fn at(this: &Rc<Shown>, width: f32) -> Rc<Shown> {
+        match narrowed(&this.narrow, width) {
+            Some(index) => this.narrow[index].1.clone(),
+            None => this.clone(),
+        }
+    }
+
     /// What a link box or a linked picture is called: the words of the
     /// link, or else where it leads.
     /// The link is known by which anchor it is, not by where it leads:
@@ -284,10 +351,7 @@ fn names(anchors: &[tree::Anchor]) -> HashMap<usize, String> {
 /// of each against where it leads. None: the page is not laid out, and
 /// the message is shown as rich text.
 pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
-    tree::parse(html).map(|(mut tree, leaves)| {
-        uncover(&mut tree, &leaves);
-        tree.anchors
-    })
+    Document::read(html).map(|doc| doc.anchors().to_vec())
 }
 
 /// The widths a page is laid out at to learn what lies over its links. A
@@ -553,6 +617,33 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         return blocks.into_iter().map(Block::display).collect();
     };
     let rtl = blocks.iter().find(|b| !b.text.is_empty()).is_some_and(|b| b.rtl);
+    // A narrow page has leaves of its own. Its pictures are those of the
+    // wide page: the same address, counted in the order they come. One
+    // that only the narrow page has was never fetched and takes no room.
+    let mut fetched: HashMap<&str, Vec<(Option<CachedImage>, bool)>> = HashMap::new();
+    if !doc.narrow.is_empty() {
+        for b in blocks.iter().filter(|b| !b.src.is_empty()) {
+            fetched.entry(b.src.as_str()).or_default().push((b.pixels.clone(), b.failed));
+        }
+    }
+    let narrow_seen: Vec<HashMap<usize, Seen>> = doc
+        .narrow
+        .iter()
+        .map(|(_, page)| {
+            let mut met: HashMap<&str, usize> = HashMap::new();
+            let mut seen = HashMap::new();
+            for leaf in page.leaves.iter().filter(|leaf| !leaf.src.is_empty()) {
+                let nth = met.entry(leaf.src.as_str()).or_default();
+                let found = fetched.get(leaf.src.as_str()).and_then(|all| all.get(*nth).or(all.first()));
+                *nth += 1;
+                if let Some((pixels, failed)) = found {
+                    seen.insert(leaf.style.leaf, Seen { pixels: pixels.clone(), failed: *failed });
+                }
+            }
+            seen
+        })
+        .collect();
+    drop(fetched);
     let seen = blocks
         .into_iter()
         .filter(|b| b.style.leaf > 0)
@@ -582,9 +673,32 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         let old = screen.shown.len().saturating_sub(SHAPED_KEPT - 1);
         for (_, shown) in screen.shown.iter().take(old) {
             *shown.shaped.borrow_mut() = (0., HashMap::new());
+            for (_, page) in &shown.narrow {
+                *page.shaped.borrow_mut() = (0., HashMap::new());
+            }
         }
         let names = names(&doc.tree.anchors);
         let room = std::cell::Cell::new(screen.expect);
+        let narrow = doc
+            .narrow
+            .iter()
+            .zip(narrow_seen)
+            .map(|((width, page), seen)| {
+                (
+                    *width,
+                    Rc::new(Shown {
+                        doc: page.clone(),
+                        seen,
+                        names: self::names(&page.tree.anchors),
+                        stood: RefCell::new(HashMap::new()),
+                        room: std::cell::Cell::new(screen.expect),
+                        told: RefCell::new(HashMap::new()),
+                        shaped: RefCell::new((0., HashMap::new())),
+                        narrow: Vec::new(),
+                    }),
+                )
+            })
+            .collect();
         screen.shown.push_back((
             id,
             Rc::new(Shown {
@@ -595,6 +709,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                 room,
                 told: RefCell::new(HashMap::new()),
                 shaped: RefCell::new((0., HashMap::new())),
+                narrow,
             }),
         ));
         id
@@ -621,6 +736,15 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
         let mut screen = screen.borrow_mut();
         let changed = (screen.width - width).abs() >= 0.5 || screen.scale != scale;
         if changed && width >= 1. {
+            // The pane crossed a width the message keeps other rules for:
+            // it is another page now, and what was selected was selected
+            // in the one that is gone.
+            let was = screen.width;
+            if screen.shown.iter().any(|(_, shown)| narrowed(&shown.narrow, was) != narrowed(&shown.narrow, width)) {
+                screen.chosen = None;
+                screen.down = None;
+                screen.map = None;
+            }
             screen.width = width;
             screen.scale = scale;
         }
@@ -989,7 +1113,8 @@ fn mapped(doc: i32) -> Option<(Rc<select::Map>, f32)> {
         if let Some((_, _, _, fit, map)) = screen.map.as_ref().filter(|m| (m.0, m.1, m.2) == (doc, width, scale)) {
             return Some((map.clone(), *fit));
         }
-        let shown = screen.shown.iter().find(|(k, _)| *k == doc).map(|(_, s)| s.clone())?;
+        let pane = screen.width;
+        let shown = screen.shown.iter().find(|(k, _)| *k == doc).map(|(_, s)| Shown::at(s, pane))?;
         let kept = screen.laid.as_ref().filter(|l| (l.0, l.1, l.2) == (doc, width, scale)).map(|l| (l.3.clone(), l.4));
         let (page, fit) = match kept {
             Some(kept) => kept,
@@ -1433,6 +1558,9 @@ pub(crate) fn keep_room(ui: &crate::Desktop, keep: bool) {
                         && !leaf.style.is_backdrop
                         && (provisional(&leaf.style).is_some() || known(&leaf.src).is_some() || !leaf.link.is_empty())
                 });
+                for (_, page) in &shown.narrow {
+                    page.room.set(keep);
+                }
                 shown.room.replace(keep) != keep && roomy
             })
         });
@@ -1491,12 +1619,51 @@ fn told(shown: &Shown, item: &Item, leaf: &tree::Leaf) -> Rc<Vec<select::Stop>> 
 }
 
 /// Turn engine items into what Slint paints.
-fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<crate::MailItem> {
+/// The message was made for a dark page: most of its text, by the room
+/// it takes, is on surfaces the author painted dark. Text over a picture
+/// that is painted is on nothing that can be measured, and is not counted.
+fn designed_dark(page: &engine::Page) -> bool {
+    let (mut dark, mut all) = (0f32, 0f32);
+    for item in page.items.iter().filter(|item| item.kind == Kind::Text) {
+        let s = &item.style;
+        if s.over_image && !item.bare {
+            continue;
+        }
+        let area = item.w.max(0.) * item.h.max(0.);
+        all += area;
+        if s.bg.is_some_and(|bg| tree::luminance(bg) <= 0.179) {
+            dark += area;
+        }
+    }
+    all > 0. && dark >= all * 0.6
+}
+
+/// The second thing returned: a surface of the message, or text on one,
+/// is another colour when the dark theme adapts it. A line around a box
+/// that turns with the theme is not worth telling the reader of.
+fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<crate::MailItem>, bool) {
     let mut out = Vec::with_capacity(page.items.len());
-    for item in &page.items {
+    let mut changed = false;
+    // The body paints the whole page. White or grey, it turns into the
+    // reader's own dark paper, so that the page is one with the pane.
+    let body = shown.doc.tree.root.style.own_bg;
+    // A message made for a dark page is left as it is in the dark theme.
+    // Any other is adapted: its light surfaces turn dark and its text is
+    // made readable on them. Both sets of colours go to the window, which
+    // paints one of them from its first frame on.
+    let stays = designed_dark(page);
+    let turned = |rgb: u32| if stays { rgb } else { tree::adapted(rgb) };
+    for (at, item) in page.items.iter().enumerate() {
         let s = &item.style;
         match item.kind {
             Kind::Paint => {
+                let canvas = at == 0 && body.is_some() && s.own_bg == body;
+                let surface = |rgb: u32| match (stays, canvas) {
+                    (true, _) => rgb,
+                    (false, true) => tree::adapted_page(rgb),
+                    (false, false) => tree::adapted(rgb),
+                };
+                changed |= s.own_bg.is_some_and(|rgb| surface(rgb) != rgb);
                 let backdrop = shown
                     .seen
                     .get(&s.backdrop)
@@ -1504,15 +1671,29 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                     .map(|image| slint::Image::from_rgba8(image.pixels.clone()));
                 let b = item.border;
                 let stroke = |side: usize| s.stroke[side].or(s.fg).unwrap_or(0x808080);
+                let edge = |side: usize| if stays { stroke(side) } else { tree::edge_adapted(stroke(side), s.bg) };
                 let uniform = b.iter().all(|w| *w == b[0]) && (0..4).all(|k| stroke(k) == stroke(0));
                 if s.own_bg.is_some() || backdrop.is_some() || !item.link.is_empty() || uniform && b[0] > 0. {
+                    let (sweep, from, to) = match s.gradient {
+                        Some((side, from, to)) if s.own_bg.is_some() => (i32::from(side) + 1, from, to),
+                        _ => (0, 0, 0),
+                    };
                     out.push(crate::MailItem {
                         background: s.own_bg.map(color).unwrap_or_default(),
+                        background_dark: s.own_bg.map(|rgb| color(surface(rgb))).unwrap_or_default(),
+                        sweep,
+                        shade_a: if sweep > 0 { color(from) } else { Default::default() },
+                        shade_b: if sweep > 0 { color(to) } else { Default::default() },
+                        shade_a_dark: if sweep > 0 { color(turned(from)) } else { Default::default() },
+                        shade_b_dark: if sweep > 0 { color(turned(to)) } else { Default::default() },
                         radius: s.radius,
                         border: if uniform { b[0] } else { 0. },
                         stroke: color(stroke(0)),
+                        stroke_dark: color(edge(0)),
                         backdrop: backdrop.unwrap_or_default(),
                         repeat: s.repeat,
+                        fit: s.fit,
+                        place: s.place,
                         // The box of a picture that is not shown is told as that picture.
                         label: if item.link.is_empty() {
                             Default::default()
@@ -1542,6 +1723,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                                 w,
                                 h,
                                 background: color(stroke(side)),
+                                background_dark: color(edge(side)),
                                 ..Default::default()
                             });
                         }
@@ -1558,6 +1740,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                 let weight = leaf.map(|leaf| leaf.weight()).unwrap_or(s.weight);
                 let mut linked = *s;
                 linked.fg = s.link_fg.or(s.fg);
+                changed |= !stays && s.ink_adapted(!item.bare) != s.ink_on(tree::DARK_PAPER, !item.bare);
                 out.push(crate::MailItem {
                     kind: if rich.is_some() { 2 } else { 1 },
                     text: rich.unwrap_or_default(),
@@ -1576,6 +1759,12 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                     // it is painted.
                     light: color(s.ink_on(tree::LIGHT_PAPER, !item.bare)),
                     dark: color(s.ink_on(tree::DARK_PAPER, !item.bare)),
+                    adapted: color(if stays { s.ink_on(tree::DARK_PAPER, !item.bare) } else { s.ink_adapted(!item.bare) }),
+                    link_adapted: color(if stays {
+                        linked.ink_on(tree::DARK_PAPER, !item.bare)
+                    } else {
+                        linked.ink_adapted(!item.bare)
+                    }),
                     // A link keeps the reader's link colour unless the
                     // author coloured the link itself or the paper under it.
                     authored: s.link_fg.is_some() || s.bg.is_some() || s.over_image && !item.bare,
@@ -1614,6 +1803,8 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                                 h,
                                 light: text.light,
                                 dark: text.dark,
+                                adapted: text.adapted,
+                                link_adapted: text.link_adapted,
                                 authored: text.authored,
                                 link_light: text.link_light,
                                 link_dark: text.link_dark,
@@ -1654,7 +1845,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
             }
         }
     }
-    out
+    (out, changed)
 }
 
 fn engine_page(screen: &mut Screen, shown: &Shown, width: f32, scale: f32) -> engine::Page {
@@ -1706,13 +1897,14 @@ fn fit(page: &engine::Page, width: f32) -> f32 {
 fn page(id: i32) -> crate::MailPage {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
-        let Some(shown) = screen.shown.iter().find(|(k, _)| *k == id).map(|(_, s)| s.clone()) else {
+        let pane = screen.width;
+        let Some(shown) = screen.shown.iter().find(|(k, _)| *k == id).map(|(_, s)| Shown::at(s, pane)) else {
             return crate::MailPage::default();
         };
         // A pane narrower than a phone has no sensible mail layout.
         let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
         let page = engine_page(&mut screen, &shown, width, scale);
-        let mut items = paint(&shown, &page, &mut screen.shaper.as_mut().unwrap().1);
+        let (mut items, adapted) = paint(&shown, &page, &mut screen.shaper.as_mut().unwrap().1);
         let fit = fit(&page, width);
         if fit < 1. {
             for item in &mut items {
@@ -1728,8 +1920,11 @@ fn page(id: i32) -> crate::MailPage {
         }
         let height = page.height * fit;
         screen.laid = Some((id, width, scale, Rc::new(page), fit));
+        // Something of the message is another colour when the dark theme
+        // adapts it: the reader is offered its own colours back.
         crate::MailPage {
             height,
+            adapted,
             items: ModelRc::from(Rc::new(VecModel::from(items))),
         }
     })
@@ -2524,7 +2719,8 @@ mod shown {
             assert!(anchors(&html).unwrap()[0].overlapped, "{inside}");
             assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{inside}");
         }
-        let edged = page(r##"<span style="display:inline-block;margin-left:-40px;border-left:40px solid #ffffff;height:20px"></span>"##);
+        // As the stored copy writes a border: its width, at most 32, and its colour.
+        let edged = page(r##"<span style="display:inline-block;margin-left:-32px;border-left:32 #ffffff;height:20px"></span>"##);
         assert!(anchors(&edged).unwrap()[0].overlapped, "a border paints");
         assert!(found(&edged).is_some());
         // With nothing in it, or nothing that paints, it hides nothing; and what paints after it has closed is not in it.
@@ -2739,5 +2935,337 @@ mod shown {
         assert!(reach <= 420.5, "{reach}");
         let text = shown.iter().find(|i| i.label == "Below the picture").unwrap();
         assert!((text.size - 14. * 420. / 600.).abs() < 0.2, "{}", text.size);
+    }
+}
+
+/// A newsletter of the kind a social network sends, as its markup comes:
+/// no doctype, preheaders hidden four ways, a column 600 wide in the
+/// middle of the page, a cell that centres its text around a table of
+/// paragraphs, padding, and a foot of two columns that a narrow pane
+/// stacks. Every name and address in it is made up.
+#[cfg(test)]
+pub(crate) const SOCIAL: &str = r##"<html><head><title>Changes to message requests</title><style>
+.pre{display:none!important;mso-hide:all}
+.foot{font-family:Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;color:#65676b}
+@media only screen and (max-width:620px){.col{display:block!important;width:100%!important}}
+</style></head><body style="margin:0;padding:0" bgcolor="#ffffff">
+<div class="pre">Preview one: your requests are moving</div>
+<div style="max-width:0;overflow:hidden">Preview two: hidden by its box</div>
+<span style="color:#ffffff;font-size:1px;line-height:1px">Preview three: hidden by its colour</span>
+<div style="mso-hide:all;font-size:1px;line-height:1px">Preview four: hidden from Word</div>
+<center>
+<table width="600" align="center" cellpadding="0" cellspacing="0" bgcolor="#ffffff" style="max-width:600px">
+<tr><td style="padding:24px 32px 8px 32px"><h1 style="font-family:Helvetica,Arial,sans-serif;font-size:24px;line-height:28px;margin:0;color:#1c1e21">Changes to message requests</h1></td></tr>
+<tr><td style="padding:8px 32px 16px 32px;text-align:center"><table width="100%" cellpadding="0" cellspacing="0">
+<tr><td style="font-family:Helvetica,Arial,sans-serif;font-size:15px;line-height:21px;color:#1c1e21;padding-bottom:12px">Hi Sam, message requests now live in one place.</td></tr>
+<tr><td style="font-family:Helvetica,Arial,sans-serif;font-size:15px;line-height:21px;color:#1c1e21">Chats about listings move to the market tab next month.</td></tr>
+</table></td></tr>
+<tr><td style="padding:16px 32px;border-top:1px solid #dadde1"><table width="100%" cellpadding="0" cellspacing="0"><tr>
+<td class="col foot" width="50%" valign="top">Example Social, 1 Placeholder Way</td>
+<td class="col foot" width="50%" valign="top">Sent to sam at example.test</td>
+</tr></table></td></tr>
+</table></center></body></html>"##;
+
+/// A newsletter of the kind a games shop sends: made for a dark page, no
+/// doctype, a hero with a picture behind it that covers it, headings in
+/// capitals, and a foot inside a bold cell and a `<b>` that a table in a
+/// quirks document does not hand down. Every name in it is made up.
+#[cfg(test)]
+pub(crate) const GAMES: &str = r##"<html><head><style>
+.h{font-family:Arial,Helvetica,sans-serif;text-transform:uppercase;font-weight:bold;letter-spacing:2px;color:#ffffff}
+@media (max-width:600px){.half{display:block!important;width:100%!important}}
+</style></head><body bgcolor="#171a21" style="margin:0;padding:0">
+<div style="display:none;font-size:1px;color:#171a21;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all">Your year of play is ready</div>
+<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#171a21"><tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" bgcolor="#1b2838" style="max-width:600px">
+<tr><td bgcolor="#2a475e" height="220" valign="middle" style="background-image:url(https://img.example.test/replay-hero.png);background-size:cover;background-position:center;padding:40px 30px"><div class="h" style="font-size:36px;line-height:40px">Your replay 2026 is here</div></td></tr>
+<tr><td style="padding:30px;color:#c7d5e0;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:24px">Hello Player One, see what you played this year.</td></tr>
+<tr><td style="padding:20px 30px;font-weight:bold"><b><table width="100%" cellpadding="0" cellspacing="0"><tr>
+<td class="half" width="50%" valign="top" style="color:#8f98a0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px">Example Games Corp, PO Box 0000</td>
+<td class="half" width="50%" valign="top" style="color:#8f98a0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px">You get this as player one</td>
+</tr></table></b></td></tr>
+</table></td></tr></table></body></html>"##;
+
+/// Round 20: a newsletter is shown as a browser shows it. Each test reads
+/// the message the way it comes in: through the sanitizer, then the page.
+#[cfg(test)]
+mod twentieth {
+    use super::*;
+
+    fn rgb(c: slint::Color) -> u32 {
+        c.as_argb_encoded() & 0xffffff
+    }
+
+    /// The row of a message in a pane of this width.
+    fn row_at(html: &str, width: f32) -> crate::BodyBlock {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = width);
+        expect_pictures(true);
+        let copy = crate::provider::mime::picture_html(html);
+        rows(layout(&copy).expect("the message is laid out")).remove(0)
+    }
+
+    fn text(shown: &[crate::MailItem], says: &str) -> crate::MailItem {
+        shown
+            .iter()
+            .find(|i| (i.kind == 1 || i.kind == 2) && i.label.contains(says))
+            .unwrap_or_else(|| panic!("no text says {says:?}"))
+            .clone()
+    }
+
+    #[test]
+    fn twentieth_01_a_hidden_preheader_is_not_laid_out_and_takes_no_room() {
+        for (name, html, hidden) in [("social", SOCIAL, "Preview"), ("games", GAMES, "year of play")] {
+            let shown = items(&row_at(html, 900.));
+            let said: Vec<String> = shown.iter().filter(|i| i.label.contains(hidden)).map(|i| i.label.to_string()).collect();
+            assert!(said.is_empty(), "{name}: a preheader is on the page: {said:?}");
+        }
+        // Nothing of them is left above the column: its heading starts
+        // under the padding of its cell, 24 pixels from the top.
+        let shown = items(&row_at(SOCIAL, 900.));
+        let heading = text(&shown, "Changes to message requests");
+        assert!((20. ..=30.).contains(&heading.y), "the heading is at {}", heading.y);
+        // Each way of hiding alone, and the ways that hide nothing.
+        let page = |style: &str| {
+            let html = format!(
+                r##"<html><body bgcolor="#ffffff"><div style="{style}">Hidden words</div><p style="font-size:14px">Shown words</p></body></html>"##
+            );
+            let (_, leaves) = tree::parse(&crate::provider::mime::picture_html(&html)).expect("the page is laid out");
+            leaves.iter().any(|leaf| leaf.label.contains("Hidden words"))
+        };
+        for style in [
+            "display:none",
+            "max-height:0;overflow:hidden",
+            "max-width:0;overflow:hidden",
+            "width:0;overflow:hidden",
+            "font-size:0;line-height:0",
+            "opacity:0",
+            "visibility:hidden",
+            "color:#ffffff;font-size:1px;line-height:1px",
+            "color:#fefefe;font-size:2px",
+            "mso-hide:all;font-size:1px",
+            "mso-hide:all;color:#ffffff",
+        ] {
+            assert!(!page(style), "{style:?} hides its text");
+        }
+        // Word hides what says `mso-hide`. A browser does not, and what a
+        // browser shows is not taken away: one sign alone hides nothing.
+        for style in ["mso-hide:all", "font-size:1px", "line-height:1px", "color:#ffffff;font-size:14px", "overflow:hidden", "max-height:0"] {
+            assert!(page(style), "{style:?} alone hides nothing");
+        }
+    }
+
+    #[test]
+    fn twentieth_02_the_doctype_says_how_a_table_takes_its_text() {
+        use css::Mode;
+        for (doctype, mode) in [
+            ("", Mode::Quirks),
+            ("<html>", Mode::Quirks),
+            ("<!DOCTYPE html>", Mode::NoQuirks),
+            ("\u{feff}  <!-- kept --><?xml version=\"1.0\"?>\n<!doctype HTML>", Mode::NoQuirks),
+            ("<!DOCTYPE html SYSTEM \"about:legacy-compat\">", Mode::NoQuirks),
+            ("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">", Mode::NoQuirks),
+            ("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">", Mode::Limited),
+            ("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">", Mode::Limited),
+            ("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">", Mode::Quirks),
+            ("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">", Mode::Quirks),
+            ("<!DOCTYPE HTML PUBLIC '-//IETF//DTD HTML//EN'>", Mode::Quirks),
+            ("<!DOCTYPE note>", Mode::Quirks),
+            ("<!DOCTYPE", Mode::Quirks),
+        ] {
+            assert_eq!(css::mode(&format!("{doctype}<body><table><tr><td>x</td></tr></table></body>")), mode, "{doctype:?}");
+        }
+        // Only a whole document with a table is marked: a piece of markup
+        // is shown by the rules of the page that shows it.
+        assert!(quirky(SOCIAL) && quirky(GAMES));
+        assert!(!quirky(&format!("<!DOCTYPE html>{SOCIAL}")));
+        assert!(!quirky("<table><tr><td>A piece of markup</td></tr></table>"));
+        assert!(!quirky("<html><body><p>No table</p></body></html>"));
+        assert!(crate::provider::mime::picture_html(SOCIAL).contains(r#"<span data-reader="quirks:1"></span>"#));
+        assert!(!crate::provider::mime::picture_html(&format!("<!DOCTYPE html>{SOCIAL}")).contains("quirks"));
+    }
+
+    #[test]
+    fn twentieth_03_a_table_in_a_quirks_document_starts_its_text_over() {
+        // The cell around the paragraphs centres its text. Without a
+        // doctype the table inside it does not take that: the paragraphs
+        // start at the left edge of the column, inside its padding.
+        let shown = items(&row_at(SOCIAL, 900.));
+        for says in ["Hi Sam", "Chats about listings"] {
+            let paragraph = text(&shown, says);
+            assert_eq!(paragraph.align, 0, "{says:?} is not centred");
+            assert!((paragraph.x - 182.).abs() <= 2., "{says:?} starts at {}", paragraph.x);
+        }
+        // With a doctype the same markup is centred, as in a browser.
+        let standard = items(&row_at(&format!("<!DOCTYPE html>{SOCIAL}"), 900.));
+        assert_eq!(text(&standard, "Hi Sam").align, 1, "by the standard the table takes the alignment");
+        // The foot is in a bold cell and in a `<b>`. Neither reaches into
+        // the table, and its own cells say nothing of weight.
+        let shown = items(&row_at(GAMES, 900.));
+        for says in ["Example Games Corp", "You get this as player one"] {
+            let foot = text(&shown, says);
+            assert!(foot.weight < 600, "{says:?} is drawn at {}", foot.weight);
+            assert_eq!(foot.kind, 1, "{says:?} carries no markup");
+            assert_eq!(foot.size, 12.);
+        }
+        let standard = items(&row_at(&format!("<!DOCTYPE html>{GAMES}"), 900.));
+        assert!(text(&standard, "Example Games Corp").weight >= 700, "by the standard the foot is bold");
+        // Bold markup is open again after the table.
+        let html = r#"<html><body><b>Before <table><tr><td>Inside</td></tr></table> after</b></body></html>"#;
+        let (_, leaves) = tree::parse(&crate::provider::mime::picture_html(html)).unwrap();
+        let leaf = |says: &str| leaves.iter().find(|l| l.label.contains(says)).unwrap_or_else(|| panic!("no {says:?}"));
+        assert!(leaf("Before").text.contains("**") && leaf("after").text.contains("**"), "{:?} {:?}", leaf("Before").text, leaf("after").text);
+        assert_eq!(leaf("Inside").text, "Inside");
+    }
+
+    #[test]
+    fn twentieth_04_a_column_of_fixed_width_is_as_wide_as_it_says_in_the_middle_of_the_pane() {
+        for (pane, left) in [(900., 150.), (1200., 300.)] {
+            let shown = items(&row_at(SOCIAL, pane));
+            // Its padding insets the text: 32 from the edge of the column.
+            let heading = text(&shown, "Changes to message requests");
+            assert!((heading.x - (left + 32.)).abs() <= 2., "{pane} wide: the heading starts at {}", heading.x);
+            let reach = shown.iter().filter(|i| i.kind == 1 || i.kind == 2).map(|i| i.x + i.w).fold(0f32, f32::max);
+            assert!(reach <= left + 600. - 32. + 1., "{pane} wide: text reaches {reach}");
+            let shown = items(&row_at(GAMES, pane));
+            let column = shown.iter().find(|i| i.kind == 0 && rgb(i.background) == 0x1b2838).expect("the column is painted");
+            assert!((column.x - left).abs() <= 1. && (column.w - 600.).abs() <= 1., "{pane} wide: the column is {} wide at {}", column.w, column.x);
+            let body = text(&shown, "Hello Player One");
+            assert!((body.x - (left + 30.)).abs() <= 2., "{pane} wide: the text starts at {}", body.x);
+        }
+    }
+
+    #[test]
+    fn twentieth_05_two_columns_stand_side_by_side_until_a_rule_for_narrow_panes_stacks_them() {
+        for (html, first, second) in [
+            (SOCIAL, "Example Social", "Sent to sam"),
+            (GAMES, "Example Games Corp", "You get this as player one"),
+        ] {
+            let shown = items(&row_at(html, 900.));
+            let (a, b) = (text(&shown, first), text(&shown, second));
+            assert!((a.y - b.y).abs() <= 1., "{first:?} at {} and {second:?} at {}", a.y, b.y);
+            assert!(b.x - a.x >= 250., "{second:?} starts {} after {first:?}", b.x - a.x);
+            // A pane no wider than the rule says: one under the other.
+            let shown = items(&row_at(html, 560.));
+            let (a, b) = (text(&shown, first), text(&shown, second));
+            assert!(b.y >= a.y + a.h - 1., "{second:?} at {} is not under {first:?} at {} and {} high", b.y, a.y, a.h);
+            assert!((a.x - b.x).abs() <= 2., "stacked, they start together: {} and {}", a.x, b.x);
+            // The same message without the rule keeps its columns there,
+            // and is shown smaller to fit.
+            let plain = html.replace("@media", "@media print and");
+            let shown = items(&row_at(&plain, 560.));
+            let (a, b) = (text(&shown, first), text(&shown, second));
+            assert!((a.y - b.y).abs() <= 1. && b.x - a.x >= 100., "without a rule the columns stay: {},{} and {},{}", a.x, a.y, b.x, b.y);
+        }
+    }
+
+    #[test]
+    fn twentieth_05_a_link_is_judged_by_what_a_narrow_pane_shows_of_it_too() {
+        let html = r#"<html><head><style>.n{display:none} @media (max-width:600px){.w{display:none!important}.n{display:inline!important}}</style></head><body><p style="font-size:14px"><a href="https://login.evil-example.test/x"><span class="w">Open the page</span><span class="n">https://signin.bank-example.test/</span></a></p></body></html>"#;
+        let copy = crate::provider::mime::picture_html(html);
+        let links = anchors(&copy).expect("the page is laid out");
+        // The wide page and the narrow one: each says something else.
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links[0].words.contains("Open the page") && !links[0].words.contains("bank-example"), "{:?}", links[0].words);
+        assert!(links[1].words.contains("signin.bank-example.test") && !links[1].words.contains("Open"), "{:?}", links[1].words);
+        // And the narrow pane does show the other words.
+        let shown = items(&row_at(html, 500.));
+        assert!(shown.iter().any(|i| i.label.contains("signin.bank-example.test")), "the narrow page is not shown");
+        let shown = items(&row_at(html, 900.));
+        assert!(shown.iter().any(|i| i.label.contains("Open the page")) && !shown.iter().any(|i| i.label.contains("bank-example")));
+        // A message with no such rule is read once, as before.
+        let plain = crate::provider::mime::picture_html(r#"<p style="font-size:14px"><a href="https://shop.example.test/">The shop</a></p>"#);
+        assert_eq!(anchors(&plain).map(|links| links.len()), Some(1));
+    }
+
+    #[test]
+    fn twentieth_06_a_hero_has_its_picture_behind_it_and_its_colour_until_then() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 900.);
+        expect_pictures(true);
+        let blocks = layout(&crate::provider::mime::picture_html(GAMES)).expect("the message is laid out");
+        assert!(blocks.iter().any(|b| b.style.is_backdrop && b.src == "https://img.example.test/replay-hero.png"), "the picture is a leaf the policy decides about");
+        let hero = |row: &crate::BodyBlock| items(row).into_iter().find(|i| i.kind == 0 && rgb(i.background) == 0x2a475e).expect("the hero is painted");
+        // Not there yet, or blocked: the colour of the cell.
+        let waiting = hero(&rows(blocks.clone())[0]);
+        assert_eq!(waiting.backdrop.size().width, 0);
+        assert!(waiting.h >= 220. && (waiting.w - 600.).abs() <= 1., "{}x{}", waiting.w, waiting.h);
+        // Arrived: the picture covers the cell from its middle.
+        let mut loaded = blocks;
+        for block in loaded.iter_mut().filter(|b| !b.src.is_empty()) {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(300, 100, image::Rgba([20, 90, 160, 255])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            block.pixels = Some(CachedImage::new(bytes.get_ref()).unwrap());
+        }
+        let painted = hero(&rows(loaded)[0]);
+        assert_eq!(painted.backdrop.size().width, 300);
+        assert_eq!((painted.fit, painted.place), (1, 1), "the picture covers its box");
+        // A gradient is painted as one, over the colour between its ends.
+        let html = r#"<html><body><div style="background:linear-gradient(to right, #102030 0%, rgb(48, 64, 80) 100%);padding:20px;color:#ffffff">Banner</div><div style="background-image:linear-gradient(#000000,#222222);padding:20px;color:#ffffff">Second</div></body></html>"#;
+        let shown = items(&row_at(html, 900.));
+        let banner = shown.iter().find(|i| i.kind == 0 && i.sweep == 2).expect("a gradient to the right");
+        assert_eq!((rgb(banner.shade_a), rgb(banner.shade_b), rgb(banner.background)), (0x102030, 0x304050, 0x203040));
+        let second = shown.iter().find(|i| i.kind == 0 && i.sweep == 1).expect("a gradient downwards");
+        assert_eq!((rgb(second.shade_a), rgb(second.shade_b)), (0, 0x222222));
+    }
+
+    #[test]
+    fn twentieth_07_a_heading_is_in_capitals_bold_and_spaced_as_written() {
+        let shown = items(&row_at(GAMES, 900.));
+        let heading = text(&shown, "YOUR REPLAY 2026 IS HERE");
+        assert!(heading.weight >= 700, "{}", heading.weight);
+        assert_eq!((heading.size, heading.tracking), (36., 2.));
+        assert!(!shown.iter().any(|i| i.label.contains("Your replay")), "the heading is not in capitals");
+        let shown = items(&row_at(SOCIAL, 900.));
+        let heading = text(&shown, "Changes to message requests");
+        assert!(heading.weight >= 700 && heading.size == 24., "{} at {}", heading.weight, heading.size);
+    }
+
+    #[test]
+    fn twentieth_08_the_dark_theme_turns_a_light_message_dark_and_leaves_a_dark_one() {
+        let row = row_at(SOCIAL, 900.);
+        assert!(row.page.adapted, "the reader is told the colours were adapted");
+        let shown = items(&row);
+        let surfaces: Vec<&crate::MailItem> = shown.iter().filter(|i| i.kind == 0 && i.background.alpha() == 255).collect();
+        assert!(surfaces.len() >= 3, "the body, the column and the line over the foot are painted");
+        for surface in &surfaces {
+            let dark = rgb(surface.background_dark);
+            assert!(tree::luminance(dark) < 0.05, "#{:06x} is painted #{dark:06x} in the dark theme", rgb(surface.background));
+        }
+        // White is the reader's own dark paper: the column and the page
+        // around it are one with the pane.
+        for surface in surfaces.iter().filter(|i| rgb(i.background) == 0xffffff) {
+            assert_eq!(rgb(surface.background_dark), tree::DARK_PAPER);
+        }
+        // In the light theme nothing changed.
+        assert!(surfaces.iter().any(|i| rgb(i.background) == 0xffffff && i.w >= 899.), "the body is white in the light theme");
+        for says in ["Changes to message requests", "Hi Sam", "Example Social"] {
+            let run = text(&shown, says);
+            let wanted = if run.size >= 24. { 3. } else { 4.5 };
+            assert!(tree::contrast(rgb(run.adapted), tree::DARK_PAPER) >= wanted, "{says:?} is #{:06x} on the dark page", rgb(run.adapted));
+            assert!(tree::contrast(rgb(run.light), 0xffffff) >= 4.5, "{says:?} is #{:06x} on white", rgb(run.light));
+        }
+        assert_eq!(rgb(text(&shown, "Hi Sam").light), 0x1c1e21, "the light theme paints the author's colour");
+        // What the author painted is what the window paints when the
+        // reader asks for the original colours.
+        assert_eq!(rgb(text(&shown, "Hi Sam").dark), 0x1c1e21);
+        // A message made for a dark page is left as it is.
+        let row = row_at(GAMES, 900.);
+        assert!(!row.page.adapted, "nothing of a dark message is adapted");
+        for item in items(&row) {
+            assert_eq!(item.background_dark, item.background);
+            assert_eq!(item.adapted, item.dark);
+            assert_eq!(item.link_adapted, item.link_dark);
+        }
+        // The rule itself.
+        assert_eq!(tree::adapted(0xffffff), tree::DARK_PAPER);
+        for kept in [0x000000, 0x171a21, 0x1b2838, 0x2a475e, 0x1877f2, 0xff6600, 0xd13438] {
+            assert_eq!(tree::adapted(kept), kept, "#{kept:06x} stays");
+        }
+        for light in [0xf0f2f5, 0xe7f3ff, 0xfff4dd, 0xdadde1, 0xc0c0c0] {
+            let dark = tree::adapted(light);
+            assert!(tree::luminance(dark) < 0.08 && tree::luminance(dark) >= tree::luminance(tree::DARK_PAPER), "#{light:06x} becomes #{dark:06x}");
+        }
+        assert_eq!(tree::adapted_page(0xf0f2f5), tree::DARK_PAPER, "a grey page is the pane");
     }
 }

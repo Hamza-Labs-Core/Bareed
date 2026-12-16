@@ -31,6 +31,19 @@ fn generic(name: &str) -> Option<GenericFamily> {
     })
 }
 
+/// The faces that stand for one a machine may not have: drawn to the same
+/// widths, so that a line breaks where its author saw it break. A message
+/// set in Helvetica is read in Arial on a machine that has no Helvetica,
+/// as a browser reads it, and not in the face of the window.
+fn stand_ins(family: &str) -> &'static [&'static str] {
+    match family.to_ascii_lowercase().as_str() {
+        "helvetica" | "helvetica neue" | "arimo" | "liberation sans" => &["Arial", "Helvetica", "Liberation Sans", "Arimo"],
+        "times" | "tinos" | "liberation serif" => &["Times New Roman", "Liberation Serif", "Tinos"],
+        "courier" | "cousine" | "liberation mono" => &["Courier New", "Liberation Mono", "Cousine"],
+        _ => &[],
+    }
+}
+
 /// Vertical metrics of the primary face as fractions of the font size.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metrics {
@@ -200,7 +213,10 @@ impl Shaper {
         if self.forced.is_empty() {
             match generic(&font.family) {
                 Some(family) => names.push(FontFamilyName::Generic(family)),
-                None if !font.family.is_empty() => names.push(FontFamilyName::named(font.family.as_str())),
+                None if !font.family.is_empty() => {
+                    names.push(FontFamilyName::named(font.family.as_str()));
+                    names.extend(stand_ins(&font.family).iter().copied().map(FontFamilyName::named));
+                }
                 None => {}
             }
         } else {
@@ -276,6 +292,15 @@ impl Shaper {
     /// generic family is named as the face this machine uses for it.
     pub(crate) fn concrete(&mut self, family: &str) -> String {
         let Some(wanted) = generic(family) else {
+            // A face this machine does not have is asked for as the one
+            // that stood in for it when the text was measured.
+            if !family.is_empty() && self.forced.is_empty() && self.fcx.collection.family_id(family).is_none() {
+                for stand_in in stand_ins(family) {
+                    if self.fcx.collection.family_id(stand_in).is_some() {
+                        return (*stand_in).to_string();
+                    }
+                }
+            }
             return family.to_string();
         };
         let found = self.fcx.collection.generic_families(wanted).next();
