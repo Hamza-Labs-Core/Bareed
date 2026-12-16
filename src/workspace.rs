@@ -1375,8 +1375,10 @@ impl Workspace {
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
             self.prune_bimi_shown();
+            self.revalidate_detail_bimi(ui);
             return true;
         }
+        self.revalidate_detail_bimi(ui);
         false
     }
     pub fn present_month(
@@ -2221,10 +2223,12 @@ impl Workspace {
             self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
         } else if section == "Mail" {
-            // Even when `entries` didn't change (e.g. a folder's role changed to Junk
-            // or a sender became blocked), enforce the shared UI eligibility helper
-            // and clear any stale logo/badge on ineligible rows immediately.
+            // Even when `entries` didn't change (e.g. a folder's role changed to Junk,
+            // a sender became blocked, or a message's cached logo was invalidated/expired),
+            // enforce the shared UI eligibility helper AND verify `bimi_shown` entries
+            // still have a valid cache entry under `cached_for_message_with_sender`.
             let acct_id = self.current().id.clone();
+            let show_logos = ui.get_show_sender_logos();
             if let Some(rm) = &self.row_model {
                 for (i, e) in entries.iter().enumerate() {
                     let row_folder = if e.folder.is_empty() {
@@ -2232,10 +2236,16 @@ impl Workspace {
                     } else {
                         e.folder.as_str()
                     };
-                    if !self.bimi_ui_allows_message(&acct_id, row_folder, &e.address) {
-                        self.bimi_shown
-                            .borrow_mut()
-                            .remove(&(acct_id.clone(), e.id.clone()));
+                    let key = (acct_id.clone(), e.id.clone());
+                    let allowed = show_logos
+                        && self.bimi_ui_allows_message(&acct_id, row_folder, &e.address);
+                    let cache_stale = self.bimi.as_ref().is_some_and(|b| {
+                        self.bimi_shown.borrow().contains_key(&key)
+                            && b.cached_for_message_with_sender(&acct_id, &e.id, &e.address)
+                                .is_none()
+                    });
+                    if !allowed || cache_stale {
+                        self.bimi_shown.borrow_mut().remove(&key);
                         if let Some(mut row) = rm.row_data(i) {
                             if row.has_logo || row.verified || !row.verified_org.is_empty() {
                                 row.logo = slint::Image::default();
@@ -2612,6 +2622,7 @@ impl Workspace {
                 } else if ui.get_focus_open() != self.focus_open {
                     ui.set_focus_open(self.focus_open);
                 }
+                self.revalidate_detail_bimi(ui);
                 return Ok(());
             }
         }
@@ -5075,6 +5086,46 @@ impl Workspace {
             return false;
         }
         true
+    }
+    /// Revalidates the currently open reading-pane sender avatar/badge against
+    /// `bimi_ui_allows_message` (and worker cache freshness if shown), clearing
+    /// stale badges immediately when folder/account metadata changes even on the
+    /// unchanged-detail fast path.
+    fn revalidate_detail_bimi(&self, ui: &Desktop) {
+        if self.section != "Mail" || self.selected_id.is_empty() || !self.selected.is_object() {
+            return;
+        }
+        let acct = if !self.detail_account.is_empty() {
+            self.detail_account.as_str()
+        } else {
+            self.current().id.as_str()
+        };
+        let sel_addr = val(&self.selected, "/from/emailAddress/address");
+        let sel_folder = val(&self.selected, "/folder");
+        let allowed = ui.get_show_sender_logos()
+            && self.bimi_ui_allows_message(acct, &sel_folder, &sel_addr);
+        let cache_stale = self.bimi.as_ref().is_some_and(|b| {
+            self.bimi_detail_shown.borrow().is_some()
+                && b.cached_for_message_with_sender(acct, &self.selected_id, &sel_addr)
+                    .is_none()
+        });
+        if !allowed || cache_stale {
+            if self.bimi_detail_shown.borrow_mut().take().is_some()
+                || ui.get_sender_has_logo()
+                || ui.get_sender_verified()
+                || !ui.get_sender_verified_org().is_empty()
+            {
+                ui.set_sender_logo(slint::Image::default());
+                ui.set_sender_has_logo(false);
+                ui.set_sender_verified(false);
+                ui.set_sender_verified_org("".into());
+                #[cfg(test)]
+                self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+            }
+            self.bimi_shown
+                .borrow_mut()
+                .remove(&(acct.to_owned(), self.selected_id.clone()));
+        }
     }
     fn prune_bimi_shown(&self) {
         if self.section != "Mail" {

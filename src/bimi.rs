@@ -424,6 +424,11 @@ fn dns_sd_handle_reply(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DNS_SD_SLICE_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(any(target_os = "macos", test))]
 unsafe extern "C" fn dns_sd_reply_cb(
     _sd_ref: *mut std::os::raw::c_void,
@@ -452,6 +457,8 @@ unsafe extern "C" fn dns_sd_reply_cb(
         return;
     }
     let raw = if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_null() && rdlen > 0 {
+        #[cfg(test)]
+        DNS_SD_SLICE_CONVERSIONS.with(|c| c.set(c.get() + 1));
         unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) }
     } else {
         &[]
@@ -3713,6 +3720,8 @@ pub struct Worker {
     enabled: Arc<AtomicBool>,
     /// Lock-free shutdown flag so cancellation checks NEVER acquire `queue` mutex.
     shutdown: Arc<AtomicBool>,
+    #[cfg(test)]
+    processed_probes: Arc<(Mutex<usize>, Condvar)>,
     #[cfg_attr(not(test), allow(dead_code))]
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -3761,6 +3770,8 @@ impl Worker {
         let invalidation_gen = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let shutdown = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let processed_probes = Arc::new((Mutex::new(0usize), Condvar::new()));
 
         let mut threads = Vec::with_capacity(MAX_CONCURRENT_LOOKUPS);
         for _ in 0..MAX_CONCURRENT_LOOKUPS {
@@ -3774,6 +3785,8 @@ impl Worker {
             let invalidation_gen = invalidation_gen.clone();
             let enabled = enabled.clone();
             let shutdown = shutdown.clone();
+            #[cfg(test)]
+            let processed_probes = processed_probes.clone();
             let on_ready = on_ready.clone();
             threads.push(std::thread::spawn(move || {
                 Self::worker_loop(
@@ -3787,6 +3800,8 @@ impl Worker {
                     invalidation_gen,
                     enabled,
                     shutdown,
+                    #[cfg(test)]
+                    processed_probes,
                     on_ready,
                 );
             }));
@@ -3800,8 +3815,25 @@ impl Worker {
             invalidation_gen,
             enabled,
             shutdown,
+            #[cfg(test)]
+            processed_probes,
             threads,
         }
+    }
+
+    #[cfg(test)]
+    pub fn wait_processed_at_least(&self, count: usize, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.processed_probes;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap();
+        while *guard < count {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (g, _) = cv.wait_timeout(guard, rem).unwrap();
+            guard = g;
+        }
+        true
     }
 
     pub fn invalidation_generation(&self) -> u64 {
@@ -3828,6 +3860,9 @@ impl Worker {
         }
         let norm_sender = sender.trim().to_ascii_lowercase();
         if norm_sender.is_empty() {
+            return None;
+        }
+        if self.store.is_bimi_message_pending(account, message_id) {
             return None;
         }
         let gen = self.invalidation_gen.load(Ordering::Acquire);
@@ -3987,14 +4022,27 @@ impl Worker {
                     &probe.sender_address,
                 );
                 let key = (probe.account.clone(), probe.message_id.clone());
-                let cached_fresh = mc.as_mut().is_some_and(|m| {
-                    m.get(&key).is_some_and(|c| {
-                        c.invalidation_gen == gen
-                            && c.policy_epoch == policy_epoch
-                            && c.message_stamp == msg_stamp
-                            && c.expires_at > now
-                    })
-                });
+                let is_junk = crate::pictures::is_junk_folder(
+                    &probe.folder,
+                    &probe.folder_role,
+                    probe.provider,
+                );
+                let pending = self
+                    .store
+                    .is_bimi_message_pending(&probe.account, &probe.message_id);
+                let cached_fresh = !pending
+                    && mc.as_mut().is_some_and(|m| {
+                        if is_junk && m.get(&key).is_some_and(|c| c.rgba_png.is_some()) {
+                            m.remove(&key);
+                            return false;
+                        }
+                        m.get(&key).is_some_and(|c| {
+                            c.invalidation_gen == gen
+                                && c.policy_epoch == policy_epoch
+                                && c.message_stamp == msg_stamp
+                                && c.expires_at > now
+                        })
+                    });
                 if !cached_fresh {
                     to_queue.push((key, probe));
                 }
@@ -4045,8 +4093,21 @@ impl Worker {
         invalidation_gen: Arc<AtomicU64>,
         enabled: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
+        #[cfg(test)] processed_probes: Arc<(Mutex<usize>, Condvar)>,
         on_ready: Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
     ) {
+        #[cfg(test)]
+        struct ProbeDoneGuard<'a>(&'a (Mutex<usize>, Condvar));
+        #[cfg(test)]
+        impl Drop for ProbeDoneGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cv) = self.0;
+                if let Ok(mut n) = lock.lock() {
+                    *n += 1;
+                    cv.notify_all();
+                }
+            }
+        }
         loop {
             let probe = {
                 let (lock, cv) = &*queue;
@@ -4066,6 +4127,8 @@ impl Worker {
                 q.pending.pop_front()
             };
             let Some(probe) = probe else { continue };
+            #[cfg(test)]
+            let _probe_done = ProbeDoneGuard(&processed_probes);
             let msg_key = (probe.account.clone(), probe.message_id.clone());
             // Prune `queued_messages` on dequeue so later auth header arrival or
             // retry is never permanently blocked.
@@ -11780,7 +11843,8 @@ mod tests {
             }),
         ));
 
-        // Enqueue the stale probe referring to old sender A (`a@alpha.example`).
+        // Enqueue the stale probe referring to old sender A (`a@alpha.example`) and
+        // wait deterministically for the worker to finish processing it.
         worker.enqueue(vec![RowProbe {
             account: acct.into(),
             message_id: "m-from".into(),
@@ -11789,7 +11853,10 @@ mod tests {
             provider: ReceivingProvider::Gmail,
             sender_address: "a@alpha.example".into(),
         }]);
-        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            worker.wait_processed_at_least(1, Duration::from_secs(3)),
+            "worker must finish processing the stale probe before asserting zero activity"
+        );
 
         // Stale probe MUST be dropped before eligibility/network: zero DNS/HTTP fetches,
         // no cached logo under A, B, or empty string, and no positive UI update emitted.
@@ -12133,9 +12200,12 @@ mod tests {
     fn tdd_r6_3_macos_reply_cb_checks_error_before_from_raw_parts() {
         use std::os::raw::c_void;
         let bogus_rdata = std::ptr::dangling::<u8>().cast::<c_void>();
+        let reset_conversions = || DNS_SD_SLICE_CONVERSIONS.with(|c| c.set(0));
+        let conversions = || DNS_SD_SLICE_CONVERSIONS.with(|c| c.get());
 
-        // 1. Nonzero NXDOMAIN error with non-null bogus rdata & rdlen > 0 MUST NOT
-        //    call from_raw_parts and must produce NxDomain.
+        // 1. Nonzero NXDOMAIN error with non-null bogus rdata & rdlen > 0 MUST perform
+        //    0 slice conversions and produce NxDomain.
+        reset_conversions();
         let mut st_nx = DnsSdQueryState::default();
         unsafe {
             dns_sd_reply_cb(
@@ -12152,10 +12222,12 @@ mod tests {
                 (&mut st_nx as *mut DnsSdQueryState).cast::<c_void>(),
             );
         }
+        assert_eq!(conversions(), 0, "error_code=-65538 must perform 0 slice conversions");
         assert!(st_nx.done);
         assert_eq!(dns_sd_finalize(st_nx), Err(DnsError::NxDomain));
 
-        // 2. Nonzero NoSuchRecord error with bogus rdata -> NoRecords.
+        // 2. Nonzero NoSuchRecord error with bogus rdata -> 0 conversions, NoRecords.
+        reset_conversions();
         let mut st_nr = DnsSdQueryState::default();
         unsafe {
             dns_sd_reply_cb(
@@ -12172,10 +12244,12 @@ mod tests {
                 (&mut st_nr as *mut DnsSdQueryState).cast::<c_void>(),
             );
         }
+        assert_eq!(conversions(), 0, "error_code=-65554 must perform 0 slice conversions");
         assert!(st_nr.done);
         assert_eq!(dns_sd_finalize(st_nr), Err(DnsError::NoRecords));
 
-        // 3. Intermediate CNAME (rrtype=5) with bogus rdata MUST be ignored before slice creation.
+        // 3. Intermediate CNAME (rrtype=5) with bogus rdata -> 0 conversions, ignored.
+        reset_conversions();
         let mut st_cname = DnsSdQueryState::default();
         unsafe {
             dns_sd_reply_cb(
@@ -12192,9 +12266,11 @@ mod tests {
                 (&mut st_cname as *mut DnsSdQueryState).cast::<c_void>(),
             );
         }
+        assert_eq!(conversions(), 0, "non-TXT rrtype must perform 0 slice conversions");
         assert!(!st_cname.done, "CNAME reply must not end TXT query");
 
-        // 4. Successful TXT reply without ADD flag and with bogus rdata -> NoRecords without deref.
+        // 4. Successful TXT reply without ADD flag -> 0 conversions, NoRecords.
+        reset_conversions();
         unsafe {
             dns_sd_reply_cb(
                 std::ptr::null_mut(),
@@ -12210,10 +12286,56 @@ mod tests {
                 (&mut st_cname as *mut DnsSdQueryState).cast::<c_void>(),
             );
         }
+        assert_eq!(conversions(), 0, "TXT reply without ADD must perform 0 slice conversions");
         assert!(st_cname.done);
         assert_eq!(dns_sd_finalize(st_cname), Err(DnsError::NoRecords));
 
-        // 5. Successful TXT ADD with real wire TXT buffer -> parsed Ok record.
+        // 5. Successful TXT ADD with NULL rdata -> 0 conversions, NoRecords.
+        reset_conversions();
+        let mut st_null = DnsSdQueryState::default();
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                K_DNS_SERVICE_FLAGS_ADD,
+                0,
+                0,
+                std::ptr::null(),
+                K_DNS_SERVICE_TYPE_TXT,
+                1,
+                16,
+                std::ptr::null(),
+                30,
+                (&mut st_null as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert_eq!(conversions(), 0, "null rdata must perform 0 slice conversions");
+        assert!(st_null.done);
+        assert_eq!(dns_sd_finalize(st_null), Err(DnsError::NoRecords));
+
+        // 6. Successful TXT ADD with zero rdlen -> 0 conversions, NoRecords.
+        reset_conversions();
+        let mut st_zero = DnsSdQueryState::default();
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                K_DNS_SERVICE_FLAGS_ADD,
+                0,
+                0,
+                std::ptr::null(),
+                K_DNS_SERVICE_TYPE_TXT,
+                1,
+                0,
+                bogus_rdata,
+                30,
+                (&mut st_zero as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert_eq!(conversions(), 0, "zero rdlen must perform 0 slice conversions");
+        assert!(st_zero.done);
+        assert_eq!(dns_sd_finalize(st_zero), Err(DnsError::NoRecords));
+
+        // 7. Successful TXT ADD with real wire TXT buffer -> exactly 1 conversion and parsed Ok record.
+        reset_conversions();
         let mut st_ok = DnsSdQueryState::default();
         let payload = b"v=BIMI1; a=https://example.test/cert.pem";
         let mut rdata = Vec::with_capacity(1 + payload.len());
@@ -12234,6 +12356,7 @@ mod tests {
                 (&mut st_ok as *mut DnsSdQueryState).cast::<c_void>(),
             );
         }
+        assert_eq!(conversions(), 1, "valid TXT ADD must perform exactly 1 slice conversion");
         assert!(st_ok.done);
         assert_eq!(
             dns_sd_finalize(st_ok),
@@ -12519,5 +12642,325 @@ mod tests {
             mp.y + ms.height
         );
         ui.hide().unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 7 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r7_1_folder_role_sync_clears_reader_badge_and_stale_list_cache_on_refresh() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let acct = "acct-r7-1";
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-sync".into()),
+                CachedUiLogo {
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-sync", "a@acme.example"),
+                },
+            );
+            mc.insert(
+                (acct.into(), "m-evict".into()),
+                CachedUiLogo {
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-evict", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let mk_acct = |custom_role: &str| crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("F_CUSTOM".into(), "Custom".into(), custom_role.into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![mk_acct("custom")]).unwrap();
+        ws.set_bimi(worker.clone());
+
+        let entries = vec![
+            crate::store::Entry {
+                id: "m-sync".into(),
+                title: "Statement".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "F_CUSTOM".into(),
+                ..Default::default()
+            },
+            crate::store::Entry {
+                id: "m-evict".into(),
+                title: "Receipt".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                ..Default::default()
+            },
+        ];
+        let msg_json = serde_json::json!({
+            "id": "m-sync",
+            "folder": "F_CUSTOM",
+            "subject": "Statement",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        // 1. Open verified message through the normal present + show_detail flow.
+        ws.present(entries.clone(), vec![mk_acct("custom")], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert!(
+            ui.get_rows().row_data(0).unwrap().has_logo && ui.get_rows().row_data(0).unwrap().verified,
+            "row 0 must start with verified logo"
+        );
+        assert!(
+            ui.get_rows().row_data(1).unwrap().has_logo && ui.get_rows().row_data(1).unwrap().verified,
+            "row 1 must start with verified logo"
+        );
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "reading pane must start with verified badge and logo"
+        );
+
+        // 2. Sync a folder-role change to Junk WITHOUT changing the message itself,
+        //    then run the normal refresh sequence (`present` + unchanged `show_detail`)
+        //    without calling the avatar helper directly.
+        ws.present(entries.clone(), vec![mk_acct("junk")], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert!(
+            !ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified,
+            "list row must clear logo & badge after folder role becomes Junk"
+        );
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "reading pane must clear verified badge & logo after folder role becomes Junk on unchanged refresh"
+        );
+        // Wait for the background worker to finish handling the evicted junk probe
+        // before re-seeding `m-sync` in step 3.
+        assert!(
+            worker.wait_processed_at_least(1, Duration::from_secs(3)),
+            "worker must process evicted junk probe cleanly"
+        );
+
+        // 3. Also test unchanged-detail fast-path directly when role flips in accounts
+        //    and `show_detail` runs with the identical message JSON.
+        ws.present(entries.clone(), vec![mk_acct("custom")], vec![], (0, 0), &ui)
+            .unwrap();
+        // Re-seed m-sync since enqueue for junk evicted its stale positive cache entry.
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            let png2 = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+            mc.insert(
+                (acct.into(), "m-sync".into()),
+                CachedUiLogo {
+                    rgba_png: Some(png2),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-sync", "a@acme.example"),
+                },
+            );
+        }
+        ws.test_apply_detail_sender_avatar("Acme", &ui);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        ws.set_test_folder_role(acct, "F_CUSTOM", "junk");
+        ws.show_detail(0, msg_json, &ui).unwrap();
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "unchanged-detail fast path must revalidate and clear reader badge when folder role is Junk"
+        );
+
+        // 4. Opus P3-2: in the unchanged-list branch, if a row's `bimi_shown` entry
+        //    no longer has a valid cache entry under `cached_for_message_with_sender`,
+        //    the row MUST be cleared on refresh.
+        assert!(
+            ui.get_rows().row_data(1).unwrap().has_logo && ui.get_rows().row_data(1).unwrap().verified
+        );
+        worker
+            .message_cache
+            .lock()
+            .unwrap()
+            .remove(&(acct.into(), "m-evict".into()));
+        ws.present(entries, vec![mk_acct("junk")], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_rows().row_data(1).unwrap().has_logo && !ui.get_rows().row_data(1).unwrap().verified,
+            "unchanged-list refresh must clear rows whose bimi_shown entry lost its valid cache entry"
+        );
+    }
+
+    #[test]
+    fn tdd_r7_4_pending_commit_misses_cache_and_rollback_discards_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r7-4";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-pend",
+                serde_json::json!({
+                    "id": "m-pend", "remote": "rem-pend", "folder": "INBOX", "subject": "Hello",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let worker = Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        );
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let old_stamp = store.bimi_effective_stamp(acct, "m-pend", "a@acme.example");
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-pend".into()),
+                CachedUiLogo {
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: old_stamp,
+                },
+            );
+        }
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-pend", "a@acme.example")
+                .is_some(),
+            "cache must hit before commit begins"
+        );
+
+        // Pause STRICTLY BETWEEN `inner.commit()` and `bump_bimi_message_stamp`:
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store_w = store.clone();
+        let writer = std::thread::spawn(move || {
+            Store::set_after_bimi_commit_before_bump_hook(entered_tx, release_rx);
+            store_w
+                .cache_policy_headers(
+                    acct,
+                    "m-pend",
+                    "rem-pend",
+                    &serde_json::json!({
+                        "spamFlag": "YES",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                    }),
+                )
+                .unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("writer must reach post-commit/pre-bump hook");
+
+        // During the post-commit/pre-bump window, the pending marker MUST force cache misses!
+        assert!(
+            store.is_bimi_message_pending(acct, "m-pend"),
+            "message must be marked pending during commit-to-bump window"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-pend", "a@acme.example")
+                .is_none(),
+            "cache lookup must miss while commit is pending before stamp bump"
+        );
+        assert!(
+            worker
+                .verified_logo_for(acct, "m-pend", "a@acme.example")
+                .is_none(),
+            "verified_logo_for must miss while commit is pending before stamp bump"
+        );
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(!store.is_bimi_message_pending(acct, "m-pend"));
+        assert_ne!(
+            store.bimi_effective_stamp(acct, "m-pend", "a@acme.example"),
+            old_stamp
+        );
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-pend", "a@acme.example")
+            .is_none());
+
+        // Item 5 (Opus P3-3): rolling back a transaction clears queued stamps and consumes `Tx`.
+        assert_eq!(store.bimi_message_stamp(acct, "m-rb"), 0);
+        store.test_tx_queue_and_rollback(acct, "m-rb");
+        assert_eq!(
+            store.bimi_message_stamp(acct, "m-rb"),
+            0,
+            "rolled-back transaction must never publish queued BIMI stamps"
+        );
+        assert!(!store.is_bimi_message_pending(acct, "m-rb"));
     }
 }

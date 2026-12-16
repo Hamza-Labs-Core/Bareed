@@ -631,6 +631,10 @@ thread_local! {
     static BEFORE_TX_COMMIT_HOOK: std::cell::Cell<
         Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     > = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static AFTER_TX_COMMIT_BEFORE_BUMP_HOOK: std::cell::Cell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::Cell::new(None) };
     /// The store (by address) whose calendar signals this thread is holding
     /// back, and whether any were held. See `Store::calendar_batch`.
     static BATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
@@ -820,6 +824,11 @@ pub struct Store {
     /// whose BIMI-relevant fields changed, so updating one message never invalidates
     /// another row's cached logo.
     bimi_message_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
+    /// Per-message refcount of transactions currently mid-commit (marked right
+    /// before `inner.commit()` and cleared right after `bump_bimi_message_stamp`).
+    /// While > 0, BIMI cache reads miss so the old positive logo is never served
+    /// during the window between RocksDB commit and stamp publication.
+    bimi_pending_commits: std::sync::RwLock<std::collections::HashMap<(String, String), usize>>,
     /// Per-sender/domain BIMI stamps bumped when a single sender or domain is blocked,
     /// unblocked, or has picture permission changed — keeping unrelated senders cached.
     bimi_sender_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
@@ -1120,6 +1129,38 @@ struct ArchiveEdits {
     // Source edits that must receive fresh sequences after a folder job.
     deferred: Vec<Value>,
 }
+struct PendingBimiGuard<'a> {
+    store: &'a Store,
+    stamps: &'a BTreeSet<(String, String)>,
+}
+impl<'a> PendingBimiGuard<'a> {
+    fn enter(store: &'a Store, stamps: &'a BTreeSet<(String, String)>) -> Self {
+        if !stamps.is_empty() {
+            if let Ok(mut m) = store.bimi_pending_commits.write() {
+                for key in stamps {
+                    *m.entry(key.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        Self { store, stamps }
+    }
+}
+impl Drop for PendingBimiGuard<'_> {
+    fn drop(&mut self) {
+        if !self.stamps.is_empty() {
+            if let Ok(mut m) = self.store.bimi_pending_commits.write() {
+                for key in self.stamps {
+                    if let Some(count) = m.get_mut(key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            m.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 struct Tx<'a> {
     inner: Transaction<'a, TransactionDB>,
     store: &'a Store,
@@ -1137,6 +1178,13 @@ impl<'a> Tx<'a> {
             .borrow_mut()
             .insert((account.to_owned(), id.to_owned()));
     }
+    #[allow(dead_code)]
+    fn rollback(self) -> std::result::Result<(), rocksdb::Error> {
+        // Consume `self` and discard queued stamps so a rolled-back transaction
+        // can never publish BIMI stamps (and cannot subsequently call `commit`).
+        self.pending_bimi_stamps.borrow_mut().clear();
+        self.inner.rollback()
+    }
     fn commit(self) -> std::result::Result<(), rocksdb::Error> {
         let stamps = self.pending_bimi_stamps.into_inner();
         #[cfg(test)]
@@ -1146,12 +1194,20 @@ impl<'a> Tx<'a> {
                 let _ = release.recv();
             }
         }
+        // Mark stamps pending BEFORE `inner.commit()` and hold until AFTER
+        // `bump_bimi_message_stamp` completes: cache reads miss throughout the
+        // commit-to-bump window without exposing the new stamp pre-commit.
+        let _pending = PendingBimiGuard::enter(self.store, &stamps);
         self.inner.commit()?;
-        // Publish per-message BIMI stamps strictly AFTER the RocksDB commit
-        // succeeds so a concurrent BIMI worker can never pair the new stamp
-        // with the old pre-commit record.
-        for (account, id) in stamps {
-            self.store.bump_bimi_message_stamp(&account, &id);
+        #[cfg(test)]
+        if !stamps.is_empty() {
+            if let Some((entered, release)) = AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        for (account, id) in &stamps {
+            self.store.bump_bimi_message_stamp(account, id);
         }
         Ok(())
     }
@@ -1334,6 +1390,7 @@ impl Store {
             picture_policy_epoch: AtomicU64::new(0),
             bimi_policy_epoch: AtomicU64::new(0),
             bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_pending_commits: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_sender_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_stamp_seq: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
@@ -1406,6 +1463,7 @@ impl Store {
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
+                bimi_pending_commits,
                 bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
@@ -1469,6 +1527,7 @@ impl Store {
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
+                bimi_pending_commits,
                 bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
@@ -6085,6 +6144,16 @@ impl Store {
             .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
             .unwrap_or(0)
     }
+    /// True while a transaction modifying `(account, id)`'s BIMI-relevant fields
+    /// is mid-commit (between entering `inner.commit()` and finishing the
+    /// post-commit stamp bump), forcing cache lookups to miss cleanly.
+    pub(crate) fn is_bimi_message_pending(&self, account: &str, id: &str) -> bool {
+        self.bimi_pending_commits
+            .read()
+            .ok()
+            .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
+            .is_some_and(|c| c > 0)
+    }
     pub(crate) fn bimi_effective_stamp(&self, account: &str, id: &str, sender: &str) -> u64 {
         let msg = self.bimi_message_stamp(account, id);
         let norm = sender.trim().to_ascii_lowercase();
@@ -6144,6 +6213,19 @@ impl Store {
         release: std::sync::mpsc::Receiver<()>,
     ) {
         BEFORE_TX_COMMIT_HOOK.set(Some((entered, release)));
+    }
+    #[cfg(test)]
+    pub fn set_after_bimi_commit_before_bump_hook(
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.set(Some((entered, release)));
+    }
+    #[cfg(test)]
+    pub fn test_tx_queue_and_rollback(&self, account: &str, id: &str) {
+        let tx = self.tx();
+        tx.queue_bimi_stamp(account, id);
+        tx.rollback().unwrap();
     }
     pub(crate) fn bump_bimi_sender_stamp(&self, account: &str, sender_or_domain: &str) {
         let norm = sender_or_domain
