@@ -15109,13 +15109,13 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     return Ok(vec![TxtRecord {
-                        text: "v=DMARC1; p=reject; pct=100".into(),
+                        value: "v=DMARC1; p=reject; pct=100".into(),
                         ttl: 86400,
                     }]);
                 }
                 if name == "default._bimi.acme.example" {
                     return Ok(vec![TxtRecord {
-                        text: self.bimi_txt.clone(),
+                        value: self.bimi_txt.clone(),
                         ttl: 86400,
                     }]);
                 }
