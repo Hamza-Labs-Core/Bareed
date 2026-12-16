@@ -1441,3 +1441,247 @@ fn r11_managesieve_activation_conflict_failed_reload_returns_not_applied() {
     );
     assert!(val.get("error").is_none(), "{val}");
 }
+
+#[test]
+fn r12_proton_429_is_not_applied_and_408_is_outcome_unknown() {
+    let old_proton =
+        json!({"ID":"p1","Name":"PVIP","Status":1,"Sieve":"keep;","Version":2,"Priority":1});
+    for (label, status, expect_unknown) in [
+        ("proton_429_rate_limit", 429u16, false),
+        ("proton_413_payload_too_large", 413u16, false),
+        ("proton_408_request_timeout", 408u16, true),
+    ] {
+        let r = old_proton.clone();
+        let (url, _) = http(move |req| {
+            if req.path == "/core/v4/users" {
+                return (
+                    200,
+                    json!({"Code":1000,"User":{"Subscribed":1}}).to_string(),
+                );
+            }
+            if req.method == "PUT" && req.path.ends_with("/disable") {
+                return (status, json!({"Code": 2000}).to_string());
+            }
+            (
+                200,
+                json!({"Code":1000,"Filters":[r],"Filter":r}).to_string(),
+            )
+        });
+        let val = request(
+            json!({"provider":"proton-native","testEnv":{"proton":url},"oauth":{"uid":"mock","accessToken":"test"}}),
+            json!({"kind":"toggle","before":old_proton,"enabled":false}),
+        )
+        .unwrap_or_else(|e| panic!("{label}: expected typed JSON, got Err({e})"));
+        assert!(val.get("error").is_none(), "{label}: {val}");
+        if expect_unknown {
+            assert_eq!(val["outcomeUnknown"], true, "{label}: {val}");
+            assert_ne!(val["notApplied"], true, "{label}: {val}");
+            assert_eq!(val["scriptId"], "p1", "{label}: {val}");
+        } else {
+            assert_eq!(val["notApplied"], true, "{label}: {val}");
+            assert_ne!(val["outcomeUnknown"], true, "{label}: {val}");
+        }
+    }
+}
+
+#[test]
+fn r12_write_conflict_vs_prewrite_conflict_on_failed_reload() {
+    let old_graph = json!({"id":"r1","displayName":"VIP","sequence":1,"isEnabled":true});
+    // 1. Write-time conflict (GET /r1 matches, DELETE /r1 returns 404 — e.g. replay after apply)
+    //    followed by reload HTTP 500 => outcomeUnknown (NOT notApplied).
+    {
+        let r = old_graph.clone();
+        let (url, log) = http(move |req| {
+            if req.path == "/token" {
+                return review_token();
+            }
+            if req.method == "GET" && req.path.ends_with("/r1") {
+                return (200, r.to_string());
+            }
+            if req.method == "DELETE" && req.path.ends_with("/r1") {
+                return (404, "{}".into());
+            }
+            (500, "{}".into())
+        });
+        let val = request(
+            outlook(&url, &url),
+            json!({"kind":"delete","before":old_graph}),
+        )
+        .expect("write-time conflict + failed reload must return typed JSON");
+        assert_eq!(
+            val["outcomeUnknown"], true,
+            "write-time conflict + failed reload must be outcomeUnknown: {val}"
+        );
+        assert_ne!(val["notApplied"], true, "{val}");
+        assert_eq!(val["scriptId"], "r1", "{val}");
+        assert!(
+            log.lock().unwrap().iter().any(|r| r.method == "DELETE"),
+            "DELETE must have been sent"
+        );
+    }
+    // 2. Pre-write conflict (GET /r1 returns 404 before any DELETE) followed by reload HTTP 500
+    //    => notApplied (0 DELETEs sent).
+    {
+        let (url, log) = http(move |req| {
+            if req.path == "/token" {
+                return review_token();
+            }
+            if req.method == "GET" && req.path.ends_with("/r1") {
+                return (404, "{}".into());
+            }
+            (500, "{}".into())
+        });
+        let val = request(
+            outlook(&url, &url),
+            json!({"kind":"delete","before":old_graph}),
+        )
+        .expect("pre-write conflict + failed reload must return typed JSON");
+        assert_eq!(
+            val["notApplied"], true,
+            "pre-write conflict + failed reload must be notApplied: {val}"
+        );
+        assert_ne!(val["outcomeUnknown"], true, "{val}");
+        assert!(
+            !log.lock().unwrap().iter().any(|r| r.method == "DELETE"),
+            "DELETE must not be sent on pre-write conflict"
+        );
+    }
+}
+
+#[test]
+fn r12_typed_consent_distinguished_from_plain_text_in_provider_error_and_checked_reply() {
+    // 1. Typed ConsentRequired produces needsConsent: true and survives jobs::checked_reply as Ok(notApplied).
+    let typed_err: Box<dyn std::error::Error> =
+        oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+    let wire_typed = provider_error(typed_err.as_ref());
+    assert_eq!(wire_typed["needsConsent"], true, "{wire_typed}");
+    let decoded_typed = crate::jobs::checked_reply(wire_typed).expect("typed consent must decode to Ok(notApplied)");
+    assert_eq!(decoded_typed["notApplied"], true, "{decoded_typed}");
+    assert_eq!(decoded_typed["needsConsent"], true, "{decoded_typed}");
+
+    // 2. Plain text error from Proton /mail/v4/filters/check whose body equals CONSENT must NOT set
+    //    needsConsent and must remain Err through jobs::checked_reply.
+    let (url, _) = http(|req| {
+        if req.path == "/mail/v4/filters/check" {
+            return (
+                400,
+                json!({"Code": 2000, "Error": crate::server_rules::CONSENT}).to_string(),
+            );
+        }
+        (200, json!({"Code": 1000}).to_string())
+    });
+    let err = request(
+        json!({"provider":"proton-native","testEnv":{"proton":url},"oauth":{"uid":"mock","accessToken":"test"}}),
+        json!({"kind":"check","patch":{"Sieve":"bad;"}}),
+    )
+    .expect_err("Proton check 400 must fail");
+    let wire_plain = provider_error(err.as_ref());
+    assert_eq!(
+        wire_plain["needsConsent"], false,
+        "Proton raw error text equal to CONSENT must NOT set needsConsent: {wire_plain}"
+    );
+    assert!(
+        crate::jobs::checked_reply(wire_plain).is_err(),
+        "plain text error matching CONSENT must remain Err in jobs::checked_reply"
+    );
+}
+
+#[test]
+fn r12_managesieve_create_update_delete_post_write_wrap_outcome_unknown() {
+    for (label, kind, fail_no) in [
+        ("create_drop", "create", false),
+        ("update_drop", "update", false),
+        ("delete_drop", "delete", false),
+        ("delete_explicit_no", "delete", true),
+    ] {
+        let cert = cert();
+        let port = serve(cert.server.clone(), false, move |mut c| {
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"STARTTLS\"");
+            c.say("OK");
+            if c.line().is_none() {
+                return;
+            }
+            c.say("OK");
+            c.secure();
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"SASL\" \"PLAIN\"");
+            c.say("OK");
+            while let Some(line) = c.line() {
+                let cmd = line.split_whitespace().next().unwrap_or("");
+                match cmd {
+                    "AUTHENTICATE" => c.say("OK"),
+                    "LISTSCRIPTS" => {
+                        c.say("\"main\" ACTIVE");
+                        c.say("\"idle\"");
+                        c.say("OK");
+                    }
+                    "GETSCRIPT" => {
+                        let script = "keep;";
+                        c.say(&format!("{{{}}}", script.len()));
+                        c.say(script);
+                        c.say("OK");
+                    }
+                    "CHECKSCRIPT" => {
+                        c.line();
+                        c.say("OK");
+                    }
+                    "PUTSCRIPT" => {
+                        c.line();
+                        c.say("BYE \"connection lost after PUTSCRIPT\"");
+                        return;
+                    }
+                    "DELETESCRIPT" => {
+                        if fail_no {
+                            c.say("NO \"Refused delete\"");
+                        } else {
+                            c.say("BYE \"connection lost after DELETESCRIPT\"");
+                            return;
+                        }
+                    }
+                    _ => c.say("OK"),
+                }
+            }
+        });
+        let mut config = proton(&cert, port, port);
+        config["testEnv"] = json!({"sievePort": port});
+        let change = match kind {
+            "create" => json!({"kind":"create","patch":{"id":"newrule","script":"keep;"}}),
+            "update" => json!({
+                "kind":"update",
+                "before":{"id":"main","enabled":true,"script":"keep;"},
+                "patch":{"script":"stop;"}
+            }),
+            _ => json!({
+                "kind":"delete",
+                "before":{"id":"idle","enabled":false,"script":"keep;"}
+            }),
+        };
+        let res = request(config, change);
+        if fail_no {
+            let is_unknown = res
+                .as_ref()
+                .ok()
+                .is_some_and(|v| v["outcomeUnknown"] == true);
+            assert!(!is_unknown, "{label}: explicit NO must NOT become outcomeUnknown: {res:?}");
+        } else {
+            let val = res.unwrap_or_else(|e| {
+                panic!("{label}: post-write failure must return Ok(outcomeUnknown), got Err({e})")
+            });
+            assert_eq!(val["outcomeUnknown"], true, "{label}: {val}");
+            assert_eq!(
+                val["singleActive"], false,
+                "{label}: create/update/delete of non-state op must not claim filtering is off: {val}"
+            );
+            assert!(val.get("error").is_none(), "{label}: {val}");
+            let expected_id = match kind {
+                "create" => "newrule",
+                "update" => "main",
+                _ => "idle",
+            };
+            assert_eq!(val["scriptId"], expected_id, "{label}: {val}");
+        }
+    }
+}

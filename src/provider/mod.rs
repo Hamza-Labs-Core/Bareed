@@ -313,7 +313,8 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
         "status":graph::status_of(e),
-        "permanent":e.is::<smtp::Permanent>()
+        "permanent":e.is::<smtp::Permanent>(),
+        "needsConsent":oauth::is_consent_required(e)
     })
 }
 
@@ -522,7 +523,7 @@ fn with_settings<T>(
             *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
             f(g).map_err(|err| {
                 if graph::status_of(err.as_ref()) == Some(403) || (needs_consent == crate::server_rules::CONSENT && graph::status_of(err.as_ref()) == Some(401)) {
-                    needs_consent.to_owned().into()
+                    oauth::ConsentRequired(needs_consent.to_owned()).into()
                 } else {
                     err
                 }
@@ -531,7 +532,7 @@ fn with_settings<T>(
         Err(e) => Err(e),
     })();
     if needs_consent == crate::categories::NEEDS_CONSENT {
-        let missing = matches!(&result, Err(e) if e.to_string() == needs_consent);
+        let missing = matches!(&result, Err(e) if oauth::is_consent_required(e.as_ref()));
         if missing || (result.is_ok() && config["categoryConsentMissing"] == true) {
             config["categoryConsentMissing"] = json!(missing);
             io.emit(&json!({"credentials":{"categoryConsentMissing":missing}}))?;
@@ -685,7 +686,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     oauth::settings_access(c, env, crate::server_rules::CONSENT)
                 }) {
                     let msg = e.to_string();
-                    let needs_consent = msg == crate::server_rules::CONSENT;
+                    let needs_consent = oauth::is_consent_required(e.as_ref());
                     if data["change"]["kind"] != "check" {
                         return io.emit(&server::not_applied_json(
                             json!({"graph": true, "reorder": true}),
@@ -756,10 +757,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let id = server::identity(&change["before"]).to_owned();
                     let caps = json!({"graph": true, "reorder": true});
                     // A failed refetch may retry GET, never replay a successful mutation.
-                    let conflict = match with_settings(io, &mut config, &mut g, env, consent, |g| {
+                    let outcome = match with_settings(io, &mut config, &mut g, env, consent, |g| {
                         server::mutate(&mut server::Microsoft(g), change)
                     }) {
-                        Ok(conflict) => conflict,
+                        Ok(outcome) => outcome,
                         Err(e) if kind != "list" && kind != "check" => {
                             let out = server::classify_mutation_error(
                                 caps,
@@ -772,13 +773,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         Err(e) => return Err(e),
                     };
                     let mut result = match with_settings(io, &mut config, &mut g, env, consent, |g| {
-                        server::reload(&mut server::Microsoft(g), conflict)
+                        server::reload(&mut server::Microsoft(g), outcome.conflict())
                     }) {
                         Ok(v) => v,
                         Err(reload_err) if kind != "list" && kind != "check" => {
                             let msg = reload_err.to_string();
-                            let needs_consent = msg == consent;
-                            let out = if conflict {
+                            let needs_consent = oauth::is_consent_required(reload_err.as_ref());
+                            let out = if outcome.pre_write_conflict() {
                                 server::not_applied_json(caps, &msg, needs_consent)
                             } else {
                                 server::outcome_unknown_json(
@@ -787,6 +788,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                                     kind == "toggle" && change["enabled"] == true,
                                     &msg,
                                     needs_consent,
+                                    false,
                                 )
                             };
                             return io.emit(&out);

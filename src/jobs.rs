@@ -402,7 +402,7 @@ fn checked(v: Value) -> Result<Value> {
         return Ok(v);
     }
     if let Some(e) = v["error"].as_str() {
-        if e == crate::server_rules::CONSENT {
+        if v["needsConsent"] == true && e == crate::server_rules::CONSENT {
             return Ok(json!({
                 "notApplied": true,
                 "needsConsent": true,

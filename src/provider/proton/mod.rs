@@ -12,6 +12,17 @@ impl std::fmt::Display for FilterConflict {
     fn fmt(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{f.write_str("Changed elsewhere, reloaded")}
 }
 impl std::error::Error for FilterConflict {}
+#[derive(Debug)]
+pub(super) struct HttpStatus(pub(super) u16, pub(super) String);
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for HttpStatus {}
+pub(super) fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    e.downcast_ref::<HttpStatus>().map(|s| s.0)
+}
 mod keys;
 mod mail;
 mod send;
@@ -278,7 +289,11 @@ impl Client {
                 "Proton sign-in expired or credentials were rejected.".into(),
             )
             .into()),
-            _ => Err(format!("Proton request failed (HTTP {status}, code {}).", v["Code"]).into()),
+            _ => Err(HttpStatus(
+                status,
+                format!("Proton request failed (HTTP {status}, code {}).", v["Code"]),
+            )
+            .into()),
         }
     }
     fn request(&self, method: &str, path: &str, mut body: Value) -> Result<Value> {

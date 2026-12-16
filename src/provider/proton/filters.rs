@@ -1,6 +1,6 @@
 //! API contract: https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/filters.ts
 use super::*;
-use crate::provider::server::{PreWriteError, ServerRules};
+use crate::provider::server::{Changed, PreWriteError, ServerRules};
 const FILTERS: &str = "/mail/v4/filters";
 fn path(id: &str) -> String {
     format!("{FILTERS}/{}", quote(id))
@@ -83,10 +83,10 @@ impl ServerRules for Client {
             .iter()
             .map(|r| required(r, "/ID").map_err(|e| PreWriteError(e).into()))
             .collect::<Result<Vec<_>>>()?;
-        let old = ids.iter().position(|x| x == id).ok_or(FilterConflict)?;
+        let old = ids.iter().position(|x| x == id).ok_or(Changed)?;
         let new = usize::try_from(position - 1)?;
         if new >= ids.len() {
-            return Err(FilterConflict.into());
+            return Err(Changed.into());
         }
         let item = ids.remove(old);
         ids.insert(new, item);

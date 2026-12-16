@@ -378,14 +378,34 @@ impl Session {
             json!({"script":script,"id":name,"enabled":active,"structured":crate::server_rules::Script::parse(&script).is_ok()}),
         )
     }
+    fn write_mutation(&mut self, id: &str, activating: bool, cmd: &str) -> Result<()> {
+        let w = self.io.get_mut();
+        if let Err(e) = write!(w, "{cmd}\r\n").and_then(|_| w.flush()) {
+            return Err(OutcomeUnknown {
+                id: id.to_owned(),
+                activating,
+                error: e.to_string(),
+            }
+            .into());
+        }
+        match self.responses_capped(false, LIMIT) {
+            Ok(_) => Ok(()),
+            Err(e) if e.is::<ExplicitNo>() => Err(e),
+            Err(e) => Err(OutcomeUnknown {
+                id: id.to_owned(),
+                activating,
+                error: e.to_string(),
+            }
+            .into()),
+        }
+    }
     fn put(&mut self, name: &str, script: &str) -> Result<()> {
-        self.check(script)?;
-        self.command(&format!(
-            "PUTSCRIPT {} {{{}+}}\r\n{script}",
-            quoted(name)?,
-            script.len()
-        ))?;
-        Ok(())
+        self.check(script)
+            .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?;
+        let q = quoted(name)
+            .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?;
+        let cmd = format!("PUTSCRIPT {q} {{{}+}}\r\n{script}", script.len());
+        self.write_mutation(name, false, &cmd)
     }
 }
 impl ServerRules for Session {
@@ -427,20 +447,27 @@ impl ServerRules for Session {
     }
     fn create(&mut self, r: &Value) -> Result<()> {
         let name = val(r, "/id");
-        if self.names()?.iter().any(|(n, _)| n == &name) {
+        if self
+            .names()
+            .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?
+            .iter()
+            .any(|(n, _)| n == &name)
+        {
             return Err(Changed.into());
         }
         self.put(&name, &val(r, "/script"))
     }
     fn update(&mut self, old: &Value, patch: &Value) -> Result<()> {
-        self.put(
-            identity(old),
-            patch["script"].as_str().ok_or("Missing script")?,
-        )
+        let script = patch["script"]
+            .as_str()
+            .ok_or_else(|| PreWriteError("Missing script".into()))?;
+        self.put(identity(old), script)
     }
     fn delete(&mut self, id: &str) -> Result<()> {
-        self.command(&format!("DELETESCRIPT {}", quoted(id)?))?;
-        Ok(())
+        let q = quoted(id)
+            .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?;
+        let cmd = format!("DELETESCRIPT {q}");
+        self.write_mutation(id, false, &cmd)
     }
     fn reorder(&mut self, _: &str, _: u64) -> Result<()> {
         Err("Only one Sieve script can be active.".into())
@@ -462,25 +489,7 @@ impl ServerRules for Session {
                 .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?;
             format!("SETACTIVE {q}")
         };
-        let w = self.io.get_mut();
-        if let Err(e) = write!(w, "{cmd}\r\n").and_then(|_| w.flush()) {
-            return Err(OutcomeUnknown {
-                id: id.to_owned(),
-                activating: on,
-                error: e.to_string(),
-            }
-            .into());
-        }
-        match self.responses_capped(false, LIMIT) {
-            Ok(_) => Ok(()),
-            Err(e) if e.is::<ExplicitNo>() => Err(e),
-            Err(e) => Err(OutcomeUnknown {
-                id: id.to_owned(),
-                activating: on,
-                error: e.to_string(),
-            }
-            .into()),
-        }
+        self.write_mutation(id, on, &cmd)
     }
     fn active_id(&mut self) -> Result<Option<String>> {
         Ok(self

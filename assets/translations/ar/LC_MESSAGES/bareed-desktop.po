@@ -4751,6 +4751,9 @@ msgstr "حالة التصفية غير مؤكدة. قد يكون «{}» نشطً
 msgid "Unconfirmed — refresh to check"
 msgstr "غير مؤكد — حدّث للتحقق"
 
+msgid "This rule may have been created. Refreshing…"
+msgstr "ربما تم إنشاء هذه القاعدة. جارٍ التحديث…"
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 

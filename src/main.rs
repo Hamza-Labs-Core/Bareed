@@ -729,14 +729,20 @@ fn workers(
             let op = store::val(&work.request, "/op");
             let check_revision = work.request["revision"].as_u64();
             let server_op = (op == "server-rules").then(|| {
+                let kind = store::val(&work.request, "/change/kind");
                 let before = &work.request["change"]["before"];
+                let source = if kind == "create" {
+                    &work.request["change"]["patch"]
+                } else {
+                    before
+                };
                 let label = ["displayName", "Name", "id"]
                     .iter()
-                    .find_map(|k| before[*k].as_str())
+                    .find_map(|k| source[*k].as_str())
                     .unwrap_or_default()
                     .to_owned();
                 workspace::ServerRuleOp {
-                    kind: store::val(&work.request, "/change/kind"),
+                    kind,
                     enabled: work.request["change"]["enabled"].as_bool(),
                     id: before["id"]
                         .as_str()
@@ -905,17 +911,14 @@ fn workers(
                         return;
                     }
                     if op == "server-rules" {
-                        let same_context = w.view_version == view && w.form_version == form;
-                        let is_bg = server_op.as_ref().is_some_and(|o| o.background);
-                        if !is_bg && same_context && !ui.get_cat_manage_open() {
-                            ui.set_busy(false);
-                        }
-                        if let Some(refresh_req) = w.finish_server_rule(
-                            &account,
-                            server_op.as_ref(),
-                            same_context,
-                            result,
+                        if let Some(refresh_req) = complete_server_rules_job(
+                            w,
                             &ui,
+                            &account,
+                            view,
+                            form,
+                            server_op.as_ref(),
+                            result,
                         ) {
                             let provider = w
                                 .accounts
@@ -1119,6 +1122,22 @@ fn workers(
             }
         });
     }
+}
+pub(crate) fn complete_server_rules_job(
+    w: &mut Workspace,
+    ui: &Desktop,
+    account: &str,
+    view: u64,
+    form: u64,
+    server_op: Option<&workspace::ServerRuleOp>,
+    result: std::result::Result<Value, String>,
+) -> Option<Value> {
+    let same_context = w.view_version == view && w.form_version == form;
+    let is_bg = server_op.is_some_and(|o| o.background);
+    if !is_bg && same_context && !ui.get_cat_manage_open() {
+        ui.set_busy(false);
+    }
+    w.finish_server_rule(account, server_op, same_context, result, ui)
 }
 /// Tells the user about new mail when Bareed is not the window they are using.
 fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {

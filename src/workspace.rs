@@ -11247,11 +11247,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                         "{label}/{op_case}: delete confirmation modal stays open while request runs"
                     );
                 }
-                // Drive through the real job decoder (jobs::checked_reply), where raw {"error": CONSENT}
-                // would previously have been translated into Arabic before workspace/server.rs saw it.
-                let decoded = crate::jobs::checked_reply(json!({
-                    "error": crate::server_rules::CONSENT
-                }))
+                // Drive through the real provider_error + jobs::checked_reply path with typed ConsentRequired.
+                let typed_err: Box<dyn std::error::Error> =
+                    crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into())
+                        .into();
+                let decoded = crate::jobs::checked_reply(crate::provider::provider_error(
+                    typed_err.as_ref(),
+                ))
                 .map_err(|e| e.to_string());
                 assert!(
                     decoded.is_ok(),
@@ -11397,6 +11399,372 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         );
         assert!(!v.ui.get_form().is_empty(), "background refresh must not close an open editor form");
         assert_eq!(v.ui.get_status().as_str(), "Editing draft");
+    }
+    #[test]
+    fn r12_unknown_create_blocks_duplicate_save_reconciles_found_and_reenables_when_missing() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+        };
+
+        // Part A: Create succeeds on server, reload fails (outcomeUnknown) -> Save blocked ->
+        // background reconcile finds the created rule -> closes form and selects it -> no 2nd POST.
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "VIP Invoices".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "invoice".into(), &v.ui);
+        }
+        let first_post = v.w.submit_server("Save", &v.ui).unwrap().expect("first Save must emit create job");
+        assert_eq!(first_post["change"]["kind"], "create");
+        let unknown_reply = crate::jobs::checked_reply(json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": false,
+            "deactivatedId": "",
+            "scriptId": "",
+            "detail": "Microsoft Graph returned HTTP 504.",
+            "needsConsent": false,
+            "capabilities": {"graph": true, "reorder": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        let bg_req = v
+            .w
+            .finish_server_rule("a", None, true, unknown_reply, &v.ui)
+            .expect("unknown create must trigger background list refresh");
+        assert_eq!(bg_req["backgroundRefresh"], true);
+        assert_eq!(bg_req["change"]["kind"], "list");
+        assert!(!v.ui.get_form().is_empty(), "create form must stay open while reconciling");
+        let pending_actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            !pending_actions.iter().any(|a| a == "Save"),
+            "Save must be blocked while create reconciliation is pending: {pending_actions:?}"
+        );
+        assert!(
+            v.ui.get_status().contains("may have been created"),
+            "status must explain pending reconciliation: {}",
+            v.ui.get_status()
+        );
+        // Attempting Save during reconciliation must NOT emit a second POST.
+        assert!(
+            v.w.submit_server("Save", &v.ui).unwrap().is_none(),
+            "second Save while reconciling must not emit a duplicate POST"
+        );
+        // Background list returns with the newly created rule -> closes form and selects it.
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [
+                    existing,
+                    {
+                        "id": "r-created",
+                        "displayName": "VIP Invoices",
+                        "isEnabled": true,
+                        "sequence": 2,
+                        "conditions": {"subjectContains": ["invoice"]},
+                        "actions": {"markAsRead": true}
+                    }
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_form().is_empty(), "finding the created rule must close the create form");
+        assert_eq!(
+            v.w.row_id, "@rules/a/r-created",
+            "reconciled create must select the newly created rule"
+        );
+        assert!(
+            v.w.submit_server("Save", &v.ui).is_err(),
+            "after reconcile closes the form, Save cannot send a second POST"
+        );
+
+        // Part B: Unknown create followed by background list where the rule was NOT created ->
+        // keeps draft open and re-enables Save so the user can retry.
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "Retry Rule".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "retry".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let _ = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "Microsoft Graph returned HTTP 504.",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .expect("unknown create must request background refresh");
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "Save must be hidden before reconciliation"
+        );
+        // Background refresh arrives WITHOUT "Retry Rule".
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "draft must remain open when rule was not created");
+        assert!(
+            v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "Save must re-enable when reconciled list does not contain the rule"
+        );
+        let retry_post = v
+            .w
+            .submit_server("Save", &v.ui)
+            .unwrap()
+            .expect("Save must work again once re-enabled");
+        assert_eq!(retry_post["change"]["kind"], "create");
+    }
+    #[test]
+    fn r12_background_delete_reconcile_repairs_selection_without_jumping_accounts_or_local_rules() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let folders: Vec<Value> = ["inbox", "trash", "archive"]
+            .iter()
+            .map(|r| json!({"id": title(r), "name": title(r), "role": r}))
+            .collect();
+        v.store
+            .save_config(
+                "a",
+                &json!({"id":"a","email":"a@x.test","provider":"outlook","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .save_config(
+                "b",
+                &json!({"id":"b","email":"b@x.test","provider":"outlook","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .save_item(
+                "a",
+                "Rules",
+                json!({
+                    "id": "local-1",
+                    "name": "Local First Rule",
+                    "enabled": true,
+                    "conditions": [{"field":"subject","op":"contains","value":"local"}],
+                    "actions": [{"type":"read"}]
+                }),
+            )
+            .unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let a_rules = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [{"id":"a1","displayName":"Acct A Rule","isEnabled":true,"sequence":1}]
+        });
+        let b_rules_before = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [
+                {"id":"b1","displayName":"Acct B Deleted","isEnabled":true,"sequence":1},
+                {"id":"b2","displayName":"Acct B Kept","isEnabled":true,"sequence":2}
+            ]
+        });
+        v.w.server_result("a", Ok(a_rules), &v.ui);
+        v.w.server_result("b", Ok(b_rules_before), &v.ui);
+        v.run(Lane::List);
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+        };
+
+        // Case 1: Selected rule on account "b" disappears in a background refresh ->
+        // selection moves to account "b"'s header, NEVER jumping to local-1 or account "a".
+        let b1_idx = v.w.entries.iter().position(|e| e.id == "@rules/b/b1").unwrap();
+        v.w.pick(b1_idx, &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/b/b1");
+        v.w.finish_server_rule(
+            "b",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [
+                    {"id":"b2","displayName":"Acct B Kept","isEnabled":true,"sequence":1}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert_eq!(
+            v.w.row_id, "@rules/b",
+            "background delete of selected rule must select affected account's header, not local rule or another account"
+        );
+        let picked = v.ui.get_picked() as usize;
+        assert_eq!(v.w.entries[picked].id, "@rules/b");
+
+        // Case 2: Another account's rule disappears in a background refresh while "@rules/b/b2" is selected ->
+        // selection stays on "@rules/b/b2".
+        let b2_idx = v.w.entries.iter().position(|e| e.id == "@rules/b/b2").unwrap();
+        v.w.pick(b2_idx, &v.ui).unwrap();
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": []
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert_eq!(
+            v.w.row_id, "@rules/b/b2",
+            "background refresh on another account must not disturb current selection"
+        );
+    }
+    #[test]
+    fn r12_complete_server_rules_job_busy_gate() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let payload = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [{"id":"r1","displayName":"VIP","isEnabled":true,"sequence":1}]
+        });
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+        };
+        let fg_op = ServerRuleOp {
+            background: false,
+            ..bg_op.clone()
+        };
+        // Background completion must NOT clear busy.
+        v.ui.set_busy(true);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            v.w.view_version,
+            v.w.form_version,
+            Some(&bg_op),
+            Ok(payload.clone()),
+        );
+        assert!(
+            v.ui.get_busy(),
+            "complete_server_rules_job must NOT clear busy for background refresh"
+        );
+        // Foreground completion MUST clear busy.
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            v.w.view_version,
+            v.w.form_version,
+            Some(&fg_op),
+            Ok(payload),
+        );
+        assert!(
+            !v.ui.get_busy(),
+            "complete_server_rules_job must clear busy for foreground completion"
+        );
+    }
+    #[test]
+    fn r12_rule_checked_treats_not_applied_and_outcome_unknown_as_failure() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let rev = v.w.rule_revision();
+        for reply in [
+            json!({"notApplied": true, "detail": "line 1: unknown test"}),
+            json!({"outcomeUnknown": true, "detail": "Connection timed out"}),
+        ] {
+            v.ui.set_rule_error("".into());
+            let decoded = crate::jobs::checked_reply(reply).map_err(|e| e.to_string());
+            assert!(decoded.is_ok());
+            v.w.rule_checked(Some(rev), decoded, &v.ui);
+            assert!(
+                !v.ui.get_rule_error().is_empty(),
+                "rule_checked must treat typed failure envelopes as check failure, not clear error"
+            );
+        }
     }
     #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {

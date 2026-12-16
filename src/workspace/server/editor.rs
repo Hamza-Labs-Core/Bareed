@@ -52,6 +52,8 @@ pub(in crate::workspace) struct Editor {
     deactivate_name: Option<String>,
     inactive_notice: Option<String>,
     reenable: Option<ReenableState>,
+    pub(super) pending_create_reconcile: Option<String>,
+    known_ids: std::collections::HashSet<String>,
 }
 impl Editor {
     pub(super) fn is_confirmation(&self) -> bool {
@@ -59,6 +61,24 @@ impl Editor {
     }
     pub(super) fn is_confirmation_for(&self, account: &str) -> bool {
         self.account == account && self.is_confirmation()
+    }
+    pub(super) fn is_pending_create(&self, account: &str) -> bool {
+        self.account == account && self.kind == "create"
+    }
+    pub(super) fn submitted_name(&self) -> String {
+        label(&self.draft)
+    }
+    pub(super) fn known_ids_clone(&self) -> std::collections::HashSet<String> {
+        self.known_ids.clone()
+    }
+    pub(super) fn editor_actions(&self) -> &'static [&'static str] {
+        if self.pending_create_reconcile.is_some() {
+            &["Cancel", "Refresh"]
+        } else if self.can_check() {
+            &["Cancel", "Add", "Test rule", "Check", "Save"]
+        } else {
+            &["Cancel", "Add", "Test rule", "Save"]
+        }
     }
 }
 #[derive(Clone)]
@@ -2037,7 +2057,16 @@ impl Workspace {
         if let Some((_, checked_script)) = in_flight {
             self.server.last_live_checked = Some(checked_script);
         }
-        let error = result.err().unwrap_or_default();
+        let error = match result {
+            Err(e) => e,
+            Ok(v) if v["notApplied"] == true || v["outcomeUnknown"] == true => v["detail"]
+                .as_str()
+                .or_else(|| v["error"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Check failed")
+                .to_owned(),
+            Ok(_) => String::new(),
+        };
         if error.is_empty() {
             ui.set_rule_error("".into());
             ui.set_rule_error_index(-1);
@@ -2146,6 +2175,11 @@ impl Workspace {
                 draft["isEnabled"] = json!(action == "New");
             }
         }
+        let known_ids: std::collections::HashSet<String> = if create {
+            rules.iter().map(|r| rid(r).to_owned()).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let e = Editor {
             account: id.into(),
             remote: None,
@@ -2155,6 +2189,8 @@ impl Workspace {
             deactivate_name: None,
             inactive_notice,
             reenable: None,
+            pending_create_reconcile: None,
+            known_ids,
             draft,
             before,
             kind: if create {
@@ -2199,6 +2235,8 @@ impl Workspace {
             deactivate_name: other_active,
             inactive_notice: None,
             reenable: None,
+            pending_create_reconcile: None,
+            known_ids: std::collections::HashSet::new(),
             draft: before.clone(),
             before,
             kind: if turning_on { "activate" } else { "deactivate" }.into(),
@@ -2237,6 +2275,8 @@ impl Workspace {
             deactivate_name: None,
             inactive_notice: None,
             reenable: Some(state),
+            pending_create_reconcile: None,
+            known_ids: std::collections::HashSet::new(),
             draft: rule.clone(),
             before: rule,
             kind: "re-enable".into(),
@@ -2615,11 +2655,7 @@ impl Workspace {
             } else {
                 e.sieve(&mut fields, a, ui)?
             }
-            let buttons: &[&str] = if e.can_check() {
-                &["Cancel", "Add", "Test rule", "Check", "Save"]
-            } else {
-                &["Cancel", "Add", "Test rule", "Save"]
-            };
+            let buttons = e.editor_actions();
             self.dialog(
                 ui,
                 &tr(
@@ -2728,6 +2764,15 @@ impl Workspace {
                 json!({"kind":kind,"before":e.before,"patch":e.draft}),
                 None,
             )));
+        }
+        if e.pending_create_reconcile.is_some() {
+            ui.set_status(tr(ui, "This rule may have been created. Refreshing…").into());
+            if action == "Refresh" {
+                let mut req = job(&e.account, json!({"kind": "list"}));
+                req["backgroundRefresh"] = json!(true);
+                return Ok(Some(req));
+            }
+            return Ok(None);
         }
         // Handle conflict actions BEFORE validating/collecting the draft so an
         // invalid draft never blocks "Load server version", and block structural
@@ -2939,8 +2984,24 @@ impl Workspace {
                 return Err(msg.into());
             }
         }
+        let known_ids: std::collections::HashSet<String> = if e.kind == "create" {
+            self.server
+                .cache
+                .get(&e.account)
+                .and_then(|(_, d)| d["rules"].as_array())
+                .into_iter()
+                .flatten()
+                .map(|r| rid(r).to_owned())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         if let Some(ed) = self.server.editor.as_mut() {
             ed.last_checked = snapshot;
+            if ed.kind == "create" {
+                ed.draft = e.draft.clone();
+                ed.known_ids = known_ids;
+            }
         }
         let mut patch = e.draft;
         if e.kind == "update" {
@@ -2954,9 +3015,10 @@ impl Workspace {
                 }
             }
         }
-        Ok(Some(job(
+        Ok(Some(self.track_server_job(
             &e.account,
             json!({"kind":e.kind,"before":e.before,"patch":patch}),
+            None,
         )))
     }
 }

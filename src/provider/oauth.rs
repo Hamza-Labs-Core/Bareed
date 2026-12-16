@@ -507,6 +507,18 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
 /// refreshed: a cached token may predate the permission. A mailbox signed in
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.
+/// Typed error indicating that an OAuth permission/consent prompt (reconnect) is required.
+#[derive(Debug)]
+pub struct ConsentRequired(pub String);
+impl std::fmt::Display for ConsentRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ConsentRequired {}
+pub fn is_consent_required(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.is::<ConsentRequired>() || e.source().is_some_and(is_consent_required)
+}
 pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
     let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;
@@ -519,7 +531,13 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
             ("scope", SIGN_IN_SCOPES),
         ],
     )
-    .map_err(|e| if e.to_string() == EXPIRED { needs_consent.into() } else { e })?;
+    .map_err(|e| {
+        if e.to_string() == EXPIRED {
+            ConsentRequired(needs_consent.to_owned()).into()
+        } else {
+            e
+        }
+    })?;
     credentials(&token, Some(refresh))
 }
 

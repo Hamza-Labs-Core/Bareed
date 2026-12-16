@@ -302,8 +302,15 @@ impl Workspace {
             .cache
             .get(account)
             .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
-        let rule_label = label(&change["before"]);
-        if matches!(kind.as_str(), "deactivate-and-delete" | "toggle" | "delete") {
+        let rule_label = if kind == "create" {
+            label(&change["patch"])
+        } else {
+            label(&change["before"])
+        };
+        if matches!(
+            kind.as_str(),
+            "deactivate-and-delete" | "toggle" | "delete" | "create" | "update"
+        ) {
             self.server.in_flight_op.insert(
                 account.to_owned(),
                 ServerRuleOp {
@@ -476,6 +483,113 @@ impl Workspace {
         ui: &Desktop,
     ) {
         let _ = self.finish_server_rule(account, None, true, result, ui);
+    }
+    fn repair_deleted_rule_selection(&mut self, account: &str) {
+        let prefix = format!("{}/", header(account));
+        let Some(selected_rid) = self.row_id.strip_prefix(&prefix) else {
+            return;
+        };
+        let still_exists = self
+            .server
+            .cache
+            .get(account)
+            .and_then(|(_, d)| d["rules"].as_array())
+            .is_some_and(|rs| rs.iter().any(|r| rid(r) == selected_rid));
+        if !still_exists {
+            self.row_id = header(account);
+        }
+    }
+    fn begin_pending_create_reconcile(
+        &mut self,
+        account: &str,
+        details: &str,
+        needs_consent: bool,
+        ui: &Desktop,
+    ) -> Option<Value> {
+        let submitted_name = self
+            .server
+            .editor
+            .as_ref()
+            .map(|ed| {
+                let from_draft = ed.submitted_name();
+                if !from_draft.is_empty() {
+                    from_draft
+                } else {
+                    self.fields
+                        .first()
+                        .map(|f| f.value.trim().to_owned())
+                        .unwrap_or_default()
+                }
+            })
+            .unwrap_or_default();
+        if let Some(ed) = self.server.editor.as_mut() {
+            ed.pending_create_reconcile = Some(submitted_name);
+            ui.set_form_actions(strings(ed.editor_actions()));
+        }
+        if needs_consent {
+            ui.set_status(tr(ui, CONSENT).into());
+            ui.set_status_details("".into());
+            ui.set_status_details_open(false);
+            return None;
+        }
+        ui.set_status(tr(ui, "This rule may have been created. Refreshing…").into());
+        ui.set_status_details(details.into());
+        ui.set_status_details_open(false);
+        let mut req = job(account, json!({"kind": "list"}));
+        req["backgroundRefresh"] = json!(true);
+        Some(req)
+    }
+    fn reconcile_pending_create(&mut self, account: &str, ui: &Desktop) -> bool {
+        let Some((pending_name, known_ids)) = self.server.editor.as_ref().and_then(|ed| {
+            ed.is_pending_create(account)
+                .then(|| {
+                    ed.pending_create_reconcile
+                        .as_ref()
+                        .map(|n| (n.clone(), ed.known_ids_clone()))
+                })
+                .flatten()
+        }) else {
+            return false;
+        };
+        let target_name = pending_name.trim();
+        let matched_id = self
+            .server
+            .cache
+            .get(account)
+            .and_then(|(_, d)| d["rules"].as_array())
+            .and_then(|rs| {
+                rs.iter()
+                    .find(|r| {
+                        !target_name.is_empty()
+                            && label(r).trim() == target_name
+                            && !known_ids.contains(rid(r))
+                    })
+                    .or_else(|| {
+                        rs.iter().find(|r| {
+                            !target_name.is_empty()
+                                && label(r).trim() == target_name
+                                && known_ids.is_empty()
+                        })
+                    })
+                    .map(|r| rid(r).to_owned())
+            });
+        if let Some(new_id) = matched_id {
+            self.close_form(ui);
+            self.row_id = format!("{}/{new_id}", header(account));
+            ui.set_status("".into());
+            ui.set_status_details("".into());
+            ui.set_status_details_open(false);
+            if self.section == "Rules" {
+                let _ = self.refresh(ui);
+            }
+            return true;
+        }
+        if let Some(ed) = self.server.editor.as_mut() {
+            ed.pending_create_reconcile = None;
+            ui.set_form_actions(strings(ed.editor_actions()));
+        }
+        ui.set_status("".into());
+        true
     }
     fn show_reconnect_dialog(&mut self, account: &str, ui: &Desktop) {
         if self
@@ -657,6 +771,18 @@ impl Workspace {
                     || lower.contains("read-only")
                     || e.contains("Manage filters in Proton")
                     || e == tr(ui, "Manage filters in Proton");
+                let is_create_op = op_ref.is_some_and(|o| o.kind == "create");
+                if is_create_op
+                    && !is_definite_client
+                    && same_context
+                    && self
+                        .server
+                        .editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.is_pending_create(account))
+                {
+                    return self.begin_pending_create_reconcile(account, &e, false, ui);
+                }
                 if per_rule_op && !is_definite_client {
                     if let Some(o) = op_ref {
                         if !o.id.is_empty() {
@@ -888,7 +1014,7 @@ impl Workspace {
                 .as_str()
                 .or_else(|| data["error"].as_str())
                 .unwrap_or("");
-            let needs_consent = data["needsConsent"] == true || raw == CONSENT;
+            let needs_consent = data["needsConsent"] == true;
             if needs_consent {
                 self.show_reconnect_dialog(account, ui);
                 ui.set_rule_error("".into());
@@ -935,6 +1061,16 @@ impl Workspace {
             let single_active_unknown = data["singleActive"] == true
                 || (data["singleActive"].is_null() && is_single_active);
             if !single_active_unknown {
+                let needs_consent = data["needsConsent"] == true;
+                if same_context
+                    && self
+                        .server
+                        .editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.is_pending_create(account))
+                {
+                    return self.begin_pending_create_reconcile(account, &details, needs_consent, ui);
+                }
                 let target_id = data["scriptId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -955,7 +1091,6 @@ impl Workspace {
                     self.close_form(ui);
                 }
                 let _ = self.refresh(ui);
-                let needs_consent = data["needsConsent"] == true || details == CONSENT;
                 if needs_consent {
                     if same_context {
                         self.show_reconnect_dialog(account, ui);
@@ -1172,6 +1307,10 @@ impl Workspace {
                 self.server
                     .cache
                     .insert(account.into(), (std::time::Instant::now(), data));
+                if self.reconcile_pending_create(account, ui) {
+                    return None;
+                }
+                self.repair_deleted_rule_selection(account);
                 if self.section == "Rules" && ui.get_form().is_empty() {
                     let _ = self.refresh(ui);
                 }
@@ -1226,16 +1365,7 @@ impl Workspace {
         self.server
             .cache
             .insert(account.into(), (std::time::Instant::now(), data));
-        if self.row_id.starts_with(&header(account))
-            && self.row_id != header(account)
-            && self
-                .entries
-                .iter()
-                .find(|e| e.id == self.row_id)
-                .is_none_or(|e| self.rule_at(e).is_null())
-        {
-            self.row_id = header(account)
-        }
+        self.repair_deleted_rule_selection(account);
         ui.set_status(if conflict {
             tr(ui, "Changed elsewhere, reloaded").into()
         } else {
