@@ -516,12 +516,19 @@ impl Style {
     /// made so. On a surface that stayed as it was, and on the pane, it
     /// is what the dark theme paints anyway.
     pub(crate) fn ink_adapted(&self, painted: Option<u32>, picture: bool) -> u32 {
+        self.ink_adapted_at(painted, picture, self.wanted())
+    }
+
+    /// The same, saying how well the text has to be read: the words of a
+    /// button on a strong colour that is kept are held to 3 to 1, as
+    /// large text is, so that white on a brand's blue stays white.
+    pub(crate) fn ink_adapted_at(&self, painted: Option<u32>, picture: bool, wanted: f64) -> u32 {
         match (self.bg, painted) {
             // Every solid surface that is known, changed or kept: a strong
             // colour the dark theme leaves as it is can be as poor under
             // its text as a light one, and the text is made readable there
             // too.
-            (Some(bg), Some(surface)) if !(self.over_image && picture) => legible(self.seen(bg, surface), surface, self.wanted()),
+            (Some(bg), Some(surface)) if !(self.over_image && picture) => legible(self.seen(bg, surface), surface, wanted),
             _ => self.ink_on(DARK_PAPER, picture),
         }
     }

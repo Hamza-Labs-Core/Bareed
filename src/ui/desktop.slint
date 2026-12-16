@@ -383,7 +383,7 @@ component MailCanvas inherits Rectangle {
             background:root.adapt ? item.background-dark : item.background;
             border-radius:item.radius * 1px;
             border-width:item.border * 1px; border-color:root.adapt ? item.stroke-dark : item.stroke;
-            clip:item.backdrop.width > 0 || item.radius > 0 && item.sweep > 0;
+            clip:item.backdrop.width > 0 || (item.radius > 0 && item.sweep > 0);
             if item.sweep > 0: Rectangle {
                 property <color> a: root.adapt ? item.shade-a-dark : item.shade-a;
                 property <color> b: root.adapt ? item.shade-b-dark : item.shade-b;
@@ -407,7 +407,7 @@ component MailCanvas inherits Rectangle {
             // Once, at its own size or as large as fits whole in the box:
             // it stands where its position says, each way for itself, by
             // the share of the room left over and the pixels after that.
-            if item.backdrop.width > 0 && (item.fit == 2 || item.fit == 0 && item.repeat == 3): Image {
+            if item.backdrop.width > 0 && (item.fit == 2 || (item.fit == 0 && item.repeat == 3)): Image {
                 property <float> ratio: item.fit == 2
                     ? min(parent.width / 1px / item.backdrop.width, parent.height / 1px / item.backdrop.height) : 1;
                 source:item.backdrop; image-fit:fill;

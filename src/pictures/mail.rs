@@ -2061,10 +2061,17 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                 // The colour of text in the adapted page, and the surface
                 // it needs behind it where it stands on a sweep of colours
                 // that no one colour can be read on.
+                // The words of a button: a run that is one link all
+                // through, in heavy letters or letters of 14 and more. On
+                // a colour the dark theme keeps they are read well enough
+                // at 3 to 1, as a mail program shows them: white on a
+                // brand's blue stays white. Other words need 4.5.
+                let button = leaf.is_some_and(|leaf| !leaf.link.is_empty()) && (weight >= 600 || s.size >= 14.);
                 let ink = |style: &tree::Style| -> (u32, Option<u32>) {
                     match surface {
                         _ if art => (style.ink_on(tree::DARK_PAPER, true), None),
                         Some(Surface { sweep: Some([_, _, a, b]), .. }) => style.ink_between(*a, *b),
+                        Some(surface) if button && surface.dark == surface.own => (style.ink_adapted_at(Some(surface.dark), false, style.wanted().min(3.)), None),
                         Some(surface) => (style.ink_adapted(Some(surface.dark), false), None),
                         None => (style.ink_adapted(unknown, false), None),
                     }
@@ -4158,8 +4165,22 @@ mod twenty_second {
                 let under = behind(&shown, &run);
                 assert_eq!(rgb(under.background), colour, "{name}, {says:?}: the surface behind the words");
                 let painted = rgb(under.background_dark);
+                // The words of a button on a colour that is kept are held
+                // to 3 to 1, and other words to 4.5.
+                let kept = painted == colour;
+                let wanted = if says == "Buy now" && kept { 3. } else { 4.5 };
                 for (which, ink) in [("its words", rgb(run.adapted)), ("its link", rgb(run.link_adapted))] {
-                    assert!(tree::contrast(ink, painted) >= 4.5, "{name}, {says:?}: {which} are #{ink:06x} on #{painted:06x}, {:.2} to 1", tree::contrast(ink, painted));
+                    assert!(tree::contrast(ink, painted) >= wanted, "{name}, {says:?}: {which} are #{ink:06x} on #{painted:06x}, {:.2} to 1", tree::contrast(ink, painted));
+                }
+                // White on the blue is 4.23 to 1: it stays white on the
+                // button and is black in the band. On orange it is 2.94,
+                // and black on both.
+                let read = rgb(run.adapted);
+                match (name, says) {
+                    ("blue", "Buy now") => assert_eq!(read, 0xffffff, "the words of a blue button stay white"),
+                    ("blue", _) => assert_eq!(read, 0, "ordinary words on the blue"),
+                    ("orange", _) => assert_eq!(read, 0, "{says:?} on orange"),
+                    _ => {}
                 }
                 // In the light theme, and when the reader asks for the
                 // colours of the message, they are the author's.
