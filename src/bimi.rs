@@ -16758,6 +16758,9 @@ mod tests {
             Arc::new(MockHttpsServer::start(HashMap::new())),
             Arc::new(|_, _| {}),
         ));
+        // Keep background probes paused so Step 1's expiry revalidation cannot
+        // asynchronously overwrite Step 2's seeded authoritative cache entry.
+        worker.set_test_pause_dequeue(true);
         let png_a = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
         let png_b = encode_rendered_png(&render_svg_circle(ALT_CERT_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
         let px_b = decode_png_to_slint_image(&png_b)
@@ -17549,6 +17552,7 @@ mod tests {
         // 1. Reader VerifiedBadge: hover -> tip shows org -> org changes without pointer motion ->
         //    tip refreshes -> org clears -> generic tip -> verification disappears -> tip dismisses.
         ui.window().dispatch_event(WindowEvent::PointerMoved { position: reader_pt });
+        mock_elapsed_time(Duration::from_millis(1));
         mock_elapsed_time(Duration::from_millis(300));
         update_timers_and_animations();
         assert_eq!(
@@ -17582,8 +17586,9 @@ mod tests {
 
         // 2. List-row VerifiedBadge: hover -> org updates -> tip refreshes -> unverified -> dismisses.
         ui.window().dispatch_event(WindowEvent::PointerExited);
-        update_timers_and_animations();
+        mock_elapsed_time(Duration::from_millis(1));
         ui.window().dispatch_event(WindowEvent::PointerMoved { position: list_pt });
+        mock_elapsed_time(Duration::from_millis(1));
         mock_elapsed_time(Duration::from_millis(300));
         update_timers_and_animations();
         assert_eq!(
@@ -17617,8 +17622,9 @@ mod tests {
         row0.verified_org = "Echo Inc".into();
         rm.set_row_data(0, row0);
         ui.window().dispatch_event(WindowEvent::PointerExited);
-        update_timers_and_animations();
+        mock_elapsed_time(Duration::from_millis(1));
         ui.window().dispatch_event(WindowEvent::PointerMoved { position: list_pt });
+        mock_elapsed_time(Duration::from_millis(1));
         mock_elapsed_time(Duration::from_millis(300));
         update_timers_and_animations();
         assert_eq!(

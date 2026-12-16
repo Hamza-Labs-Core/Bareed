@@ -96,14 +96,12 @@ component VerifiedBadge inherits Rectangle {
         if (!root.shown) { return; }
         Tips.dismiss();
         root.tip-req = Tips.generation;
-        tip-delay.restart();
     }
     function cancel-tip() {
-        tip-delay.stop();
         if (root.tip-req == Tips.generation) {
             Tips.dismiss();
-            root.tip-req = -1;
         }
+        root.tip-req = -1;
     }
     changed shown => {
         if (!root.shown) {
@@ -117,9 +115,8 @@ component VerifiedBadge inherits Rectangle {
     }
     tip-delay := Timer {
         interval: 250ms;
-        running: false;
+        running: root.shown && root.tip-req == Tips.generation && Tips.message == "" && badge-hit.has-hover;
         triggered => {
-            self.stop();
             if (root.shown && root.tip-req == Tips.generation && badge-hit.has-hover) {
                 Tips.badge-kind = root.badge-kind;
                 Tips.message = root.tip-text;
