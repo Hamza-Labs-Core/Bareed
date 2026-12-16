@@ -6139,6 +6139,7 @@ impl Workspace {
                 }
             }
 
+            let detail_was_none = matches!(staged_detail, StagedDetailAction::None);
             match staged_detail {
                 StagedDetailAction::Apply {
                     sender_address,
@@ -6201,7 +6202,7 @@ impl Workspace {
 
             if applied_positive {
                 let mut eff_exp = upd.expires_at;
-                if matches!(staged_detail, StagedDetailAction::None) {
+                if detail_was_none {
                     if let Some(d) = self
                         .bimi_detail_shown
                         .borrow()
