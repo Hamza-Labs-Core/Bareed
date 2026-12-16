@@ -246,7 +246,7 @@ msgid "Search by {}"
 msgstr "البحث حسب {}"
 
 msgid "{} {}, {} messages"
-msgstr "{} {}، {} رسائل"
+msgstr "{} {}، عدد الرسائل {}"
 
 msgid "Previous"
 msgstr "السابق"
@@ -3439,6 +3439,69 @@ msgstr "{} محظور عبر إدخال النطاق {}. أزِله من الح�
 
 msgid "{} is still blocked. Remove it in Accounts → Junk email or More → Junk email options…"
 msgstr "{} لا يزال محظورًا. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"
+
+msgid "Verified brand: {}"
+msgstr "علامة تجارية موثّقة: {}"
+
+msgid "Verified sender"
+msgstr "مرسِل موثّق"
+
+msgid "Logo of {}"
+msgstr "شعار {}"
+
+msgid "{}, verified brand {}"
+msgstr "{}، علامة تجارية موثّقة باسم {}"
+
+msgid "{}, verified sender"
+msgstr "{}، مرسِل موثّق"
+
+msgid "Collapse message from {}, verified brand {}"
+msgstr "طيّ الرسالة من {}، علامة تجارية موثّقة باسم {}"
+
+msgid "Collapse message from {}, verified sender"
+msgstr "طيّ الرسالة من {}، مرسِل موثّق"
+
+msgid "Collapse message from {}"
+msgstr "طيّ الرسالة من {}"
+
+msgid "Expand message from {}, verified brand {}"
+msgstr "توسيع الرسالة من {}، علامة تجارية موثّقة باسم {}"
+
+msgid "Expand message from {}, verified sender"
+msgstr "توسيع الرسالة من {}، مرسِل موثّق"
+
+msgid "Expand message from {}"
+msgstr "توسيع الرسالة من {}"
+
+msgid "{}, verified brand {}, {}"
+msgstr "{}، علامة تجارية موثّقة باسم {}، {}"
+
+msgid "{}, verified sender, {}"
+msgstr "{}، مرسِل موثّق، {}"
+
+msgid "{}, verified brand {}, {}, {} messages"
+msgstr "{}، علامة تجارية موثّقة باسم {}، {}، عدد الرسائل {}"
+
+msgid "{}, verified sender, {}, {} messages"
+msgstr "{}، مرسِل موثّق، {}، عدد الرسائل {}"
+
+msgid "Show sender logos (BIMI)"
+msgstr "إظهار شعارات المرسِلين (BIMI)"
+
+msgid "By default, verifies authenticated sender domains using your system DNS resolver and displays logos embedded in verified Mark Certificates, caching results locally. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown."
+msgstr "يتحقق افتراضيًا من نطاقات المرسِلين الموثَّقين باستخدام محلِّل DNS في النظام ويعرض الشعارات المضمّنة في شهادات العلامات الموثَّقة، مع تخزين النتائج محليًا. عند تفعيل «السؤال قبل تنزيل الصور»، لا تُجرى أي عمليات بحث جديدة وتُعرض الشعارات المخزّنة مسبقًا فقط."
+
+msgid "Use Cloudflare and Google encrypted DNS for sender logos"
+msgstr "استخدام DNS المشفَّر من Cloudflare وGoogle لشعارات المرسِلين"
+
+msgid "Optional (off by default; system DNS is used otherwise). Sends sender-logo DNS lookups to Cloudflare (1.1.1.1) first, and to Google (8.8.8.8) only if Cloudflare fails, over DNS-over-HTTPS. These DNS lookups ignore your system proxy."
+msgstr "اختياري (مُعطَّل افتراضيًا؛ ويُستخدم محلِّل DNS في النظام بخلاف ذلك). يرسل استعلامات DNS لشعارات المرسِلين إلى Cloudflare (1.1.1.1) أولًا، وإلى Google (8.8.8.8) فقط إذا فشل Cloudflare، عبر DNS-over-HTTPS. تتجاهل هذه الاستعلامات إعدادات الوكيل في النظام."
+
+msgid "About logos"
+msgstr "حول الشعارات"
+
+msgid "Logos are shown only when a sender's domain is DKIM-signed and backed by a valid Mark Certificate (VMC or CMC). Verified Mark Certificates also show a checkmark once revocation checks pass. If a certificate's revocation list (CRL) cannot be checked, the logo is still shown without a checkmark and expires after 1 hour so it can be re-checked when network lookups are allowed."
+msgstr "تُعرض الشعارات فقط عندما يكون نطاق المرسِل موقّعًا عبر DKIM ومدعومًا بشهادة علامة صالحة (VMC أو CMC). تعرض شهادات العلامة الموثّقة (VMC) علامة التوثيق أيضًا بعد اجتياز التحقق من الإلغاء. إذا تعذّر فحص قائمة إلغاء الشهادة (CRL)، يُعرض الشعار دون علامة التوثيق وتنتهي صلاحيته بعد ساعة واحدة ليُعاد فحصه عند السماح بالاستعلامات الشبكية."
 
 msgctxt "header"
 msgid "Sent"

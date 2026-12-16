@@ -4,6 +4,7 @@ mod message_view;
 mod autoreply;
 mod avatar;
 mod bidi;
+mod bimi;
 mod calendar;
 mod categories;
 mod compose;
@@ -1478,6 +1479,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             let adapt_mail = store.adapt_mail()?;
+            let show_logos = store.show_sender_logos()?;
+            let bimi_use_doh = store.bimi_use_doh()?;
             Ok((
                 resolved_root,
                 store,
@@ -1485,7 +1488,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh),
             ))
         });
         let reveal = move |ui: &Desktop| {
@@ -1503,7 +1506,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
                 apply_theme(&ui, &theme);
@@ -1516,6 +1519,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
                 ui.set_ask_before_pictures(ask_pictures);
+                ui.set_show_sender_logos(show_logos);
+                ui.set_bimi_use_doh(bimi_use_doh);
                 ui.set_search_indexing(!store.search_v2_ready());
                 let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
                 if resolved_lang != i18n::current_lang() {
@@ -1672,6 +1677,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_ask_before_pictures(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("sender-logos:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_show_sender_logos(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("bimi-doh:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_bimi_use_doh(on, rev)
                                 } else {
                                     settings_store.set_theme(&mode).and_then(|_| save_theme_hint(&settings_store.root, &mode))
                                 };
@@ -1744,6 +1759,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 1);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
+                let bimi_ui = ui.as_weak();
+                let bimi_worker = Arc::new(bimi::Worker::new(
+                    store.clone(),
+                    Arc::new(move |updates, rev| {
+                        let _ = bimi_ui.upgrade_in_event_loop(move |ui| {
+                            with_state(|w| w.apply_bimi_updates(updates, rev, &ui));
+                        });
+                    }),
+                ));
                 let avatar_ui = ui.as_weak();
                 let avatars = Arc::new(avatar::AvatarLoader::with_brand_logo_stamped(
                     store.clone(),
@@ -1797,6 +1821,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 AUTOCOMPLETE.with(|c| *c.borrow_mut() = Some(ac_worker));
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
+                        w.set_bimi(bimi_worker);
                         w.set_avatars(avatars, show_contact_photos, &ui);
                         w.set_local_categories(local_categories);
                         w.conversations = conversations;
@@ -1870,7 +1895,35 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
+                with_state(|w| w.on_ask_before_pictures_changed(on, &ui));
                 let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_sender_logos({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_show_sender_logos(on);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_show_sender_logos(on)).unwrap_or(0));
+                with_state(|w| w.set_show_sender_logos(on, &ui));
+                let _ = theme_tx.send(format!("sender-logos:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_bimi_doh({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_bimi_use_doh(on);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_bimi_use_doh(on)).unwrap_or(0));
+                let _ = theme_tx.send(format!("bimi-doh:{}:{rev}", u8::from(on)));
             }
         }
     });
@@ -2720,6 +2773,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             }
                         }
                         w.auto_reply_tick(&ui);
+                        w.check_bimi_expiry(&ui);
                         if clock % 15 == 0 {
                             w.update_now_line(&ui);
                         }

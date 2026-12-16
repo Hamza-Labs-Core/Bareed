@@ -51,6 +51,21 @@ Run 49813955941 was green on Ubuntu and macOS and failed one test on Windows, of
 |---|---|---|---|
 | `twenty_fifth_3_the_surface_behind_a_dimmed_link_follows_its_lines`, `src/pictures/mail.rs:5295` | `a surface 226.3125x24 at 128.32031,28 is out of its run 324x72 at 28,28`: the surface of the first line ends at 354.6, the run at 352 | **A fault of the code.** A link that goes over the end of a line has, as its last character on that line, the space the line is broken at. That space hangs past the end of the line and is given its width all the same, and the surface took it in. With the font of Windows the line is nearly full, so the surface went 2.6 out of the run; with those of the other two it stayed inside by chance. | `Map::linked_marks` in `select.rs` leaves out white space that has no word after it on its line. The test is as it was. |
 
+### The merge of `main` at v0.6.39
+
+`origin/main` at `7087dd5` (v0.6.39, the verified logos of senders) was merged into `862c6fe` with a normal merge. Four files were in conflict, and both sides are kept in each. Nothing under `website/` differs from `main`, and no sign-in scope is added.
+
+| File | What met | What is kept |
+|---|---|---|
+| `src/main.rs` | The settings read when a profile opens: this branch's `adapt_mail`, `main`'s `show_logos` and `bimi_use_doh`, in the same three places | All three, in the order `ask_pictures, adapt_mail, show_logos, bimi_use_doh` where they are read, handed over and taken |
+| `src/pictures.rs` | What `LinkMismatch` derives | `main`'s line, which adds `Eq`. The calls of `reprobe_bimi_message` and this branch's `links_unchecked`, `deceptive_link`, `early_block` and `keep_room` merged with no conflict |
+| `src/ui/widgets.slint` | `Tips`: this branch's `owner` and `lead`, `main`'s `badge-kind` and its three ways to take a tip away | Both properties and all of `main`'s functions. `dismiss()` clears the message, the lead, the owner and the kind of badge |
+| `src/ui/desktop.slint`, what follows a change | `main` clears `kb-nav` in each, gives the focus back when help closes, and adds `notices-open`. This branch closes the menu of a message when the mode or the form changes | `main`'s lines, with the menu of a message closed in `mode` and `form`, and no focus taken from that menu when the menu of categories closes |
+| `src/ui/desktop.slint`, the keys | This branch's keys for the links and the menu of a message; `main` clears `kb-nav` when the focus leaves and on Escape | This branch's keys, with `kb-nav` cleared in both places |
+| `src/ui/desktop.slint`, the pane of a message | This branch calls it `reading` and moves it with the message; `main` calls it `readerscroll` and takes away the tip of a badge when it moves | One pane named `readerscroll`, as `main`'s header of a message asks for by name, with everything of both in it: one `changed content-y` that first gives back the room kept and then sees to the tip. The fourteen places of this branch that said `reading` say `readerscroll` |
+
+One fault that was in no conflict: `main` added `link_mismatch_changed`, which the store asks when a message is stored again, and it called `first_link_mismatch`, which on this branch is built only for tests. It now reads a link as `suspicion_reason` does on this branch, as written and with no layout, so the two agree and the store lays nothing out.
+
 ### Limits that are known and stay
 
 - A link that has words in a run painted plain is never cleared by that run: only what lies over it is known, not which of its words are the link's.
