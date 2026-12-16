@@ -18211,6 +18211,35 @@ fn inspection_source_does_not_block_send() {
 }
 
 #[test]
+fn native_maximize_hover_delays_the_tip_and_dismisses_on_press_or_leave() {
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    ui.show().unwrap();
+    let tick = |ms| i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+    let tip = || ui.global::<Tips>().get_message();
+    tick(1);
+    for press in [false, true] {
+        ui.set_maximize_hovered(true);
+        tick(1);
+        tick(400);
+        assert_eq!(tip(), "");
+        tick(120);
+        assert_eq!(tip(), "Maximize or restore");
+        if press {
+            ui.set_maximize_pressed(true);
+        } else {
+            ui.set_maximize_hovered(false);
+        }
+        tick(1);
+        assert_eq!(tip(), "");
+        tick(520);
+        assert_eq!(tip(), "");
+    }
+}
+
+#[test]
 fn maximize_hit_testing_yields_only_to_overlays_covering_the_caption() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = Desktop::new().unwrap();

@@ -176,17 +176,19 @@ export component Action inherits Rectangle {
     in property <bool> show-tip: root.icon.width > 0;
     property <int> request: -1;
     function schedule() {
-        if (show-tip && hint != "" && !hit.pressed) {
+        if (show-tip && hint != "" && !down) {
             Tips.dismiss();
             request = Tips.generation;
         }
     }
     function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    changed hovered => { if (hovered) { schedule(); } else { cancel(); } }
+    changed native-pressed => { if (native-pressed) { Tips.dismiss(); } }
     Timer {
         interval: 500ms;
         running: root.request == Tips.generation && Tips.message == "";
         triggered => {
-            if (root.request == Tips.generation && (hit.has-hover || keys.has-focus)) {
+            if (root.request == Tips.generation && (root.hovered || keys.has-focus)) {
                 Tips.center = root.absolute-position.x + root.width / 2;
                 Tips.top = root.absolute-position.y;
                 Tips.bottom = Tips.top + root.height;
@@ -196,7 +198,7 @@ export component Action inherits Rectangle {
     }
     keys := FocusScope {
         enabled: root.enabled;
-        changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        changed has-focus => { if (self.has-focus && !root.hovered) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (e.text == Key.Escape) { Tips.dismiss(); }
             if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
@@ -207,7 +209,6 @@ export component Action inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
         clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
     }

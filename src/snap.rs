@@ -10,11 +10,24 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::ScreenToClient,
     UI::{
+        Controls::WM_MOUSELEAVE,
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
+
+pub fn toggle_maximize(ui: &Desktop) {
+    // Native caption clicks bypass Slint's outside-click popup dismissal.
+    // Slint 1.19 only exposes this through its internal WindowInner.
+    let window = ui.window();
+    slint::private_unstable_api::re_exports::WindowInner::from_pub(window).close_all_popups();
+    window.set_maximized(!window.is_maximized());
+}
+
+fn resize_strip(ui: &Desktop) -> f32 {
+    if ui.window().is_maximized() { 0. } else { ui.get_resize_strip() }
+}
 
 fn contains(b: MaximizeBounds, covered: bool, strip: f32, scale: f32, x: i32, y: i32) -> bool {
     // With no resize strip, extend through the title bar padding to the screen edge.
@@ -31,7 +44,8 @@ fn screen_point(l: isize) -> POINT {
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Button {
     hovered: bool,
-    pressed: bool,
+    // Retain the original down across a drag within this window.
+    armed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +53,7 @@ enum Event {
     Enter,
     Down,
     Up,
+    OffButton,
     Leave,
 }
 
@@ -49,21 +64,33 @@ fn classify(msg: u32, w: usize) -> (Option<Event>, bool) {
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if max => (Some(Event::Down), true),
         WM_NCLBUTTONUP if max => (Some(Event::Up), true),
         WM_SHOWWINDOW if w == 0 => (Some(Event::Leave), false),
-        WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_CANCELMODE | WM_KILLFOCUS
-        | WM_MOUSEMOVE | WM_SIZE | WM_NCLBUTTONUP => (Some(Event::Leave), false),
+        WM_NCMOUSEMOVE | WM_MOUSEMOVE => (Some(Event::OffButton), false),
+        WM_NCMOUSELEAVE | WM_MOUSELEAVE | WM_CANCELMODE | WM_KILLFOCUS
+        | WM_SIZE | WM_NCLBUTTONUP | WM_LBUTTONUP => (Some(Event::Leave), false),
         _ => (None, false),
     }
 }
 
 impl Button {
+    fn pressed(self) -> bool {
+        self.armed && self.hovered
+    }
+
     fn update(&mut self, event: Event) -> bool {
-        let toggle = event == Event::Up && self.pressed;
+        let toggle = event == Event::Up && self.armed;
         match event {
             Event::Enter => self.hovered = true,
-            Event::Down => *self = Self { hovered: true, pressed: true },
+            Event::Down => *self = Self { hovered: true, armed: true },
+            Event::OffButton => self.hovered = false,
             Event::Up | Event::Leave => *self = Self::default(),
         }
         toggle
+    }
+
+    fn track_enter(&mut self, was_hovered: bool, track: impl FnOnce() -> bool) {
+        if self.hovered && !was_hovered && !track() {
+            *self = Self::default();
+        }
     }
 }
 
@@ -106,9 +133,8 @@ unsafe extern "system" fn callback(
         if let Some(ui) = (*ptr).ui.upgrade() {
             // Read live bindings after RTL, DPI or layout changes. Client origin
             // also accounts for the shadow.
-            let strip = if ui.window().is_maximized() { 0. } else { ui.get_resize_strip() };
             if ScreenToClient(hwnd, &mut point) != 0 && contains(
-                ui.get_maximize_bounds(), ui.get_maximize_covered(), strip,
+                ui.get_maximize_bounds(), ui.get_maximize_covered(), resize_strip(&ui),
                 ui.window().scale_factor(), point.x, point.y,
             ) {
                 return HTMAXBUTTON as isize;
@@ -116,24 +142,37 @@ unsafe extern "system" fn callback(
         }
     }
     let (event, swallow) = classify(msg, w);
-    if let Some(event) = event {
+    if let Some(mut event) = event {
         let previous = (*ptr).button.get();
+        if msg == WM_MOUSELEAVE && !previous.armed {
+            return DefSubclassProc(hwnd, msg, w, l);
+        }
+        // Crossing between client and non-client areas also posts a leave.
+        // winit tracks the client half. Only cancel a drag on a real exit.
+        if previous.armed && matches!(msg, WM_NCMOUSELEAVE | WM_MOUSELEAVE) {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == hwnd {
+                if msg == WM_MOUSELEAVE {
+                    return DefSubclassProc(hwnd, msg, w, l);
+                }
+                event = Event::OffButton;
+            }
+        }
         let mut button = previous;
         let toggle = button.update(event);
-        if button.hovered && !previous.hovered {
-            // Retry on the next move if Windows couldn't register a leave.
-            button.hovered = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+        button.track_enter(previous.hovered, || {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_NONCLIENT | TME_LEAVE,
                 hwndTrack: hwnd,
                 dwHoverTime: 0,
-            }) != 0;
-        }
+            }) != 0
+        });
         if previous != button {
             (*ptr).button.set(button);
             if let Some(ui) = (*ptr).ui.upgrade() {
                 ui.set_maximize_hovered(button.hovered);
-                ui.set_maximize_pressed(button.pressed);
+                ui.set_maximize_pressed(button.pressed());
                 if toggle {
                     // Run application code after leaving the native window procedure.
                     let weak = ui.as_weak();
@@ -203,12 +242,13 @@ mod tests {
         assert_eq!(classify(WM_NCLBUTTONUP, max), (Some(Event::Up), true));
         assert_eq!(classify(WM_NCLBUTTONUP, caption), (Some(Event::Leave), false));
         assert_eq!(classify(WM_NCMOUSEMOVE, max), (Some(Event::Enter), false));
-        assert_eq!(classify(WM_NCMOUSEMOVE, caption), (Some(Event::Leave), false));
+        assert_eq!(classify(WM_NCMOUSEMOVE, caption), (Some(Event::OffButton), false));
+        assert_eq!(classify(WM_MOUSEMOVE, 0), (Some(Event::OffButton), false));
     }
 
     #[test]
     fn missed_leave_and_window_changes_cancel_without_consuming_messages() {
-        for msg in [WM_MOUSEMOVE, WM_SIZE, WM_SHOWWINDOW, WM_NCMOUSELEAVE, WM_CANCELMODE, WM_KILLFOCUS] {
+        for msg in [WM_LBUTTONUP, WM_SIZE, WM_SHOWWINDOW, WM_NCMOUSELEAVE, WM_MOUSELEAVE, WM_CANCELMODE, WM_KILLFOCUS] {
             assert_eq!(classify(msg, 0), (Some(Event::Leave), false));
         }
         assert_eq!(classify(WM_SHOWWINDOW, 1), (None, false));
@@ -218,16 +258,67 @@ mod tests {
     fn only_release_inside_after_a_press_toggles() {
         let mut button = Button::default();
         assert!(!button.update(Event::Down));
-        assert!(button.pressed && button.hovered);
+        assert!(button.pressed() && button.hovered);
         assert!(button.update(Event::Up));
-        assert!(!button.pressed && !button.hovered);
+        assert!(!button.armed && !button.hovered);
         assert!(!button.update(Event::Up));
         button.update(Event::Down);
         button.update(Event::Leave);
-        assert!(!button.hovered && !button.pressed);
+        assert!(!button.hovered && !button.armed);
         button.update(Event::Enter);
         assert!(!button.update(Event::Up));
         button.update(Event::Leave);
         assert!(!button.hovered);
+    }
+
+    #[test]
+    fn drag_back_restores_press_until_release_or_window_exit() {
+        for end in [None, Some(WM_LBUTTONUP), Some(WM_NCLBUTTONUP), Some(WM_MOUSELEAVE)] {
+            let mut button = Button::default();
+            button.update(Event::Down);
+            button.update(Event::OffButton);
+            assert!(!button.hovered && !button.pressed() && button.armed);
+            if let Some(msg) = end {
+                assert!(!button.update(classify(msg, 0).0.unwrap()));
+            }
+            button.update(Event::Enter);
+            assert_eq!(button.pressed(), end.is_none());
+            assert_eq!(button.update(Event::Up), end.is_none());
+        }
+    }
+
+    #[test]
+    fn tracking_failure_cancels_a_cold_press() {
+        let mut button = Button::default();
+        button.update(Event::Down);
+        button.track_enter(false, || false);
+        assert!(!button.hovered && !button.armed);
+        assert!(!button.update(Event::Up));
+    }
+
+    #[test]
+    fn maximize_closes_the_search_dropdown_and_removes_the_resize_strip() {
+        use crate::i18n;
+        use i_slint_backend_testing::ElementHandle;
+        use slint::private_unstable_api::re_exports::WindowInner;
+        let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        i18n::apply_ui_lang(&ui);
+        ui.set_has_account(true);
+        ui.set_search("example".into());
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 800.));
+        let window = WindowInner::from_pub(ui.window());
+        let combo = ElementHandle::find_by_accessible_label(&ui, "Search in").next().unwrap();
+        combo.invoke_accessible_expand_action();
+        assert!(!window.active_popups().is_empty());
+        assert_eq!(resize_strip(&ui), 4.);
+        toggle_maximize(&ui);
+        assert!(window.active_popups().is_empty());
+        assert!(ui.window().is_maximized());
+        assert_eq!(resize_strip(&ui), 0.);
+        toggle_maximize(&ui);
+        assert_eq!(resize_strip(&ui), 4.);
     }
 }

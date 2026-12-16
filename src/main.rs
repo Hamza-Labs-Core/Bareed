@@ -195,7 +195,7 @@ fn chrome(ui: &Desktop, action: &str) {
     let hwnd = handle.hwnd.get() as _;
     match action {
         "minimize" => ui.window().set_minimized(true),
-        "maximize" => ui.window().set_maximized(!ui.window().is_maximized()),
+        "maximize" => snap::toggle_maximize(ui),
         "close" => unsafe {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         },
