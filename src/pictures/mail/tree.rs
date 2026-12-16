@@ -968,14 +968,18 @@ pub(crate) struct Anchor {
     /// The same without text too small or too faint to read, which is as
     /// good as hidden.
     pub(crate) legible: String,
-    /// The same parted wherever the look of the text changes: its colour,
-    /// its size, the space between its letters, or whether it lies over a
-    /// picture. Text can be made to vanish by its look alone, by a picture
-    /// of its own colour behind it, and what is left is then read as it
-    /// stands. So each stretch of one look is also read alone.
+    /// The same parted wherever the look of the text changes and the look
+    /// on one side could make it vanish: over a picture, faint on a known
+    /// surface, tiny or far smaller than its neighbour, its letters drawn
+    /// over each other, or in a font of signs. What is left is then read
+    /// as it stands, so each such stretch is also read alone. A change
+    /// between two looks that are both plain to read parts nothing.
     pub(crate) parts: String,
-    /// The look of the last text added.
-    look: Option<(Option<u32>, Option<u32>, u32, u32, bool)>,
+    /// The look of the last text added, and whether it could make it vanish.
+    look: Option<((Option<u32>, Option<u32>, u32, u32, bool, bool), bool)>,
+    /// Something pulled out of its place by a negative margin may lie over
+    /// its words: any end of a name in it may be what is left to read.
+    pub(crate) overlapped: bool,
     /// What each picture in it says, which stands for a blocked picture.
     pub(crate) said: Vec<String>,
 }
@@ -1000,6 +1004,39 @@ impl Style {
             }
             None => true,
         }
+    }
+}
+
+/// A stretch under this share of the size of the one beside it is lost.
+const DWARFED: f32 = 0.6;
+/// Text under this size beside larger text is passed over.
+const SMALL: f32 = 9.;
+/// A margin pulls a box this far out of its place before it counts.
+const PULL: f32 = -3.;
+
+impl Style {
+    /// Fonts of signs: their letters are not drawn as letters. Only the
+    /// font asked for first counts: `Segoe UI Symbol` at the end of a list
+    /// of ordinary fonts draws letters as letters.
+    fn symbols(&self) -> bool {
+        let first = self.family().split(',').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase();
+        matches!(first.as_str(), "symbol" | "marlett" | "webdings") || first.starts_with("wingdings") || first.contains("dingbats")
+    }
+
+    /// The look of this text could make it vanish, or be passed over,
+    /// where it is painted: over a picture, faint on a known surface,
+    /// tiny, its letters drawn over each other, or drawn as signs.
+    fn vanishing(&self) -> bool {
+        self.over_image
+            || self.size < SMALL
+            || self.tracking < 0.
+            || self.symbols()
+            || self.bg.is_some_and(|bg| contrast(self.fg.unwrap_or(0), bg) < FAINT)
+    }
+
+    /// A margin pulls this box over what is beside it.
+    fn pulled(&self) -> bool {
+        self.margin.iter().any(|m| matches!(m, Len::Px(n) if *n < PULL))
     }
 }
 
@@ -1045,6 +1082,10 @@ struct Flow {
     link: String,
     /// The link the whole run is in, as `link` says where it leads.
     run_anchor: usize,
+    /// The last link that said anything, counted from one.
+    told: usize,
+    /// A box was pulled out of its place: it may lie over the next link too.
+    pulled: bool,
     link_fg: Option<u32>,
     /// The run is preformatted: `raw` holds it as written.
     verbatim: bool,
@@ -1359,6 +1400,10 @@ impl Flow {
                     if image.hidden {
                         return Some(());
                     }
+                    if image.pulled() {
+                        self.pulled = true;
+                        self.pull();
+                    }
                     // What the picture says is checked whether or not it is
                     // one of the pictures the page has room for.
                     if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
@@ -1507,6 +1552,12 @@ impl Flow {
                     } else if !boxed && INLINE.contains(&name) {
                         open = format!("<{name}>");
                     }
+                    if !style.hidden && style.pulled() {
+                        self.pulled = true;
+                        self.pull();
+                    } else if opened > 0 && std::mem::take(&mut self.pulled) {
+                        self.pull();
+                    }
                     self.html.push_str(&open);
                     self.stack.push(Open {
                         name: name.into(),
@@ -1544,12 +1595,32 @@ impl Flow {
                 say(&mut anchor.legible, text);
             }
             if text.chars().any(|c| !c.is_whitespace()) {
-                let look = (style.fg, style.bg, style.size.to_bits(), style.tracking.to_bits(), style.over_image);
-                if anchor.look.replace(look).is_some_and(|last| last != look) {
-                    say(&mut anchor.parts, " ");
+                let look = (style.fg, style.bg, style.size.to_bits(), style.tracking.to_bits(), style.over_image, style.symbols());
+                let risky = style.vanishing();
+                if let Some((last, was)) = anchor.look.replace((look, risky)) {
+                    // A stretch far smaller than the one beside it is lost beside it.
+                    let (a, b) = (f32::from_bits(last.2), style.size);
+                    let dwarfed = a.min(b) < DWARFED * a.max(b);
+                    // A change of look that leaves both sides plain to read
+                    // parts nothing: a name in two colours is one name.
+                    if last != look && (was || risky || dwarfed) {
+                        say(&mut anchor.parts, " ");
+                    }
                 }
+                self.told = self.anchor;
             }
             say(&mut anchor.parts, text);
+        }
+    }
+
+    /// Something is pulled out of its place by a margin below nothing: it
+    /// may lie over the words of the link it is in, or of the last link
+    /// that said anything.
+    fn pull(&mut self) {
+        for at in [self.anchor, self.told] {
+            if let Some(anchor) = at.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
+                anchor.overlapped = true;
+            }
         }
     }
 

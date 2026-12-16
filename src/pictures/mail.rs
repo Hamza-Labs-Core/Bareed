@@ -672,7 +672,14 @@ pub(crate) fn wire(ui: &crate::Desktop) {
             // The bar may have said more than one line: the room is as
             // high as the bar was, and so is what the pane gives back.
             let bar = ui.get_picture_bar_height();
-            shift(&ui, -(STRIP - BAR + if bar > 0. { bar } else { BAR }));
+            let high = if bar > 0. { bar } else { BAR };
+            if ui.get_failed_pictures() && !ui.get_junk_message() {
+                // The bar that offers to retry stands in that room, and
+                // stays: only what it does not fill is given back.
+                shift(&ui, -(high - ui.get_retry_bar_height()).max(0.));
+            } else {
+                shift(&ui, -(STRIP - BAR + high));
+            }
         }
         // A selection is painted for what is in view, and follows the view.
         if selecting {
@@ -2272,24 +2279,106 @@ mod shown {
     }
 
     #[test]
+    fn fifteenth_02_a_name_in_two_colours_that_can_both_be_read_is_one_name() {
+        let found = |html: &str| super::super::shown_link_mismatch(html, None).map(|found| (found.shown, found.target));
+        // A brand writes its name in two colours, bare and on its own white surface.
+        for honest in [
+            r##"<a href="https://godaddy.com/">Go<span style="color:#1bdbdb">Daddy.com</span></a>"##.to_owned(),
+            r##"<table><tr><td bgcolor="#ffffff" style="background-color:#ffffff;font-size:16px"><a href="https://godaddy.com/" style="color:#111111">Go<span style="color:#1bdbdb">Daddy.com</span></a></td></tr></table>"##.to_owned(),
+            r##"<a href="https://example.com/">ex<span style="color:#cc0000">ample.com</span></a>"##.to_owned(),
+            r##"<a href="https://example.com/" style="font-family:Arial, 'Segoe UI Symbol'">ex<span style="color:#cc0000">ample.com</span></a>"##.to_owned(),
+            r##"<a href="https://example.com/"><b>ex</b><i style="color:#0055aa;font-size:17px">ample</i>.com</a>"##.to_owned(),
+            r##"<table><tr><td bgcolor="#102030"><a href="https://example.com/" style="color:#ffffff">ex<span style="color:#ffcc00">ample.com</span></a></td></tr></table>"##.to_owned(),
+        ] {
+            let said = anchors(&honest).expect("the page is read");
+            assert_eq!(said[0].parts, said[0].words, "a change of colour parted the name: {honest}");
+            assert_eq!(found(&honest), None, "{honest}");
+        }
+        // Where the look on one side could make it vanish, the name is still parted.
+        let warned = Some(("www.bank-example.com".to_owned(), "evil.x.io".to_owned()));
+        for look in [
+            "font-size:7px",
+            "font-size:4px",
+            "letter-spacing:-8px",
+            "font-family:Webdings",
+            "font-family:'Zapf Dingbats', serif",
+            "font-family:wingdings",
+            "color:#f4f4f4;background-color:#ffffff",
+        ] {
+            let html = format!(r##"<table><tr><td style="font-size:16px"><a href="https://evil.x.io/" style="color:#000000">www.bank-example.com<span style="{look}">.x.io</span></a></td></tr></table>"##);
+            let said = anchors(&html).expect("the page is read");
+            assert_eq!(said[0].parts, "www.bank-example.com .x.io", "{look}");
+            assert_eq!(found(&html), warned, "{look}");
+        }
+        // Far smaller than what is beside it, though not small in itself.
+        let dwarfed = r##"<a href="https://evil.x.io/" style="font-size:30px">www.bank-example.com<span style="font-size:10px">.x.io</span></a>"##;
+        assert_eq!(found(dwarfed), warned);
+        // A little smaller is no parting.
+        let near = r##"<a href="https://example.com/" style="font-size:16px">ex<span style="font-size:13px">ample.com</span></a>"##;
+        assert_eq!(found(near), None);
+    }
+
+    #[test]
+    fn fifteenth_08_what_a_margin_pulls_over_the_end_of_a_link_is_reckoned_with() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let page = |after: &str| {
+            format!(r##"<table><tr><td style="font-size:16px;line-height:20px"><a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a>{after}</td></tr></table>"##)
+        };
+        let cover = r##"<span style="display:inline-block;margin-left:-40px;width:40px;height:20px;background-color:#ffffff"></span>"##;
+        // The page does what the author asks: the box lies over the last letters of the link.
+        let html = page(cover);
+        let row = &rows(layout(&html).unwrap())[0];
+        let all = items(row);
+        let link = all.iter().find(|i| i.kind == 6 && i.label == "www.bank-example.com.x.io").expect("the link is on the page");
+        let over = all.iter().find(|i| i.kind == 0 && i.link.is_empty() && (i.w - 40.).abs() < 1. && (i.h - 20.).abs() < 1.).expect("the box is on the page");
+        assert!(over.x < link.x + link.w - 30. && over.x + over.w > link.x + link.w - 10., "the box from {} to {} is not over the end of the link, which runs to {}", over.x, over.x + over.w, link.x + link.w);
+        assert!(over.y < link.y + link.h && over.y + over.h > link.y, "the box is not on the line of the link");
+        // So the link is known as one that may be covered, and every end of its name is read.
+        let found = |html: &str| super::super::shown_link_mismatch(html, None).map(|found| (found.shown, found.target));
+        assert!(anchors(&html).unwrap()[0].overlapped);
+        assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())));
+        // The same for a picture pulled over it, and for a box inside the link itself.
+        let picture = page(r#"<img src="https://cdn.x.io/white.png" width="40" height="20" style="margin-left:-40px">"#);
+        assert!(anchors(&picture).unwrap()[0].overlapped);
+        assert!(found(&picture).is_some());
+        let inside = r##"<a href="https://evil.x.io/">www.bank-example.com.x.io<span style="display:inline-block;margin:0 0 0 -3em;width:3em;height:1em;background:#ffffff"></span></a>"##;
+        assert!(anchors(inside).unwrap()[0].overlapped);
+        assert!(found(inside).is_some());
+        // And for a link that begins after something was pulled back over where it will be.
+        let before = r##"<span style="display:inline-block;margin-right:-60px;width:60px;height:20px;background:#ffffff"></span><a href="https://evil.x.io/">x.io.www.bank-example.com</a>"##;
+        assert!(anchors(before).unwrap()[0].overlapped);
+        // Nothing pulled: the link is read as it stands, and it names the site it leads to.
+        let plain = page(r##"<span style="display:inline-block;width:40px;height:20px;background-color:#ffffff"></span>"##);
+        assert!(!anchors(&plain).unwrap()[0].overlapped);
+        assert_eq!(found(&plain), None);
+        // A pulled box beside an honest link is no warning.
+        let honest = format!(r#"<a href="https://www.bank-example.com/">www.bank-example.com</a>{cover}"#);
+        assert!(anchors(&honest).unwrap()[0].overlapped);
+        assert_eq!(found(&honest), None);
+    }
+
+    #[test]
     fn fourteenth_02_the_check_reads_a_right_to_left_link_in_the_order_it_is_drawn_too() {
         i_slint_backend_testing::init_no_event_loop();
         SCREEN.with(|screen| screen.borrow_mut().width = 680.);
-        let words = "x.io/\u{5f3}www.bank-example.com";
-        let html = format!(r#"<table><tr><td style="font-size:16px"><a href="https://x.io/" dir="rtl" style="text-align:left">{words}</a></td></tr></table><img src="https://cdn.x.io/a.png" width="40" height="20">"#);
-        let copy = crate::provider::mime::picture_html(&html);
-        let row = &rows(layout(&copy).unwrap())[0];
-        let (map, _) = mapped(row.doc).expect("the message is shown");
-        // The line as it is drawn, its letters from left to right.
-        let drawn = map.drawn().into_iter().find(|line| line.contains("bank-example")).expect("the link is drawn");
-        assert!(drawn.contains("www.bank-example.com") && drawn.contains("x.io"), "{drawn:?}");
-        // Whichever order that is here, the other site is read in it, as it is in the order written.
-        for reading in [words, drawn.as_str()] {
-            let found = super::super::link_text_mismatch("x.io".into(), reading, None).unwrap_or_else(|| panic!("no warning for {reading:?}"));
-            assert_eq!(found.shown, "www.bank-example.com", "{reading:?}");
+        // A Hebrew mark, and an Arabic-Indic digit: a letter and a number that run from right to left.
+        for words in ["x.io/\u{5f3}www.bank-example.com", "x.io/\u{660}www.bank-example.com"] {
+            let html = format!(r#"<table><tr><td style="font-size:16px"><a href="https://x.io/" dir="rtl" style="text-align:left">{words}</a></td></tr></table><img src="https://cdn.x.io/a.png" width="40" height="20">"#);
+            let copy = crate::provider::mime::picture_html(&html);
+            let row = &rows(layout(&copy).unwrap())[0];
+            let (map, _) = mapped(row.doc).expect("the message is shown");
+            // The line as it is drawn, its letters from left to right.
+            let drawn = map.drawn().into_iter().find(|line| line.contains("bank-example")).expect("the link is drawn");
+            assert!(drawn.contains("www.bank-example.com") && drawn.contains("x.io"), "{drawn:?}");
+            // Whichever order that is here, the other site is read in it, as it is in the order written.
+            for reading in [words, drawn.as_str()] {
+                let found = super::super::link_text_mismatch("x.io".into(), reading, None).unwrap_or_else(|| panic!("no warning for {reading:?}"));
+                assert_eq!(found.shown, "www.bank-example.com", "{reading:?}");
+            }
+            let found = super::super::shown_link_mismatch(&copy, None).expect("the page is not warned of");
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "x.io"));
         }
-        let found = super::super::shown_link_mismatch(&copy, None).expect("the page is not warned of");
-        assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "x.io"));
     }
 
     #[test]

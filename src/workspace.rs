@@ -9183,13 +9183,37 @@ mod view_tests {
     /// what it says, and measured where it is drawn.
     #[test]
     fn fourteenth_09_the_bar_that_warns_of_a_link_holds_its_words_and_its_buttons_apart() {
+        for (dark, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            warning_bar_holds(1200, dark, rtl);
+        }
+    }
+
+    /// The same in a window as narrow as it gets, and a little wider: the
+    /// pane has no room for the words beside the buttons, and the buttons
+    /// go under the words, whole.
+    #[test]
+    fn fifteenth_04_a_narrow_pane_puts_the_buttons_of_a_bar_under_its_words() {
+        for rtl in [false, true] {
+            // How wide each button is where there is room for everything.
+            let whole = warning_bar_holds(1200, false, rtl);
+            for width in [870, 960, 1050] {
+                let narrow = warning_bar_holds(width, false, rtl);
+                for ((label, least), (_, has)) in whole.iter().zip(&narrow) {
+                    assert!(*has >= least - 1., "{width} wide, right to left {rtl}: {label:?} is cut to {has} of {least}");
+                }
+            }
+        }
+    }
+
+    /// Returns its buttons, by what they say, and how wide each is.
+    fn warning_bar_holds(width: u32, dark: bool, rtl: bool) -> Vec<(String, f32)> {
         use crate::pictures::{BlockReason, Decision, WarningDetail};
         use slint::ComponentHandle;
         let html = SPOOF.replace("ROWS", "");
-        for (dark, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+        {
             let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-            let mut v = reading(&html, (1200, 800));
+            let mut v = reading(&html, (width, 800));
             dressed(&v, dark, rtl);
             let job = v.picture_job.take().unwrap();
             assert!(!job.sender.is_empty());
@@ -9210,7 +9234,7 @@ mod view_tests {
             } else {
                 assert!(said.starts_with("Pictures from this sender are blocked. A link shows "), "{said:?}");
             }
-            let what = format!("dark {dark}, right to left {rtl}");
+            let what = format!("{width} wide, dark {dark}, right to left {rtl}");
             let (bar, links) = bar_saying(&v, &said);
             let (at, size) = (bar.absolute_position(), bar.size());
             // It says more than one line holds here, and grows to hold it.
@@ -9220,11 +9244,15 @@ mod view_tests {
             assert_eq!(links.len(), 2, "{what}: {} buttons are on the bar", links.len());
             let edges: Vec<(f32, f32)> = links.iter().map(|l| (l.absolute_position().x, l.absolute_position().x + l.size().width)).collect();
             assert!(edges.iter().all(|(from, to)| to - from > 40.), "{what}: {edges:?}");
-            assert!(edges[1].0 - edges[0].1 >= 3., "{what}: the buttons are {} apart", edges[1].0 - edges[0].1);
+            // Side by side, or one over the other when the bar is too narrow for both.
+            let tops: Vec<f32> = links.iter().map(|l| l.absolute_position().y).collect();
+            let apart = (edges[1].0 - edges[0].1).max((tops[1] - tops[0]).abs() - links[0].size().height);
+            assert!(apart >= 3., "{what}: the buttons are {apart} apart, at {edges:?} and {tops:?}");
+            let (first, last) = (edges.iter().map(|e| e.0).fold(f32::MAX, f32::min), edges.iter().map(|e| e.1).fold(f32::MIN, f32::max));
             if rtl {
-                assert!((edges[0].0 - (at.x + 8.)).abs() < 1.5, "{what}: the buttons start at {} on a bar from {}", edges[0].0, at.x);
+                assert!((first - (at.x + 8.)).abs() < 1.5, "{what}: the buttons start at {first} on a bar from {}", at.x);
             } else {
-                assert!((edges[1].1 - (at.x + size.width - 8.)).abs() < 1.5, "{what}: the buttons end at {} on a bar to {}", edges[1].1, at.x + size.width);
+                assert!((last - (at.x + size.width - 8.)).abs() < 1.5, "{what}: the buttons end at {last} on a bar to {}", at.x + size.width);
             }
             let labels: Vec<String> = links.iter().map(|l| l.accessible_label().unwrap_or_default().to_string()).collect();
             assert!(labels.iter().all(|l| !l.is_empty()) && labels[0] != labels[1], "{what}: {labels:?}");
@@ -9237,8 +9265,13 @@ mod view_tests {
                 .min_by(|a, b| a.size().width.total_cmp(&b.size().width))
                 .unwrap_or_else(|| panic!("{what}: the words of the bar are not found"));
             let (from, to) = (words.absolute_position().x, words.absolute_position().x + words.size().width);
-            assert!(to - from > 80., "{what}: the words have {} of width", to - from);
-            assert!(to <= edges[0].0 - 3. || from >= edges[1].1 + 3., "{what}: the words run from {from} to {to} and the buttons are at {edges:?}");
+            // They have room to be read in: most of the bar when the buttons are under them.
+            assert!(to - from > 140., "{what}: the words have {} of width in a bar {} wide", to - from, size.width);
+            let under = links.iter().all(|l| l.absolute_position().y >= words.absolute_position().y + words.size().height - 0.5);
+            assert!(under || to <= edges[0].0 - 3. || from >= edges[1].1 + 3., "{what}: the words run from {from} to {to} and the buttons are at {edges:?}");
+            if under {
+                assert!(to - from > size.width - 60., "{what}: the buttons are under the words, which have only {} of {}", to - from, size.width);
+            }
             // And they can be read on the bar, in this theme.
             slint::platform::update_timers_and_animations();
             let frame = v.ui.window().take_snapshot().unwrap();
@@ -9246,10 +9279,10 @@ mod view_tests {
                 let px = &frame.as_bytes()[((y as u32 * frame.width() + x as u32) * 4) as usize..][..3];
                 [px[0], px[1], px[2]]
             };
-            // Between the words and the nearer button only the bar is painted.
-            let ground = pixel(if to <= edges[0].0 { to + 2. } else { from - 2. }, at.y + size.height / 2.);
+            // Above the words, inside its edge, only the bar is painted.
+            let ground = pixel((from + to) / 2., at.y + 2.);
             let mut best = 1f32;
-            let (mut y, bottom) = (at.y + 3., at.y + size.height - 3.);
+            let (mut y, bottom) = (at.y + 3., words.absolute_position().y + words.size().height - 3.);
             while y < bottom {
                 let mut x = from;
                 while x < to {
@@ -9260,14 +9293,20 @@ mod view_tests {
             }
             // Thin letters are never painted at their full colour: 3 to 1 at the least is asked of the darkest of them.
             assert!(best >= 3., "{what}: the words are {best:.2} to 1 against the bar, {ground:?}");
-            shot(&v, &format!("fourteenth-bar-{}-{}", if dark { "dark" } else { "light" }, if rtl { "rtl" } else { "ltr" }));
+            shot(&v, &format!("fourteenth-bar-{width}-{}-{}", if dark { "dark" } else { "light" }, if rtl { "rtl" } else { "ltr" }));
             // Without the warning the same bar says one line, and the window knows it.
             crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), None);
             let plain = v.ui.get_blocked_picture_message().to_string();
             assert!(!plain.contains("evil-example") && plain.chars().count() + 30 < said.chars().count(), "{plain:?}");
             let (bar, _) = bar_saying(&v, &plain);
-            assert!((bar.size().height - 30.).abs() < 0.5 && (v.ui.get_picture_bar_height() - 30.).abs() < 0.5, "{what}: {} and {}", bar.size().height, v.ui.get_picture_bar_height());
+            assert!((v.ui.get_picture_bar_height() - bar.size().height).abs() < 0.5 && bar.size().height < size.height - 5., "{what}: {} and {}", bar.size().height, v.ui.get_picture_bar_height());
+            if width == 1200 {
+                assert!((bar.size().height - 30.).abs() < 0.5, "{what}: {}", bar.size().height);
+            }
             v.ui.hide().unwrap();
+            let mut widths: Vec<(String, f32)> = labels.into_iter().zip(edges.iter().map(|(from, to)| to - from)).collect();
+            widths.sort_by(|a, b| a.0.cmp(&b.0));
+            widths
         }
     }
 
@@ -9276,6 +9315,17 @@ mod view_tests {
     /// and what the pane gives back out of sight is as much.
     #[test]
     fn fourteenth_03_a_warning_of_several_lines_leaves_and_gives_back_the_room_it_took() {
+        room_of_a_wrapped_warning(false);
+    }
+
+    /// The pictures are allowed and cannot be fetched: the bar that offers
+    /// to try again stands in the room the warning left, and nothing moves.
+    #[test]
+    fn fifteenth_03_a_picture_that_fails_under_a_warning_of_several_lines_moves_nothing() {
+        room_of_a_wrapped_warning(true);
+    }
+
+    fn room_of_a_wrapped_warning(fails: bool) {
         use crate::pictures::{BlockReason, Decision};
         use slint::platform::WindowEvent;
         use slint::ComponentHandle;
@@ -9300,10 +9350,19 @@ mod view_tests {
             assert!((v.ui.get_picture_bar_height() - high).abs() < 0.5);
             // The pictures are allowed: the bar goes, and nothing under it moves.
             let before = place_of(&v, "Row number 3");
-            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, if fails { (0, 0) } else { (360, 180) });
             assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
             let after = place_of(&v, "Row number 3");
             assert!((after - before).abs() < 0.5, "right to left {rtl}: the text was at {before} and is at {after}, under a bar {high} high");
+            if fails {
+                // No picture comes: the bar that says so takes the place of the room.
+                crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+                settled(&v);
+                assert!(v.ui.get_failed_pictures() && v.ui.get_picture_room());
+                let failed = place_of(&v, "Row number 3");
+                assert!((failed - before).abs() < 0.5, "right to left {rtl}: the text was at {before} and is at {failed} when the pictures failed, under a bar {high} high");
+                assert!(v.ui.get_retry_bar_height() >= 30. && v.ui.get_retry_bar_height() < high, "the bar to retry is {} high and the warning was {high}", v.ui.get_retry_bar_height());
+            }
             // The reader scrolls on, and the room is given back without a jump.
             let start = place_of(&v, "Row number 20");
             // The pane is wherever the row is: the wheel turns over it.
@@ -9319,7 +9378,10 @@ mod view_tests {
             let fourth = place_of(&v, "Row number 20");
             let notch = scrolled - fourth;
             assert!(notch > 20., "a notch scrolls {notch}");
-            assert!((start - scrolled - 3. * notch).abs() < 1.5, "right to left {rtl}: {start} then {scrolled}, a notch is {notch}, and the bar was {high} high");
+            assert!((start - scrolled - 3. * notch).abs() < 1.5, "right to left {rtl}, failing {fails}: {start} then {scrolled}, a notch is {notch}, and the bar was {high} high");
+            if fails {
+                assert!(v.ui.get_failed_pictures(), "the bar to retry went with the room");
+            }
             v.ui.hide().unwrap();
         }
     }

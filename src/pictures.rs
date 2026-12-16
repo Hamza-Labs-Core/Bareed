@@ -3140,15 +3140,28 @@ fn is_file_extension(tld: &str) -> bool {
     )
 }
 
+/// Digits that run from right to left among letters that do not: the
+/// Arabic-Indic digits and the signs that go with them (bidi class AN).
+/// Like a letter of a right to left script, one of them between two
+/// names lets the second be drawn before the first.
+fn is_arabic_number(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0600..=0x0605 | 0x0660..=0x0669 | 0x066B..=0x066C | 0x06DD | 0x0890..=0x0891 | 0x08E2 | 0x10D30..=0x10D39 | 0x10E60..=0x10E7E
+    )
+}
+
 /// The hosts a reader would take the words of a link to name. Text that
 /// runs from right to left is drawn in another order than it is written:
 /// a host written after such text can be drawn before it, with what was
 /// written first looking like its path. So the words are read twice: as
-/// written, and with every letter of a right to left script as a break.
+/// written, and with every letter or digit that runs from right to left
+/// (bidi classes R, AL and AN) as a break.
 fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
+    let reorders = |c: char| crate::bidi::is_strong_rtl(c) || is_arabic_number(c);
     let mut hosts = hosts_written(text);
-    if text.chars().any(crate::bidi::is_strong_rtl) {
-        let parted: String = text.chars().map(|c| if crate::bidi::is_strong_rtl(c) { ' ' } else { c }).collect();
+    if text.chars().any(reorders) {
+        let parted: String = text.chars().map(|c| if reorders(c) { ' ' } else { c }).collect();
         for host in hosts_written(&parted) {
             if !hosts.contains(&host) {
                 hosts.push(host);
@@ -3156,6 +3169,30 @@ fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
         }
     }
     hosts
+}
+
+/// What is left of each name in these words when one end of it is
+/// covered: every run of its parts from either end, as words of their own.
+fn ends_of_names(words: &str) -> String {
+    let mut ends = String::new();
+    for word in words.split_whitespace() {
+        let parts: Vec<&str> = word.split('.').collect();
+        if !(3..=12).contains(&parts.len()) {
+            continue;
+        }
+        for cut in 2..parts.len() {
+            for end in [parts[..cut].join("."), parts[parts.len() - cut..].join(".")] {
+                // A leading `www.` makes a name of anything: an end is a
+                // name only if it ends as names do.
+                let end = end.strip_prefix("www.").unwrap_or(&end);
+                if end.contains('.') && ends.len() + end.len() < 2 * LINK_TEXT_LIMIT {
+                    ends.push_str(end);
+                    ends.push(' ');
+                }
+            }
+        }
+    }
+    ends
 }
 
 fn hosts_written(text: &str) -> Vec<String> {
@@ -3401,8 +3438,37 @@ fn linked(html: &str) -> Option<&str> {
     has_anchor(bounded).then_some(bounded)
 }
 
+/// A copy has a link in it: the start of an anchor that says where it
+/// leads. `<article>` and `<address>` are no anchors, and an anchor with
+/// no address leads nowhere. A quote in the tag hides no `>` from this:
+/// the tag is then read further than it runs, never less far.
 fn has_anchor(html: &str) -> bool {
-    html.as_bytes().windows(2).any(|w| w[0] == b'<' && matches!(w[1], b'a' | b'A'))
+    let bytes = html.as_bytes();
+    let mut from = 0;
+    while let Some(at) = bytes[from..].iter().position(|&b| b == b'<') {
+        let name = from + at + 1;
+        from = name;
+        if !bytes.get(name).is_some_and(|b| b.eq_ignore_ascii_case(&b'a')) || !bytes.get(name + 1).is_some_and(|b| b.is_ascii_whitespace() || *b == b'/') {
+            continue;
+        }
+        let mut quote = 0u8;
+        let mut end = bytes.len();
+        for (k, &b) in bytes[name..].iter().enumerate() {
+            match b {
+                b'"' | b'\'' if quote == 0 => quote = b,
+                _ if b == quote => quote = 0,
+                b'>' if quote == 0 => {
+                    end = name + k;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if bytes[name..end].windows(4).any(|w| w.eq_ignore_ascii_case(b"href")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A copy too long to be read to its end, with links in it: some of them
@@ -3445,12 +3511,15 @@ fn shown_mismatch_in(anchors: &[mail::Anchor], sender_domain: Option<&str>) -> O
         fn other<'a>(words: &'a String, whole: &str) -> Option<&'a String> {
             Some(words).filter(|words| words.as_str() != whole)
         }
+        // Something may lie over one end of a name: what is left is read too.
+        let ends = anchor.overlapped.then(|| ends_of_names(&anchor.words)).filter(|ends| !ends.is_empty());
         let readings = anchor
             .said
             .iter()
             .chain([&anchor.words])
             .chain(other(&anchor.legible, &anchor.words))
-            .chain(other(&anchor.parts, &anchor.words));
+            .chain(other(&anchor.parts, &anchor.words))
+            .chain(ends.as_ref());
         for said in readings {
             if let Some(found) = link_text_mismatch(host.clone(), said, sender_domain) {
                 return Some(found);
@@ -3513,6 +3582,8 @@ fn written_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<Link
     let mut around: Vec<WrittenLink> = Vec::new();
     // For each open anchor: it began a link of its own.
     let mut opens: Vec<bool> = Vec::new();
+    // For each open table (true) or cell: how many anchors were open when it began.
+    let mut marks: Vec<(bool, usize)> = Vec::new();
     let mut mismatch = None;
     tokens(html, |token| {
         if mismatch.is_some() {
@@ -3547,6 +3618,36 @@ fn written_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<Link
                             link = WrittenLink::default();
                         }
                     }
+                }
+            }
+            // A cell, a caption and a table end every anchor opened inside
+            // them, as the page and browsers do: one left open in a cell
+            // does not take the words of the cells after it.
+            Token::TagToken(tag) if matches!(&*tag.name, "td" | "th" | "caption" | "table") => {
+                let table = &*tag.name == "table";
+                let mut close_to = None;
+                if tag.kind == StartTag {
+                    // A cell that was not ended ends where the next begins.
+                    if !table && marks.last().is_some_and(|mark| !mark.0) {
+                        close_to = marks.pop().map(|mark| mark.1);
+                    }
+                } else if let Some(at) = marks.iter().rposition(|mark| mark.0 == table) {
+                    close_to = Some(marks[at].1);
+                    marks.truncate(at);
+                }
+                if let Some(depth) = close_to {
+                    while mismatch.is_none() && opens.len() > depth {
+                        if opens.pop() == Some(true) {
+                            mismatch = link.check(sender_domain);
+                            link = around.pop().unwrap_or_default();
+                        }
+                    }
+                }
+                if tag.kind == StartTag && marks.len() < 4 * WRITTEN_DEPTH {
+                    marks.push((table, opens.len()));
+                }
+                if mismatch.is_none() && link.host.is_some() {
+                    mismatch = link.add(" ", sender_domain);
                 }
             }
             Token::TagToken(tag)
@@ -4018,6 +4119,29 @@ pub(crate) fn render_judged_fixture(
     };
     install_with_banner(w, ui, banner, version(&job.html, &blocks), job.prepared.structured, blocks);
     (decision, detail)
+}
+
+/// The picture worker's answer when the pictures the reader allowed could
+/// not be fetched.
+#[cfg(test)]
+pub(crate) fn render_failed_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request) {
+    let (mut blocks, structured) = (job.prepared.blocks.clone(), job.prepared.structured);
+    for b in blocks.iter_mut().filter(|b| https(&b.src)) {
+        b.failed = true;
+    }
+    let banner = BannerState {
+        blocked: false,
+        trusted: false,
+        known_sender: false,
+        sender: String::new(),
+        block_reason: None,
+        detail: None,
+        authorship: Authorship::Unknown,
+        is_junk: false,
+        failed_pictures: true,
+        enriched_policy: None,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }
 
 /// The picture worker's answer once the reader allowed pictures.
@@ -6212,6 +6336,75 @@ mod tests {
         // An honest message from that sender is blocked and nothing more.
         let honest = PolicyInput { html: r#"<a href="https://www.bank-example.test/x"><img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#.into(), picture_blocked: true, ..Default::default() };
         assert_eq!(decide_pictures_with_link(&honest, |_, _| true), (Decision::Block(BlockReason::PictureBlocked), None));
+    }
+
+    #[test]
+    fn fifteenth_01_digits_that_run_from_right_to_left_part_two_names_too() {
+        // An Arabic-Indic digit is no letter, and still lets what follows it be drawn first.
+        let words = "x.io/\u{660}www.bank-example.com";
+        assert!(!crate::bidi::is_strong_rtl('\u{660}') && is_arabic_number('\u{660}'));
+        assert_eq!(extract_hosts_from_link_text(words), ["x.io", "www.bank-example.com"]);
+        let html = format!(r#"<a href="https://x.io/" dir="rtl">{words}</a>"#);
+        for found in [first_link_mismatch(&html, None), shown_link_mismatch(&html, None), written_link_mismatch(&html, None)] {
+            let found = found.expect("the other site is not read");
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "x.io"));
+        }
+        for sign in ['\u{600}', '\u{66b}', '\u{6dd}', '\u{890}', '\u{8e2}', '\u{10d30}', '\u{10e60}'] {
+            assert!(link_domain_mismatch(&format!("<a href=\"https://x.io/\">x.io/{sign}www.bank-example.com</a>")), "{:x}", sign as u32);
+        }
+        // Such digits beside the name of the site the link leads to are no warning.
+        assert!(!link_domain_mismatch("<a href=\"https://www.bank-example.com/\">www.bank-example.com/\u{661}\u{662}\u{663}</a>"));
+        assert!(!link_domain_mismatch("<a href=\"https://www.bank-example.com/\">\u{661}\u{662} www.bank-example.com</a>"));
+    }
+
+    #[test]
+    fn fifteenth_05_an_anchor_left_open_in_a_cell_ends_with_the_cell() {
+        // The first link is never closed. The words after the second are no words of the first.
+        let html = r#"<table><tr><td><a href="https://cdn.mailer-example.com/1">Logo</td><td><a href="https://www.brand-example.com/2">Shop</a> Visit www.brand-example.com</td></tr></table>"#;
+        assert!(written_link_mismatch(html, None).is_none(), "the words of the next cell were read as the open link's");
+        assert!(!link_domain_mismatch(html));
+        // The same where the cells are ended by nothing but the next cell, a caption, or the table.
+        for html in [
+            r#"<table><tr><td><a href="https://cdn.mailer-example.com/1">Logo<td>Visit www.brand-example.com</table>"#,
+            r#"<table><caption><a href="https://cdn.mailer-example.com/1">Logo</caption><tr><td>Visit www.brand-example.com</td></tr></table>"#,
+            r#"<table><tr><th><a href="https://cdn.mailer-example.com/1">Logo</th></tr></table><p>Visit www.brand-example.com</p>"#,
+        ] {
+            assert!(written_link_mismatch(html, None).is_none(), "{html}");
+        }
+        // Inside its own cell an open link still answers for its words, to the end of the cell.
+        let spoof = r#"<table><tr><td><a href="https://cdn.mailer-example.com/1">Logo <b>www.brand-example.com</b></td><td>More</td></tr></table>"#;
+        let found = written_link_mismatch(spoof, None).expect("the open link is not read");
+        assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.brand-example.com", "cdn.mailer-example.com"));
+        // A table inside a link ends only the anchors opened in it: the link goes on after it.
+        let around = r#"<a href="https://cdn.mailer-example.com/1"><table><tr><td><a href="https://www.brand-example.com/2">Shop</td></tr></table> www.brand-example.com</a>"#;
+        assert!(written_link_mismatch(around, None).is_some(), "the link around the table ended with it");
+    }
+
+    #[test]
+    fn fifteenth_07_only_an_anchor_that_leads_somewhere_is_a_link() {
+        for none in [
+            "<article>News</article>",
+            "<address>1 Main Street</address>",
+            "<ARTICLE class=\"x\"><abbr title=\"href\">a</abbr></ARTICLE>",
+            "<a name=\"top\">Top</a>",
+            "<a>nothing</a>",
+            "<area href=\"https://x.test/\">",
+        ] {
+            assert!(!has_anchor(none), "{none}");
+            let long = format!("{}{none}", "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+            assert!(!links_unchecked(&long), "{none}");
+        }
+        for link in [
+            "<a href=\"https://x.test/\">x</a>",
+            "<A\nHREF='https://x.test/'>x</A>",
+            "<a title=\"a > b\" href=\"https://x.test/\">x</a>",
+            "<a/href=https://x.test/>x</a>",
+            "<article><a class=x href=https://x.test/>x</a></article>",
+        ] {
+            assert!(has_anchor(link), "{link}");
+            let long = format!("{}{link}", "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+            assert!(links_unchecked(&long), "{link}");
+        }
     }
 
     #[test]

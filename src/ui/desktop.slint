@@ -309,10 +309,18 @@ component MailCanvas inherits Rectangle {
     // Another page under a pointer that has not moved: what is under it
     // now is asked again, and its tip stays the pointer's if it is a link.
     changed page => { root.repoint(); }
-    // Only a tip the pointer had is put again: one the keyboard has
-    // since taken is the keyboard's, and a new page does not take it back.
+    // What is under the pointer is always asked again. Its tip is put
+    // again unless the keyboard has the tip: a new page does not take it back.
     function repoint() {
-        if (root.tipped && Tips.owner == 1 && hit.has-hover && !hit.pressed) { root.point(); } else { root.unpoint(); }
+        if (!hit.has-hover || hit.pressed) {
+            root.unpoint();
+        } else if (Tips.owner != 0 && Tips.owner != 1) {
+            // The keyboard has the tip. What is under the pointer is still known.
+            root.untip();
+            root.hover = root.under(hit.mouse-x, hit.mouse-y);
+        } else {
+            root.point();
+        }
     }
     function unpoint() { root.untip(); root.hover = { link: "", host: "", tip: "", text: false }; }
     // Only the pointer's own tip is taken away, not one put up since:
@@ -604,6 +612,8 @@ export component Desktop inherits Window {
     // How high the bar of blocked pictures was when it was last shown. The
     // room kept for it when it goes is as high, however many lines it said.
     in-out property <length> picture-bar-height: 30px;
+    // How high the bar that offers to retry failed pictures is.
+    in-out property <length> retry-bar-height: 30px;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
     out property <string> picture-menu-command: flyout.length > 0 && menu-name == "More"
@@ -2235,6 +2245,7 @@ export component Desktop inherits Window {
                                 icon: @image-url("icons/junk.svg");
                                 emphasized: true;
                                 message: @tr("This message was identified as junk. Pictures and links are disabled.");
+                                stack: true;
                                 init => { root.picture-bar-height = self.height; }
                                 rtl: root.rtl;
                                 action1-text: @tr("Not junk");
@@ -2245,6 +2256,7 @@ export component Desktop inherits Window {
                                 icon: @image-url("icons/junk.svg");
                                 emphasized: true;
                                 message: @tr("This sender is blocked. Pictures were blocked to help protect your privacy.");
+                                stack: true;
                                 init => { root.picture-bar-height = self.height; }
                                 rtl: root.rtl;
                                 action1-text: root.known-sender ? @tr("Unblock sender") : "";
@@ -2257,6 +2269,7 @@ export component Desktop inherits Window {
                                 emphasized: true;
                                 wrap: true;
                                 message: root.suspicious-picture-message;
+                                stack: true;
                                 init => { root.picture-bar-height = self.height; }
                                 // Only while it is the bar shown: on its way out its words are already another bar's.
                                 changed height => {
@@ -2283,6 +2296,7 @@ export component Desktop inherits Window {
                                 emphasized: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
                                 wrap: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
                                 message: root.blocked-picture-message;
+                                stack: true;
                                 init => { root.picture-bar-height = self.height; }
                                 changed height => {
                                     if (root.blocked-pictures && root.picture-block-reason != "junk" && root.picture-block-reason != "blocked-sender"
@@ -2299,12 +2313,22 @@ export component Desktop inherits Window {
                                 action2 => { root.cmd("Always allow pictures"); }
                             }
                             if root.focus-open && root.picture-room && !root.blocked-pictures && !root.failed-pictures: Rectangle { height: max(30px, root.picture-bar-height); }
-                            if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: InfoBar {
-                                message: @tr("Some pictures couldn't be downloaded");
-                                rtl: root.rtl;
-                                action1-text: @tr("Retry");
-                                action1-hint: @tr("Retry downloading HTTPS pictures");
-                                action1 => { root.cmd("Download pictures"); }
+                            // It takes the place of the room kept for the bar that left, and
+                            // is given all of that room, so that a failed picture moves nothing.
+                            if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: Rectangle {
+                                height: root.picture-room ? max(retry.height, root.picture-bar-height) : retry.height;
+                                retry := InfoBar {
+                                    y: 0px;
+                                    width: parent.width;
+                                    stack: true;
+                                    message: @tr("Some pictures couldn't be downloaded");
+                                    init => { root.retry-bar-height = self.height; }
+                                    changed height => { root.retry-bar-height = self.height; }
+                                    rtl: root.rtl;
+                                    action1-text: @tr("Retry");
+                                    action1-hint: @tr("Retry downloading HTTPS pictures");
+                                    action1 => { root.cmd("Download pictures"); }
+                                }
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
                                 for block in root.body-blocks: VerticalLayout {

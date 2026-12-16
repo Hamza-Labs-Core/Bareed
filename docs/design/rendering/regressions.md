@@ -6,6 +6,28 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Fifteenth review
+
+Both reviewers said FIX on `fed76cb`. What changed, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| 1 | An Arabic-Indic digit between two names lets the second be drawn first | Letters and digits of bidi classes R, AL and AN are all read as breaks when hosts are taken from link text | `pictures::tests::fifteenth_01_*`; the layout test `mail::shown::fourteenth_02_*` now also lays out the digit case |
+| 2 | A name in two readable colours was parted, warned of, and had its pictures blocked | A new part starts only where the look on one side could make text vanish: over a picture, under 1.6 to 1 on a known surface, under 9 px or under 0.6 of its neighbour's size, negative letter-spacing, or a font of signs | `mail::shown::fifteenth_02_a_name_in_two_colours_that_can_both_be_read_is_one_name` |
+| 3 | A failed download made the page jump under a wrapped warning | The bar that offers to retry stands in a box as high as the room kept; when the reader scrolls past, only what that bar does not fill is given back | `fifteenth_03_a_picture_that_fails_under_a_warning_of_several_lines_moves_nothing` (English and Arabic) |
+| 4 | In a narrow pane the words of a bar were squeezed and its buttons cut | `InfoBar.stack`: when the words would have under 150 px beside the buttons, the buttons go under them, in one row or in two; the icon stays beside the words | `fifteenth_04_a_narrow_pane_puts_the_buttons_of_a_bar_under_its_words` (870, 960, 1050 px; English and Arabic) |
+| 5 | An anchor left open in a cell took the words of later cells | The markup reading ends the anchors opened in a cell, a caption or a table where that ends | `pictures::tests::fifteenth_05_*` |
+| 6 | `repoint()` dropped what was under the pointer | What is under the pointer is always asked again; its tip is put again unless the keyboard has the tip | the inverse case of `twelfth_04_*` still holds; no new test |
+| 7 | `<article>` and `<address>` counted as links | A link is an anchor start tag with an `href` | `pictures::tests::fifteenth_07_*` |
+| 8 | Symbol fonts; negative margins | The font is part of the look, and a font of signs parts the words. A negative margin does pull a box over the end of a link, so the link is marked `overlapped` and every end of each name in it is read too | `mail::shown::fifteenth_02_*` (fonts), `mail::shown::fifteenth_08_what_a_margin_pulls_over_the_end_of_a_link_is_reckoned_with` |
+
+Limits, said plainly:
+
+- Item 2 uses 1.6 to 1 and not 2 to 1 as the faint threshold. At 2 to 1 the reviewers' own example, `#1bdbdb` on white (1.72 to 1), would still be parted and warned of.
+- Item 8: `overlapped` is set when the page is read, not when it is laid out: any box or picture with a margin under -3 px marks the link it is in, the last link that said anything, and the next link to open. It does not measure what is really covered. A marked link whose name has an inner part that is itself a name (`mail.google.com` read as `mail.google`) can be warned of wrongly; this needs a negative margin beside the link.
+- Item 6 has no test of its own: nothing a test can observe changes except the hover state, which is private to the canvas.
+- Item 4 is tested with the bar that has two buttons. How wide the pane is at each window width is whatever the window gives; the test does not set it.
+
 ## Fourteenth review
 
 Both reviewers said FIX on `748bc16`. What changed, and the test that fails without it:

@@ -307,6 +307,9 @@ export component InfoBar inherits Rectangle {
     // Lets a long message grow the bar over several lines. Off by default,
     // because most bars sit in rows of a fixed height.
     in property <bool> wrap;
+    // Lets the actions go under the message when the bar is too narrow to
+    // hold both side by side. The message then wraps, and the bar grows.
+    in property <bool> stack;
     callback action1;
     callback action2;
     property <bool> has-a1: root.action1-text != "";
@@ -316,7 +319,15 @@ export component InfoBar inherits Rectangle {
     property <length> icon-size: 14px;
     property <length> pair-gap: (root.has-a1 && root.has-a2) ? root.gap : 0px;
     property <length> min-msg-w: min(80px, max(0px, root.width * 0.28));
-    property <length> actions-budget: max(
+    // Beside the actions at their full width, the message would have less
+    // than this: they go under it.
+    property <length> least-msg-w: 150px;
+    out property <bool> stacked: root.stack && (root.has-a1 || root.has-a2)
+        && root.width - 2 * root.pad - root.icon-size - 7px - 8px - root.sum-nat - root.pair-gap < root.least-msg-w;
+    // Two actions that do not fit one row under the message take a row each.
+    property <bool> split: root.stacked && root.has-a1 && root.has-a2 && root.sum-nat + root.gap > root.width - 2 * root.pad;
+    property <length> actions-row: !root.stacked ? 0px : root.split ? 52px : 26px;
+    property <length> actions-budget: root.stacked ? max(0px, root.width - 2 * root.pad) : max(
         0px,
         root.width - 2 * root.pad - root.icon-size - 7px
             - ((root.has-a1 || root.has-a2) ? 8px : 0px)
@@ -326,22 +337,24 @@ export component InfoBar inherits Rectangle {
     property <length> nat-a1: root.has-a1 ? min(168px, a1-measure.preferred-width + 8px) : 0px;
     property <length> nat-a2: root.has-a2 ? min(180px, a2-measure.preferred-width + 8px) : 0px;
     property <length> sum-nat: root.nat-a1 + root.nat-a2;
-    property <length> a1-w: root.has-a1
+    property <length> a1-w: root.split ? min(root.nat-a1, root.width - 2 * root.pad) : root.has-a1
         ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
             ? root.net-budget * (root.nat-a1 / root.sum-nat)
             : root.nat-a1)
         : 0px;
-    property <length> a2-w: root.has-a2
+    property <length> a2-w: root.split ? min(root.nat-a2, root.width - 2 * root.pad) : root.has-a2
         ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
             ? max(0px, root.net-budget - root.a1-w)
             : root.nat-a2)
         : 0px;
     property <length> actions-w: root.a1-w + root.a2-w + root.pair-gap;
+    // The room the actions take beside the message: none when they are under it.
+    property <length> beside: root.stacked ? 0px : root.actions-w;
     property <length> a2-pos-x: root.rtl ? root.pad : root.width - root.pad - root.a2-w;
-    property <length> a1-pos-x: root.rtl
+    property <length> a1-pos-x: root.split ? (root.rtl ? root.pad : root.width - root.pad - root.a1-w) : root.rtl
         ? root.pad + root.a2-w + root.pair-gap
         : root.width - root.pad - root.a2-w - root.pair-gap - root.a1-w;
-    height: root.wrap ? max(30px, msg.preferred-height + 10px) : 30px;
+    height: ((root.wrap || root.stacked) ? max(30px, msg.preferred-height + 10px) : 30px) + root.actions-row;
     clip: true;
     border-radius: 5px;
     border-width: 1px;
@@ -366,27 +379,27 @@ export component InfoBar inherits Rectangle {
         width: root.icon-size;
         height: root.icon-size;
         x: root.rtl ? root.width - root.pad - root.icon-size : root.pad;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - root.actions-row - self.height) / 2;
         source: root.icon;
         colorize: root.emphasized ? Colors.chip-ink : Colors.accent;
     }
     msg := Label {
         x: root.rtl
-            ? root.pad + root.actions-w + (root.actions-w > 0px ? 8px : 0px)
+            ? root.pad + root.beside + (root.beside > 0px ? 8px : 0px)
             : root.pad + root.icon-size + 7px;
         y: 0px;
         width: max(0px,
             root.rtl
                 ? glyph.x - 7px - self.x
-                : root.width - root.pad - root.actions-w - (root.actions-w > 0px ? 8px : 0px) - self.x);
-        height: parent.height;
+                : root.width - root.pad - root.beside - (root.beside > 0px ? 8px : 0px) - self.x);
+        height: parent.height - root.actions-row;
         text: root.message;
         font-size: 11.5px;
         font-weight: root.emphasized ? 600 : 400;
         color: root.emphasized ? Colors.chip-ink : Colors.body;
         horizontal-alignment: root.rtl ? right : left;
-        wrap: root.wrap ? word-wrap : no-wrap;
-        overflow: root.wrap ? clip : elide;
+        wrap: (root.wrap || root.stacked) ? word-wrap : no-wrap;
+        overflow: (root.wrap || root.stacked) ? clip : elide;
     }
     property <int> msg-tip-request: -1;
     function schedule-msg-tip() {
@@ -412,7 +425,7 @@ export component InfoBar inherits Rectangle {
         x: msg.x;
         y: 0px;
         width: msg.width;
-        height: parent.height;
+        height: msg.height;
         changed has-hover => { if (self.has-hover) { root.schedule-msg-tip(); } else { root.cancel-msg-tip(); } }
     }
     if root.has-a1: InfoLink {
@@ -421,7 +434,7 @@ export component InfoBar inherits Rectangle {
         emphasized: root.emphasized;
         max-link-width: root.a1-w;
         width: root.a1-w;
-        y: (root.height - self.height) / 2;
+        y: root.stacked ? root.height - 4px - self.height - (root.split ? 26px : 0px) : (root.height - self.height) / 2;
         x: root.a1-pos-x;
         trigger => { root.action1(); }
     }
@@ -431,7 +444,7 @@ export component InfoBar inherits Rectangle {
         emphasized: root.emphasized;
         max-link-width: root.a2-w;
         width: root.a2-w;
-        y: (root.height - self.height) / 2;
+        y: root.stacked ? root.height - 4px - self.height : (root.height - self.height) / 2;
         x: root.a2-pos-x;
         trigger => { root.action2(); }
     }
