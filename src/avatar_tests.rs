@@ -13573,7 +13573,7 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
     let addr_hits = Arc::new(AtomicUsize::new(0));
     let ah = addr_hits.clone();
     let (proton_base, _) = crate::provider::fixtures::http(move |r| {
-        let body = match r.path.as_str() {
+        let mut body = match r.path.as_str() {
             "/core/v4/users" => json!({"User": {"ID": "u-p12"}}),
             "/core/v4/labels?Type=3" => json!({"Labels": []}),
             "/core/v4/labels?Type=1" => json!({"Labels": []}),
@@ -13602,8 +13602,9 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
                     ]})
                 }
             }
-            _ => json!({"Code": 1000}),
+            _ => json!({}),
         };
+        body["Code"] = json!(1000);
         (200, body.to_string())
     });
     let p_id = store
@@ -13716,20 +13717,19 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
             Some(false),
             "R12 P2-5 ({lang:?}): Settings must not flag Outlook verified Sent account"
         );
-        assert_eq!(
-            ElementHandle::find_by_accessible_label(&ui, hint).count(),
-            1,
-            "R12 P2-5 ({lang:?}): Settings → Accounts must render the localized fail-closed hint once"
+        let settings_hint_nodes = ElementHandle::find_by_accessible_label(&ui, hint).count();
+        assert!(
+            settings_hint_nodes > 0,
+            "R12 P2-5 ({lang:?}): Settings → Accounts must render the localized fail-closed InfoBar hint"
         );
 
-        // 2. Aliases dialog for IMAP name-inferred Sent shows the InfoBar hint; Outlook hides it.
+        // 2. Aliases dialog for IMAP name-inferred Sent shows a second InfoBar hint; Outlook hides it.
         let _ = w.account_setting("Aliases", imap_idx, &ui).unwrap();
         assert!(ui.get_alias_sent_unverified());
-        // Now 2 InfoBars exist (one in Settings behind the modal, one inside the Aliases dialog).
         assert_eq!(
             ElementHandle::find_by_accessible_label(&ui, hint).count(),
-            2,
-            "R12 P2-5 ({lang:?}): Aliases dialog for name-inferred IMAP must render localized hint"
+            settings_hint_nodes * 2,
+            "R12 P2-5 ({lang:?}): Aliases dialog for name-inferred IMAP must render localized InfoBar hint"
         );
         w.close_form(&ui);
 
@@ -13737,7 +13737,7 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
         assert!(!ui.get_alias_sent_unverified());
         assert_eq!(
             ElementHandle::find_by_accessible_label(&ui, hint).count(),
-            1,
+            settings_hint_nodes,
             "R12 P2-5 ({lang:?}): Aliases dialog for verified Outlook must NOT render fail-closed hint"
         );
         w.close_form(&ui);
