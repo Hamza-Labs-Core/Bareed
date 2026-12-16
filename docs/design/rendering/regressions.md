@@ -6,6 +6,22 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twelfth review of `a6aff47`: what a picture says is checked, and a tip belongs to whoever put it up
+
+Two reviewers read `a6aff47` and both said fix. Nine items came out of it. Written, like the three rounds before, without building or running anything on the author's machine: Desktop CI is the only place its tests have run.
+
+| # | Finding | Test | Now |
+| --- | --- | --- | --- |
+| 1 | The words that stand in for a blocked linked picture were not checked against where the link leads: a picture could say `paypal.com` in a link to somewhere else, with no warning. With nothing said, the address was shown cut at its end | `twelfth_01_what_a_picture_in_a_link_says_is_checked_as_the_words_of_the_link`, `twelfth_01_a_blocked_picture_that_names_another_site_than_its_link_is_warned_of`, `twelfth_01_a_picture_that_says_nothing_is_shown_by_the_end_of_the_host_it_leads_to` | What a picture inside a link says is read as words of that link by the mismatch check, so the message is warned of as any other. A picture that says nothing is shown by the host it leads to, cut at its start |
+| 2 | The menu of a link that was scrolled above the pane opened above the window | `twelfth_02_the_menu_of_a_link_scrolled_out_of_the_pane_opens_inside_the_window` | The link is brought into the pane first, the menu opens under where it will be, and no menu leaves the window at its top or its bottom |
+| 3 | The row of a menu the keys are on was told apart by a fill of about 1.5 to 1 | `eleventh_04_the_item_of_the_menu_the_keys_are_on_is_marked_and_told` | The row has an outline in the accent colour. The test measures 3 to 1 or better against the menu, the fill and the edge of another row |
+| 4 | Whose a tip was, was decided by what it said: two links to one address took each other's, and a layout put the ring's tip over the pointer's | `twelfth_04_a_tip_is_taken_away_by_whose_it_is_and_not_by_what_it_says` | A tip has an owner: the pointer, the ring or neither. Each takes away only its own. A layout leaves the pointer's tip; a Tab takes its place |
+| 5 | Words of another link to the same address kept a blocked picture from getting its stand-in | `twelfth_05_words_of_another_anchor_to_the_same_address_do_not_stand_for_a_picture` | The parser numbers the anchors. A picture goes without a stand-in only when its own anchor has words |
+| 6 | Block pictures, the last row of the More menu, was not found by typing | `twelfth_06_block_pictures_ends_the_more_menu_for_the_keys_and_for_typing`, in English and Arabic | Its caption is among what typing searches. End and Enter reach and take it |
+| 7 | The test of a heavy host passed with the old 330 px too | `eleventh_01_the_tip_shows_the_end_of_a_host_of_heavy_letters` | The tip measures the host at the width it asks for, and the test holds the shown host to that width, for a host that asks for more than 330 px too |
+| 8 | The stand-in words could be measured in one face and painted in another | `eleventh_10_words_stand_in_for_a_blocked_linked_picture_and_are_a_stop` | A leaf that names no family is painted in the face of the system by name, the one it was measured in |
+| 9 | The pointer's tip came back when the menu it opened was closed | `twelfth_09_the_tip_of_the_pointer_does_not_come_back_after_the_menu_it_opened` | Opening the menu with the pointer takes the tip away for good |
+
 ## Eleventh review of `6fef9c2`: a menu like the others, a host that keeps its end, and a link that stays the same link
 
 Two reviewers read `6fef9c2` and both said fix, with nothing that stops a reader from reading. Thirteen items came out of it. Like the two rounds before, this one was written without building or running anything on the author's machine, and Desktop CI is the only place its tests have run. Main at `c2f6a2a` (0.6.34) was merged in first, because the menu of a message is now built on the ribbon's menu that main brought.

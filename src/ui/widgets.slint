@@ -114,7 +114,11 @@ export global Tips {
     in-out property <length> center;
     in-out property <length> top;
     in-out property <length> bottom;
-    public function dismiss() { generation += 1; message = ""; lead = ""; }
+    // Who put the tip up: 1 the pointer over a link of a message, 2 the
+    // link the keyboard is on, 0 anything else or nobody. Each of the two
+    // takes away only a tip that is its own, whatever the tip says.
+    in-out property <int> owner;
+    public function dismiss() { generation += 1; message = ""; lead = ""; owner = 0; }
 }
 export component Action inherits Rectangle {
     in property <string> text;

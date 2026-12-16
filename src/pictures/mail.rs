@@ -23,7 +23,7 @@ pub(crate) use css::{attribute, background, body, classes};
 use engine::{Item, Kind, Picture};
 use slint::{Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 pub(crate) use tree::{reader_tokens, Style};
@@ -96,8 +96,6 @@ struct Shown {
     seen: HashMap<usize, Seen>,
     /// What each link is called: its words. Made once for the message.
     names: HashMap<String, String>,
-    /// The links that have words of their own, apart from any picture.
-    worded: HashSet<String>,
     /// How much room the words take that stand in for a linked picture
     /// which is not shown, by leaf, for one window scale.
     stood: RefCell<HashMap<usize, (f32, f32)>>,
@@ -135,7 +133,7 @@ impl Shown {
         if !own.is_empty() || leaf.link.is_empty() {
             return leaf.label.clone();
         }
-        if self.worded.contains(&leaf.link) {
+        if leaf.worded {
             return self.named(&leaf.link);
         }
         leaf.link.chars().take(160).collect()
@@ -145,22 +143,32 @@ impl Shown {
     /// will not come, and it kept no room of its own. A reader with the
     /// keyboard can then reach the link, as one with a pointer can see
     /// it. Not for a tracking pixel, and not when the picture says nothing
-    /// and the link has words beside it that already are the link.
+    /// and its own anchor has words beside it that already are the link.
+    /// Words of another anchor that leads to the same address are not
+    /// beside this picture, and do not stand for it.
     fn stands(&self, leaf: &tree::Leaf) -> bool {
         !leaf.link.is_empty()
             && !leaf.src.is_empty()
             && !leaf.style.is_backdrop
             && !pixel(&leaf.style)
             && !self.expected(leaf)
-            && (!leaf.label.trim().is_empty() || !self.worded.contains(&leaf.link))
+            && (!leaf.label.trim().is_empty() || !leaf.worded)
     }
 
-    /// The words that stand in for it: what the picture says, or else
-    /// where the link leads.
+    /// The words that stand in for it: what the picture says, or else the
+    /// host the link leads to, as the tip shows it: cut at its start when
+    /// it is long, so that its end, which says whose it is, is there.
     fn standing(&self, leaf: &tree::Leaf) -> String {
         let own = leaf.label.trim();
-        let words = if own.is_empty() { leaf.link.as_str() } else { own };
-        words.chars().filter(|c| !c.is_control()).take(160).collect()
+        if !own.is_empty() {
+            return own.chars().filter(|c| !c.is_control()).take(160).collect();
+        }
+        let (host, address) = tip(&leaf.link);
+        if host.is_empty() {
+            address
+        } else {
+            host
+        }
     }
 
     fn picture(&self, leaf: &tree::Leaf) -> Picture {
@@ -213,6 +221,17 @@ fn standing_style(leaf: &tree::Leaf) -> Style {
     style
 }
 
+/// The face the stand-in words are painted in: the one they were measured
+/// in. A leaf that names no family was measured in the face of the system,
+/// and Slint is asked for that face by name, not left to choose its own.
+fn standing_family(shaper: &mut text::Shaper, style: &Style) -> String {
+    [style.family(), "system-ui", "sans-serif"]
+        .into_iter()
+        .map(|family| shaper.concrete(family))
+        .find(|family| !family.is_empty())
+        .unwrap_or_default()
+}
+
 /// A picture that is fetched, and so can be blocked. One carried in the
 /// message, as a part of it or as data, is not.
 fn remote(src: &str) -> bool {
@@ -235,9 +254,8 @@ pub(crate) fn roomy(style: &Style) -> bool {
     style.reserve() || provisional(style).is_some()
 }
 
-/// What each link of a message is called: the words of the link. And
-/// which links have words at all.
-fn names(leaves: &[tree::Leaf]) -> (HashMap<String, String>, HashSet<String>) {
+/// What each link of a message is called: the words of the link.
+fn names(leaves: &[tree::Leaf]) -> HashMap<String, String> {
     let mut names: HashMap<String, String> = HashMap::new();
     for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && leaf.src.is_empty()) {
         let label = leaf.label.trim();
@@ -252,7 +270,6 @@ fn names(leaves: &[tree::Leaf]) -> (HashMap<String, String>, HashSet<String>) {
             name.push_str(label);
         }
     }
-    let worded = names.keys().cloned().collect();
     // A link around a picture and no words is called what the picture is.
     for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && !leaf.src.is_empty()) {
         let label = leaf.label.trim();
@@ -260,7 +277,7 @@ fn names(leaves: &[tree::Leaf]) -> (HashMap<String, String>, HashSet<String>) {
             names.insert(leaf.link.clone(), label.to_owned());
         }
     }
-    (names, worded)
+    names
 }
 
 /// Declared as one pixel or less each way.
@@ -488,7 +505,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         for (_, shown) in screen.shown.iter().take(old) {
             *shown.shaped.borrow_mut() = (0., HashMap::new());
         }
-        let (names, worded) = names(&doc.leaves);
+        let names = names(&doc.leaves);
         let room = std::cell::Cell::new(screen.expect);
         screen.shown.push_back((
             id,
@@ -496,7 +513,6 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                 doc,
                 seen,
                 names,
-                worded,
                 stood: RefCell::new(HashMap::new()),
                 room,
                 told: RefCell::new(HashMap::new()),
@@ -547,7 +563,7 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
     mark(ui);
     // The link the keyboard is on has moved with its line. It was in view
     // and stays in view.
-    if let (Some(rect), true) = (ring(ui), seen) {
+    if let (Some(rect), true) = (ring(ui, false), seen) {
         reveal(ui, rect);
     }
     true
@@ -719,6 +735,16 @@ pub(crate) fn wire(ui: &crate::Desktop) {
     });
     let weak = ui.as_weak();
     ui.on_mail_step(move |by| weak.upgrade().is_some_and(|ui| step(&ui, by)));
+    // The link the keyboard is on is brought into the pane, as before its
+    // menu opens under it.
+    let weak = ui.as_weak();
+    ui.on_mail_reveal(move || {
+        if let Some(ui) = weak.upgrade() {
+            if let Some(rect) = ring(&ui, false) {
+                reveal(&ui, rect);
+            }
+        }
+    });
     let weak = ui.as_weak();
     ui.on_mail_viewed(move |view| {
         // A taller pane shows more of what is selected.
@@ -943,7 +969,11 @@ fn unring(ui: &crate::Desktop) {
 
 /// Put the keyboard's ring around its link where the link is now, and say
 /// beside it where the link leads, as is said under the pointer.
-fn ring(ui: &crate::Desktop) -> Option<[f32; 4]> {
+///
+/// `taken`: the keyboard was just moved to the link, and its tip takes the
+/// place of any other. Otherwise the page was only laid out again, and a
+/// tip the pointer is showing stays.
+fn ring(ui: &crate::Desktop, taken: bool) -> Option<[f32; 4]> {
     let ringed = SCREEN.with(|screen| screen.borrow().ring.clone())?;
     let doc = ringed.doc;
     // The page may have been laid out again: the link is found on it by
@@ -975,7 +1005,7 @@ fn ring(ui: &crate::Desktop) -> Option<[f32; 4]> {
     ui.set_mail_ring_host(host.into());
     ui.set_mail_ring_tip(address.into());
     ui.set_mail_ring_doc(doc);
-    ui.invoke_mail_ring_show();
+    ui.invoke_mail_ring_show(taken);
     Some(rect)
 }
 
@@ -1052,7 +1082,7 @@ fn step(ui: &crate::Desktop, by: i32) -> bool {
         screen.active = doc;
         screen.menu_link = stop.link.clone();
     });
-    let Some(rect) = ring(ui) else {
+    let Some(rect) = ring(ui, true) else {
         return false;
     };
     ui.set_mail_active(true);
@@ -1264,7 +1294,7 @@ pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
     mark(ui);
     if !keeping {
         unring(ui);
-    } else if let (Some(rect), true) = (ring(ui), seen) {
+    } else if let (Some(rect), true) = (ring(ui, false), seen) {
         // A link that was in view is in view in the new copy, wherever
         // what arrived above it has pushed it.
         reveal(ui, rect);
@@ -1315,7 +1345,7 @@ pub(crate) fn keep_room(ui: &crate::Desktop, keep: bool) {
     }
     shift(ui, moved);
     mark(ui);
-    if let (Some(rect), Some(true)) = (ring(ui), seen) {
+    if let (Some(rect), Some(true)) = (ring(ui, false), seen) {
         reveal(ui, rect);
     }
 }
@@ -1503,7 +1533,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                     out.push(crate::MailItem {
                         label: shown.standing(leaf).into(),
                         link: item.link.as_str().into(),
-                        family: shaper.concrete(style.family()).into(),
+                        family: standing_family(shaper, &style).into(),
                         size: style.size,
                         ..base(item, 7)
                     });
@@ -2094,7 +2124,7 @@ mod shown {
         let row = &rows(layout(html).unwrap())[0];
         expect_pictures(true);
         let told: Vec<String> = items(row).into_iter().filter(|i| i.kind == 7).map(|i| i.label.to_string()).collect();
-        assert_eq!(told, ["Spring sale", "Winter sale", "https://x.test/go"]);
+        assert_eq!(told, ["Spring sale", "Winter sale", "x.test"]);
         // Shown: a picture that says nothing is told by where it leads,
         // not by what another picture says.
         let mut loaded = layout(html).unwrap();
@@ -2115,7 +2145,8 @@ mod shown {
         let row = &rows(layout(html).unwrap())[0];
         let stand = items(row).into_iter().find(|i| i.kind == 7).expect("words stand in for the picture");
         assert_eq!((stand.label.as_str(), stand.link.as_str()), ("Spring sale", "https://x.test/go"));
-        assert!(stand.size >= 11., "written at {} px", stand.size);
+        // Painted in the face it was measured in, asked for by name.
+        assert!(stand.size >= 11. && !stand.family.is_empty(), "written at {} px in {:?}", stand.size, stand.family);
         // Room for the words on one line, and no more.
         assert!(stand.w > 50. && stand.w < 160. && stand.h >= 16. && stand.h <= 30., "{} by {}", stand.w, stand.h);
         let (map, _) = mapped(row.doc).expect("the message is shown");
@@ -2134,6 +2165,63 @@ mod shown {
         expect_pictures(true);
         let row = &rows(layout(html).unwrap())[0];
         assert!(items(row).iter().all(|i| i.kind != 7));
+    }
+
+    // Twelfth review.
+
+    #[test]
+    fn twelfth_01_a_picture_that_says_nothing_is_shown_by_the_end_of_the_host_it_leads_to() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        // The address begins like a bank's and ends somewhere else.
+        let host = format!("www.paypal.com.{}.evil.tk", vec!["secure-signin-account"; 3].join("."));
+        let html = format!(r#"<div style="font-size:16px"><p>Hello</p><a href="https://{host}/signin?next={}"><img src="https://x.test/twelfth-a.png" alt=""></a></div>"#, "a".repeat(120));
+        expect_pictures(false);
+        let row = &rows(layout(&html).unwrap())[0];
+        expect_pictures(true);
+        let stand = items(row).into_iter().find(|i| i.kind == 7).expect("words stand in for the picture");
+        // The host, cut at its start: its end, which says whose it is, is there.
+        let words = stand.label.to_string();
+        assert!(words.starts_with('\u{2026}') && words.ends_with(".evil.tk"), "{words}");
+        assert!(!words.contains('/') && units(&words) <= TIP_HOST, "{words}");
+        assert_eq!(words, tip(&stand.link).0);
+        // And the room is for all of it: nothing is cut at its end on the page.
+        assert!(stand.w >= words.chars().count() as f32 * 5. && stand.w <= 680., "{} px for {words}", stand.w);
+        // A short host is whole. A screen reader is still told the whole address.
+        expect_pictures(false);
+        let row = &rows(layout(r#"<div style="font-size:16px"><a href="https://shop.example.test/go?x=1"><img src="https://x.test/twelfth-b.png" alt=""></a></div>"#).unwrap())[0];
+        expect_pictures(true);
+        let stand = items(row).into_iter().find(|i| i.kind == 7).unwrap();
+        assert_eq!((stand.label.as_str(), stand.link.as_str()), ("shop.example.test", "https://shop.example.test/go?x=1"));
+    }
+
+    #[test]
+    fn twelfth_05_words_of_another_anchor_to_the_same_address_do_not_stand_for_a_picture() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        // Words in one anchor, and a picture that says nothing in another, to one address.
+        let apart = r#"<div style="font-size:16px"><table><tr><td><a href="https://x.test/shop">Shop now</a></td></tr></table><a href="https://x.test/shop"><img src="https://x.test/twelfth-logo.png" alt=""></a></div>"#;
+        expect_pictures(false);
+        let row = &rows(layout(apart).unwrap())[0];
+        let stand: Vec<crate::MailItem> = items(row).into_iter().filter(|i| i.kind == 7).collect();
+        assert_eq!(stand.len(), 1, "the picture's own anchor has no words, and none stand in for it");
+        assert_eq!((stand[0].label.as_str(), stand[0].link.as_str()), ("x.test", "https://x.test/shop"));
+        let (map, _) = mapped(row.doc).expect("the message is shown");
+        assert_eq!(map.stops().len(), 2, "the words and the picture are a stop each");
+        // In one anchor, before or after the picture, the words are the link and nothing is added.
+        for together in [
+            r#"<div style="font-size:16px"><a href="https://x.test/shop"><img src="https://x.test/twelfth-logo2.png" alt=""> Shop now</a></div>"#,
+            r#"<div style="font-size:16px"><a href="https://x.test/shop">Shop now <img src="https://x.test/twelfth-logo3.png" alt=""></a></div>"#,
+            r#"<div style="font-size:16px">Go and <a href="https://x.test/shop">shop <img src="https://x.test/twelfth-logo4.png" alt=""></a> today</div>"#,
+        ] {
+            let row = &rows(layout(together).unwrap())[0];
+            assert!(items(row).iter().all(|i| i.kind != 7), "{together}");
+        }
+        expect_pictures(true);
+        // The parser says which anchor each picture is in.
+        let (_, leaves) = tree::parse(apart).unwrap();
+        let picture = leaves.iter().find(|leaf| !leaf.src.is_empty()).unwrap();
+        assert!(picture.anchor == 2 && !picture.worded, "anchor {} worded {}", picture.anchor, picture.worded);
     }
 
     #[test]

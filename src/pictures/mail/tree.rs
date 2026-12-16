@@ -904,6 +904,11 @@ pub(crate) struct Leaf {
     pub(crate) link: String,
     pub(crate) src: String,
     pub(crate) rtl: bool,
+    /// Which `<a>` of the message a picture is in, counted from one. Zero:
+    /// none. Two anchors may lead to one address and are still two.
+    pub(crate) anchor: usize,
+    /// That anchor has words of its own beside the picture.
+    pub(crate) worded: bool,
 }
 
 impl Leaf {
@@ -963,6 +968,10 @@ struct Open {
 struct Flow {
     run: Option<Style>,
     active_link: String,
+    /// The `<a>` that is open, counted from one, and those that hold words.
+    anchor: usize,
+    anchors: usize,
+    worded: std::collections::HashSet<usize>,
     link: String,
     link_fg: Option<u32>,
     /// The run is preformatted: `raw` holds it as written.
@@ -1115,6 +1124,8 @@ impl Flow {
                 is_markdown,
                 src: String::new(),
                 rtl,
+                anchor: 0,
+                worded: false,
             });
             if self.trail > 0 {
                 self.nodes.push(Node::Break(style, self.trail));
@@ -1136,6 +1147,8 @@ impl Flow {
                 is_markdown: false,
                 src: src.to_owned(),
                 rtl,
+                anchor: self.anchor,
+                worded: false,
             });
         }
         // Enough for a long newsletter with pictures, still bounded
@@ -1181,6 +1194,10 @@ impl Flow {
                 // Text of no size shows nothing and takes no room.
                 if style.hidden || style.size <= 0. {
                     return Some(());
+                }
+                // Words inside an anchor are that anchor's own.
+                if self.anchor > 0 && t.chars().any(|c| !c.is_whitespace()) {
+                    self.worded.insert(self.anchor);
                 }
                 if style.pre && style.nowrap {
                     if !self.verbatim && self.run.is_some() {
@@ -1316,6 +1333,8 @@ impl Flow {
                                 is_markdown: false,
                                 src,
                                 rtl: false,
+                                anchor: 0,
+                                worded: false,
                             });
                         }
                     }
@@ -1370,6 +1389,8 @@ impl Flow {
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
                         link = crate::rich::url(&a.value).unwrap_or_default();
                         self.active_link = link.clone();
+                        self.anchors += 1;
+                        self.anchor = self.anchors;
                         if !boxed {
                             open = format!(
                                 "<a href=\"{}\">",
@@ -1428,7 +1449,8 @@ impl Flow {
             id,
         } = self.stack.pop()?;
         if name == "a" {
-            self.active_link.clear()
+            self.active_link.clear();
+            self.anchor = 0;
         }
         if matches!(name.as_str(), "ul" | "ol") {
             self.lists.pop();
@@ -1569,6 +1591,8 @@ pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
                             is_markdown: false,
                             src,
                             rtl: false,
+                            anchor: 0,
+                            worded: false,
                         });
                     }
                 }
@@ -1611,6 +1635,9 @@ pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
                     .unwrap_or_else(crate::i18n::is_rtl)
             };
         }
+    }
+    for leaf in &mut flow.leaves {
+        leaf.worded = leaf.anchor > 0 && flow.worded.contains(&leaf.anchor);
     }
     let bytes: usize = flow.leaves.iter().map(|l| l.text.len()).sum();
     if flow.leaves.is_empty() || bytes > crate::rich::MAX_LEN {

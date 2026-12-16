@@ -3374,6 +3374,15 @@ fn first_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMi
             {
                 push_bounded(&mut link_text, " ", LINK_TEXT_LIMIT);
             }
+            // What a picture inside the link says stands in for it while
+            // it is blocked, and reads as the words of the link.
+            Token::TagToken(tag) if current_href_host.is_some() && tag.kind == StartTag && &*tag.name == "img" => {
+                if let Some(alt) = tag.attrs.iter().find(|a| &*a.name.local == "alt") {
+                    push_bounded(&mut link_text, " ", LINK_TEXT_LIMIT);
+                    push_bounded(&mut link_text, &alt.value, LINK_TEXT_LIMIT);
+                    push_bounded(&mut link_text, " ", LINK_TEXT_LIMIT);
+                }
+            }
             Token::CharacterTokens(t) if current_href_host.is_some() => {
                 push_bounded(&mut link_text, &t, LINK_TEXT_LIMIT);
             }
@@ -5780,6 +5789,33 @@ mod tests {
             decide_pictures(&unresolved_junk_name, |_, _| true),
             Decision::Block(BlockReason::Junk)
         );
+    }
+
+    #[test]
+    fn twelfth_01_what_a_picture_in_a_link_says_is_checked_as_the_words_of_the_link() {
+        // Blocked, the picture is shown by what it says, as the words of the link.
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil-example.test/x"><img src="https://cdn.x.test/a.png" alt="https://www.bank-example.test/signin"></a>"#
+        ));
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil-example.test/x"><IMG alt="bank-example.test" src="https://cdn.x.test/a.png">Sign in</a>"#
+        ));
+        let found = first_link_mismatch(
+            r#"<a href="https://evil-example.test/x">Sign in at<img src="https://cdn.x.test/a.png" alt="bank-example.test">now</a>"#,
+            None,
+        )
+        .expect("the picture names another site than the link leads to");
+        assert_eq!((found.shown.as_str(), found.target.as_str()), ("bank-example.test", "evil-example.test"));
+        // A picture that names the site the link leads to, or no site, or
+        // says nothing, is no mismatch. Nor is a picture outside any link.
+        for html in [
+            r#"<a href="https://www.bank-example.test/x"><img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#,
+            r#"<a href="https://evil-example.test/x"><img src="https://cdn.x.test/a.png" alt="Spring sale"></a>"#,
+            r#"<a href="https://evil-example.test/x"><img src="https://cdn.x.test/a.png"></a>"#,
+            r#"<a href="https://evil-example.test/x">Shop</a><img src="https://cdn.x.test/a.png" alt="bank-example.test">"#,
+        ] {
+            assert!(!link_domain_mismatch(html), "{html}");
+        }
     }
 
     #[test]

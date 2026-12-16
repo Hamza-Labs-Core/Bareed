@@ -58,7 +58,7 @@ component Tooltip inherits Rectangle {
     // The lead takes the room it needs first, up to the whole tip: it is
     // the host a link leads to, and its end says whose it is. Only the
     // message is cut short.
-    property <length> lead-width: Tips.lead == "" ? 0px : min(lead.preferred-width, 432px, max(0px, bounds-width - 36px)) + 8px;
+    property <length> lead-width: Tips.lead == "" ? 0px : min(lead-whole.preferred-width, 432px, max(0px, bounds-width - 36px)) + 8px;
     width: min(bounds-width - 8px, 460px, self.lead-width + caption.preferred-width + 20px);
     height: 30px;
     x: clamp(Tips.center - self.width / 2, 4px, bounds-width - self.width - 4px);
@@ -66,6 +66,8 @@ component Tooltip inherits Rectangle {
              4px, bounds-height - self.height - 4px);
     background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 5px;
     drop-shadow-color: #0003; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
+    // The host at the width it asks for, never painted: what the lead is held to.
+    lead-whole := Text { x: 10px; text: Tips.lead; width: self.preferred-width; font-size: 12px; font-weight: 600; opacity: 0; accessible-role: none; }
     lead := Label { x: 10px; text: Tips.lead; width: max(0px, root.lead-width - 8px); font-size: 12px; font-weight: 600; horizontal-alignment: left; }
     caption := Label { x: 10px + root.lead-width; text: Tips.message; width: max(0px, parent.width - 20px - root.lead-width); font-size: 12px; horizontal-alignment: left; }
 }
@@ -99,6 +101,9 @@ component MenuRow inherits Rectangle {
     height: 32px; border-radius: 4px;
     callback hover;
     background: active ? Colors.hover : transparent;
+    // The fill alone is faint. The outline is in the accent colour, which
+    // stands out from the menu and from the fill in both themes.
+    border-width: active ? 2px : 0px; border-color: Colors.accent;
     accessible-role: list-item; accessible-label: text;
     accessible-checkable: checkable; accessible-checked: checked;
     accessible-action-default => { root.trigger(); }
@@ -170,7 +175,7 @@ component RibbonMenu inherits FocusScope {
     }
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: min(root.top, parent.height - self.height - 6px);
+        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: clamp(root.top, 6px, max(6px, parent.height - self.height - 6px));
         width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
         background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
         drop-shadow-blur: 12px; drop-shadow-color: #0003;
@@ -291,9 +296,6 @@ component MailCanvas inherits Rectangle {
     property <MailUnder> hover;
     property <string> target;
     property <bool> tipped;
-    // What this page last put in the tip.
-    property <string> tipped-host;
-    property <string> tipped-tip;
     // The pointer's tip is gone: one it covered may be shown again.
     callback untipped();
     min-width:0px;
@@ -306,11 +308,12 @@ component MailCanvas inherits Rectangle {
     changed absolute-position => { root.moved(self.absolute-position.y); root.unpoint(); }
     changed page => { root.unpoint(); }
     function unpoint() { root.untip(); root.hover = { link: "", host: "", tip: "", text: false }; }
-    // Only the pointer's own tip is taken away, not one put up since.
+    // Only the pointer's own tip is taken away, not one put up since:
+    // by whose it is, not by what it says.
     function untip() {
         if (root.tipped) {
             root.tipped = false;
-            if (Tips.message == root.tipped-tip && Tips.lead == root.tipped-host) { Tips.dismiss(); }
+            if (Tips.owner == 1) { Tips.dismiss(); }
             root.untipped();
         }
     }
@@ -319,15 +322,14 @@ component MailCanvas inherits Rectangle {
         root.hover = root.under(hit.mouse-x, hit.mouse-y);
         if (root.hover.link == "") {
             root.untip();
-        } else if (!root.tipped || Tips.message != root.hover.tip || Tips.lead != root.hover.host) {
+        } else if (!root.tipped || Tips.owner != 1 || Tips.message != root.hover.tip || Tips.lead != root.hover.host) {
             Tips.dismiss();
             Tips.center = self.absolute-position.x + hit.mouse-x;
             Tips.top = self.absolute-position.y + hit.mouse-y - 6px;
             Tips.bottom = Tips.top + 26px;
             Tips.lead = root.hover.host;
             Tips.message = root.hover.tip;
-            root.tipped-host = root.hover.host;
-            root.tipped-tip = root.hover.tip;
+            Tips.owner = 1;
             root.tipped = true;
         }
     }
@@ -497,22 +499,30 @@ export component Desktop inherits Window {
     callback mail-viewed(length);
     property <length> mail-origin-x;
     property <length> mail-origin-y;
-    public function mail-ring-show() {
+    // `taken`: the keyboard was just moved to the link, and its tip takes
+    // the place of any other. Otherwise the page only moved or was laid
+    // out again: a tip the pointer is showing stays, and the ring's comes
+    // back when the pointer's goes.
+    public function mail-ring-show(taken: bool) {
+        root.mail-ring-tipped = true;
+        if (!taken && Tips.owner == 1) { return; }
         Tips.dismiss();
         Tips.center = root.mail-origin-x + (root.mail-ring.x + root.mail-ring.w / 2) * 1px;
         Tips.top = root.mail-origin-y + root.mail-ring.y * 1px - 6px;
         Tips.bottom = root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px + 2px;
         Tips.lead = root.mail-ring-host;
         Tips.message = root.mail-ring-tip;
-        root.mail-ring-tipped = true;
+        Tips.owner = 2;
     }
     public function mail-ring-hide() {
         if (root.mail-ring-tipped) {
             root.mail-ring-tipped = false;
             // Only the ring's own tip, not one the pointer put up since.
-            if (Tips.lead == root.mail-ring-host && Tips.message == root.mail-ring-tip) { Tips.dismiss(); }
+            if (Tips.owner == 2) { Tips.dismiss(); }
         }
     }
+    // Bring the link the keyboard is on into the pane.
+    callback mail-reveal();
     // The pointer in a laid out message: the message, and where on its page.
     callback mail-press(int, length, length, bool);
     callback mail-drag(int, length, length);
@@ -537,7 +547,10 @@ export component Desktop inherits Window {
     // The menu is on screen: in the mail view, with no form and no other menu over it.
     property <bool> mail-menu-open: root.mail-menu.length > 0 && root.mode == "Mail" && root.form == ""
         && root.flyout.length == 0 && !root.cat-menu-open;
-    function mail-menu-show(items: [string], x: length, y: length) {
+    // `pointed`: the right button opened it. The pointer's tip is for where
+    // the pointer was, and does not come back when the menu is gone.
+    function mail-menu-show(items: [string], x: length, y: length, pointed: bool) {
+        if (pointed) { Tips.dismiss(); }
         root.flyout = [];
         root.cat-menu-open = false;
         root.mail-menu-at = 0;
@@ -1172,10 +1185,15 @@ export component Desktop inherits Window {
                     return accept;
                 }
                 if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) {
+                    // The link may have been scrolled out of the pane: it is
+                    // brought back first, and the menu opens under where the
+                    // link will be once the pane has moved. The menu itself
+                    // never leaves the window.
+                    root.mail-reveal();
                     // No place: the menu is for the link the keyboard is on.
                     root.mail-menu-show(root.mail-context(root.mail-ring-doc, -1px, -1px),
                         root.mail-origin-x + root.mail-ring.x * 1px,
-                        root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px);
+                        root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px - root.mail-shift, false);
                     return accept;
                 }
                 if (e.text == Key.Escape) { root.mail-command("Leave links"); return accept; }
@@ -2241,7 +2259,7 @@ export component Desktop inherits Window {
                                             root.mail-origin-x = self.absolute-position.x;
                                             root.mail-origin-y = y;
                                             root.mail-scrolled(reading.absolute-position.y - y, reading.visible-height);
-                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc) { root.mail-ring-show(); }
+                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc) { root.mail-ring-show(false); }
                                         }
                                         pressed(x, y, shift) => { shortcuts.focus(); root.mail-toured = false; root.mail-menu = []; root.mail-press(block.doc, x, y, shift); }
                                         dragged(x, y) => { root.mail-drag(block.doc, x, y); }
@@ -2250,11 +2268,11 @@ export component Desktop inherits Window {
                                         menu(x, y) => {
                                             shortcuts.focus();
                                             root.mail-menu-show(root.mail-context(block.doc, x, y),
-                                                self.absolute-position.x + x, self.absolute-position.y + y);
+                                                self.absolute-position.x + x, self.absolute-position.y + y, true);
                                         }
                                         // The pointer's tip covered the ring's: it is shown again.
                                         untipped => {
-                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc && Tips.message == "") { root.mail-ring-show(); }
+                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc && Tips.message == "") { root.mail-ring-show(false); }
                                         }
                                     }
                                     if block.doc == 0 && block.has-text: StyledText {
