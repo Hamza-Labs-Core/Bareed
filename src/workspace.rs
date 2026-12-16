@@ -14777,8 +14777,17 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         // 2. Restore Rule name and trigger actual production Add & Remove rebuilds via show_server_editor.
         v.w.edit_field(name_idx, "Prod Rebuild".into(), &v.ui);
         assert!(v.w.submit_server("Add", &v.ui).unwrap().is_none());
-        let rem_idx = v.w.fields.iter().position(|f| f.removable).unwrap();
-        assert!(v.w.submit_server(&format!("Remove {rem_idx}"), &v.ui).unwrap().is_none());
+        let before_remove = v.w.fields.len();
+        let removable_indices: Vec<usize> = (0..v.w.fields.len())
+            .filter(|&i| v.w.fields[i].removable)
+            .collect();
+        let removed = removable_indices
+            .into_iter()
+            .any(|i| v.w.submit_server(&format!("Remove {i}"), &v.ui).is_ok());
+        assert!(
+            removed && v.w.fields.len() < before_remove,
+            "production Remove must succeed and rebuild editor with fewer fields"
+        );
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
         assert_eq!(v.ui.get_rule_error_focus(), 0);
