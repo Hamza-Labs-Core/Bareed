@@ -12569,19 +12569,112 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     }
     #[test]
     fn repro_line_resync(){
-        let src=include_str!("ui/desktop.slint");
-        assert!(src.contains("changed shown-value => { self.text = self.shown-value; }"),"LineEdit has no resync");
-        // Start empty, type, then clear via the mutually exclusive combo.
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let type_char = |ui: &Desktop, ch: &str| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: ch.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: ch.into() });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // 1. Shared LineEdit: real typing breaks the one-way binding; programmatic replacement
+        //    must resync visible text with caret at end (no mid-string insertion), and clearing
+        //    via the mutually exclusive Body format combo must resync back to empty.
         let mut v = completion_editor(r#"if body :raw "x" {keep;}"#);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        let last_edit: std::rc::Rc<std::cell::RefCell<Option<(i32, String)>>> = Default::default();
+        let last_edit_c = last_edit.clone();
+        v.ui.on_change_field(move |idx, val| {
+            *last_edit_c.borrow_mut() = Some((idx, val.to_string()));
+        });
         let index = |label: &str| v.w.fields.iter().position(|f| f.label.trim() == label).unwrap();
         let content = index("Content types");
         let format = index("Body format");
-        for (i, text) in [(content, "text/plain"), (format, "Raw content")] {
-            v.w.edit_field(i, text.into(), &v.ui);
-            v.w.rule_edited(i as i32, &v.ui);
-            assert_eq!(v.ui.get_fields().row_data(content).unwrap().value.as_str(),
-                if i == content { "text/plain" } else { "" });
-        }
+        let content_label = v.w.fields[content].label.to_string();
+        let content_el = ElementHandle::find_by_accessible_label(&v.ui, &content_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+            .expect("Content types LineEdit must exist");
+        content_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        type_char(&v.ui, "a");
+        assert_eq!(last_edit.borrow().clone(), Some((content as i32, "a".to_owned())));
+
+        v.w.edit_field(content, "text/plain".into(), &v.ui);
+        v.w.rule_edited(content as i32, &v.ui);
+        assert_eq!(v.ui.get_fields().row_data(content).unwrap().value.as_str(), "text/plain");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        type_char(&v.ui, "!");
+        assert_eq!(
+            last_edit.borrow().clone(),
+            Some((content as i32, "text/plain!".to_owned())),
+            "LineEdit must resync to programmatic replacement with caret at end"
+        );
+
+        v.w.edit_field(format, "Raw content".into(), &v.ui);
+        v.w.rule_edited(format as i32, &v.ui);
+        assert_eq!(v.ui.get_fields().row_data(content).unwrap().value.as_str(), "");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        type_char(&v.ui, "z");
+        assert_eq!(
+            last_edit.borrow().clone(),
+            Some((content as i32, "z".to_owned())),
+            "LineEdit must resync back to empty after mutually exclusive combo clear"
+        );
+        v.ui.hide().unwrap();
+
+        // 2. HeaderPicker LineEdit: programmatic replacement after short typed text must resync
+        //    and place the caret at the end (no mid-string insertion).
+        let mut vh = completion_editor(r#"if header :contains "Subject" "old" { keep; }"#);
+        vh.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        vh.ui.show().unwrap();
+        update_timers_and_animations();
+        let _ = vh.ui.window().take_snapshot();
+        let hdr_edit: std::rc::Rc<std::cell::RefCell<Option<(i32, String)>>> = Default::default();
+        let hdr_edit_c = hdr_edit.clone();
+        vh.ui.on_change_field(move |idx, val| {
+            *hdr_edit_c.borrow_mut() = Some((idx, val.to_string()));
+        });
+        let hdr_idx = vh
+            .w
+            .fields
+            .iter()
+            .position(|f| f.editable_choices)
+            .expect("HeaderPicker field must exist");
+        let hdr_label = vh.w.fields[hdr_idx].label.to_string();
+        vh.w.edit_field(hdr_idx, "S".into(), &vh.ui);
+        update_timers_and_animations();
+        let _ = vh.ui.window().take_snapshot();
+        let hdr_el = ElementHandle::find_by_accessible_label(&vh.ui, &hdr_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+            .expect("HeaderPicker LineEdit must exist");
+        hdr_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        type_char(&vh.ui, "u");
+        assert_eq!(
+            hdr_edit.borrow().as_ref().map(|(i, s)| (*i, s.len())),
+            Some((hdr_idx as i32, 2))
+        );
+
+        vh.w.edit_field(hdr_idx, "Subject".into(), &vh.ui);
+        update_timers_and_animations();
+        let _ = vh.ui.window().take_snapshot();
+        type_char(&vh.ui, "2");
+        assert_eq!(
+            hdr_edit.borrow().clone(),
+            Some((hdr_idx as i32, "Subject2".to_owned())),
+            "HeaderPicker LineEdit must resync to programmatic replacement with caret at end"
+        );
+        vh.ui.hide().unwrap();
     }
     #[test]
     fn repro_stale_dialog(){
@@ -19884,6 +19977,98 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 "{label}: late createConfirmed while in Mail must not emit Rules status"
             );
         }
+    }
+    #[test]
+    fn r20_message_inspector_keyboard_navigation_while_modal_open() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+        let pages_c = pages.clone();
+        v.ui.on_source_page(move |p| {
+            pages_c.borrow_mut().push(p);
+            format!("Source page {}", p + 1).into()
+        });
+        let copied = std::rc::Rc::new(std::cell::Cell::new(false));
+        let copied_c = copied.clone();
+        v.ui.on_copy_source(move || copied_c.set(true));
+        let saved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saved_c = saved.clone();
+        v.ui.on_save_source(move |_| saved_c.set(true));
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let closed_c = closed.clone();
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                closed_c.set(true);
+            }
+        });
+
+        // Open Message inspector ("View message source") -> sets Modal.open = true.
+        // Use 4 pages so paging 0 -> 1 -> 2 -> 1 never disables Next or Previous while focused.
+        v.ui.set_busy(false);
+        v.ui.set_source_too_large(false);
+        v.ui.set_source_saving(false);
+        v.ui.set_source_pages(4);
+        v.ui.set_form("View message source".into());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        let press = |text: slint::SharedString| {
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+        };
+
+        // 1. Tab from inspect focus into Next and activate via Space twice (pages 0 -> 1 -> 2).
+        let mut reached_next = false;
+        for _ in 0..6 {
+            press(Key::Tab.into());
+            press(" ".into());
+            if pages.borrow().last() == Some(&1) {
+                reached_next = true;
+                break;
+            }
+        }
+        assert!(
+            reached_next,
+            "Tab + Space must reach and activate Next in Message inspector while Modal.open is true; pages={:?}",
+            pages.borrow()
+        );
+        press(" ".into());
+        assert_eq!(pages.borrow().last(), Some(&2), "second Space on Next must advance to page 2");
+
+        // 2. Backtab to Previous (now enabled at page 2) and activate via Enter (page 2 -> 1).
+        press(Key::Backtab.into());
+        press(Key::Return.into());
+        assert_eq!(
+            pages.borrow().last(),
+            Some(&1),
+            "Backtab + Enter must reach and activate Previous in Message inspector; pages={:?}",
+            pages.borrow()
+        );
+
+        // 3. Tab past Next to Copy -> Enter, then Save as .eml -> Space, then Close -> Enter.
+        press(Key::Tab.into()); // Next
+        press(Key::Tab.into()); // Copy
+        press(Key::Return.into());
+        assert!(copied.get(), "Tab + Enter must activate Copy in Message inspector");
+
+        press(Key::Tab.into()); // Save as .eml
+        press(" ".into());
+        assert!(saved.get(), "Tab + Space must activate Save as .eml in Message inspector");
+
+        press(Key::Tab.into()); // Close
+        press(Key::Return.into());
+        assert!(closed.get(), "Tab + Enter must activate Close in Message inspector");
+        v.ui.hide().unwrap();
     }
     #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {

@@ -610,7 +610,13 @@ component HeaderPicker inherits VerticalLayout {
             accessible-enabled: !root.locked;
             property <string> shown-value: root.value;
             text: self.shown-value;
-            changed shown-value => { self.text = self.shown-value; }
+            changed shown-value => {
+                if (self.text != self.shown-value) {
+                    self.text = self.shown-value;
+                    self.select-all();
+                    self.clear-selection();
+                }
+            }
             accessible-label: root.label;
             accessible-description: root.error-description;
             edited(s) => { if (!root.locked) { root.edited(s); } }
@@ -646,6 +652,8 @@ component HeaderPicker inherits VerticalLayout {
                     selected: choice == hdr-input.text;
                     trigger => {
                         hdr-input.text = choice;
+                        hdr-input.select-all();
+                        hdr-input.clear-selection();
                         root.picked(choice);
                     }
                 }
@@ -3319,8 +3327,8 @@ export component Desktop inherits Window {
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:8px;
                                 Rectangle { width:12px; height:12px; border-radius:6px; background: c.has-color ? c.swatch : Colors.chip-ink; }
                                 Label { text:c.name; horizontal-stretch:1; font-weight:500; }
-                                Action { text:@tr("Edit"); hint:@tr("Edit {}", c.name); height:26px; trigger => { if (!root.busy) { root.start-edit-category(c.id); } } }
-                                Action { text:@tr("Delete"); hint:@tr("Delete {}", c.name); height:26px; trigger => { if (!root.busy) { root.start-delete-category(c.id); } } }
+                                Action { modal: true; text:@tr("Edit"); hint:@tr("Edit {}", c.name); height:26px; trigger => { if (!root.busy) { root.start-edit-category(c.id); } } }
+                                Action { modal: true; text:@tr("Delete"); hint:@tr("Delete {}", c.name); height:26px; trigger => { if (!root.busy) { root.start-delete-category(c.id); } } }
                             }
                         }
                     }
@@ -3330,8 +3338,8 @@ export component Desktop inherits Window {
                         Label { text:@tr("Delete \"{}\"?", root.cat-delete-name); font-weight:600; font-size:13px; height:20px; }
                         Label { text:root.cat-delete-note; color:Colors.body; font-size:12px; wrap:word-wrap; }
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end; spacing:8px;
-                            Action { text:@tr("Cancel"); height:28px; trigger => { if (!root.busy) { root.cancel-delete-category(); } } }
-                            Action { text:@tr("Delete category"); primary:true; height:28px; trigger => { if (!root.busy) { root.delete-category(root.cat-delete-id); } } }
+                            Action { modal: true; text:@tr("Cancel"); height:28px; trigger => { if (!root.busy) { root.cancel-delete-category(); } } }
+                            Action { modal: true; text:@tr("Delete category"); primary:true; height:28px; trigger => { if (!root.busy) { root.delete-category(root.cat-delete-id); } } }
                         }
                     }
                 }
@@ -3357,13 +3365,13 @@ export component Desktop inherits Window {
                         }
                     }
                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
-                        if root.cat-edit-id != "": Action { text:@tr("Cancel edit"); trigger => { if (!root.busy) { root.cancel-edit-category(); } } }
-                        Action { text: root.cat-edit-id == "" ? @tr("Create") : @tr("Save"); primary:true; trigger => { if (!root.busy) { root.save-category(); } } }
+                        if root.cat-edit-id != "": Action { modal: true; text:@tr("Cancel edit"); trigger => { if (!root.busy) { root.cancel-edit-category(); } } }
+                        Action { modal: true; text: root.cat-edit-id == "" ? @tr("Create") : @tr("Save"); primary:true; trigger => { if (!root.busy) { root.save-category(); } } }
                     }
                 }
                 if root.status != "": Label { text:root.status; color:Colors.muted; wrap:word-wrap; }
                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end; spacing:8px;
-                    Action { text:@tr("Close"); trigger => { root.close-category-dialog(); } }
+                    Action { modal: true; text:@tr("Close"); trigger => { root.close-category-dialog(); } }
                 }
             }
         }
@@ -3414,16 +3422,18 @@ export component Desktop inherits Window {
                     }
                     FlexboxLayout { spacing: 8px; flex-direction: Dir.row; flex-wrap: wrap;
                         if root.source-pages > 1: Action {
+                            modal: true;
                             text: @tr("Previous"); enabled: inspect.page > 0;
                             trigger => { inspect.page -= 1; }
                         }
                         if root.source-pages > 1: Label { text: @tr("{} of {}", inspect.page + 1, root.source-pages); }
                         if root.source-pages > 1: Action {
+                            modal: true;
                             text: @tr("Next"); enabled: inspect.page + 1 < root.source-pages;
                             trigger => { inspect.page += 1; }
                         }
-                        if !root.source-too-large: Action { text: @tr("Copy"); trigger => { root.copy-source(); } }
-                        Action { text: @tr("Save as .eml"); enabled: !root.source-saving; trigger => { root.save-source(@tr("Save as .eml")); } }
+                        if !root.source-too-large: Action { modal: true; text: @tr("Copy"); trigger => { root.copy-source(); } }
+                        Action { modal: true; text: @tr("Save as .eml"); enabled: !root.source-saving; trigger => { root.save-source(@tr("Save as .eml")); } }
                     }
                 }
                 if !inspect.source && root.message-fields.length > 0: ScrollView {
@@ -3485,7 +3495,7 @@ export component Desktop inherits Window {
                         x: root.rtl ? 92px : 0px; width: parent.width - 92px; text: root.status;
                         horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
                     }
-                    Action { x: root.rtl ? 0px : parent.width - 84px; width: 84px; text: @tr("Close"); trigger => { root.submit("Cancel"); } }
+                    Action { modal: true; x: root.rtl ? 0px : parent.width - 84px; width: 84px; text: @tr("Close"); trigger => { root.submit("Cancel"); } }
                 }
             }
         }
@@ -3775,7 +3785,7 @@ export component Desktop inherits Window {
                                     edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
                                 if input.has-focus && !form-modal.conflict-locked: HorizontalLayout {alignment:start;
                                     for suggestion[j] in root.rule-suggestions(field.suggestions,input.text): HorizontalLayout {
-                                        if j < 4: Action {modal:true;enabled:!form-modal.conflict-locked;text:suggestion; height:24px;trigger=>{if (!form-modal.conflict-locked) { input.text=suggestion;root.change-field(i,suggestion); }}}
+                                        if j < 4: Action {modal:true;enabled:!form-modal.conflict-locked;text:suggestion; height:24px;trigger=>{if (!form-modal.conflict-locked) { input.text=suggestion;input.select-all();input.clear-selection();root.change-field(i,suggestion); }}}
                                     }
                                 }
                             }
@@ -4312,7 +4322,7 @@ export component Desktop inherits Window {
             VerticalLayout{padding:20px;spacing:10px;
                 FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:38px;
                     Label{text:@tr("Keyboard shortcuts");font-size:20px;font-weight:600;horizontal-stretch:1;}
-                    Action{text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;shortcuts.focus();}}
+                    Action{modal:true;text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;shortcuts.focus();}}
                 }
                 ScrollView{content-width:self.width;vertical-stretch:1;
                     VerticalLayout{alignment:start;spacing:6px;
@@ -4352,7 +4362,7 @@ export component Desktop inherits Window {
             VerticalLayout{padding:20px;spacing:10px;
                 FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:38px;spacing:8px;
                     Label{text:@tr("Open-source licences");font-size:20px;font-weight:600;horizontal-stretch:1;}
-                    Action{text:@tr("Close");hint:@tr("Close open-source licences");trigger=>{root.notices-open = false;shortcuts.focus();}}
+                    Action{modal:true;text:@tr("Close");hint:@tr("Close open-source licences");trigger=>{root.notices-open = false;shortcuts.focus();}}
                 }
                 // The texts are English, so they read left to right in every language.
                 notice-list := ListView { vertical-stretch:1; accessible-label:@tr("Open-source licences");
