@@ -583,7 +583,7 @@ export component Desktop inherits Window {
     in property <bool> picture-room;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
-    out property <string> picture-menu-command: flyout.length > 0 && flyout[0] == "Compose"
+    out property <string> picture-menu-command: flyout.length > 0 && menu-name == "More"
         && focus-open && trusted-pictures && !junk-message ? "Block pictures" : "";
     in property <bool> failed-pictures;
     in property <bool> known-sender;
@@ -2444,18 +2444,27 @@ export component Desktop inherits Window {
     if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
-        count: root.flyout.length;
+        // The More menu of a sender whose pictures are allowed ends with
+        // the way to block them again.
+        count: root.flyout.length + (root.picture-menu-command != "" ? 1 : 0);
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
         close => { root.flyout = []; shortcuts.focus(); }
-        activate(i) => { root.activate-menu-item(root.flyout[i]); }
+        activate(i) => { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
         for item[j] in root.flyout: MenuRow {
             item-index: j; item-count: menu.count;
             rtl: root.rtl; active: menu.current == j; hover => { menu.current = j; }
             text: root.menu-label(item, j); icon: root.menu-icon(item);
             divider: root.menu-divider(item, j);
             trigger => { root.activate-menu-item(item); }
+        }
+        if root.picture-menu-command != "": MenuRow {
+            item-index: root.flyout.length; item-count: menu.count;
+            rtl: root.rtl; active: menu.current == root.flyout.length; hover => { menu.current = root.flyout.length; }
+            text: root.caption(root.picture-menu-command); icon: root.menu-icon(root.picture-menu-command);
+            divider: true;
+            trigger => { root.activate-menu-item(root.picture-menu-command); }
         }
     }
     // The menu of a laid out message, where the right button was pressed
