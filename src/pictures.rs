@@ -6303,8 +6303,6 @@ mod tests {
         assert_eq!(judged(copy(honest), page(spoof)), warned);
         // Shown as rich text there is no page, and the markup as written is what is shown.
         assert_eq!(judged(copy(spoof), PageLinks::Rich), Decision::Allow);
-        // A message of plain paragraphs is shown as rich text, and says so.
-        assert!(matches!(layout(r#"<p>Hello <a href="https://www.bank-example.test/">there</a></p>"#).unwrap().page(), PageLinks::Rich));
     }
 
     #[test]

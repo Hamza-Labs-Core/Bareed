@@ -2258,7 +2258,10 @@ export component Desktop inherits Window {
                                 wrap: true;
                                 message: root.suspicious-picture-message;
                                 init => { root.picture-bar-height = self.height; }
-                                changed height => { root.picture-bar-height = self.height; }
+                                // Only while it is the bar shown: on its way out its words are already another bar's.
+                                changed height => {
+                                    if (root.blocked-pictures && root.picture-block-reason == "suspicious") { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
@@ -2281,7 +2284,10 @@ export component Desktop inherits Window {
                                 wrap: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
                                 message: root.blocked-picture-message;
                                 init => { root.picture-bar-height = self.height; }
-                                changed height => { root.picture-bar-height = self.height; }
+                                changed height => {
+                                    if (root.blocked-pictures && root.picture-block-reason != "junk" && root.picture-block-reason != "blocked-sender"
+                                        && root.picture-block-reason != "pending" && root.picture-block-reason != "suspicious") { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");

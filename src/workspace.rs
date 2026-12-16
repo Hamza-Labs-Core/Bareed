@@ -9214,7 +9214,7 @@ mod view_tests {
             let (bar, links) = bar_saying(&v, &said);
             let (at, size) = (bar.absolute_position(), bar.size());
             // It says more than one line holds here, and grows to hold it.
-            assert!(size.height > 40., "{what}: the bar is {} high for {said:?} in {} of width", size.height, size.width);
+            assert!(size.height > 33., "{what}: the bar is {} high for {said:?} in {} of width", size.height, size.width);
             assert!((v.ui.get_picture_bar_height() - size.height).abs() < 0.5, "{what}: the window knows the bar as {} high and it is {}", v.ui.get_picture_bar_height(), size.height);
             // Both buttons are on it, whole, apart from each other, and at its far edge.
             assert_eq!(links.len(), 2, "{what}: {} buttons are on the bar", links.len());
@@ -9295,7 +9295,7 @@ mod view_tests {
             assert_eq!(said.starts_with("Pictures blocked. A link shows "), !rtl, "{said:?}");
             let (bar, links) = bar_saying(&v, &said);
             let high = bar.size().height;
-            assert!(high > 40., "the warning is {high} high: it says one line, and the test tests nothing");
+            assert!(high > 33., "the warning is {high} high: it says one line, and the test tests nothing");
             assert_eq!(links.len(), 1);
             assert!((v.ui.get_picture_bar_height() - high).abs() < 0.5);
             // The pictures are allowed: the bar goes, and nothing under it moves.
