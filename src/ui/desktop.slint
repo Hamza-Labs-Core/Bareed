@@ -1157,6 +1157,7 @@ export component Desktop inherits Window {
     // the pointer was, and does not come back when the menu is gone.
     function mail-menu-show(items: [string], x: length, y: length, pointed: bool) {
         if (pointed) { Tips.dismiss(); }
+        Modal.pending-restore = "";
         root.flyout = [];
         root.cat-menu-open = false;
         root.mail-menu-at = 0;
@@ -1347,6 +1348,7 @@ export component Desktop inherits Window {
         menu-index = -1;
         menu-labels = name == "Move" ? ribbon-recents : name == "Quick steps" ? quick-steps : [];
         Tips.dismiss();
+        Modal.pending-restore = "";
         root.mail-menu = [];
         anchor = pos;
         menu-name = name;
@@ -1899,7 +1901,7 @@ export component Desktop inherits Window {
             return accept;
         }
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
-            if e.text == Key.Return { Modal.opener = ""; root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
+            if e.text == Key.Return { Modal.opener = ""; Modal.pending-restore = ""; root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
             if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
             if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
         }
@@ -1962,6 +1964,7 @@ export component Desktop inherits Window {
             root.kb-nav = true;
         }
         Modal.opener = "";
+        Modal.pending-restore = "";
         root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || (root.mini-picker-open && root.mini-year-focused));
         if (root.key-result == "") { return reject; }
         if (root.key-result == "Search") { search-input.focus(); search-input.select-all(); }

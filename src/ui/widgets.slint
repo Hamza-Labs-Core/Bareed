@@ -238,7 +238,10 @@ export component Action inherits Rectangle {
         if (!root.enabled) { return; }
         Tips.dismiss();
         if (focus-self && !root.preserve-focus) { keys.focus(); }
-        if (!root.modal) { Modal.opener = root.focus-id; }
+        if (!root.modal && !Modal.open) {
+            Modal.opener = root.focus-id;
+            Modal.pending-restore = "";
+        }
         root.trigger();
     }
     keys := FocusScope {

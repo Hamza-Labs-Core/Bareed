@@ -23183,10 +23183,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             }
         });
 
+        let shortcut_any_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let sc_any = shortcut_any_hits.clone();
         let sc_n = shortcut_n_hits.clone();
         let sc_r = shortcut_r_hits.clone();
         let weak_sc = v.ui.as_weak();
         v.ui.on_shortcut(move |text, _, _, _, typing| {
+            sc_any.set(sc_any.get() + 1);
             if !typing && text == "n" {
                 sc_n.set(sc_n.get() + 1);
                 if let Some(u) = weak_sc.upgrade() {
@@ -23290,9 +23293,10 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "cancelling a shortcut-opened dialog must not restore stale focus to Next period"
         );
 
-        // 2b. Calendar: activate Next period, move focus away while no modal is open, then open a
-        //     dialog directly via set_form (simulating a background/non-Action dialog). Focus loss
-        //     while !Modal.open must have cleared Modal.opener so Cancel does not jump back.
+        // 2b. Calendar: activate Next period, move focus away via pointer click on the
+        //     non-Action search input (never invoking shortcuts.key-pressed) while no modal
+        //     is open, then open a dialog directly via set_form. Only Action.keys' changed
+        //     has-focus can clear Modal.opener here, so Cancel must not jump back.
         allow_open.set(false);
         next_period_hits.set(0);
         for _ in 0..80 {
@@ -23304,7 +23308,31 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         }
         assert_eq!(next_period_hits.get(), 1, "must re-reach Calendar Next period for blur check");
         next_period_hits.set(0);
-        press(&v.ui, Key::Tab.into());
+        shortcut_any_hits.set(0);
+        let search_pos = slint::LogicalPosition::new(600.0, 19.0);
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: search_pos });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: search_pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: search_pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        press(&v.ui, "x".into());
+        assert_eq!(
+            v.ui.get_search().as_str(),
+            "x",
+            "pointer click must focus the non-Action search input"
+        );
+        assert_eq!(
+            shortcut_any_hits.get(),
+            0,
+            "focusing and typing in search-input must not invoke shortcuts.key-pressed"
+        );
+        v.ui.set_search("".into());
         v.ui.set_form("New event".into());
         v.ui.set_form_actions(strings(&["Cancel", "Save"]));
         update_timers_and_animations();
@@ -23356,12 +23384,34 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         );
         assert_eq!(v.ui.get_form().as_str(), "New task");
 
-        // 4. Unmounted opener must not leak Modal.opener across a subsequent non-Action modal.
+        // 4. Unmounted opener must not leak Modal.opener or leave unclaimed Modal.pending-restore
+        //    blocking shortcuts.focus() after a subsequent non-dialog menu interaction.
         v.ui.set_tools(strings(&[]));
         update_timers_and_animations();
         press(&v.ui, Key::Escape.into());
         assert!(v.ui.get_form().is_empty());
 
+        // 4b. Open and dismiss a flyout menu while Modal.pending-restore was unclaimed:
+        //     open-menu clears pending-restore so changed flyout restores focus to shortcuts.
+        v.ui.set_mode("Mail".into());
+        update_timers_and_animations();
+        v.ui.invoke_open_menu("Compose".into(), 100.0);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(v.ui.get_flyout().row_count() > 0, "open-menu must open Compose flyout");
+        v.ui.invoke_activate_menu_item("Mark read".into());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(v.ui.get_flyout().row_count(), 0, "activate-menu-item must close flyout");
+        shortcut_r_hits.set(0);
+        press(&v.ui, "r".into());
+        assert_eq!(
+            shortcut_r_hits.get(),
+            1,
+            "unclaimed Modal.pending-restore must not prevent changed flyout from restoring shortcuts focus"
+        );
+
+        v.ui.set_mode("Tasks".into());
         v.ui.set_tools(strings(&["New"]));
         update_timers_and_animations();
         v.ui.set_form("New event".into());
@@ -23378,6 +23428,98 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             new_rule_hits.get(),
             0,
             "an opener that was unmounted on close must not leak into a later non-Action modal"
+        );
+        v.ui.hide().unwrap();
+    }
+    #[test]
+    fn r23_titlebar_minimize_during_modal_preserves_opener() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": r#"if exists "Subject" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let row_idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(row_idx, &v.ui).unwrap();
+
+        let reopened = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let reopened_c = reopened.clone();
+        v.ui.on_cmd(move |c| {
+            if c == "Edit" {
+                reopened_c.set(reopened_c.get() + 1);
+            }
+        });
+        let minimized = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let minimized_c = minimized.clone();
+        v.ui.on_chrome(move |c| {
+            if c == "minimize" {
+                minimized_c.set(minimized_c.get() + 1);
+            }
+        });
+        let weak = v.ui.as_weak();
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                if let Some(u) = weak.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let click = |ui: &Desktop, pos: slint::LogicalPosition| {
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+        let press = |ui: &Desktop, text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // Click Rules Edit button to open the rule editor (sets Modal.opener = "Edit").
+        click(&v.ui, slint::LogicalPosition::new(487.0, 59.0));
+        assert_eq!(reopened.get(), 1, "clicking Edit toolbar button should trigger Edit");
+        v.command("Edit").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(!v.ui.get_form().is_empty(), "Edit command must open modal editor");
+
+        // Click title-bar Minimize (y=19px, above modal overlay y=38px) while modal is open.
+        click(&v.ui, slint::LogicalPosition::new(1015.0, 19.0));
+        assert_eq!(minimized.get(), 1, "title-bar Minimize must fire while modal is open");
+        assert!(!v.ui.get_form().is_empty(), "Minimize must leave modal editor open");
+
+        // Cancel editor via Escape and verify Space reactivates the restored Edit button.
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel modal editor");
+        press(&v.ui, " ".into());
+        assert_eq!(
+            reopened.get(),
+            2,
+            "clicking title-bar Minimize while a modal is open must not erase Modal.opener"
         );
         v.ui.hide().unwrap();
     }
