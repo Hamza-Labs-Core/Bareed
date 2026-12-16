@@ -256,6 +256,27 @@ fn readable(fg: u32, paper: u32, wanted: f64) -> u32 {
     if contrast(fg, paper) >= wanted {
         return fg;
     }
+    // A page asks for the same few colours on the same few surfaces at
+    // every paint and every width: each is worked out once.
+    thread_local! {
+        static MADE: std::cell::RefCell<std::collections::HashMap<(u32, u32, u64), u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (fg, paper, wanted.to_bits());
+    if let Some(known) = MADE.with(|made| made.borrow().get(&key).copied()) {
+        return known;
+    }
+    let made = lightened(fg, paper, wanted);
+    MADE.with(|made_before| {
+        let mut all = made_before.borrow_mut();
+        if all.len() >= 4096 {
+            all.clear();
+        }
+        all.insert(key, made);
+    });
+    made
+}
+
+fn lightened(fg: u32, paper: u32, wanted: f64) -> u32 {
     let [r, g, b] = [16, 8, 0].map(|shift| f64::from((fg >> shift) & 255) / 255.);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let light = (max + min) / 2.;
@@ -302,6 +323,32 @@ pub(crate) fn contrast(a: u32, b: u32) -> f64 {
 /// is a little lighter than that. A surface that is dark already stays,
 /// and so does one of a strong colour, which is the sender's own mark.
 pub(crate) fn adapted(bg: u32) -> u32 {
+    let turned = turned(bg);
+    // Never lighter than the author made it: a middling grey that the
+    // rule would lift stays the grey it is, and the text on it stays read.
+    if luminance(turned) > luminance(bg) {
+        bg
+    } else {
+        turned
+    }
+}
+
+/// `fg` as it can be read on `surface`, which is what is painted behind
+/// it: itself if it can be, else the same hue made lighter, and if no
+/// lighter colour can be read there, black or white, whichever is read
+/// better. One of the two reaches 4.5 to 1 on any surface.
+pub(crate) fn legible(fg: u32, surface: u32, wanted: f64) -> u32 {
+    let lighter = readable(fg, surface, wanted);
+    if contrast(lighter, surface) >= wanted {
+        lighter
+    } else if contrast(0xffffff, surface) >= contrast(0, surface) {
+        0xffffff
+    } else {
+        0
+    }
+}
+
+fn turned(bg: u32) -> u32 {
     let [r, g, b] = [16, 8, 0].map(|shift| f64::from((bg >> shift) & 255) / 255.);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let light = (max + min) / 2.;
@@ -356,9 +403,9 @@ pub(crate) fn adapted_page(bg: u32) -> u32 {
 
 /// The line around a box in the dark theme. A light line turns dark with
 /// the surface it is on. A dark one stays unless it can no longer be told
-/// from that surface, and then it turns light.
-pub(crate) fn edge_adapted(stroke: u32, under: Option<u32>) -> u32 {
-    let surface = adapted(under.unwrap_or(LIGHT_PAPER));
+/// from that surface, and then it turns light. `surface` is what is
+/// painted under the line.
+pub(crate) fn edge_adapted(stroke: u32, surface: u32) -> u32 {
     let turned = adapted(stroke);
     if turned != stroke || contrast(stroke, surface) >= 1.25 {
         turned
@@ -433,20 +480,21 @@ impl Style {
     }
 
     /// The colour text is painted in when the dark theme adapts the
-    /// message: on a surface that turned dark the author's colour is kept
-    /// if it can be read there, 4.5 to 1 or 3 to 1 for large text, and is
-    /// otherwise the same hue made light. On a surface that stayed as it
-    /// was, and on the pane, it is what the dark theme paints anyway.
-    pub(crate) fn ink_adapted(&self, picture: bool) -> u32 {
-        match self.bg {
-            Some(bg) if !(self.over_image && picture) && adapted(bg) != bg => {
+    /// message. `painted` is the surface as it is painted behind the text,
+    /// which is not always what [`adapted`] makes of the author's colour:
+    /// the page itself turns into the reader's paper. On a surface that
+    /// was changed the author's colour is kept if it can be read on what
+    /// is painted, 4.5 to 1 or 3 to 1 for large text, and is otherwise
+    /// made so. On a surface that stayed as it was, and on the pane, it
+    /// is what the dark theme paints anyway.
+    pub(crate) fn ink_adapted(&self, painted: Option<u32>, picture: bool) -> u32 {
+        match (self.bg, painted) {
+            (Some(bg), Some(surface)) if !(self.over_image && picture) && surface != bg => {
                 let fg = self.fg.unwrap_or(0);
-                if contrast(fg, bg) < UNSEEN {
-                    // Text nobody could see at all is shown, as it is in
-                    // the light theme.
-                    return 0xe0dce8;
-                }
-                readable(fg, adapted(bg), self.wanted())
+                // Text nobody could see at all is shown, as it is in the
+                // light theme.
+                let fg = if contrast(fg, bg) < UNSEEN { 0xe0dce8 } else { fg };
+                legible(fg, surface, self.wanted())
             }
             _ => self.ink_on(DARK_PAPER, picture),
         }
@@ -1159,6 +1207,9 @@ pub(crate) struct Anchor {
     /// Something pulled out of its place by a negative margin may lie over
     /// its words: any end of a name in it may be what is left to read.
     pub(crate) overlapped: bool,
+    /// The parser marked it so, whatever the layout then said of it at
+    /// the widths it tried: the pane looks again at the width it has.
+    pub(crate) pulled: bool,
     /// What each picture in it says, which stands for a blocked picture.
     pub(crate) said: Vec<String>,
 }
@@ -2014,7 +2065,7 @@ pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
 pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
     let read = css::Pane::of(pane);
     let mut flow = Flow::default();
-    flow.dirs.quirks = prelude(html).0.contains_key("quirks");
+    flow.dirs.quirks = prelude(html).0.contains_key("!quirks");
     // Browsers give the body an eight pixel margin unless the author resets it.
     flow.body.display = Display::Block;
     flow.body.margin = [Len::Px(8.); 4];

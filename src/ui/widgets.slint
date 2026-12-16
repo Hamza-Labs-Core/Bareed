@@ -299,6 +299,11 @@ export component InfoBar inherits Rectangle {
     in property <string> message;
     in property <image> icon: @image-url("icons/info.svg");
     in property <string> action1-text;
+    // What the bar says and what its first action is called in its other
+    // state, when it has two: room is kept for the longer of each, so the
+    // bar is as high and its action as wide in both.
+    in property <string> message-other;
+    in property <string> action1-other;
     in property <string> action1-hint: action1-text;
     in property <string> action2-text;
     in property <string> action2-hint: action2-text;
@@ -334,7 +339,7 @@ export component InfoBar inherits Rectangle {
             - root.min-msg-w
     );
     property <length> net-budget: max(0px, root.actions-budget - root.pair-gap);
-    property <length> nat-a1: root.has-a1 ? min(168px, a1-measure.preferred-width + 8px) : 0px;
+    property <length> nat-a1: root.has-a1 ? min(168px, max(a1-measure.preferred-width, a1-other-measure.preferred-width) + 8px) : 0px;
     property <length> nat-a2: root.has-a2 ? min(180px, a2-measure.preferred-width + 8px) : 0px;
     property <length> sum-nat: root.nat-a1 + root.nat-a2;
     property <length> a1-w: root.split ? min(root.nat-a1, root.width - 2 * root.pad) : root.has-a1
@@ -354,7 +359,9 @@ export component InfoBar inherits Rectangle {
     property <length> a1-pos-x: root.split ? (root.rtl ? root.pad : root.width - root.pad - root.a1-w) : root.rtl
         ? root.pad + root.a2-w + root.pair-gap
         : root.width - root.pad - root.a2-w - root.pair-gap - root.a1-w;
-    height: ((root.wrap || root.stacked) ? max(30px, msg.preferred-height + 10px) : 30px) + root.actions-row;
+    height: ((root.wrap || root.stacked)
+        ? max(30px, max(msg.preferred-height, root.message-other != "" ? msg-other.preferred-height : 0px) + 10px)
+        : 30px) + root.actions-row;
     clip: true;
     border-radius: 5px;
     border-width: 1px;
@@ -383,6 +390,16 @@ export component InfoBar inherits Rectangle {
     out property <string> action2-label: root.has-a2 ? (root.action2-hint != "" ? root.action2-hint : root.action2-text) : "";
     a1-measure := Text { visible: false; width: 0px; height: 0px; text: root.action1-text; font-size: 11.5px; font-weight: 600; }
     a2-measure := Text { visible: false; width: 0px; height: 0px; text: root.action2-text; font-size: 11.5px; font-weight: 600; }
+    a1-other-measure := Text { visible: false; width: 0px; height: 0px; text: root.action1-other; font-size: 11.5px; font-weight: 600; }
+    // The other message, broken into lines in the room this one has.
+    msg-other := Label {
+        visible: false;
+        x: msg.x; y: 0px; width: msg.width; height: 0px;
+        text: root.message-other;
+        font-size: 11.5px;
+        font-weight: root.emphasized ? 600 : 400;
+        wrap: (root.wrap || root.stacked) ? word-wrap : no-wrap;
+    }
     glyph := Image {
         width: root.icon-size;
         height: root.icon-size;

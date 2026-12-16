@@ -378,6 +378,19 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
     if !tree.anchors.iter().any(|anchor| anchor.overlapped) {
         return;
     }
+    for anchor in &mut tree.anchors {
+        anchor.pulled = anchor.overlapped;
+    }
+    // A pulled picture that does not say both how wide and how high it
+    // is can be any shape once it has come, and nothing laid out here
+    // says where it will reach. Every link it could lie over stays marked.
+    let shapeless = leaves.iter().any(|leaf| {
+        let (w, h) = leaf.style.declared();
+        !leaf.src.is_empty() && !leaf.style.is_backdrop && leaf.style.drawn_out && !pixel(&leaf.style) && (w <= 0. || h <= 0.)
+    });
+    if shapeless {
+        return;
+    }
     let mut drawn = std::collections::HashSet::new();
     let mut under = std::collections::HashSet::new();
     TRIAL.with(|trial| {
@@ -387,33 +400,9 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
         let natural = |_: &tree::Leaf| Picture::Unknown;
         for width in TRIED {
             let page = engine::layout_again(tree, leaves, shaper, &natural, width, &mut shaped);
-            let links = select::links_drawn(&page, leaves, &mut shaped);
-            // What a pulled box paints, in the order painted.
-            let covers: Vec<(usize, [f32; 4])> = page
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    item.style.drawn_out
-                        && item.w > 0.
-                        && item.h > 0.
-                        && match item.kind {
-                            Kind::Paint => item.style.own_bg.is_some() || item.style.backdrop > 0 || item.border.iter().any(|b| *b > 0.),
-                            Kind::Text | Kind::Image => true,
-                            Kind::Marker => false,
-                        }
-                })
-                .map(|(at, item)| (at, [item.x - SLACK, item.y - SLACK, item.w + 2. * SLACK, item.h + 2. * SLACK]))
-                .collect();
-            for (at, link, words) in links {
-                let over = covers.iter().any(|(after, cover)| {
-                    *after > at && cover[0] < words[0] + words[2] && words[0] < cover[0] + cover[2] && cover[1] < words[1] + words[3] && words[1] < cover[1] + cover[3]
-                });
-                if over {
-                    under.insert(link.clone());
-                }
-                drawn.insert(link);
-            }
+            let (seen, covered) = covered(&page, leaves, &mut shaped, SLACK);
+            drawn.extend(seen);
+            under.extend(covered);
         }
     });
     for anchor in &mut tree.anchors {
@@ -423,6 +412,76 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
         }
     }
 }
+
+/// The links whose words are drawn on a laid out page, and those of them
+/// that something painted in a pulled box, and painted after the words,
+/// lies over or within `slack` of.
+fn covered(
+    page: &engine::Page,
+    leaves: &[tree::Leaf],
+    shaped: &mut HashMap<usize, text::Shaped>,
+    slack: f32,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let mut drawn = std::collections::HashSet::new();
+    let mut under = std::collections::HashSet::new();
+    let links = select::links_drawn(page, leaves, shaped);
+    // What a pulled box paints, in the order painted.
+    let covers: Vec<(usize, [f32; 4])> = page
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.style.drawn_out
+                && item.w > 0.
+                && item.h > 0.
+                && match item.kind {
+                    Kind::Paint => item.style.own_bg.is_some() || item.style.backdrop > 0 || item.border.iter().any(|b| *b > 0.),
+                    Kind::Text | Kind::Image => true,
+                    Kind::Marker => false,
+                }
+        })
+        .map(|(at, item)| (at, [item.x - slack, item.y - slack, item.w + 2. * slack, item.h + 2. * slack]))
+        .collect();
+    for (at, link, words) in links {
+        let over = covers.iter().any(|(after, cover)| {
+            *after > at && cover[0] < words[0] + words[2] && words[0] < cover[0] + cover[2] && cover[1] < words[1] + words[3] && words[1] < cover[1] + cover[3]
+        });
+        if over {
+            under.insert(link.clone());
+        }
+        drawn.insert(link);
+    }
+    (drawn, under)
+}
+
+/// The pane has laid the page out at the width it has, which may be one
+/// that was never tried. A link the parser marked and the tried widths
+/// cleared is looked at again here: if something painted lies over its
+/// words on this very page, it is read as a covered link is, and the
+/// first that then shows one site and leads to another is given back,
+/// for the page to warn of.
+fn covered_here(shown: &Shown, page: &engine::Page) -> Option<(String, String)> {
+    let anchors = &shown.doc.tree.anchors;
+    if !anchors.iter().any(|anchor| anchor.pulled && !anchor.overlapped) {
+        return None;
+    }
+    let mut kept = shown.shaped.borrow_mut();
+    let (_, under) = covered(page, &shown.doc.leaves, &mut kept.1, HERE);
+    anchors
+        .iter()
+        .filter(|anchor| anchor.pulled && !anchor.overlapped && (under.contains(&anchor.link) || under.contains(&anchor.href)))
+        .find_map(|anchor| {
+            let mut read = anchor.clone();
+            read.overlapped = true;
+            super::shown_mismatch_in(std::slice::from_ref(&read), None)
+        })
+        .map(|found| (crate::bidi::safe_address(&found.shown), crate::bidi::safe_address(&found.target)))
+}
+
+/// How near a link something painted has to be on the page the pane
+/// shows to count as lying over it: the page is this one, and only what
+/// a letter's own room could hide is allowed for.
+const HERE: f32 = 2.;
 
 /// Declared as one pixel or less each way.
 fn pixel(style: &Style) -> bool {
@@ -1619,25 +1678,6 @@ fn told(shown: &Shown, item: &Item, leaf: &tree::Leaf) -> Rc<Vec<select::Stop>> 
 }
 
 /// Turn engine items into what Slint paints.
-/// The message was made for a dark page: most of its text, by the room
-/// it takes, is on surfaces the author painted dark. Text over a picture
-/// that is painted is on nothing that can be measured, and is not counted.
-fn designed_dark(page: &engine::Page) -> bool {
-    let (mut dark, mut all) = (0f32, 0f32);
-    for item in page.items.iter().filter(|item| item.kind == Kind::Text) {
-        let s = &item.style;
-        if s.over_image && !item.bare {
-            continue;
-        }
-        let area = item.w.max(0.) * item.h.max(0.);
-        all += area;
-        if s.bg.is_some_and(|bg| tree::luminance(bg) <= 0.179) {
-            dark += area;
-        }
-    }
-    all > 0. && dark >= all * 0.6
-}
-
 /// The second thing returned: a surface of the message, or text on one,
 /// is another colour when the dark theme adapts it. A line around a box
 /// that turns with the theme is not worth telling the reader of.
@@ -1647,22 +1687,39 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
     // The body paints the whole page. White or grey, it turns into the
     // reader's own dark paper, so that the page is one with the pane.
     let body = shown.doc.tree.root.style.own_bg;
-    // A message made for a dark page is left as it is in the dark theme.
-    // Any other is adapted: its light surfaces turn dark and its text is
-    // made readable on them. Both sets of colours go to the window, which
-    // paints one of them from its first frame on.
-    let stays = designed_dark(page);
-    let turned = |rgb: u32| if stays { rgb } else { tree::adapted(rgb) };
+    // Each surface is decided for itself: one the author painted dark, or
+    // in a strong colour, stays, and every light one turns dark, whatever
+    // the rest of the message is. A message made for a dark page has
+    // nothing to turn and is left as it is; one with a dark hero and a
+    // white foot keeps the hero and has its foot turned. Text is made
+    // readable on what is painted behind it. Both sets of colours go to
+    // the window, which paints one of them from its first frame on.
+    let is_canvas = |at: usize, item: &Item| at == 0 && item.kind == Kind::Paint && body.is_some() && item.style.own_bg == body;
+    let canvas_there = page.items.first().is_some_and(|item| is_canvas(0, item));
+    // Boxes of the page's own colour that are not the page: what is in
+    // them is on a surface of its own, which turns as any other does.
+    let cards: Vec<[f32; 4]> = page
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(at, item)| *at > 0 && item.kind == Kind::Paint && body.is_some() && item.style.own_bg == body)
+        .map(|(_, item)| [item.x, item.y, item.w, item.h])
+        .collect();
+    // The surface behind an item as the dark theme paints it: the page
+    // is the reader's paper, anything else what `adapted` makes of it.
+    let painted = |item: &Item| -> Option<u32> {
+        let bg = item.style.bg?;
+        let (x, y) = (item.x + item.w / 2., item.y + item.h / 2.);
+        let on_page = canvas_there && Some(bg) == body && !cards.iter().any(|c| x >= c[0] && x <= c[0] + c[2] && y >= c[1] && y <= c[1] + c[3]);
+        Some(if on_page { tree::adapted_page(bg) } else { tree::adapted(bg) })
+    };
+    let turned = tree::adapted;
     for (at, item) in page.items.iter().enumerate() {
         let s = &item.style;
         match item.kind {
             Kind::Paint => {
-                let canvas = at == 0 && body.is_some() && s.own_bg == body;
-                let surface = |rgb: u32| match (stays, canvas) {
-                    (true, _) => rgb,
-                    (false, true) => tree::adapted_page(rgb),
-                    (false, false) => tree::adapted(rgb),
-                };
+                let canvas = is_canvas(at, item);
+                let surface = |rgb: u32| if canvas { tree::adapted_page(rgb) } else { tree::adapted(rgb) };
                 changed |= s.own_bg.is_some_and(|rgb| surface(rgb) != rgb);
                 let backdrop = shown
                     .seen
@@ -1671,7 +1728,9 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                     .map(|image| slint::Image::from_rgba8(image.pixels.clone()));
                 let b = item.border;
                 let stroke = |side: usize| s.stroke[side].or(s.fg).unwrap_or(0x808080);
-                let edge = |side: usize| if stays { stroke(side) } else { tree::edge_adapted(stroke(side), s.bg) };
+                // What is under the line: the box's own surface, or what it stands on.
+                let under = s.own_bg.map(|rgb| surface(rgb)).or_else(|| painted(item)).unwrap_or(tree::DARK_PAPER);
+                let edge = |side: usize| tree::edge_adapted(stroke(side), under);
                 let uniform = b.iter().all(|w| *w == b[0]) && (0..4).all(|k| stroke(k) == stroke(0));
                 if s.own_bg.is_some() || backdrop.is_some() || !item.link.is_empty() || uniform && b[0] > 0. {
                     let (sweep, from, to) = match s.gradient {
@@ -1740,7 +1799,8 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                 let weight = leaf.map(|leaf| leaf.weight()).unwrap_or(s.weight);
                 let mut linked = *s;
                 linked.fg = s.link_fg.or(s.fg);
-                changed |= !stays && s.ink_adapted(!item.bare) != s.ink_on(tree::DARK_PAPER, !item.bare);
+                let behind = painted(item);
+                changed |= s.ink_adapted(behind, !item.bare) != s.ink_on(tree::DARK_PAPER, !item.bare);
                 out.push(crate::MailItem {
                     kind: if rich.is_some() { 2 } else { 1 },
                     text: rich.unwrap_or_default(),
@@ -1759,12 +1819,8 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                     // it is painted.
                     light: color(s.ink_on(tree::LIGHT_PAPER, !item.bare)),
                     dark: color(s.ink_on(tree::DARK_PAPER, !item.bare)),
-                    adapted: color(if stays { s.ink_on(tree::DARK_PAPER, !item.bare) } else { s.ink_adapted(!item.bare) }),
-                    link_adapted: color(if stays {
-                        linked.ink_on(tree::DARK_PAPER, !item.bare)
-                    } else {
-                        linked.ink_adapted(!item.bare)
-                    }),
+                    adapted: color(s.ink_adapted(behind, !item.bare)),
+                    link_adapted: color(linked.ink_adapted(behind, !item.bare)),
                     // A link keeps the reader's link colour unless the
                     // author coloured the link itself or the paper under it.
                     authored: s.link_fg.is_some() || s.bg.is_some() || s.over_image && !item.bare,
@@ -1904,6 +1960,7 @@ fn page(id: i32) -> crate::MailPage {
         // A pane narrower than a phone has no sensible mail layout.
         let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
         let page = engine_page(&mut screen, &shown, width, scale);
+        let (covered_shown, covered_target) = covered_here(&shown, &page).unwrap_or_default();
         let (mut items, adapted) = paint(&shown, &page, &mut screen.shaper.as_mut().unwrap().1);
         let fit = fit(&page, width);
         if fit < 1. {
@@ -1925,6 +1982,8 @@ fn page(id: i32) -> crate::MailPage {
         crate::MailPage {
             height,
             adapted,
+            covered_shown: covered_shown.into(),
+            covered_target: covered_target.into(),
             items: ModelRc::from(Rc::new(VecModel::from(items))),
         }
     })
@@ -2778,10 +2837,12 @@ mod shown {
                 i.kind == 0 && i.link.is_empty() && i.w >= 20. && i.w <= 300.5 && (i.h - 20.).abs() < 6.5 && i.x < link.x + link.w && link.x < i.x + i.w && i.y < link.y + link.h && link.y < i.y + i.h
             });
             let known = anchors(&html).unwrap()[0].overlapped;
-            assert!(known || !over, "{what}: the cover is drawn over the link, and the link is not known as covered");
-            if known {
-                assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{what}");
-            }
+            // The fixture has to do what it is there for: a shape whose cover is drawn
+            // elsewhere would pass whatever the check made of it.
+            let boxes: Vec<String> = all.iter().filter(|i| i.kind == 0 && i.link.is_empty()).map(|i| format!("{}x{} at {},{}", i.w, i.h, i.x, i.y)).collect();
+            assert!(over, "{what}: the fixture does not cover the link, which is {}x{} at {},{}; the boxes are {boxes:?}", link.w, link.h, link.x, link.y);
+            assert!(known, "{what}: the cover is drawn over the link, and the link is not known as covered");
+            assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{what}");
         }
         // Honest mail: a site with a hyphen in its name, words after it, and a badge further
         // down with a small margin of its own that is drawn nowhere near the link.
@@ -2992,20 +3053,31 @@ pub(crate) const GAMES: &str = r##"<html><head><style>
 mod twentieth {
     use super::*;
 
-    fn rgb(c: slint::Color) -> u32 {
+    pub(super) fn rgb(c: slint::Color) -> u32 {
         c.as_argb_encoded() & 0xffffff
     }
 
+    /// A thread of tests has one platform, set up once however many
+    /// pages the test lays out.
+    pub(super) fn ready() {
+        thread_local! {
+            static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !READY.with(|ready| ready.replace(true)) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
+    }
+
     /// The row of a message in a pane of this width.
-    fn row_at(html: &str, width: f32) -> crate::BodyBlock {
-        i_slint_backend_testing::init_no_event_loop();
+    pub(super) fn row_at(html: &str, width: f32) -> crate::BodyBlock {
+        ready();
         SCREEN.with(|screen| screen.borrow_mut().width = width);
         expect_pictures(true);
         let copy = crate::provider::mime::picture_html(html);
         rows(layout(&copy).expect("the message is laid out")).remove(0)
     }
 
-    fn text(shown: &[crate::MailItem], says: &str) -> crate::MailItem {
+    pub(super) fn text(shown: &[crate::MailItem], says: &str) -> crate::MailItem {
         shown
             .iter()
             .find(|i| (i.kind == 1 || i.kind == 2) && i.label.contains(says))
@@ -3071,6 +3143,11 @@ mod twentieth {
             ("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">", Mode::Quirks),
             ("<!DOCTYPE HTML PUBLIC '-//IETF//DTD HTML//EN'>", Mode::Quirks),
             ("<!DOCTYPE note>", Mode::Quirks),
+            ("<!DOCTYPE html PUBLIC>", Mode::Quirks),
+            ("<!DOCTYPE html public >", Mode::Quirks),
+            ("<!DOCTYPE html SYSTEM>", Mode::Quirks),
+            ("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN>", Mode::Quirks),
+            ("<!DOCTYPE html bogus>", Mode::Quirks),
             ("<!DOCTYPE", Mode::Quirks),
         ] {
             assert_eq!(css::mode(&format!("{doctype}<body><table><tr><td>x</td></tr></table></body>")), mode, "{doctype:?}");
@@ -3081,7 +3158,11 @@ mod twentieth {
         assert!(!quirky(&format!("<!DOCTYPE html>{SOCIAL}")));
         assert!(!quirky("<table><tr><td>A piece of markup</td></tr></table>"));
         assert!(!quirky("<html><body><p>No table</p></body></html>"));
-        assert!(crate::provider::mime::picture_html(SOCIAL).contains(r#"<span data-reader="quirks:1"></span>"#));
+        assert!(crate::provider::mime::picture_html(SOCIAL).contains(r#"<span data-reader="!quirks:1"></span>"#));
+        // A sender's rule for an element named `quirks` is not that mark, and no rule is stored under its key.
+        let forged = crate::provider::mime::picture_html("<!DOCTYPE html><html><head><style>quirks{color:#ff0000} table{color:#00ff00}</style></head><body><table><tr><td>x</td></tr></table></body></html>");
+        assert!(!forged.contains("!quirks"), "{forged}");
+        assert!(!tree::prelude(&forged).0.contains_key("!quirks"));
         assert!(!crate::provider::mime::picture_html(&format!("<!DOCTYPE html>{SOCIAL}")).contains("quirks"));
     }
 
@@ -3180,7 +3261,7 @@ mod twentieth {
 
     #[test]
     fn twentieth_06_a_hero_has_its_picture_behind_it_and_its_colour_until_then() {
-        i_slint_backend_testing::init_no_event_loop();
+        ready();
         SCREEN.with(|screen| screen.borrow_mut().width = 900.);
         expect_pictures(true);
         let blocks = layout(&crate::provider::mime::picture_html(GAMES)).expect("the message is laid out");
@@ -3267,5 +3348,322 @@ mod twentieth {
             assert!(tree::luminance(dark) < 0.08 && tree::luminance(dark) >= tree::luminance(tree::DARK_PAPER), "#{light:06x} becomes #{dark:06x}");
         }
         assert_eq!(tree::adapted_page(0xf0f2f5), tree::DARK_PAPER, "a grey page is the pane");
+    }
+}
+
+/// A newsletter made for a dark page that ends in a white foot: a dark
+/// hero with a picture behind it, dark copy, and a foot on white with a
+/// link. Every name in it is made up.
+#[cfg(test)]
+pub(crate) const MIXED: &str = r##"<!DOCTYPE html><html><body bgcolor="#0b0e14" style="margin:0;padding:0">
+<table width="600" align="center" cellpadding="0" cellspacing="0">
+<tr><td bgcolor="#101820" height="200" style="background-image:url(https://img.example.test/night.png);background-size:cover;padding:30px;color:#ffffff;font-family:Arial,sans-serif;font-size:28px;line-height:32px">Night sale</td></tr>
+<tr><td bgcolor="#141c26" style="padding:24px 30px;color:#c7d5e0;font-family:Arial,sans-serif;font-size:16px;line-height:24px">Everything dark is on offer this week.</td></tr>
+<tr><td bgcolor="#ffffff" style="padding:20px 30px;color:#333333;font-family:Arial,sans-serif;font-size:12px;line-height:18px">Example Shop, 1 Placeholder Way. <a href="https://shop.example.test/out" style="color:#0645ad">Leave the list</a></td></tr>
+</table></body></html>"##;
+
+/// A newsletter composed as a games shop composes its review of a year:
+/// a tall green hero with artwork behind it, a logo in the middle over a
+/// line to the reader by name, a title of three lines in large capitals,
+/// a few words under it, a button set in from the edges, and a foot of a
+/// logo and words side by side. Every name in it is made up, and the
+/// artwork is a picture that is never fetched here.
+#[cfg(test)]
+pub(crate) const REPLAY: &str = r##"<!DOCTYPE html><html><head><style>
+.title{font-family:Arial,Helvetica,sans-serif;font-size:56px;line-height:60px;font-weight:bold;text-transform:uppercase;color:#ffffff;text-align:center}
+@media (max-width:600px){.half{display:block!important;width:100%!important}}
+</style></head><body bgcolor="#0f1a12" style="margin:0;padding:0">
+<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#0f1a12"><tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" style="max-width:600px">
+<tr><td bgcolor="#1f7a3a" height="520" align="center" valign="top" style="background-image:url(https://img.example.test/replay-art.png);background-size:cover;background-position:top;padding:36px 40px 44px 40px">
+<img src="https://img.example.test/logo.png" width="120" height="36" alt="Example Games">
+<div style="font-family:Arial,Helvetica,sans-serif;font-size:18px;line-height:26px;color:#d7f5df;padding-top:28px;text-align:center">Player One, your year is ready</div>
+<div class="title" style="padding-top:16px">Your<br>replay<br>2026</div>
+<div style="font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:24px;color:#eafff0;padding:20px 60px 28px 60px;text-align:center">See the games you played most this year.</div>
+<table cellpadding="0" cellspacing="0" align="center"><tr><td bgcolor="#0b3d1c" style="padding:14px 36px;border-radius:4px"><a href="https://games.example.test/replay" style="font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:20px;font-weight:bold;color:#ffffff;text-decoration:none;text-transform:uppercase;letter-spacing:1px">View your replay</a></td></tr></table>
+</td></tr>
+<tr><td bgcolor="#171d25" style="padding:24px 40px"><table width="100%" cellpadding="0" cellspacing="0"><tr>
+<td class="half" width="140" valign="middle"><img src="https://img.example.test/logo-small.png" width="96" height="28" alt="Example Games small"></td>
+<td class="half" valign="middle" style="font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#8f98a0">Example Games Corp, PO Box 0000.</td>
+</tr></table></td></tr>
+</table></td></tr></table></body></html>"##;
+
+/// A notice of the kind a social network sends: a logo, a heading,
+/// paragraphs set well apart with blue links inside their sentences, and
+/// a foot in one column. Every name and address in it is made up.
+#[cfg(test)]
+pub(crate) const NOTICE: &str = r##"<!DOCTYPE html><html><body bgcolor="#ffffff" style="margin:0;padding:0">
+<table width="600" align="center" cellpadding="0" cellspacing="0" style="max-width:600px">
+<tr><td style="padding:24px 32px 0 32px"><img src="https://img.example.test/social-logo.png" width="40" height="40" alt="Example Social"></td></tr>
+<tr><td style="padding:16px 32px 0 32px"><h1 style="font-family:Helvetica,Arial,sans-serif;font-size:24px;line-height:28px;margin:0;color:#1c1e21">Changes to message requests</h1></td></tr>
+<tr><td style="padding:0 32px;font-family:Helvetica,Arial,sans-serif;font-size:15px;line-height:21px;color:#1c1e21">
+<p style="margin:20px 0">Hi Sam, message requests from people you may know and from people you do not know now live in one place, so that nothing you would want to answer is out of sight. <a href="https://social.example.test/requests" style="color:#1877f2;text-decoration:none">See your requests</a> whenever you like.</p>
+<p style="margin:20px 0">Chats about listings move to the market tab next month. <a href="https://social.example.test/market" style="color:#1877f2;text-decoration:none">Learn more</a></p>
+</td></tr>
+<tr><td style="padding:16px 32px 24px 32px;border-top:1px solid #dadde1;font-family:Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;color:#65676b">
+<div>Example Social, 1 Placeholder Way</div><div>This notice was sent to sam at example.test</div>
+</td></tr>
+</table></body></html>"##;
+
+/// Round 21.
+#[cfg(test)]
+mod twenty_first {
+    use super::twentieth::{ready, rgb, row_at, text};
+    use super::*;
+
+    fn found(html: &str) -> Option<(String, String)> {
+        super::super::shown_link_mismatch(html, None).map(|found| (found.shown, found.target))
+    }
+
+    fn png(width: u32, height: u32) -> CachedImage {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(width, height, image::Rgba([20, 90, 60, 255])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        CachedImage::new(bytes.get_ref()).unwrap()
+    }
+
+    /// The surface painted behind the middle of an item: the last box
+    /// painted before it that holds that point.
+    fn behind(shown: &[crate::MailItem], run: &crate::MailItem) -> crate::MailItem {
+        let (x, y) = (run.x + run.w / 2., run.y + run.h / 2.);
+        let at = shown.iter().position(|i| i == run).expect("the run is on the page");
+        shown[..at]
+            .iter()
+            .filter(|i| i.kind == 0 && i.background.alpha() == 255 && x >= i.x && x <= i.x + i.w && y >= i.y && y <= i.y + i.h)
+            .last()
+            .unwrap_or_else(|| panic!("nothing is painted behind {:?}", run.label))
+            .clone()
+    }
+
+    /// A picture pulled over the end of a link that says only how wide
+    /// it is, or only how high, or neither, has no shape until it has
+    /// come. Laid out without one it took no room, covered nothing, and
+    /// the link was cleared; the picture then loaded over the link.
+    #[test]
+    fn twenty_first_01_a_pulled_picture_of_unknown_shape_keeps_the_link_marked() {
+        ready();
+        let page = |after: &str| {
+            format!(r##"<table><tr><td style="font-size:16px;line-height:20px">Visit <a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a>{after}</td></tr></table>"##)
+        };
+        for cover in [
+            r#"<img src="https://cdn.x.io/w.png" width="60" style="margin-left:-60px">"#,
+            r#"<img src="https://cdn.x.io/w.png" height="20" style="margin-left:-60px">"#,
+            r#"<img src="https://cdn.x.io/w.png" style="margin-left:-60px">"#,
+            r#"<img src="https://cdn.x.io/w.png" style="width:60px;margin-left:-60px">"#,
+            r#"<span style="display:inline-block;margin-left:-60px"><img src="https://cdn.x.io/w.png" width="60"></span>"#,
+        ] {
+            let html = page(cover);
+            let links = anchors(&html).unwrap();
+            assert!(links[0].overlapped, "{cover}: the link is cleared");
+            assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{cover}");
+        }
+        // A pulled picture beside an honest link is no warning.
+        let honest = r#"<p style="font-size:16px"><a href="https://www.bank-example.com/">www.bank-example.com</a><img src="https://cdn.x.io/w.png" width="60" style="margin-left:-60px"></p>"#;
+        assert_eq!(found(honest), None);
+    }
+
+    /// A message of dark surfaces with a white foot was taken for one
+    /// made for a dark page and left alone: the foot stayed white, and
+    /// nothing offered the reader other colours.
+    #[test]
+    fn twenty_first_02_a_white_foot_under_a_dark_hero_is_turned_and_the_hero_is_not() {
+        ready();
+        SCREEN.with(|screen| screen.borrow_mut().width = 900.);
+        for loaded in [false, true] {
+            expect_pictures(loaded);
+            let mut blocks = layout(&crate::provider::mime::picture_html(MIXED)).expect("the message is laid out");
+            if loaded {
+                for block in blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+                    block.pixels = Some(png(300, 100));
+                }
+            }
+            let row = rows(blocks).remove(0);
+            assert!(row.page.adapted, "artwork loaded {loaded}: the reader is told the colours were adapted");
+            let shown = items(&row);
+            let surface = |rgb_of: u32| shown.iter().find(|i| i.kind == 0 && rgb(i.background) == rgb_of && i.w >= 590.).unwrap_or_else(|| panic!("artwork loaded {loaded}: #{rgb_of:06x} is not painted"));
+            for kept in [0x101820, 0x141c26] {
+                assert_eq!(rgb(surface(kept).background_dark), kept, "artwork loaded {loaded}: a dark surface stays");
+            }
+            assert_eq!(rgb(surface(0xffffff).background_dark), tree::DARK_PAPER, "artwork loaded {loaded}: the white foot is the reader's paper");
+            for item in shown.iter().filter(|i| i.kind == 0 && i.background.alpha() == 255) {
+                let dark = rgb(item.background_dark);
+                assert!(tree::luminance(dark) < 0.08, "artwork loaded {loaded}: #{:06x} is painted #{dark:06x}", rgb(item.background));
+            }
+            let foot = text(&shown, "Example Shop");
+            assert!(tree::contrast(rgb(foot.adapted), tree::DARK_PAPER) >= 4.5, "artwork loaded {loaded}: the foot is #{:06x}", rgb(foot.adapted));
+            assert!(tree::contrast(rgb(foot.link_adapted), tree::DARK_PAPER) >= 4.5, "artwork loaded {loaded}: its link is #{:06x}", rgb(foot.link_adapted));
+            assert_eq!(rgb(foot.light), 0x333333, "the light theme paints the author's colour");
+            // What stands on the dark surfaces is as the author made it.
+            for says in ["Night sale", "Everything dark"] {
+                let run = text(&shown, says);
+                assert_eq!(run.adapted, run.dark, "artwork loaded {loaded}: {says:?}");
+            }
+            assert_eq!(rgb(text(&shown, "Night sale").adapted), 0xffffff);
+        }
+        expect_pictures(true);
+    }
+
+    /// Text was made readable against a surface that was not the one
+    /// painted: a grey page is painted as the reader's dark paper, and
+    /// black text on it was held against the grey. And a middling grey
+    /// was made lighter than its author made it, under white text.
+    #[test]
+    fn twenty_first_03_text_is_read_against_the_surface_that_is_painted() {
+        let page = |surface: &str, ink: &str| format!(r##"<html><body bgcolor="{surface}" style="color:{ink}"><p style="font-size:14px;color:{ink}">Words on it</p></body></html>"##);
+        let card = |surface: &str, ink: &str| {
+            format!(r##"<html><body bgcolor="#ffffff"><div style="background:{surface};color:{ink};padding:10px;font-size:14px">Words on it</div></body></html>"##)
+        };
+        for (what, html, surface) in [
+            ("a grey page under black", page("#777777", "#000000"), 0x777777),
+            ("a grey card under black", card("#777777", "#000000"), 0x777777),
+            ("a dark grey page under white", page("#5c5c5c", "#ffffff"), 0x5c5c5c),
+            ("a dark grey card under white", card("#5c5c5c", "#ffffff"), 0x5c5c5c),
+            ("a light grey card under grey", card("#eeeeee", "#777777"), 0xeeeeee),
+        ] {
+            let shown = items(&row_at(&html, 900.));
+            let run = text(&shown, "Words on it");
+            let under = behind(&shown, &run);
+            assert_eq!(rgb(under.background), surface, "{what}: the surface behind the words");
+            let painted = rgb(under.background_dark);
+            assert!(tree::luminance(painted) <= tree::luminance(surface) + 1e-9, "{what}: #{surface:06x} is painted lighter, as #{painted:06x}");
+            let ink = rgb(run.adapted);
+            assert!(tree::contrast(ink, painted) >= 4.5, "{what}: #{ink:06x} on #{painted:06x} is {:.2} to 1", tree::contrast(ink, painted));
+        }
+        // The page is the reader's paper, and the card is not.
+        let shown = items(&row_at(&page("#777777", "#000000"), 900.));
+        assert_eq!(rgb(behind(&shown, &text(&shown, "Words on it")).background_dark), tree::DARK_PAPER);
+        // The rule: never lighter, and always something that can be read.
+        assert_eq!(tree::adapted(0x5c5c5c), 0x5c5c5c);
+        for surface in [0x000000, 0x17161c, 0x404040, 0x5c5c5c, 0x767676, 0x777777, 0x808080, 0x999999, 0xc0c0c0, 0xffffff, 0x1877f2, 0xff6600] {
+            assert!(tree::luminance(tree::adapted(surface)) <= tree::luminance(surface) + 1e-9, "#{surface:06x} becomes #{:06x}", tree::adapted(surface));
+            for ink in [0x000000, 0x333333, 0x777777, 0xffffff, 0x1877f2, 0xd13438] {
+                let read = tree::legible(ink, surface, 4.5);
+                assert!(tree::contrast(read, surface) >= 4.5, "#{ink:06x} on #{surface:06x} is painted #{read:06x}");
+            }
+        }
+    }
+
+    /// A cover that lies over a link only in a pane about 800 wide, and
+    /// far from it at every width that is tried when the message is
+    /// judged. The pane looks at the page it has laid out, and says so.
+    #[test]
+    fn twenty_first_05_a_cover_that_lands_on_a_link_only_at_the_panes_own_width_is_found_there() {
+        ready();
+        expect_pictures(true);
+        // The link is at the right edge of the pane, wherever that is; the cover is 712 from the left.
+        let html = r##"<div style="text-align:right;font-size:8px;line-height:10px"><a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a></div><div style="margin-top:-10px;margin-left:712px;width:20px;height:10px;background:#ffffff"></div>"##;
+        let links = anchors(html).unwrap();
+        assert!(links[0].pulled, "the parser marks the link");
+        assert!(!links[0].overlapped, "at the widths tried nothing is near the link, and the test tests nothing otherwise");
+        assert_eq!(found(html), None);
+        let at = |width: f32| {
+            SCREEN.with(|screen| screen.borrow_mut().width = width);
+            let row = rows(layout(html).unwrap()).remove(0);
+            (row.page.covered_shown.to_string(), row.page.covered_target.to_string())
+        };
+        // Where the link and the cover are at 800, for whoever reads a failure.
+        SCREEN.with(|screen| screen.borrow_mut().width = 800.);
+        let placed: Vec<String> = items(&rows(layout(html).unwrap()).remove(0)).iter().map(|i| format!("kind {} {}x{} at {},{}", i.kind, i.w, i.h, i.x, i.y)).collect();
+        assert_eq!(at(800.), (crate::bidi::safe_address("bank-example.com"), crate::bidi::safe_address("evil.x.io")), "{placed:?}");
+        for width in [680., 900., 1200.] {
+            assert_eq!(at(width), (String::new(), String::new()), "{width} wide");
+        }
+        // An honest link under the same cover is no warning at any width.
+        let honest = html.replace("https://evil.x.io/", "https://www.bank-example.com/").replace("www.bank-example.com.x.io", "www.bank-example.com");
+        SCREEN.with(|screen| screen.borrow_mut().width = 800.);
+        let row = rows(layout(&honest).unwrap()).remove(0);
+        assert_eq!(row.page.covered_shown.as_str(), "");
+    }
+
+    /// The composition of a games shop's review of the year, measured.
+    #[test]
+    fn twenty_first_06_a_tall_hero_with_a_logo_a_title_of_three_lines_and_an_inset_button() {
+        let (left, middle) = (150., 450.);
+        let shown = items(&row_at(REPLAY, 900.));
+        let placed = |i: &crate::MailItem| format!("{}x{} at {},{}", i.w, i.h, i.x, i.y);
+        let hero = shown.iter().find(|i| i.kind == 0 && rgb(i.background) == 0x1f7a3a).expect("the hero is painted");
+        assert!((hero.x - left).abs() <= 1. && (hero.w - 600.).abs() <= 1., "the hero is {}", placed(hero));
+        assert!(hero.h >= 520., "the hero is tall: {}", placed(hero));
+        assert_eq!((hero.fit, hero.place), (1, 2), "its artwork covers it from the top");
+        let centred = |i: &crate::MailItem| ((i.x + i.w / 2.) - middle).abs() <= 3.;
+        // The logo, in the middle under the padding of the hero.
+        let logo = shown.iter().find(|i| i.kind == 3 && i.label == "Example Games").expect("the logo keeps its room");
+        assert!((logo.w - 120.).abs() <= 1. && (logo.h - 36.).abs() <= 1. && centred(logo), "the logo is {}", placed(logo));
+        assert!((logo.y - (hero.y + 36.)).abs() <= 3., "the logo is {} in a hero at {}", placed(logo), hero.y);
+        // The line to the reader by name.
+        let hello = text(&shown, "Player One, your year is ready");
+        assert!(centred(&hello) && hello.size == 18. && hello.weight < 600, "the heading is {} at size {} and weight {}", placed(&hello), hello.size, hello.weight);
+        // The title: three lines of large capitals, bold, in the middle.
+        let title: Vec<&crate::MailItem> = shown.iter().filter(|i| (i.kind == 1 || i.kind == 2) && i.size == 56.).collect();
+        assert!(!title.is_empty(), "the title is on the page");
+        let said: String = title.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+        assert_eq!(said.split_whitespace().collect::<Vec<_>>(), ["YOUR", "REPLAY", "2026"], "{said:?}");
+        let (top, bottom) = (title.iter().map(|i| i.y).fold(f32::MAX, f32::min), title.iter().map(|i| i.y + i.h).fold(0f32, f32::max));
+        assert!((bottom - top - 180.).abs() <= 4., "three lines of 60 are {} high", bottom - top);
+        for line in &title {
+            assert!(line.weight >= 700 && centred(*line), "{:?} is {} at weight {}", line.label, placed(*line), line.weight);
+        }
+        // The words under it are set in from both sides.
+        let copy = text(&shown, "See the games you played");
+        assert!(copy.size == 16. && centred(&copy), "the copy is {}", placed(&copy));
+        assert!(copy.x >= left + 100. - 2. && copy.x + copy.w <= left + 500. + 2., "the copy is {}", placed(&copy));
+        // The button: a box of its own colour, far narrower than the column, in the middle, inside the hero.
+        let button = shown.iter().find(|i| i.kind == 0 && rgb(i.background) == 0x0b3d1c).expect("the button is painted");
+        assert!(centred(button) && button.w <= 320. && button.w >= 150., "the button is {}", placed(button));
+        assert!((button.h - 48.).abs() <= 3., "the button is {}", placed(button));
+        assert!(button.radius == 4., "its corners are round");
+        assert!(button.y + button.h <= hero.y + hero.h - 40., "the button is {} in a hero that ends at {}", placed(button), hero.y + hero.h);
+        let label = shown.iter().find(|i| matches!(i.kind, 1 | 2 | 6) && i.label.to_uppercase().contains("VIEW YOUR REPLAY")).expect("the button has its words");
+        assert!(label.x >= button.x + 30. && label.x + label.w <= button.x + button.w - 30. && label.y >= button.y + 10. && label.y + label.h <= button.y + button.h - 10., "the words are {} in a button {}", placed(label), placed(button));
+        let words = shown.iter().find(|i| (i.kind == 1 || i.kind == 2) && i.label.to_uppercase().contains("VIEW YOUR REPLAY")).expect("the words are a run");
+        assert!(words.weight >= 700 && words.size == 16. && words.tracking == 1., "weight {} size {} tracking {}", words.weight, words.size, words.tracking);
+        // One under the other, in the order written.
+        let order = [logo.y, hello.y, top, copy.y, button.y];
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+        // The foot: a logo and words beside it, under the hero.
+        let foot = shown.iter().find(|i| i.kind == 0 && rgb(i.background) == 0x171d25).expect("the foot is painted");
+        assert!(foot.y >= hero.y + hero.h - 1. && (foot.w - 600.).abs() <= 1., "the foot is {}", placed(foot));
+        let small = shown.iter().find(|i| i.kind == 3 && i.label == "Example Games small").expect("the small logo keeps its room");
+        let line = text(&shown, "Example Games Corp");
+        assert!((small.x - (left + 40.)).abs() <= 2. && (small.w - 96.).abs() <= 1., "the small logo is {}", placed(small));
+        assert!(line.x >= left + 40. + 140. - 2., "the words are {} beside a logo {}", placed(&line), placed(small));
+        assert!(line.y < small.y + small.h && small.y < line.y + line.h, "the words {} are not beside the logo {}", placed(&line), placed(small));
+        assert!(line.size == 12. && line.weight < 600);
+        // Made for a dark page: nothing of it is turned.
+        assert!(!row_at(REPLAY, 900.).page.adapted);
+    }
+
+    /// The notice of a social network: its logo, its paragraphs set
+    /// apart, its links in their own blue inside the sentences, and a
+    /// foot in one column.
+    #[test]
+    fn twenty_first_p3_a_notice_has_its_logo_its_spacing_its_blue_links_and_a_foot_in_one_column() {
+        let shown = items(&row_at(NOTICE, 900.));
+        let placed = |i: &crate::MailItem| format!("{}x{} at {},{}", i.w, i.h, i.x, i.y);
+        let logo = shown.iter().find(|i| i.kind == 3 && i.label == "Example Social").expect("the logo keeps its room");
+        assert!((logo.x - 182.).abs() <= 2. && (logo.y - 24.).abs() <= 2. && logo.w == 40., "the logo is {}", placed(logo));
+        let heading = text(&shown, "Changes to message requests");
+        assert!((heading.y - (logo.y + logo.h + 16.)).abs() <= 6., "the heading is {} under a logo {}", placed(&heading), placed(logo));
+        let (first, second) = (text(&shown, "Hi Sam"), text(&shown, "Chats about listings"));
+        // The first paragraph is longer than its column is wide, and breaks.
+        assert!(first.h >= 2. * 21. - 1. && first.w <= 536. + 1., "the first paragraph is {}", placed(&first));
+        assert!((first.x - 182.).abs() <= 2. && (second.x - 182.).abs() <= 2.);
+        // Twenty pixels between paragraphs, and as much under the heading.
+        let gap = second.y - (first.y + first.h);
+        assert!((gap - 20.).abs() <= 3., "the paragraphs are {gap} apart");
+        assert!((first.y - (heading.y + heading.h) - 20.).abs() <= 6., "the first paragraph is {} under a heading {}", placed(&first), placed(&heading));
+        // The links are the author's blue in the light theme, and can be read in the dark one.
+        for run in [&first, &second] {
+            assert!(run.authored && rgb(run.link_light) == 0x1877f2, "{:?}: the link is #{:06x}", run.label, rgb(run.link_light));
+            assert!(tree::contrast(rgb(run.link_adapted), tree::DARK_PAPER) >= 4.5, "{:?}: the link is #{:06x} in the dark theme", run.label, rgb(run.link_adapted));
+        }
+        let told: Vec<&str> = shown.iter().filter(|i| i.kind == 6).map(|i| i.link.as_str()).collect();
+        assert_eq!(told, ["https://social.example.test/requests", "https://social.example.test/market"]);
+        // One face for the whole notice, and it is one the system has.
+        assert_eq!(first.family, second.family);
+        assert_eq!(first.family, heading.family);
+        // The foot: two lines, one under the other, starting together.
+        let (a, b) = (text(&shown, "Example Social, 1 Placeholder Way"), text(&shown, "This notice was sent"));
+        assert!(b.y >= a.y + a.h - 1. && (a.x - b.x).abs() <= 1. && (a.x - 182.).abs() <= 2., "the foot is {} and {}", placed(&a), placed(&b));
+        assert!(a.size == 12. && a.y > second.y + second.h);
     }
 }

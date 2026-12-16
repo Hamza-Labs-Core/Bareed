@@ -2486,6 +2486,9 @@ impl Workspace {
             crate::pictures::mail::forget(ui);
             // The colours of its sender were asked for the last message only.
             ui.set_mail_original(false);
+            // Room kept over the last message, for a bar of its that shrank,
+            // is no room of this one: inside a conversation too.
+            ui.set_held_room(0.);
             if ui.get_thread_focus() < 0 {
                 ui.set_mail_top_tick(ui.get_mail_top_tick().wrapping_add(1));
             }
@@ -9904,6 +9907,9 @@ mod view_tests {
 
     /// How many pixels of the page are white or nearly white in the window
     /// as it is painted now, and how many pixels of the page there are.
+    /// Surfaces are what is asked about: where the page draws letters or a
+    /// picture, the pixels are the author's ink and artwork, and white
+    /// there is no white surface. Those places are left out of both counts.
     fn white_in_page(v: &View) -> (usize, usize) {
         use i_slint_backend_testing::ElementHandle;
         use slint::ComponentHandle;
@@ -9911,10 +9917,19 @@ mod view_tests {
         let shot = v.ui.window().take_snapshot().unwrap();
         let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
         let (at, size) = (canvas.absolute_position(), canvas.size());
+        let row = v.ui.get_body_blocks().row_data(0).unwrap();
+        let inked: Vec<[f32; 4]> = crate::pictures::mail::items(&row)
+            .iter()
+            .filter(|i| i.kind != 0 || i.backdrop.size().width > 0)
+            .map(|i| [at.x + i.x - 1., at.y + i.y - 1., i.w + 2., i.h + 2.])
+            .collect();
         let width = shot.width() as usize;
         let (mut white, mut all) = (0, 0);
         for (n, px) in shot.as_bytes().chunks_exact(4).enumerate() {
             let (x, y) = ((n % width) as f32, (n / width) as f32);
+            if inked.iter().any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]) {
+                continue;
+            }
             if x >= at.x && x < at.x + size.width && y >= at.y && y < at.y + size.height {
                 all += 1;
                 if px[..3].iter().all(|c| *c >= 0xf0) {
@@ -9923,6 +9938,134 @@ mod view_tests {
             }
         }
         (white, all)
+    }
+
+    /// A picture that covers its box is cut as its position says: from
+    /// the top it keeps its top, from the middle its middle. The artwork
+    /// is green at its top, red under that and blue from half way down,
+    /// and the pixels of the window say which part is shown.
+    #[test]
+    fn twenty_first_07_a_picture_that_covers_its_box_is_placed_as_its_position_says() {
+        use slint::ComponentHandle;
+        let art = image::RgbaImage::from_fn(100, 400, |_, y| {
+            image::Rgba(if y < 40 {
+                [0, 200, 0, 255]
+            } else if y < 200 {
+                [200, 0, 0, 255]
+            } else {
+                [0, 0, 200, 255]
+            })
+        });
+        for (position, place, wanted) in [("top", 2, ("green", "green")), ("center", 1, ("red", "blue")), ("left top", 0, ("green", "green"))] {
+            let html = format!(
+                r##"<table width="300" cellpadding="0" cellspacing="0"><tr><td width="300" height="100" bgcolor="#222222" style="width:300px;height:100px;background-image:url(https://img.example.test/art.png);background-size:cover;background-position:{position}">&nbsp;</td></tr></table>"##
+            );
+            let mut v = reading(&html, (1500, 800));
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_painted_fixture(&mut v.w, &v.ui, &job, &art);
+            settled(&v);
+            let (origin, items) = canvas(&v);
+            let boxed = items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0).unwrap_or_else(|| panic!("{position}: the box has its picture"));
+            assert_eq!((boxed.fit, boxed.place), (1, place), "{position}");
+            assert!((boxed.w - 300.).abs() <= 1. && (boxed.h - 100.).abs() <= 1., "{position}: the box is {}x{}", boxed.w, boxed.h);
+            let shot = v.ui.window().take_snapshot().unwrap();
+            let colour = |down: f32| {
+                let (x, y) = ((origin.x + boxed.x + boxed.w / 2.) as usize, (origin.y + boxed.y + boxed.h * down) as usize);
+                let px = &shot.as_bytes()[(y * shot.width() as usize + x) * 4..][..3];
+                match (px[0], px[1], px[2]) {
+                    (r, g, b) if g > 140 && r < 90 && b < 90 => "green",
+                    (r, g, b) if r > 140 && g < 90 && b < 90 => "red",
+                    (r, g, b) if b > 140 && r < 90 && g < 90 => "blue",
+                    _ => "something else",
+                }
+            };
+            assert_eq!((colour(0.25), colour(0.75)), wanted, "{position}: the upper and the lower half of the box");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The bar about colours says one thing while the message is adapted
+    /// and another while it is not, and its button is called differently.
+    /// It is as high and its button as wide in both, at every width, so
+    /// turning the colours back and forth moves no row on any frame. Junk
+    /// has the bar as well.
+    #[test]
+    fn twenty_first_08_turning_the_colours_back_moves_nothing_at_any_width() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(r##"<div style="background:#ffffff;color:#222222;font-family:Arial;font-size:16px;line-height:22px;padding:16px"><table>{rows}</table></div>"##);
+        const ROW: &str = "Row number 12";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let adapted = crate::i18n::tr("Colors were adapted to the dark theme.").to_string();
+            let original = crate::i18n::tr("This message is shown in its original colors.").to_string();
+            for width in [1200u32, 1050, 960, 870] {
+                let v = reading(&html, (width, 700));
+                dressed(&v, true, rtl);
+                assert!(v.ui.get_mail_adaptable(), "right to left {rtl}, {width} wide: the page says it is adapted");
+                let (origin, items) = canvas(&v);
+                let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+                let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+                settled(&v);
+                let at = place_of(&v, ROW);
+                let (bar, links) = bar_saying(&v, &adapted);
+                assert_eq!(links.len(), 1, "right to left {rtl}, {width} wide");
+                let (high, wide) = (bar.size().height, links[0].size().width);
+                // The sender's colours, and back.
+                v.ui.set_mail_original(true);
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide, the sender's colours asked for"));
+                let (bar, links) = bar_saying(&v, &original);
+                assert_eq!(links.len(), 1, "right to left {rtl}, {width} wide");
+                assert!(
+                    (bar.size().height - high).abs() < 0.5 && (links[0].size().width - wide).abs() < 0.5,
+                    "right to left {rtl}, {width} wide: the bar was {high} high with a button {wide} wide, and is {} with one {}",
+                    bar.size().height,
+                    links[0].size().width
+                );
+                v.ui.set_mail_original(false);
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide, adapted again"));
+                // Junk is adapted too, and offers its own colours as well.
+                v.ui.set_junk_message(true);
+                settled(&v);
+                let (_, links) = bar_saying(&v, &adapted);
+                assert_eq!(links.len(), 1, "right to left {rtl}, {width} wide: junk has the bar");
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+
+    /// Room kept over a message, for a bar of its that shrank, went with
+    /// the reader into the next message of the same conversation and
+    /// stood there as a gap over it.
+    #[test]
+    fn twenty_first_09_room_kept_over_one_message_is_not_kept_over_the_next_in_its_conversation() {
+        let mut v = View::new(true, &[
+            ("m2", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<m2@x>", "")),
+            ("m3", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<m3@x>", "<m2@x>")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        v.w.pick(2, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        v.w.thread_pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        assert!(v.ui.get_thread_focus() >= 0, "the message is read inside its conversation");
+        // A bar over it shrank by more than the pane was scrolled.
+        v.ui.set_held_room(37.);
+        // The same message picked in the list again is still the one read.
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        v.ui.set_held_room(37.);
+        // Another message of the conversation has none of it.
+        v.w.thread_pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m2");
+        assert_eq!(v.ui.get_held_room(), 0., "the room of the last message is over this one");
     }
 
     /// A newsletter made for a white page, in the dark theme: no surface

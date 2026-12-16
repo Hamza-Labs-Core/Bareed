@@ -43,7 +43,9 @@ export struct MailItem {
     fit:int, place:int,
 }
 // `adapted`: something in the page is another colour when the dark theme adapts it.
-export struct MailPage { items:[MailItem], height:float, adapted:bool }
+// `covered-shown`, `covered-target`: at the width the pane has, something
+// painted lies over a link that shows one site and leads to another.
+export struct MailPage { items:[MailItem], height:float, adapted:bool, covered-shown:string, covered-target:string }
 // One line of selected text, and what is under the pointer.
 export struct MailMark { x:float, y:float, w:float, h:float }
 // What is shown for the link: `host` is the host it leads to, as a browser
@@ -387,10 +389,15 @@ component MailCanvas inherits Rectangle {
                 horizontal-alignment:item.place > 0 && item.repeat == 3 ? center : left;
                 vertical-alignment:item.place == 1 && item.repeat == 3 ? center : top;
             }
-            // A picture that fills its box is scaled to it, not tiled.
+            // A picture that fills its box is scaled to it, not tiled. What
+            // of it is cut away, or where it stands in the room left over,
+            // is as its position says: from the top left corner, from the
+            // middle, or from the middle of the top edge.
             if item.backdrop.width > 0 && item.fit > 0: Image {
                 source:item.backdrop; width:parent.width; height:parent.height;
                 image-fit:item.fit == 1 ? cover : item.fit == 2 ? contain : fill;
+                horizontal-alignment:item.place > 0 ? center : left;
+                vertical-alignment:item.place == 1 ? center : top;
             }
             if item.link != "": Rectangle {
                 accessible-role:button; accessible-label:item.label; accessible-description:item.link;
@@ -531,7 +538,13 @@ export component Desktop inherits Window {
     in-out property <bool> mail-original;
     // Something in the open message is another colour when it is adapted:
     // known with the page itself, so the bar that says so comes with it.
-    out property <bool> mail-adaptable: root.body-blocks.length > 0 && root.body-blocks[0].doc > 0 && root.body-blocks[0].page.adapted;
+    // Any page of it: a model asked for a row it does not have gives an empty one.
+    out property <bool> mail-adaptable: root.body-blocks[0].page.adapted || root.body-blocks[1].page.adapted
+        || root.body-blocks[2].page.adapted || root.body-blocks[3].page.adapted;
+    // At the width the pane has, something painted lies over a link that
+    // shows one site and leads to another: the page says so itself.
+    out property <string> covered-shown: root.body-blocks[0].page.covered-shown;
+    out property <string> covered-target: root.body-blocks[0].page.covered-target;
     // The reading pane reports its width so the message is laid out for it.
     callback mail-width(length);
     // How far the top of the open message is above the top of the pane.
@@ -2400,10 +2413,25 @@ export component Desktop inherits Window {
                             // The dark theme turned the light surfaces of the message dark.
                             // The bar is there with the message, in either state at one
                             // height, so that turning the colours back moves nothing.
-                            if root.focus-open && root.dark && root.adapt-mail && root.mail-adaptable && !root.junk-message: InfoBar {
+                            // A link under something painted over it, found at this width
+                            // of the pane and at none of those tried when the message was
+                            // judged. Not said twice when the message is warned of already.
+                            if root.focus-open && root.covered-shown != ""
+                                && !(root.blocked-pictures && root.picture-warning.kind == "link"): InfoBar {
+                                emphasized: true;
+                                wrap: true;
+                                message: @tr("Something in this message covers part of a link. The link shows {} but opens {}.", root.covered-shown, root.covered-target);
+                                rtl: root.rtl;
+                            }
+                            // Junk is adapted like any other message, and has the bar too.
+                            if root.focus-open && root.dark && root.adapt-mail && root.mail-adaptable: InfoBar {
                                 icon: @image-url("icons/contrast.svg");
                                 stack: true;
                                 message: root.mail-original ? @tr("This message is shown in its original colors.") : @tr("Colors were adapted to the dark theme.");
+                                // The bar is as high, and its button as wide, as the longer
+                                // of its two states needs: turning the colours moves nothing.
+                                message-other: root.mail-original ? @tr("Colors were adapted to the dark theme.") : @tr("This message is shown in its original colors.");
+                                action1-other: root.mail-original ? @tr("Show original colors") : @tr("Adapt colors");
                                 rtl: root.rtl;
                                 action1-text: root.mail-original ? @tr("Adapt colors") : @tr("Show original colors");
                                 action1-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
@@ -2552,8 +2580,10 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
                                 Label{text:@tr("Adapt message colors in the dark theme");color:Colors.body;}
-                                Action{text:@tr("Off");primary:!root.adapt-mail;trigger=>{root.toggle-adapt-mail(false);}}
-                                Action{text:@tr("On");primary:root.adapt-mail;trigger=>{root.toggle-adapt-mail(true);}}
+                                Action{text:@tr("Off");primary:!root.adapt-mail;checkable:true;checked:!root.adapt-mail;
+                                    hint:@tr("Keep the colors of messages in the dark theme");trigger=>{root.toggle-adapt-mail(false);}}
+                                Action{text:@tr("On");primary:root.adapt-mail;checkable:true;checked:root.adapt-mail;
+                                    hint:@tr("Adapt the colors of messages to the dark theme");trigger=>{root.toggle-adapt-mail(true);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}

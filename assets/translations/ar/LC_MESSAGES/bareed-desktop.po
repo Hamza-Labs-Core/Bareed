@@ -3751,3 +3751,12 @@ msgstr "عرض هذه الرسالة بالألوان التي اختارها م
 
 msgid "Adapt message colors in the dark theme"
 msgstr "تعديل ألوان الرسائل في المظهر الداكن"
+
+msgid "Something in this message covers part of a link. The link shows {} but opens {}."
+msgstr "شيء في هذه الرسالة يغطي جزءًا من رابط. يظهر في الرابط {} لكنه يفتح {}."
+
+msgid "Keep the colors of messages in the dark theme"
+msgstr "إبقاء ألوان الرسائل كما هي في المظهر الداكن"
+
+msgid "Adapt the colors of messages to the dark theme"
+msgstr "تعديل ألوان الرسائل لتناسب المظهر الداكن"

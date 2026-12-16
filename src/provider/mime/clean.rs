@@ -178,13 +178,17 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
             elements.push(("body".into(), rule));
         }
     }
+    // A rule is stored under the name of an element, and a name is
+    // letters and digits: nothing a sender writes is stored under another
+    // key, such as the one the doctype is stored under below.
+    elements.retain(|(tag, _)| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()));
     for (tag, value) in &elements {
         copy.push_str(&format!(r#"<span data-reader="{tag}:{value}"></span>"#));
     }
     // The doctype does not survive sanitization. What it says about how
     // tables take their text does: it is one more rule ahead of the copy.
     if remote && crate::pictures::mail::quirky(html) {
-        copy.push_str(r#"<span data-reader="quirks:1"></span>"#);
+        copy.push_str(r#"<span data-reader="!quirks:1"></span>"#);
     }
     let cleaned = ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {

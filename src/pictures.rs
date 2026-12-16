@@ -4436,6 +4436,30 @@ pub(crate) fn render_failed_fixture(w: &mut crate::workspace::Workspace, ui: &De
     install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }
 
+/// The same with a picture a test painted itself, in every remote place.
+#[cfg(test)]
+pub(crate) fn render_painted_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request, picture: &image::RgbaImage) {
+    let (mut blocks, structured) = (job.prepared.blocks.clone(), job.prepared.structured);
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    for b in blocks.iter_mut().filter(|b| https(&b.src)) {
+        b.pixels = CachedImage::new(bytes.get_ref());
+    }
+    let banner = BannerState {
+        blocked: false,
+        trusted: false,
+        known_sender: false,
+        sender: String::new(),
+        block_reason: None,
+        detail: None,
+        authorship: Authorship::Unknown,
+        is_junk: false,
+        failed_pictures: false,
+        enriched_policy: None,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
+}
+
 /// The picture worker's answer once the reader allowed pictures.
 #[cfg(test)]
 pub(crate) fn render_allowed_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request, size: (u32, u32)) {

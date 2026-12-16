@@ -6,6 +6,44 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twenty-first review
+
+Both reviewers said FIX on `593ac33`. Its CI run, 49729438224, failed on every system: 1215 tests passed and 9 failed on Ubuntu. All six failures of round 19 were gone. The nine were all tests of round 20:
+
+| Test | Why it failed | Change |
+|------|---------------|--------|
+| eight of `mail::twentieth::*` | `row_at` set up the test platform every time it was called, and the second call in a test panicked: "platform already initialized". No assertion of these tests was reached | The platform is set up once for a thread (`ready()`). **What these tests assert has still never run** |
+| `view_tests::twentieth_08_*` | The dark newsletter had 4550 white pixels: the letters of its white heading | The count leaves out the places where the page draws letters or a picture. The adapted light newsletter had passed: no white pixel on its first dark frame |
+
+What changed in this round, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| P1-1 | A pulled picture that says only its width, or only its height, was laid out with no room, covered nothing, and cleared the link it would cover once loaded | Fail closed: when a pulled picture does not say both, no link is cleared (`uncover`) | `mail::twenty_first::twenty_first_01_*`: width only, height only, neither, a width in the style, and the picture inside a pulled box |
+| P1-2 | A message most of whose text stood on dark surfaces was left alone whole, white foot and all | The rule for a whole message is gone. Each surface is decided for itself: dark or strongly coloured ones stay, light ones turn. The bar comes whenever something turned | `twenty_first_02_*` with `mail::MIXED`, artwork blocked and loaded |
+| P1-3 | Text was held against `adapted(bg)` where the page paints `adapted_page(bg)`; a middling grey was made lighter | The painted surface is found once for an item (`painted` in `paint`) and both the box and the text on it use it. A text on the page's own colour is on the page unless a box of that colour holds it. `adapted` never returns a lighter colour than it was given. `legible` lightens the ink, and where no lighter ink reaches the contrast it takes black or white, whichever is read better: one of them always reaches 4.5 to 1 | `twenty_first_03_*`: `#777` under black as page and as card, `#5c5c5c` under white, and the rule over twelve surfaces and six inks |
+| P2-4 | The shape tests of round 19 passed when nothing covered the link | `assert!(over)` before `assert!(known)`, with where every box is in the message | `fifteenth_08`. **Not run: a fixture that does not cover its link will fail here and is then the next thing to mend** |
+| P2-5 | Covers were looked for at five widths only | The pane looks again at the page it laid out (`covered_here`): a link the parser marked and the five widths cleared, with something painted over it within 2 px on this page, is read as a covered link; a mismatch goes with the page (`covered-shown`, `covered-target`) and a bar says "Something in this message covers part of a link. The link shows … but opens …" | `twenty_first_05_*`: a link at the right edge and a cover 712 px from the left, which meet only near 800 |
+| P2-6 | The games fixture was not composed like the newsletter | `mail::REPLAY`: a tall green hero with artwork from the top, a logo in the middle, a line by name, a title of three lines in capitals at 56 px, copy set in, an inset button, and a foot of logo and words. Measured | `twenty_first_06_*` |
+| P2-7 | A picture that covers or fits its box ignored its position | The scaled picture is aligned by `place` both ways | `view_tests::twenty_first_07_*`: artwork green, red and blue from the top down, and the pixels of the window |
+| P2-8 | The bar about colours changed its height and its button's width with its words | `InfoBar` takes the other message and the other caption and keeps room for the longer of each | `view_tests::twenty_first_08_*`: English and Arabic, four widths, every frame |
+| P2-9 | Room kept over one message stayed over the next in a conversation | `held-room` is cleared whenever another record is shown | `view_tests::twenty_first_09_*` |
+| P2-10 | "Show original colors" was not offered on junk, and only the first page was asked | The bar is there for junk too, and asks the first four rows of the message | `twenty_first_08_*` (junk) |
+| P3 | The quirks mark could be written by a sender's rule for an element named `quirks` | The key is `!quirks`, and only rules named by letters and digits are stored | `twentieth_02` |
+| P3 | `<!DOCTYPE html PUBLIC>` was read as standard | A doctype that says `public` or `system` and quotes nothing, one whose quote does not close, and one with anything else after its name, is quirks | `twentieth_02` |
+| P3 | `readable()` was worked out at every paint | Kept by colour, surface and contrast, for a thread | none |
+| P3 | Off and On in Appearance said only "Off" and "On" | Each has a name that says what it does and says whether it is chosen | none |
+| P3 | A notice closer to a social network's | `mail::NOTICE`: logo, paragraphs 20 px apart, blue links in the sentences, a foot in one column | `twenty_first_p3_*` |
+
+Limits, said plainly:
+
+- Nothing was run here. The geometry in `twenty_first_05`, `_06`, `_p3` and the pixel test of `_07` is reckoned by hand, on top of round 20's tests that have never run either. Several are likely to need their numbers mended.
+- P2-5: the bar warns; it does not block pictures that have loaded, and it does not take the cover away. The link is read with no sender's own domain excused. It looks at the wide or narrow page the pane is showing, each time that page is laid out.
+- P1-1 marks more than before: any pulled picture without both sizes keeps every link before it marked. Only a link that also shows one site and leads to another is warned of.
+- P1-2: a light button on a dark message turns dark with the rest. Strong colours stay.
+- P2-8: the test does not prove that one of its widths is on the boundary where the button goes under the words.
+- Not done: links matched by which anchor they are and not by their address in `uncover`; the order a screen reader goes through the toolbar in `sixteenth_05`; Arabic keyboard traversal of the colour bar; a message opened directly in the dark theme as a test of its own (the first dark frame is tested by turning the theme).
+
 ## Twentieth review — Outlook parity
 
 The reader put two newsletters beside new Outlook, one from a social network and one from a games shop, and said Bareed was still bad beside it. Their screenshots were looked at and are not in the repository; the two fixtures, `mail::SOCIAL` and `mail::GAMES`, are written for this round and carry made-up names only. The build the reader compared was the released one, with the renderer of `main`; some of what they saw was already different on this branch, and is said so below.

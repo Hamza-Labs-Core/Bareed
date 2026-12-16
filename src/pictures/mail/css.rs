@@ -1200,6 +1200,14 @@ pub(crate) fn mode(html: &str) -> Mode {
     } else {
         (None, None)
     };
+    // A doctype that says `public` or `system` and then names nothing in
+    // quotes, one whose quote never closes, and one that says anything
+    // else after its name, is no doctype a browser follows: quirks.
+    let named = ids.starts_with("public") || ids.starts_with("system");
+    let open_quote = tail.contains(['"', '\'']);
+    if !ids.is_empty() && (!named || quoted.is_empty() || open_quote) {
+        return Mode::Quirks;
+    }
     const QUIRKY: &[&str] = &[
         "+//silmaril//dtd html pro v0r11 19970101//",
         "-//as//dtd html 3.0 aswedit + extensions//",
