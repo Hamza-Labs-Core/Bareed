@@ -584,6 +584,19 @@ impl Map {
             .collect()
     }
 
+    /// The room the words of the links in a run take, in the page: one
+    /// box for each line a link is on, and on a line one for each stretch
+    /// where words that run the other way stand between its words. No
+    /// box holds words that are not of a link.
+    pub(crate) fn linked_marks(item: &Item, leaf: &Leaf, shaped: &mut Shaped) -> Vec<[f32; 4]> {
+        let run = Run::new(item, leaf, shaped, &mut Links::default());
+        let mut out = Vec::new();
+        for (_, from, to) in run.linked() {
+            run.marks(from, to, f32::NEG_INFINITY, f32::INFINITY, &mut out);
+        }
+        out
+    }
+
     /// Where each line of a run is underlined: one rule under the ink of
     /// every line.
     pub(crate) fn rules(item: &Item, leaf: &Leaf, shaped: &mut Shaped, metrics: super::text::Metrics) -> Vec<[f32; 4]> {

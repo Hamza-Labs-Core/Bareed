@@ -1103,7 +1103,10 @@ impl Style {
                 self.lines = [true; 4];
                 self.stroke = [Some(0x808080); 4];
             }
-            "a" => self.button = false,
+            // An anchor that is a link starts over. One that only names a
+            // place in the page is no link and ends nothing of the link
+            // it stands in.
+            "a" if tag.attrs.iter().any(|a| &*a.name.local == "href") => self.button = false,
             "pre" => {
                 self.pre = true;
                 self.nowrap = true;
@@ -1706,19 +1709,22 @@ impl Flow {
                     }
                     if self.run.is_none() {
                         self.run = Some(style);
-                        self.link = self.active_link.clone();
-                        self.run_anchor = self.anchor;
-                    } else if t.chars().any(shows) {
-                        // Words of another link, or of none, in a run that
-                        // began in a link: the run is not that link.
-                        if self.link != self.active_link {
+                    }
+                    if t.chars().any(shows) {
+                        if !self.inked {
+                            // The first words of the run say what link it
+                            // is: space before them is of no link.
+                            self.link = self.active_link.clone();
+                            self.run_anchor = self.anchor;
+                            self.inked = true;
+                        } else if self.link != self.active_link {
+                            // Words of another link, or of none, in a run
+                            // that began in a link: the run is not that link.
                             self.link.clear();
                             self.run_anchor = 0;
                         } else if self.run_anchor != self.anchor {
                             self.run_anchor = 0;
                         }
-                    }
-                    if t.chars().any(shows) {
                         self.spanned();
                     }
                     self.verbatim = true;

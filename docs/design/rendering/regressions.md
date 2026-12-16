@@ -6,6 +6,37 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twenty-fifth review
+
+Both reviewers said FIX on `dfa0013`, whose run 49801269247 was green on all three systems.
+
+### The merge of `main` at v0.6.38
+
+`origin/main` (`0afe4ef`) was merged in, with four files to settle. Nothing under `website/` differs from `main`, and no scope is asked of a provider that `main` does not ask.
+
+| File | What is kept |
+|------|--------------|
+| `bareed-desktop.po` (Arabic) | Both sets of messages |
+| `src/main.rs` | Both settings, `show_contact_photos` and `adapt_mail`, loaded and saved |
+| `src/pictures.rs` | `main`'s `suspicion_reason` and its test of the reader's own mail (`own_sender` and the role of the folder), with this branch's `links_unchecked`, `deceptive`, `early_block` and `keep_room`. `suspicion_reason` is also asked for every row of a list, so it reads a link as it is written, which costs no layout. The page a message is read in is judged after it by what it shows as well (`deceptive`), which finds all that the first finds: a link that deceives only by how the page is laid out blocks the pictures of the open message and is warned of there, and does not by itself mark the row in the list |
+| `src/ui/desktop.slint` | Both of what a change of form puts away: the menu of the message, and the focus of the recipients. An open menu of the message now counts as lying over the maximize button |
+
+### Findings
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P1-1 a covered run that is painted plain | A link with words in two runs, the first drawn as a link and the second painted plain: the plain run gave no stretch of linked words and was passed over, covered or not, and the first run cleared the link | A run that has words of a link and gives no stretch of them covers every link in it when something lies over its letters, and clears none when nothing does. And an anchor that only names a place (`<a name>`) no longer ends the button it stands in | `twenty_fifth_1_*`, both shapes, in the trial and on the page at the pane's width |
+| P1-2 pictures of unknown height that were passed over | In a box that says how high it is, or how high at least, which takes the picture's growth into itself and moves the link in it; in rows that are in no table, as in a table laid out as a block; with a height of nothing written | Such a box with a link and a picture of unknown room in it keeps the marks. Whatever holds rows is a table for this, and so is the page. A height or a width of nothing is not a known one | `twenty_fifth_2_*`: `height`, `min-height`, a block table with a cell of two rows, `height:0px`; and a box of set height with no picture, which is cleared |
+| P2 the surface behind a dimmed link, over lines | It was one box around all the words of the link: around a link that goes over the end of a line, or stands among words that run the other way, that box holds other words | One box for each line the link is on, and for each stretch of it on a line (`linked_marks`). What a screen reader is told of the link is still one box | `twenty_fifth_3_*`: a link over three lines, and one in two stretches from right to left |
+| P3 pictures laid side by side one way on a page shown smaller | The copies keep their size while the box does not, and the picture was still taken to hide the surface where it would at full size | On a page shown smaller such a picture is not taken to hide the surface | none of its own |
+| P3 space before a preformatted link | The run was begun by the space, as no link | The first words of the run say what link it is | `twenty_fifth_5_*` |
+
+### Limits that are known and stay
+
+- A link that has words in a run painted plain is never cleared by that run: only what lies over it is known, not which of its words are the link's.
+- A box with a set height, a link and a picture of unknown height in it keeps the marks of a message that has a painted pulled box after it, wherever in the box the two are.
+- Pictures laid side by side one way are not made smaller with a page shown smaller.
+
 ## Twenty-fourth review
 
 Both reviewers said FIX on `ac7e709`, whose run 49792626375 was green on all three systems. `origin/main` at v0.6.37 was merged in first: the one conflict was in `src/ui/desktop.slint`, where this branch has the canvas of a message and `main` the bounds of the maximize button at the same place, and both are kept. Nothing under `website/` differs from `main`.
