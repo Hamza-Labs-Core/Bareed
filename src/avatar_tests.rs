@@ -7603,6 +7603,7 @@ fn r5_05_avatar_accessibility_labels_and_single_domain_verification_announcement
         let ui = crate::Desktop::new().unwrap();
         crate::i18n::apply_ui_lang(&ui);
         ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+        ui.set_profile_loaded(true);
         ui.set_has_account(true);
         ui.set_mode("Mail".into());
         let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
@@ -8393,6 +8394,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         let ui = crate::Desktop::new().unwrap();
         crate::i18n::apply_ui_lang(&ui);
         ui.window().set_size(slint::LogicalSize::new(1280.0, 820.0));
+        ui.set_profile_loaded(true);
         ui.set_has_account(true);
         ui.set_mode("Mail".into());
 
@@ -9409,6 +9411,7 @@ fn r6_10_row_avatar_accessible_name_uses_entry_avatar_target_not_subtitle() {
     let ui = crate::Desktop::new().unwrap();
     crate::i18n::apply_ui_lang(&ui);
     ui.window().set_size(slint::LogicalSize::new(1280.0, 820.0));
+    ui.set_profile_loaded(true);
     ui.set_has_account(true);
     ui.set_mode("Mail".into());
     let mut w =
@@ -10645,19 +10648,17 @@ fn r8_04_reopening_message_while_prior_enrichment_slow_still_settles() {
         );
     }
 
-    // 3. Release the mock barrier and run both settlement closures on (&mut w, &ui):
-    // G1 drops on epoch mismatch, G3 settles M cleanly and fetches Mona's photo!
+    // 3. Release the mock barrier: stale G1 exits early on epoch mismatch, and G3 delivers
+    // its settlement closure which settles M cleanly and fetches Mona's photo!
     {
         let (lk, cv) = &*gate;
         *lk.lock().unwrap() = true;
         cv.notify_all();
     }
-    for _ in 0..2 {
-        let settle = settle_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("R8-4: expected settlement closures for G1 and G3");
-        settle(&mut w, &ui);
-    }
+    let settle = settle_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("R8-4: expected settlement closure for reopened M (G3)");
+    settle(&mut w, &ui);
     assert!(loader.wait_idle(Duration::from_secs(5)));
     for (a, addr, av, ts, g, pv, pr, evict) in std::mem::take(&mut *delivered.lock().unwrap()) {
         w.apply_avatar_stamped(&a, &addr, av, ts, g, pv, pr, evict, &ui);
