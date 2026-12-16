@@ -1,0 +1,73 @@
+{
+ "width": 680,
+ "height": 194,
+ "images": [
+  {
+   "x": 230,
+   "y": 20,
+   "w": 220,
+   "h": 70
+  },
+  {
+   "x": 270,
+   "y": 114,
+   "w": 140,
+   "h": 60
+  }
+ ],
+ "texts": [],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 194,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 230,
+   "y": 20,
+   "w": 220,
+   "h": 70,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    4,
+    4,
+    4,
+    4
+   ],
+   "stroke": "#e63946",
+   "radius": 0
+  },
+  {
+   "x": 270,
+   "y": 114,
+   "w": 140,
+   "h": 60,
+   "tag": "img",
+   "bg": "#a8dadc",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#f2f2f2"
+}

@@ -398,7 +398,10 @@ impl Cache {
 
 #[derive(Clone)]
 pub struct Block {
+    /// The parsed message this block is a leaf of, when it was laid out.
+    doc: Option<std::sync::Arc<mail::Document>>,
     style: mail::Style,
+    link: String,
     text: String,
     is_markdown: bool,
     src: String,
@@ -418,6 +421,9 @@ impl Block {
     }
 
     pub fn display(self) -> crate::BodyBlock {
+        // A standalone button has a native click target. Never feed its URL
+        // to the Markdown parser or expose generated markup on parse failure.
+        let native = !self.link.is_empty() && (self.style.button || self.style.undecorated);
         let raw_text = if self.text.chars().any(crate::bidi::is_bidi_control) {
             crate::bidi::strip_bidi_controls(&self.text)
         } else {
@@ -428,14 +434,11 @@ impl Block {
         } else {
             self.label
         };
-        let text = self
-            .is_markdown
+        let text = (self.is_markdown && !native)
             .then(|| slint::StyledText::from_markdown(&raw_text).ok())
             .flatten()
-            .unwrap_or_else(|| slint::StyledText::from_plain_text(&raw_text));
+            .unwrap_or_else(|| slint::StyledText::from_plain_text(if self.is_markdown { &label } else { &raw_text }));
         crate::BodyBlock {
-            gap: 0,
-            cells: Default::default(),
             text,
             picture: self
                 .pixels
@@ -446,11 +449,14 @@ impl Block {
             font_px: self.font_px,
             failed: self.failed,
             rtl: self.rtl,
+            ..Default::default()
         }
     }
     pub fn plain_with_rtl(text: String, rtl: bool) -> Self {
         Self {
+            doc: None,
             style: Default::default(),
+            link: String::new(),
             label: text.clone(),
             text,
             font_px: 14,
@@ -463,6 +469,8 @@ impl Block {
     }
     pub fn from_json(b: &Value) -> Self {
         Self {
+            doc: None,
+            link: String::new(),
             style: Default::default(),
             text: crate::bidi::strip_bidi_controls(b["text"].as_str().unwrap_or("")),
             is_markdown: b["isMarkdown"].as_bool().unwrap_or(false),
@@ -530,12 +538,18 @@ fn source(tag: &html5ever::tokenizer::Tag) -> Option<&str> {
         .map(|a| a.value.as_ref())
         .filter(|s| !s.is_empty())
 }
+/// Forward recovery must only fetch parts that survive outgoing sanitization.
+pub(crate) fn outgoing_references(html: &str) -> std::collections::HashSet<String> {
+    references(&crate::provider::mime::outgoing(html))
+}
+
 pub fn references(html: &str) -> std::collections::HashSet<String> {
     let mut ids = std::collections::HashSet::new();
-    tokens(html, |token| {
+    mail::reader_tokens(html, |token| {
         if let Token::TagToken(tag) = token {
+            let bg = mail::background(&tag);
             if let Some(src) =
-                source(&tag).filter(|s| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")))
+                source(&tag).or(bg.as_deref()).filter(|s| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")))
             {
                 if let Ok(id) = percent_encoding::percent_decode_str(&src[4..]).decode_utf8() {
                     ids.insert(id.trim_matches(['<', '>']).to_ascii_lowercase());
@@ -554,11 +568,24 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// Send only textual runs in the detail answer. The worker owns the
+    /// The links of this layout, for the check of each against where it leads.
+    pub(crate) fn page(&self) -> PageLinks {
+        match self.blocks.iter().find_map(|b| b.doc.clone()) {
+            _ if !self.structured => PageLinks::Rich,
+            Some(doc) => PageLinks::Laid(doc),
+            None => PageLinks::Unread,
+        }
+    }
+
+    fn has_remote(&self) -> bool {
+        self.blocks.iter().any(|b| https(&b.src))
+    }
+
+    /// Reserve declared image geometry without decoding. The worker owns the
     /// original layout and resolves all sources, including local images.
     pub(crate) fn interim(&self) -> Option<Vec<Block>> {
         self.structured.then(|| {
-            self.blocks.iter().filter(|b| !b.text.is_empty()).cloned().collect()
+            self.blocks.iter().filter(|b| !b.text.is_empty() || (!b.src.is_empty() && mail::roomy(&b.style))).cloned().collect()
         })
     }
 }
@@ -1082,6 +1109,8 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
             return None;
         }
         return Some(vec![Block {
+            doc: None,
+            link: String::new(),
             style: Default::default(),
             label: crate::rich::plain(html),
             failed: false,
@@ -1111,9 +1140,11 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         if bytes > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
             return None;
         }
-        let label = crate::rich::plain(&piece.fragment);
+        let label = crate::rich::caption(&piece.fragment);
         blocks.push(Block {
+            doc: None,
             style: Default::default(),
+            link: String::new(),
             label,
             failed: false,
             font_px: piece.font_px,
@@ -1138,7 +1169,9 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
             let label = crate::rich::plain(html);
             let rtl = crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl());
             vec![Block {
+                doc: None,
                 style: Default::default(),
+                link: String::new(),
                 label,
                 font_px: 14,
                 failed: false,
@@ -1947,6 +1980,28 @@ fn scan_policy_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>
     scan
 }
 
+/// What the reader's own layout of the picture copy says of its links, so
+/// that judging a message does not parse it again.
+#[derive(Clone, Default)]
+pub(crate) enum PageLinks {
+    /// Nobody laid the copy out yet: it is parsed when it is judged.
+    #[default]
+    Unread,
+    /// It is shown as rich text, and has no page.
+    Rich,
+    Laid(std::sync::Arc<mail::Document>),
+}
+
+impl std::fmt::Debug for PageLinks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unread => "Unread",
+            Self::Rich => "Rich",
+            Self::Laid(_) => "Laid",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PolicyInput {
     pub account: String,
@@ -1968,6 +2023,12 @@ pub struct PolicyInput {
     pub has_policy_evidence: bool,
     pub own_sender: bool,
     pub html: String,
+    /// The copy the page is laid out from, when it is another than `html`.
+    /// Only this one has the pictures, and so what a blocked picture inside
+    /// a link says in the place of the words of that link.
+    pub picture_html: String,
+    /// The links of the page the reader laid out from `picture_html`.
+    pub(crate) page: PageLinks,
     pub is_junk: bool,
     /// Local user override set by "Not junk", suppressing stale provider spam
     /// flags (e.g. Outlook MAPI SCL >= 5 or Proton SpamScore / inbox junk mark)
@@ -2134,6 +2195,8 @@ pub fn policy_input_from_map(
         has_policy_evidence,
         own_sender: false,
         html: html.to_owned(),
+        picture_html: String::new(),
+        page: PageLinks::Unread,
         is_junk,
         not_junk_override,
         auth_headers,
@@ -3258,7 +3321,127 @@ fn is_file_extension(tld: &str) -> bool {
     )
 }
 
+/// Digits that run from right to left among letters that do not: the
+/// Arabic-Indic digits and the signs that go with them (bidi class AN).
+/// Like a letter of a right to left script, one of them between two
+/// names lets the second be drawn before the first.
+fn is_arabic_number(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0600..=0x0605
+            | 0x0660..=0x0669
+            | 0x066B..=0x066C
+            | 0x06DD
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x10D30..=0x10D39
+            | 0x10E60..=0x10E7E
+    )
+}
+
+/// The hosts a reader would take the words of a link to name. Text that
+/// runs from right to left is drawn in another order than it is written:
+/// a host written after such text can be drawn before it, with what was
+/// written first looking like its path. So the words are read twice: as
+/// written, and with every letter or digit that runs from right to left
+/// (bidi classes R, AL and AN) as a break.
 fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
+    let reorders = |c: char| crate::bidi::is_strong_rtl(c) || is_arabic_number(c);
+    let mut hosts = hosts_written(text);
+    if text.chars().any(reorders) {
+        let parted: String = text.chars().map(|c| if reorders(c) { ' ' } else { c }).collect();
+        for host in hosts_written(&parted) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
+
+/// Words that sites put in front of their own name. Before a country's
+/// ending they make no name of a site (`shop.us`, `en.us`, `go.to`).
+const FRONT_WORDS: &[&str] = &[
+    "www", "shop", "store", "en", "us", "eu", "uk", "ar", "m", "go", "my", "mail", "email", "news", "help", "support", "app", "apps", "web", "api", "cdn", "img",
+    "static", "blog", "docs", "dev", "secure", "login", "account", "accounts", "portal", "cloud", "console", "view", "click", "link", "links", "track", "info",
+];
+
+/// Sites that are known by one of those words on a country's ending.
+const FRONT_BRANDS: &[&str] = &["mail.ru", "web.de", "mail.de", "email.it", "m.me", "go.jp"];
+
+/// An ending a reader takes for the end of a site's name: the old general
+/// ones, and those of countries with what stands under them (`co.uk`,
+/// `com.sa`, `paypal.de`, `du.ae`). The newer endings (`aws`, `cloud`,
+/// `dev`, `support`, `store`, `email`) are also words that sites put in
+/// front of their own name, and a front that ends in one is no name to a
+/// reader. Before a bare country ending, one of those words alone
+/// (`shop.us`) is as likely a part of a longer name, and is left out.
+fn site_ending(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    let last = parts.last().copied().unwrap_or("");
+    if matches!(last, "com" | "net" | "org" | "edu" | "gov" | "mil" | "int" | "info" | "biz") {
+        return parts.len() >= 2;
+    }
+    last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()) && (parts.len() >= 3 || (parts.len() == 2 && (!FRONT_WORDS.contains(&parts[0]) || FRONT_BRANDS.contains(&name))))
+}
+
+/// What is left of each name in these words when its end is covered: the
+/// front of the name, cut at or before the place where the domain it
+/// really belongs to begins. `www.bank-example.com.x.io` belongs to
+/// `x.io`, and with that covered reads `www.bank-example.com`. The first
+/// part of that domain is also cut at each hyphen, for a cover that ends
+/// inside it: `www.bank-example.com-x.io` reads `www.bank-example.com`.
+/// A front counts only if it ends as a reader expects a site to end
+/// ([`site_ending`]): `console.aws.amazon.com` and `shop.store-locator.com`
+/// have none. The name is taken out of the word first, so an address is
+/// cut as its host and not as written, and every front has to be a name
+/// by the same rules as any other word.
+fn fronts_of_names(words: &str) -> String {
+    let mut fronts = String::new();
+    for host in hosts_written(words) {
+        let parts: Vec<&str> = host.split('.').collect();
+        let own = registrable_domain(&host).split('.').count();
+        if parts.len() > 16 || own > parts.len() {
+            continue;
+        }
+        let before = parts.len() - own;
+        // Each front of this name, and whether it was cut at a hyphen.
+        let mut cuts: Vec<(String, bool)> = (2..=before).map(|cut| (parts[..cut].join("."), false)).collect();
+        if before >= 1 {
+            let first = parts[before];
+            cuts.extend(first.match_indices('-').filter(|(at, _)| *at > 0).map(|(at, _)| (format!("{}.{}", parts[..before].join("."), &first[..at]), true)));
+        }
+        let mut found: Vec<String> = Vec::new();
+        for (front, cut_at_hyphen) in cuts {
+            if !site_ending(&front) {
+                continue;
+            }
+            // Honest sites have names like `info-center`: a cut at a hyphen
+            // counts only where it leaves one of the endings most taken for a site's.
+            if cut_at_hyphen && ["info", "biz", "int", "mil"].iter().any(|end| front.ends_with(&format!(".{end}"))) {
+                continue;
+            }
+            // A leading `www.` makes a name of anything: without it the
+            // front is a name only if it ends as names do.
+            let front = front.strip_prefix("www.").unwrap_or(&front);
+            if !hosts_written(front).is_empty() && !found.iter().any(|known| known == front) {
+                found.push(front.to_owned());
+            }
+        }
+        // `bank-example.co` beside `bank-example.co.uk` is the same name read
+        // short of its country: only the whole of it is a name.
+        let whole = |short: &String| found.iter().any(|long| long.strip_prefix(short.as_str()).is_some_and(|rest| rest.len() == 3 && rest.starts_with('.')));
+        for front in found.iter().filter(|front| !whole(front)) {
+            if fronts.len() + front.len() < 2 * LINK_TEXT_LIMIT {
+                fronts.push_str(front);
+                fronts.push(' ');
+            }
+        }
+    }
+    fronts
+}
+
+fn hosts_written(text: &str) -> Vec<String> {
     let cleaned = strip_format_chars(text);
     let mut hosts = Vec::new();
     for raw in cleaned.split_whitespace() {
@@ -3334,6 +3517,7 @@ fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
     hosts
 }
 
+#[cfg(test)]
 fn push_bounded(buf: &mut String, chunk: &str, limit: usize) {
     if buf.len() >= limit {
         return;
@@ -3349,9 +3533,6 @@ fn push_bounded(buf: &mut String, chunk: &str, limit: usize) {
         buf.push_str(&chunk[..cut]);
     }
 }
-
-/// Maximum number of `<a>` links inspected per message for domain mismatch.
-const MAX_LINKS_TO_CHECK: usize = 256;
 
 /// Unwraps tightly-scoped, validated provider Safe Links / redirect wrappers to
 /// their embedded destination host so legitimate links wrapped by Microsoft Safe
@@ -3432,9 +3613,11 @@ pub(crate) struct LinkMismatch {
 }
 
 /// What a suspicious-message warning names so it can say exactly why.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WarningDetail {
     Link(LinkMismatch),
+    /// The message is too long for all its links to be read.
+    Unchecked,
     /// An unrelated organization relayed the message; `org` is empty when the
     /// headers do not name it.
     Tenant { org: String, domain: String },
@@ -3480,10 +3663,23 @@ pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str
     if old_html == new_html {
         return false;
     }
+    // Links nobody read hold a message as a deceptive one does.
+    if links_unchecked(old_html) != links_unchecked(new_html) {
+        return true;
+    }
     let sender_dom = address_domain(sender).filter(|d| !is_shared_mailbox_domain(d));
     let own = sender_dom.as_deref();
-    first_link_mismatch(old_html, None) != first_link_mismatch(new_html, None)
-        || first_link_mismatch(old_html, own) != first_link_mismatch(new_html, own)
+    // A link is read as the picture policy reads it, which is what decides
+    // whether a logo is shown: as the page shows it, and as it is written.
+    // Each copy is laid out once, and only when the two differ.
+    let read = |html: &str| -> [Option<LinkMismatch>; 2] {
+        let Some(bounded) = linked(html) else { return [None, None] };
+        let anchors = mail::anchors(bounded);
+        [None, own].map(|domain| {
+            anchors.as_deref().and_then(|anchors| shown_mismatch_in(anchors, domain)).or_else(|| written_link_mismatch(bounded, domain))
+        })
+    };
+    read(old_html) != read(new_html)
 }
 
 #[cfg(test)]
@@ -3492,7 +3688,24 @@ fn link_domain_mismatch(html: &str) -> bool {
 }
 
 /// Keep the first deceptive pair so the warning describes exactly what blocked pictures.
+///
+/// A link is judged by what the reader sees in it. The page is asked first:
+/// its parser gives the words and the stand-in of every link as it draws
+/// them, with hidden text left out and space set as the page sets it. The
+/// markup is then read once more as written, which is what the rich text
+/// shows when the page is not laid out, and it knows nothing of styles.
+/// Either one finding a link that names another site is enough.
+///
+/// The work is bounded by [`HTML_LIMIT`] alone: every link and every word
+/// under it is read. [`links_unchecked`] says when a copy is over it.
+#[cfg(test)]
 fn first_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
+    let bounded = linked(html)?;
+    shown_link_mismatch(bounded, sender_domain).or_else(|| written_link_mismatch(bounded, sender_domain))
+}
+
+/// The part of a copy that is read for its links. None: it has no link.
+fn linked(html: &str) -> Option<&str> {
     let bounded = if html.len() > HTML_LIMIT {
         let mut cut = HTML_LIMIT;
         while cut > 0 && !html.is_char_boundary(cut) {
@@ -3502,68 +3715,492 @@ fn first_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMi
     } else {
         html
     };
-    if !bounded
-        .as_bytes()
-        .windows(2)
-        .any(|w| w[0] == b'<' && matches!(w[1], b'a' | b'A'))
-    {
-        return None;
+    // A copy with a tag too crowded to read is not read: it is told as unchecked.
+    (has_anchor(bounded) && !crowded_tag(bounded)).then_some(bounded)
+}
+
+/// A tag with more parts than this is not read for a link: the reader of
+/// tags compares every attribute of a tag with every other.
+const TAG_PARTS: usize = 512;
+
+/// The states of a tag after its `<`, as the HTML standard names them, and
+/// where each byte leads from each.
+mod tag {
+    // The states of a tag after its `<`, as the HTML standard names them.
+    pub(super) const NAME: usize = 0; // tag name
+    pub(super) const BEFORE: usize = 1; // before attribute name
+    pub(super) const ATTR: usize = 2; // attribute name
+    pub(super) const AFTER: usize = 3; // after attribute name
+    pub(super) const VALUE: usize = 4; // before attribute value
+    pub(super) const DOUBLE: usize = 5; // attribute value, double-quoted
+    pub(super) const SINGLE: usize = 6; // attribute value, single-quoted
+    pub(super) const BARE: usize = 7; // attribute value, unquoted
+    pub(super) const QUOTED: usize = 8; // after attribute value, quoted
+    pub(super) const SLASH: usize = 9; // self-closing start tag
+    pub(super) const END: usize = 10;
+    // Where a byte leads from a state, and whether a name begins with it.
+    pub(super) fn step(state: usize, b: u8) -> (usize, u32) {
+        let space = matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+        match state {
+            NAME => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (NAME, 0),
+            },
+            // A `=` where a name may begin is the first letter of one.
+            BEFORE => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+            ATTR => match b {
+                _ if space => (AFTER, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                b'=' => (VALUE, 0),
+                _ => (ATTR, 0),
+            },
+            AFTER => match b {
+                _ if space => (AFTER, 0),
+                b'/' => (SLASH, 0),
+                b'=' => (VALUE, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+            // A quote opens a value only here: anywhere else it is a letter.
+            VALUE => match b {
+                _ if space => (VALUE, 0),
+                b'"' => (DOUBLE, 0),
+                b'\'' => (SINGLE, 0),
+                b'>' => (END, 0),
+                _ => (BARE, 0),
+            },
+            DOUBLE => (if b == b'"' { QUOTED } else { DOUBLE }, 0),
+            SINGLE => (if b == b'\'' { QUOTED } else { SINGLE }, 0),
+            BARE => match b {
+                _ if space => (BEFORE, 0),
+                b'>' => (END, 0),
+                _ => (BARE, 0),
+            },
+            QUOTED => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+            // After a slash that closes nothing, a name may begin.
+            _ => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+        }
     }
-    let mut current_href_host: Option<String> = None;
-    let mut link_text = String::new();
-    let mut links_checked = 0usize;
+}
+
+/// Every `<` of this copy that starts a tag with more than [`TAG_PARTS`]
+/// attribute names, from the last to the first, until `found` says stop.
+///
+/// A reader of tags may take any `<` before a letter for the start of a
+/// tag, depending on what it is in: a comment, a script, a title. Which it
+/// is in is not reckoned here. Every such `<` is counted as if it were a
+/// start, by the states a tag goes through once it has started, which are
+/// the same wherever it stands. The copy is read once from its end: for
+/// each place and each state, how many names begin from there to the end
+/// of the tag is what it is at the next place, and one more where a name
+/// begins.
+fn crowded_starts(html: &str, mut found: impl FnMut(usize) -> bool) {
+    use tag::*;
+    let bytes = html.as_bytes();
+    // A crowded tag is longer than twice its parts: a shorter copy has none.
+    if bytes.len() <= 2 * TAG_PARTS {
+        return;
+    }
+    // What each byte does to each state is worked out once: a long copy
+    // is then read by looking that up, a byte at a time.
+    static STEPS: std::sync::OnceLock<Vec<[(u8, u8); END]>> = std::sync::OnceLock::new();
+    let steps = STEPS.get_or_init(|| {
+        (0..=255u8)
+            .map(|b| {
+                let mut row = [(0u8, 0u8); END];
+                for (state, to) in row.iter_mut().enumerate() {
+                    let (next, begins) = step(state, b);
+                    *to = (next as u8, begins as u8);
+                }
+                row
+            })
+            .collect()
+    });
+    let mut names = [0u32; END + 1];
+    for at in (0..bytes.len()).rev() {
+        let b = bytes[at];
+        let row = &steps[b as usize];
+        let mut here = [0u32; END + 1];
+        for (count, (next, begins)) in here.iter_mut().zip(row) {
+            *count = names[*next as usize].saturating_add(u32::from(*begins));
+        }
+        names = here;
+        // A letter after `<` or `</` is the first of a tag's name.
+        if b.is_ascii_alphabetic() && names[NAME] as usize > TAG_PARTS {
+            let start = match (at.checked_sub(1).map(|i| bytes[i]), at.checked_sub(2).map(|i| bytes[i])) {
+                (Some(b'<'), _) => Some(at - 1),
+                (Some(b'/'), Some(b'<')) => Some(at - 2),
+                _ => None,
+            };
+            if let Some(start) = start {
+                if !found(start) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Some tag of this copy has more than [`TAG_PARTS`] attributes, whatever
+/// the reader of tags is in when it comes to it.
+pub(crate) fn crowded_tag(html: &str) -> bool {
+    let mut crowded = false;
+    crowded_starts(html, |_| {
+        crowded = true;
+        false
+    });
+    crowded
+}
+
+/// The copy with every crowded tag cut down to its name: `<p a b c …>`
+/// becomes `<p>`, and `</style a b c …>` becomes `</style>`, so that what
+/// the tag opened or closed is still opened or closed and only its
+/// attributes are gone. A copy with no such tag is given back as it is.
+///
+/// This changes what a reader of tags makes of the copy where the crowded
+/// tag was not a tag to it: inside a script or a comment, text that looked
+/// like a crowded tag is cut down too, and a script may end elsewhere than
+/// it did. That is taken: the copy is cleaned after this, and nothing of a
+/// script or a comment is kept. What is cut away may leave another tag
+/// crowded that was not, where one began inside the other; the copy is
+/// read again until none is, and after a few rounds whatever is left is
+/// made text, which can leave none.
+pub(crate) fn uncrowded(html: &str) -> std::borrow::Cow<'_, str> {
+    use tag::*;
+    let mut copy = std::borrow::Cow::Borrowed(html);
+    for _ in 0..4 {
+        let mut starts = Vec::new();
+        crowded_starts(&copy, |start| {
+            starts.push(start);
+            true
+        });
+        if starts.is_empty() {
+            return copy;
+        }
+        let bytes = copy.as_bytes();
+        let mut cut = String::with_capacity(copy.len());
+        let mut from = 0;
+        for start in starts.into_iter().rev() {
+            // A start inside a tag already cut away went with it.
+            if start < from {
+                continue;
+            }
+            let closing = bytes.get(start + 1) == Some(&b'/');
+            let named = start + 1 + usize::from(closing);
+            let name = named + bytes[named..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+            // To the end of the tag, as its states say where that is.
+            let (mut state, mut end) = (NAME, name);
+            while end < bytes.len() && state != END {
+                state = step(state, bytes[end]).0;
+                end += 1;
+            }
+            cut.push_str(&copy[from..start]);
+            cut.push_str(if closing { "</" } else { "<" });
+            cut.push_str(&copy[named..name]);
+            cut.push('>');
+            from = end;
+        }
+        cut.push_str(&copy[from..]);
+        copy = cut.into();
+    }
+    let mut starts = Vec::new();
+    crowded_starts(&copy, |start| {
+        starts.push(start);
+        true
+    });
+    if starts.is_empty() {
+        return copy;
+    }
+    // The letters put in the place of a `<` are letters to every state
+    // of a tag as the `<` was: no other tag counts more names for it.
+    let mut text = String::with_capacity(copy.len() + 3 * starts.len());
+    let mut from = 0;
+    for start in starts.into_iter().rev() {
+        text.push_str(&copy[from..start]);
+        text.push_str("&lt;");
+        from = start + 1;
+    }
+    text.push_str(&copy[from..]);
+    text.into()
+}
+
+/// A copy has a link in it: the start of an anchor with an address. It is
+/// read as the page reads it: `<article>` and `<address>` are no anchors,
+/// an anchor with a `name` or a `data-href` leads nowhere, and one inside
+/// a comment is not there. A copy with no `<a` in it at all is not read.
+/// The rest is read a stretch at a time, and no further than the first
+/// link. A copy with a tag too crowded to read cheaply is taken to have
+/// one: nothing is passed over because it was made hard to read.
+fn has_anchor(html: &str) -> bool {
+    let near = html.as_bytes().windows(3).any(|w| w[0] == b'<' && matches!(w[1], b'a' | b'A') && (w[2].is_ascii_whitespace() || w[2] == b'/'));
+    if !near {
+        return false;
+    }
+    if crowded_tag(html) {
+        return true;
+    }
+    struct Found(std::rc::Rc<std::cell::Cell<bool>>);
+    impl TokenSink for Found {
+        type Handle = ();
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            if let Token::TagToken(tag) = token {
+                if tag.kind == StartTag && &*tag.name == "a" && tag.attrs.iter().any(|a| &*a.name.local == "href") {
+                    self.0.set(true);
+                }
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    let found = std::rc::Rc::new(std::cell::Cell::new(false));
+    let input = BufferQueue::default();
+    let parser = Tokenizer::new(Found(found.clone()), Default::default());
+    let mut rest = html;
+    while !rest.is_empty() && !found.get() {
+        let mut cut = rest.len().min(64 * 1024);
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let (stretch, after) = rest.split_at(cut);
+        input.push_back(stretch.into());
+        let _ = parser.feed(&input);
+        rest = after;
+    }
+    if !found.get() {
+        parser.end();
+    }
+    found.get()
+}
+
+/// A copy with links in it that nobody checked: it is too long to be read
+/// to its end, or, whatever its length, a tag of it is too crowded to read.
+fn links_unchecked(html: &str) -> bool {
+    if html.len() > HTML_LIMIT {
+        has_anchor(html)
+    } else {
+        html.len() > TAG_PARTS && has_anchor(html) && crowded_tag(html)
+    }
+}
+
+/// The first deceptive link of a message, by both of its copies. The page
+/// is laid out from the picture copy, and the reader hands over the links
+/// of that layout, so the copy is parsed once for a message and not once
+/// for every time it is judged.
+fn deceptive_link(input: &PolicyInput, sender_domain: Option<&str>) -> Option<LinkMismatch> {
+    let page = if input.picture_html.is_empty() { &input.html } else { &input.picture_html };
+    let shown = match &input.page {
+        PageLinks::Laid(doc) => shown_mismatch_in(doc.anchors(), sender_domain),
+        // Shown as rich text: the markup as written is what is shown.
+        PageLinks::Rich => None,
+        PageLinks::Unread => linked(page).and_then(|page| shown_link_mismatch(page, sender_domain)),
+    };
+    shown
+        .or_else(|| written_link_mismatch(linked(&input.html)?, sender_domain))
+        .or_else(|| written_link_mismatch(Some(page).filter(|page| **page != input.html).and_then(|page| linked(page))?, sender_domain))
+}
+
+/// The links as the page shows them.
+fn shown_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
+    shown_mismatch_in(&mail::anchors(html)?, sender_domain)
+}
+
+fn shown_mismatch_in(anchors: &[mail::Anchor], sender_domain: Option<&str>) -> Option<LinkMismatch> {
+    for anchor in anchors {
+        let Some(host) = effective_href_host(&anchor.href).or_else(|| effective_href_host(&anchor.link)) else {
+            continue;
+        };
+        // What a picture says stands alone on the page, in the place of
+        // the picture: it is read alone, whatever is around it. The words
+        // are read whole, then without what cannot be read, then a
+        // stretch of one look at a time.
+        fn other<'a>(words: &'a String, whole: &str) -> Option<&'a String> {
+            Some(words).filter(|words| words.as_str() != whole)
+        }
+        // Something may lie over the end of a name: what is left is read too.
+        let ends = anchor.overlapped.then(|| fronts_of_names(&anchor.words)).filter(|ends| !ends.is_empty());
+        let readings = anchor
+            .said
+            .iter()
+            .chain([&anchor.words])
+            .chain(other(&anchor.legible, &anchor.words))
+            .chain(other(&anchor.parts, &anchor.words))
+            .chain(ends.as_ref());
+        for said in readings {
+            if let Some(found) = link_text_mismatch(host.clone(), said, sender_domain) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The words of one link as they are written, read a stretch at a time.
+#[derive(Default)]
+struct WrittenLink {
+    host: Option<String>,
+    text: String,
+    /// Where the last space of `text` is, when it has one.
+    space: Option<usize>,
+}
+
+impl WrittenLink {
+    fn check(&self, sender_domain: Option<&str>) -> Option<LinkMismatch> {
+        link_text_mismatch(self.host.clone()?, &self.text, sender_domain)
+    }
+
+    /// Add text, with any run of space as one. A full stretch is checked
+    /// up to its last space, and the word still being written is carried
+    /// on whole: padding, however long, pushes nothing out of sight, and
+    /// no word is read cut in two.
+    fn add(&mut self, chunk: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
+        for c in chunk.chars() {
+            if c.is_whitespace() {
+                if !self.text.is_empty() && !self.text.ends_with(' ') {
+                    self.space = Some(self.text.len());
+                    self.text.push(' ');
+                }
+                continue;
+            }
+            self.text.push(c);
+            if self.text.len() >= LINK_TEXT_LIMIT {
+                if let Some(space) = self.space.take() {
+                    if let Some(found) = link_text_mismatch(self.host.clone()?, &self.text[..space], sender_domain) {
+                        return Some(found);
+                    }
+                    self.text.drain(..=space);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Anchors open inside one another this deep are each read as their own.
+const WRITTEN_DEPTH: usize = 64;
+
+/// The links as the markup writes them. Anchors are kept as they open and
+/// close, as the page keeps them: one inside another that leads nowhere
+/// of its own ends nothing, and when one that does lead somewhere closes,
+/// the words after it are the outer link's again.
+fn written_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
+    let mut link = WrittenLink::default();
+    let mut around: Vec<WrittenLink> = Vec::new();
+    // For each open anchor: it began a link of its own.
+    let mut opens: Vec<bool> = Vec::new();
+    // For each open table (true) or cell: how many anchors were open when it began.
+    let mut marks: Vec<(bool, usize)> = Vec::new();
     let mut mismatch = None;
-    tokens(bounded, |token| {
-        if mismatch.is_some() || links_checked >= MAX_LINKS_TO_CHECK {
+    tokens(html, |token| {
+        if mismatch.is_some() {
             return;
         }
         match token {
             Token::TagToken(tag) if &*tag.name == "a" => {
                 if tag.kind == StartTag {
-                    // Flush any unclosed prior `<a>` before starting the next.
-                    if let Some(prev_host) = current_href_host.take() {
-                        links_checked += 1;
-                        mismatch = link_text_mismatch(prev_host, &link_text, sender_domain);
-                        if mismatch.is_some() {
-                            return;
+                    let host = tag.attrs.iter().find(|a| &*a.name.local == "href").and_then(|a| effective_href_host(&a.value));
+                    match host {
+                        Some(host) if around.len() < WRITTEN_DEPTH => {
+                            // What the link around it says so far is read now.
+                            mismatch = link.check(sender_domain);
+                            around.push(std::mem::take(&mut link));
+                            link.host = Some(host);
+                            opens.push(true);
                         }
-                        if links_checked >= MAX_LINKS_TO_CHECK {
-                            link_text.clear();
-                            return;
-                        }
+                        // No address of its own, or none with a host: it
+                        // does not end the link it is in.
+                        _ => opens.push(false),
                     }
-                    current_href_host = tag
-                        .attrs
-                        .iter()
-                        .find(|a| &*a.name.local == "href")
-                        .and_then(|a| effective_href_host(&a.value));
-                    link_text.clear();
                 } else {
-                    if let Some(href_host) = current_href_host.take() {
-                        links_checked += 1;
-                        mismatch = link_text_mismatch(href_host, &link_text, sender_domain);
+                    match opens.pop() {
+                        Some(false) => {}
+                        Some(true) => {
+                            mismatch = link.check(sender_domain);
+                            link = around.pop().unwrap_or_default();
+                        }
+                        // An end with no start ends whatever is open.
+                        None => {
+                            mismatch = link.check(sender_domain);
+                            link = WrittenLink::default();
+                        }
                     }
-                    link_text.clear();
+                }
+            }
+            // A cell, a caption and a table end every anchor opened inside
+            // them, as the page and browsers do: one left open in a cell
+            // does not take the words of the cells after it.
+            Token::TagToken(tag) if matches!(&*tag.name, "td" | "th" | "caption" | "table") => {
+                let table = &*tag.name == "table";
+                let mut close_to = None;
+                if tag.kind == StartTag {
+                    // A cell that was not ended ends where the next begins.
+                    if !table && marks.last().is_some_and(|mark| !mark.0) {
+                        close_to = marks.pop().map(|mark| mark.1);
+                    }
+                } else if let Some(at) = marks.iter().rposition(|mark| mark.0 == table) {
+                    close_to = Some(marks[at].1);
+                    marks.truncate(at);
+                }
+                if let Some(depth) = close_to {
+                    while mismatch.is_none() && opens.len() > depth {
+                        if opens.pop() == Some(true) {
+                            mismatch = link.check(sender_domain);
+                            link = around.pop().unwrap_or_default();
+                        }
+                    }
+                }
+                if tag.kind == StartTag && marks.len() < 4 * WRITTEN_DEPTH {
+                    marks.push((table, opens.len()));
+                }
+                if mismatch.is_none() && link.host.is_some() {
+                    mismatch = link.add(" ", sender_domain);
                 }
             }
             Token::TagToken(tag)
-                if current_href_host.is_some()
+                if link.host.is_some()
                     && matches!(&*tag.name, "br" | "p" | "div" | "td" | "li" | "tr") =>
             {
-                push_bounded(&mut link_text, " ", LINK_TEXT_LIMIT);
+                mismatch = link.add(" ", sender_domain);
             }
-            Token::CharacterTokens(t) if current_href_host.is_some() => {
-                push_bounded(&mut link_text, &t, LINK_TEXT_LIMIT);
+            // What a picture inside the link says stands in for it while
+            // it is blocked, and reads as the words of the link. It is
+            // checked alone as soon as it is read, and with the words.
+            Token::TagToken(tag) if link.host.is_some() && tag.kind == StartTag && &*tag.name == "img" => {
+                if let Some(alt) = tag.attrs.iter().find(|a| &*a.name.local == "alt") {
+                    mismatch = link
+                        .host
+                        .clone()
+                        .and_then(|host| link_text_mismatch(host, &alt.value, sender_domain))
+                        .or_else(|| link.add(" ", sender_domain))
+                        .or_else(|| link.add(&alt.value, sender_domain))
+                        .or_else(|| link.add(" ", sender_domain));
+                }
+            }
+            Token::CharacterTokens(t) if link.host.is_some() => {
+                mismatch = link.add(&t, sender_domain);
             }
             _ => {}
         }
     });
-    if mismatch.is_none() && links_checked < MAX_LINKS_TO_CHECK {
-        if let Some(href_host) = current_href_host.take() {
-            mismatch = link_text_mismatch(href_host, &link_text, sender_domain);
-        }
-    }
     mismatch
+        .or_else(|| link.check(sender_domain))
+        .or_else(|| around.iter().find_map(|link| link.check(sender_domain)))
 }
 
 pub fn has_provider_spam_flag(
@@ -3644,9 +4281,15 @@ fn is_hard_junk_input(input: &PolicyInput) -> bool {
 /// Shared ordered suspicion rules used by both `classify_message_policy` (briefs/avatars)
 /// and `decide_pictures_with_authorship` (picture banner). Returns the highest-priority
 /// non-junk suspicion reason (if any) plus its optional warning detail.
+///
+/// `laid`: the links are read as the page shows them as well as as they are
+/// written, which lays the page out unless the reader handed its layout
+/// over. The picture banner asks so. A list asks for every row of it, and
+/// reads a link as written only.
 fn suspicion_reason(
     input: &PolicyInput,
     authorship: &Authorship,
+    laid: bool,
 ) -> Option<(BlockReason, Option<WarningDetail>)> {
     if *authorship == Authorship::Failed {
         return Some((BlockReason::AuthFailure, None));
@@ -3665,13 +4308,14 @@ fn suspicion_reason(
     let own_domain = authorship
         .signed_domain()
         .filter(|domain| !is_shared_mailbox_domain(domain));
-    if !input.html.is_empty() {
-        if let Some(link) = first_link_mismatch(&input.html, own_domain) {
-            return Some((
-                BlockReason::LinkDomainMismatch,
-                Some(WarningDetail::Link(link)),
-            ));
-        }
+    // A deceptive link comes before what the provider said of the message,
+    // however the link was found: the warning names the link.
+    let link = if laid { deceptive_link(input, own_domain) } else { linked(&input.html).and_then(|html| written_link_mismatch(html, own_domain)) };
+    if let Some(link) = link {
+        return Some((
+            BlockReason::LinkDomainMismatch,
+            Some(WarningDetail::Link(link)),
+        ));
     }
     if !input.not_junk_override
         && has_provider_spam_flag(
@@ -3691,7 +4335,7 @@ fn suspicion_reason(
 pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship) {
     let authorship = authorship(input);
     let suspicious =
-        is_hard_junk_input(input) || suspicion_reason(input, &authorship).is_some();
+        is_hard_junk_input(input) || suspicion_reason(input, &authorship, false).is_some();
     (suspicious, authorship)
 }
 
@@ -3710,10 +4354,22 @@ fn decide_pictures_with_authorship(
     if input.once {
         return (Decision::Allow, None);
     }
+    // A brand may route its own links through a tracker, but only a message the
+    // brand's domain signed earns that exception. A path-only pass or missing
+    // authentication says nothing about who wrote the link text, and a mailbox
+    // provider's signature covers every one of its users.
+    let own_domain = authorship
+        .signed_domain()
+        .filter(|domain| !is_shared_mailbox_domain(domain));
+    let deceptive = || deceptive_link(input, own_domain);
     if input.picture_blocked {
-        return (Decision::Block(BlockReason::PictureBlocked), None);
+        // The reader blocked this sender's pictures. That says nothing of
+        // its links: one that names another site is still warned of.
+        return (Decision::Block(BlockReason::PictureBlocked), deceptive().map(WarningDetail::Link));
     }
-    if let Some((reason, detail)) = suspicion_reason(input, authorship) {
+    // The link as the page shows it, and both copies as written, in its
+    // place among the rules: before what the provider said of the message.
+    if let Some((reason, detail)) = suspicion_reason(input, authorship, true) {
         return (Decision::Block(reason), detail);
     }
     // Global "Ask before downloading pictures" toggle:
@@ -3721,12 +4377,18 @@ fn decide_pictures_with_authorship(
     // - Incoming Inbox messages claiming the user's own address do NOT auto-trust.
     // - Trusted senders (explicit allow, contacts, sent-to correspondents, safe senders)
     //   are allowed.
-    if input.ask_before_downloading {
+    // Links nobody read are not taken on trust, unless the mail is the
+    // reader's own or from a sender the reader trusts.
+    let unchecked = links_unchecked(&input.html) || (input.picture_html != input.html && links_unchecked(&input.picture_html));
+    if input.ask_before_downloading || unchecked {
         if input.own_sender && is_own_mail_role(&input.folder_role, input.folder_role_source) {
             return (Decision::Allow, None);
         }
         if trusted_sender(&input.account, &input.sender) {
             return (Decision::Allow, None);
+        }
+        if unchecked {
+            return (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked));
         }
         return (Decision::Block(BlockReason::AskBeforeDownloading), None);
     }
@@ -3740,6 +4402,51 @@ pub fn decide_pictures(
     trusted_sender: impl FnOnce(&str, &str) -> bool,
 ) -> Decision {
     decide_pictures_with_link(input, trusted_sender).0
+}
+
+/// Why the picture worker is going to block this message's pictures, from
+/// what the store already says. It only puts the banner on the first frame,
+/// so the page does not move when the worker confirms it. Nothing is loaded
+/// or withheld on its word: the worker decides again before any request.
+pub(crate) fn early_block(
+    store: &crate::store::Store,
+    prepared: &Layout,
+    policy: &PolicyInput,
+    account: &str,
+    sender: &str,
+    html: &str,
+    once: bool,
+) -> Option<&'static str> {
+    if !prepared.has_remote() {
+        return None;
+    }
+    let mut policy = policy.clone();
+    policy.account = account.to_owned();
+    policy.sender = sender.to_owned();
+    if policy.html.is_empty() {
+        policy.html = html.to_owned();
+    }
+    if policy.picture_html.is_empty() {
+        policy.picture_html = html.to_owned();
+        policy.page = prepared.page();
+    }
+    policy.once = once;
+    // A store that cannot be read says nothing: the worker reports it.
+    let senders = store.junk_senders(account).ok()?;
+    policy.sender_blocked = senders.is_blocked(sender);
+    policy.picture_blocked = store.is_picture_blocked(account, sender).ok()?;
+    policy.ask_before_downloading = store.ask_before_pictures().ok()?;
+    let allowed = store.pictures_allowed(account, sender, false).ok()?;
+    let verdict = judge_pictures(&policy, |account, address| {
+        allowed
+            || senders.is_safe(address)
+            || store.is_correspondent(account, address).unwrap_or(false)
+            || store.is_contact(account, address).unwrap_or(false)
+    });
+    match verdict.decision {
+        Decision::Block(reason) => Some(reason.ui_code()),
+        Decision::Allow => None,
+    }
 }
 
 #[derive(Default)]
@@ -3785,7 +4492,15 @@ fn install(
         return;
     }
     if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
-        ui.set_body_blocks(crate::workspace::model(mail::rows(blocks)));
+        let rows = mail::rows(blocks);
+        // A picture arriving above what is being read pushes it down: the
+        // pane scrolls by as much, and the reader's place stays put.
+        let moved = mail::anchor(&ui.get_body_blocks(), &rows);
+        // The pane is asked to keep the reader's place first, so that the
+        // link the keyboard is on is looked for where the pane will be.
+        mail::shift(ui, moved);
+        mail::carry(ui, &rows);
+        ui.set_body_blocks(crate::workspace::model(rows));
         ui.set_text_next(false);
     } else {
         if structured && w.structured_text.is_none() {
@@ -3807,11 +4522,13 @@ pub(crate) fn set_picture_reason(
         (Some(BlockReason::AuthFailure), _) => "auth",
         (Some(BlockReason::DisplayNameImpersonation), _) => "display-name",
         (Some(BlockReason::ProviderSpamFlag), _) => "spam",
-        (Some(BlockReason::LinkDomainMismatch), Some(WarningDetail::Link(link))) => {
+        // A sender whose pictures the reader blocked can still be warned of.
+        (Some(BlockReason::LinkDomainMismatch | BlockReason::PictureBlocked), Some(WarningDetail::Link(link))) => {
             warning.shown = crate::bidi::safe_address(&link.shown).into();
             warning.target = crate::bidi::safe_address(&link.target).into();
             "link"
         }
+        (Some(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked)) => "unchecked",
         (
             Some(BlockReason::ForeignTenant),
             Some(WarningDetail::Tenant { org, domain }),
@@ -3875,6 +4592,17 @@ pub(crate) fn install_with_banner(
             }
         }
     }
+    // The bar leaves when pictures are allowed. Its room stays while the
+    // message is open, so the text under it does not jump up.
+    if banner.blocked {
+        ui.set_picture_room(false);
+    } else if ui.get_blocked_pictures() {
+        // While a verdict was awaited no bar was shown: the room is that of a bar of one line.
+        if ui.get_picture_block_reason() == "pending" {
+            ui.set_picture_bar_height(30.);
+        }
+        ui.set_picture_room(true);
+    }
     ui.set_blocked_pictures(banner.blocked);
     ui.set_trusted_pictures(banner.trusted);
     ui.set_known_sender(banner.known_sender);
@@ -3885,6 +4613,15 @@ pub(crate) fn install_with_banner(
     if banner.is_junk {
         ui.set_junk_message(true);
         ui.set_ribbon_junk(true);
+    }
+    // A picture that says only its width keeps a likely room while it is
+    // expected, and none when it is blocked and will not come. When pictures
+    // arrive in this same answer, the new page takes the place of the old
+    // one and only what it needs is set.
+    if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+        mail::expect_pictures(!banner.blocked);
+    } else {
+        mail::keep_room(ui, !banner.blocked);
     }
     let enrichment_pending = banner.enrichment_pending;
     let banner_authorship = banner.authorship;
@@ -3927,6 +4664,139 @@ pub(crate) fn render_granted_fixture(w: &mut crate::workspace::Workspace, ui: &D
         }
     }
     install(w, ui, version(&job.html, &blocks), structured, blocks);
+}
+
+/// The picture worker's answer before any picture is fetched: what the
+/// store says of the sender, the verdict on the message as the reader
+/// handed it over, and the bar that goes with it.
+#[cfg(test)]
+pub(crate) fn render_judged_fixture(
+    w: &mut crate::workspace::Workspace,
+    ui: &Desktop,
+    store: &crate::store::Store,
+    job: &Request,
+) -> (Decision, Option<WarningDetail>) {
+    let explicitly_allowed = store.pictures_allowed(&job.account, &job.sender, false).unwrap();
+    let senders = store.junk_senders(&job.account).unwrap();
+    let mut policy = job.policy.clone();
+    policy.account = job.account.clone();
+    policy.sender = job.sender.clone();
+    if policy.html.is_empty() {
+        policy.html = job.html.clone();
+    }
+    if policy.picture_html.is_empty() {
+        policy.picture_html = job.html.clone();
+        policy.page = job.prepared.page();
+    }
+    policy.once = false;
+    policy.sender_blocked = senders.is_blocked(&job.sender);
+    policy.picture_blocked = store.is_picture_blocked(&job.account, &job.sender).unwrap();
+    policy.ask_before_downloading = store.ask_before_pictures().unwrap();
+    let Judgement { decision, detail, authorship } = judge_pictures(&policy, |account, address| {
+        explicitly_allowed
+            || senders.is_safe(address)
+            || store.is_correspondent(account, address).unwrap_or(false)
+            || store.is_contact(account, address).unwrap_or(false)
+    });
+    let block_reason = match decision {
+        Decision::Block(reason) => Some(reason),
+        Decision::Allow => None,
+    };
+    let blocks = job.prepared.blocks.clone();
+    let banner = BannerState {
+        blocked: block_reason.is_some(),
+        trusted: explicitly_allowed && block_reason.is_none(),
+        known_sender: !job.sender.is_empty(),
+        sender: job.sender.clone(),
+        block_reason,
+        detail: detail.clone(),
+        authorship,
+        is_junk: block_reason == Some(BlockReason::Junk),
+        failed_pictures: false,
+        enriched_policy: None,
+        enrichment_pending: false,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), job.prepared.structured, blocks);
+    (decision, detail)
+}
+
+/// The picture worker's answer when the pictures the reader allowed could
+/// not be fetched.
+#[cfg(test)]
+pub(crate) fn render_failed_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request) {
+    let (mut blocks, structured) = (job.prepared.blocks.clone(), job.prepared.structured);
+    for b in blocks.iter_mut().filter(|b| https(&b.src)) {
+        b.failed = true;
+    }
+    let banner = BannerState {
+        blocked: false,
+        trusted: false,
+        known_sender: false,
+        sender: String::new(),
+        block_reason: None,
+        detail: None,
+        authorship: Authorship::Unknown,
+        is_junk: false,
+        failed_pictures: true,
+        enriched_policy: None,
+        enrichment_pending: false,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
+}
+
+/// The same with a picture a test painted itself, in every remote place.
+#[cfg(test)]
+pub(crate) fn render_painted_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request, picture: &image::RgbaImage) {
+    let (mut blocks, structured) = (job.prepared.blocks.clone(), job.prepared.structured);
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    for b in blocks.iter_mut().filter(|b| https(&b.src)) {
+        b.pixels = CachedImage::new(bytes.get_ref());
+    }
+    let banner = BannerState {
+        blocked: false,
+        trusted: false,
+        known_sender: false,
+        sender: String::new(),
+        block_reason: None,
+        detail: None,
+        authorship: Authorship::Unknown,
+        is_junk: false,
+        failed_pictures: false,
+        enriched_policy: None,
+        enrichment_pending: false,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
+}
+
+/// The picture worker's answer once the reader allowed pictures.
+#[cfg(test)]
+pub(crate) fn render_allowed_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: &Request, size: (u32, u32)) {
+    let (mut blocks, structured) = (job.prepared.blocks.clone(), job.prepared.structured);
+    // No size: the answer that comes before any picture has loaded.
+    if size.0 > 0 {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([20, 90, 160, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        for b in blocks.iter_mut().filter(|b| https(&b.src)) {
+            b.pixels = CachedImage::new(bytes.get_ref());
+        }
+    }
+    let banner = BannerState {
+        blocked: false,
+        trusted: false,
+        known_sender: false,
+        sender: String::new(),
+        block_reason: None,
+            detail: None,
+            authorship: Authorship::Unknown,
+        is_junk: false,
+        failed_pictures: false,
+        enriched_policy: None,
+        enrichment_pending: false,
+    };
+    install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }
 
 #[cfg(test)]
@@ -4545,6 +5415,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
             provider,
             &check_html,
         );
+        refreshed.picture_html = picture_html.clone();
         refreshed.own_domain = store.account_domain(&account).ok().flatten().unwrap_or_default();
         refreshed.own_tenant = store.account_tenant(&account).ok().flatten();
         let mut reconciled = serde_json::Map::new();
@@ -4848,6 +5719,7 @@ impl Worker {
                     if stale() {
                         return;
                     }
+                    let page = job.prepared.page();
                     let Layout { mut blocks, structured } = job.prepared;
                     let has_remote = blocks.iter().any(|b| https(&b.src));
                     let mut policy_once = false;
@@ -4994,6 +5866,10 @@ impl Worker {
                         policy.sender = job.sender.clone();
                         if policy.html.is_empty() {
                             policy.html = job.html.clone();
+                        }
+                        if policy.picture_html.is_empty() {
+                            policy.picture_html = job.html.clone();
+                            policy.page = page;
                         }
                         policy.once = false;
                         policy.sender_blocked = sender_blocked;
@@ -5705,7 +6581,7 @@ mod tests {
         let deep = format!(r#"<div align="center">{}Text{}</div>"#, "<div>".repeat(100), "</div>".repeat(100));
         let data = base64::engine::general_purpose::STANDARD.encode(png());
         let files = json!([{"contentId":"logo","isInline":true,"contentBytes":data}]);
-        for (content, structured) in [(table(35), true), (table(70), false), (deep, false)] {
+        for (content, structured) in [(table(35), true), (table(140), false), (deep, false)] {
             let html = crate::provider::mime::picture_html(&format!(
                 r#"{content}<img src="cid:logo"><img src="https://example.test/pixel">"#
             ));
@@ -6368,6 +7244,548 @@ mod tests {
     }
 
     #[test]
+    fn twelfth_01_what_a_picture_in_a_link_says_is_checked_as_the_words_of_the_link() {
+        // Blocked, the picture is shown by what it says, as the words of the link.
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil-example.test/x"><img src="https://cdn.x.test/a.png" alt="https://www.bank-example.test/signin"></a>"#
+        ));
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil-example.test/x"><IMG alt="bank-example.test" src="https://cdn.x.test/a.png">Sign in</a>"#
+        ));
+        let found = first_link_mismatch(
+            r#"<a href="https://evil-example.test/x">Sign in at<img src="https://cdn.x.test/a.png" alt="bank-example.test">now</a>"#,
+            None,
+        )
+        .expect("the picture names another site than the link leads to");
+        assert_eq!((found.shown.as_str(), found.target.as_str()), ("bank-example.test", "evil-example.test"));
+        // A picture that names the site the link leads to, or no site, or
+        // says nothing, is no mismatch. Nor is a picture outside any link.
+        for html in [
+            r#"<a href="https://www.bank-example.test/x"><img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#,
+            r#"<a href="https://evil-example.test/x"><img src="https://cdn.x.test/a.png" alt="Spring sale"></a>"#,
+            r#"<a href="https://evil-example.test/x"><img src="https://cdn.x.test/a.png"></a>"#,
+            r#"<a href="https://evil-example.test/x">Shop</a><img src="https://cdn.x.test/a.png" alt="bank-example.test">"#,
+        ] {
+            assert!(!link_domain_mismatch(html), "{html}");
+        }
+    }
+
+    #[test]
+    fn thirteenth_01_an_anchor_that_is_no_link_does_not_end_the_link_it_is_in() {
+        // The page keeps the picture, and the words, in the link around them.
+        for html in [
+            r#"<a href="https://login.evil-example.test/x"><a name="z"><img src="https://cdn.x.test/a.png" alt="https://www.bank-example.test/signin"></a></a>"#,
+            r#"<a href="https://login.evil-example.test/x"><a name="z">www.bank-example.test</a></a>"#,
+            r#"<a href="https://login.evil-example.test/x"><a name="z">Sign in</a> at www.bank-example.test</a>"#,
+            r#"<a href="https://login.evil-example.test/x"><a><a name="z"></a></a><img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#,
+        ] {
+            let found = first_link_mismatch(html, None).unwrap_or_else(|| panic!("no warning for {html}"));
+            assert_eq!((registrable_domain(&found.shown).as_str(), found.target.as_str()), ("bank-example.test", "login.evil-example.test"), "{html}");
+            // Each reading of the message finds it: as the page shows it, and as it is written.
+            assert!(shown_link_mismatch(html, None).is_some(), "the page: {html}");
+            assert!(written_link_mismatch(html, None).is_some(), "the markup: {html}");
+        }
+        // The page says so itself: the picture and the words are the outer link's.
+        let anchors = mail::anchors(r#"<a href="https://login.evil-example.test/x">One <a name="z"><img src="https://cdn.x.test/a.png" alt="A picture"></a> two</a> three"#).unwrap();
+        assert_eq!(anchors.len(), 1);
+        assert_eq!((anchors[0].words.trim(), anchors[0].said.as_slice()), ("One two", &["A picture".to_owned()][..]));
+        // An anchor that is no link and is in none has nothing to check.
+        assert!(first_link_mismatch(r#"<a name="top">www.bank-example.test</a> <a href="https://www.bank-example.test/">Home</a>"#, None).is_none());
+    }
+
+    #[test]
+    fn thirteenth_02_padding_pushes_nothing_of_a_link_out_of_the_check() {
+        let spaces = "\n".repeat(2100);
+        let words = "lorem ipsum ".repeat(400);
+        let hidden = format!(r#"<span style="display:none">{}</span>"#, "padding ".repeat(400));
+        let cases = [
+            // What the picture says is checked alone, as soon as it is read.
+            format!(r#"<a href="https://evil-example.test/x">{spaces}<img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#),
+            format!(r#"<a href="https://evil-example.test/x">{words}<img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#),
+            format!(r#"<a href="https://evil-example.test/x">{hidden}<img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#),
+            // And so are words after any length of words.
+            format!(r#"<a href="https://evil-example.test/x">{spaces}www.bank-example.test</a>"#),
+            format!(r#"<a href="https://evil-example.test/x">{words}www.bank-example.test</a>"#),
+            format!(r#"<a href="https://evil-example.test/x">{hidden}www.bank-example.test</a>"#),
+            format!(r#"<a href="https://evil-example.test/x">{} www.bank-example.test</a>"#, "x".repeat(5000)),
+        ];
+        for html in &cases {
+            let head = &html[..60];
+            assert!(written_link_mismatch(html, None).is_some(), "the markup, after {} bytes: {head}", html.len());
+            // Both copies the reader makes of it: the plain one, and the one the page is laid out from.
+            if !html.contains("<img") {
+                assert!(first_link_mismatch(&crate::provider::mime::safe_html(html), None).is_some(), "the plain copy: {head}");
+            }
+            let copy = crate::provider::mime::picture_html(html);
+            if !copy.is_empty() {
+                assert!(first_link_mismatch(&copy, None).is_some(), "the picture copy: {head}");
+            }
+        }
+        // Long words that name the site the link leads to, or none, are no warning.
+        let honest = format!(r#"<a href="https://www.bank-example.test/x">{words}www.bank-example.test {} bank-example.test/help</a>"#, "y".repeat(3000));
+        assert!(first_link_mismatch(&honest, None).is_none());
+        // A long address shown as the words of its own link is cut nowhere into another site's.
+        let long = format!("https://www.bank-example.test/a/{}", "b.c/".repeat(1200));
+        assert!(first_link_mismatch(&format!(r#"<a href="{long}">{long}</a>"#), None).is_none());
+    }
+
+    #[test]
+    fn thirteenth_03_a_link_is_checked_by_the_words_the_page_shows_of_it() {
+        // Hidden text makes the markup read as the site the link leads to.
+        // The page shows `www.bank-example.test`.
+        for hide in ["display:none", "visibility:hidden", "display:none;color:#ffffff"] {
+            let html = format!(
+                r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="{hide}">.evil-example.test/</span>.test</a></td></tr></table><img src="https://cdn.x.test/a.png">"#
+            );
+            assert!(written_link_mismatch(&html, None).is_none(), "as written, the words name the site the link leads to: {hide}");
+            let copy = crate::provider::mime::picture_html(&html);
+            assert!(!copy.is_empty(), "{hide}");
+            let anchors = mail::anchors(&copy).expect("the page is laid out");
+            assert_eq!(anchors[0].words, "www.bank-example.test", "{hide}");
+            let found = first_link_mismatch(&copy, None).unwrap_or_else(|| panic!("no warning with {hide}"));
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.test", "x.evil-example.test"));
+            // And so the message is held, by the copy the page is laid out from.
+            let input = PolicyInput { html: crate::provider::mime::safe_html(&html), picture_html: copy, ..Default::default() };
+            assert_eq!(decide_pictures(&input, |_, _| false), Decision::Block(BlockReason::LinkDomainMismatch), "{hide}");
+        }
+        // Space is set as the page sets it: tags that make no box part no word.
+        let anchors = mail::anchors(
+            "<a href=\"https://a.test/\">www.<b>bank</b>-example<i>.test</i>   and\n more</a><a href=\"https://b.test/\"><table><tr><td>one</td><td>two</td></tr></table></a>",
+        )
+        .unwrap();
+        assert_eq!(anchors[0].words.trim(), "www.bank-example.test and more");
+        assert_eq!(anchors[1].words.trim(), "one two");
+    }
+
+    #[test]
+    fn thirteenth_04_every_link_of_a_long_newsletter_is_checked() {
+        // More runs of text than the page lays out: it is shown as rich text, and read as written.
+        let mut html = String::from("<table>");
+        for n in 0..700 {
+            html.push_str(&format!(r#"<tr><td><a href="https://news-example.test/story/{n}">Story {n}</a></td><td>and what it is about</td></tr>"#));
+        }
+        let honest = format!("{html}</table>");
+        assert!(mail::anchors(&honest).is_none(), "the page lays this out, and the test tests nothing");
+        assert!(first_link_mismatch(&honest, None).is_none());
+        html.push_str(r#"<tr><td><a href="https://evil-example.test/x">www.bank-example.test</a></td></tr></table>"#);
+        let found = first_link_mismatch(&html, None).expect("the last link of 701 is not checked");
+        assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.test", "evil-example.test"));
+        // A page that is laid out, with more links than were once counted.
+        let mut html = String::from("<p>");
+        for n in 0..300 {
+            html.push_str(&format!(r#"<a href="https://news-example.test/{n}">n{n}</a> "#));
+        }
+        html.push_str(r#"<a href="https://evil-example.test/x">www.bank-example.test</a></p>"#);
+        assert_eq!(mail::anchors(&html).map(|anchors| anchors.len()), Some(301));
+        assert!(shown_link_mismatch(&html, None).is_some());
+        // A copy too long to read to its end is not taken on trust.
+        let long = format!(r#"<a href="https://news-example.test/">News</a>{}"#, "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+        assert!(links_unchecked(&long));
+        let input = PolicyInput { html: long, ..Default::default() };
+        assert_eq!(
+            decide_pictures_with_link(&input, |_, _| false),
+            (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked))
+        );
+    }
+
+    #[test]
+    fn thirteenth_05_a_sender_whose_pictures_are_blocked_is_still_warned_of() {
+        let spoof = r#"<a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/a.png" alt="https://www.bank-example.test/signin"></a>"#;
+        let blocked = PolicyInput { html: spoof.into(), picture_blocked: true, ..Default::default() };
+        let (decision, detail) = decide_pictures_with_link(&blocked, |_, _| true);
+        // The block is kept, and the link is named.
+        assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked));
+        let Some(WarningDetail::Link(link)) = detail else { panic!("the link is not warned of: {detail:?}") };
+        assert_eq!((link.shown.as_str(), link.target.as_str()), ("www.bank-example.test", "login.evil-example.test"));
+        // Only the picture copy has the picture.
+        let split = PolicyInput { html: "<p>Hello</p>".into(), picture_html: spoof.into(), picture_blocked: true, ..Default::default() };
+        assert!(matches!(decide_pictures_with_link(&split, |_, _| true), (Decision::Block(BlockReason::PictureBlocked), Some(WarningDetail::Link(_)))));
+        // An honest message from that sender is blocked and nothing more.
+        let honest = PolicyInput { html: r#"<a href="https://www.bank-example.test/x"><img src="https://cdn.x.test/a.png" alt="bank-example.test"></a>"#.into(), picture_blocked: true, ..Default::default() };
+        assert_eq!(decide_pictures_with_link(&honest, |_, _| true), (Decision::Block(BlockReason::PictureBlocked), None));
+    }
+
+    #[test]
+    fn fifteenth_01_digits_that_run_from_right_to_left_part_two_names_too() {
+        // An Arabic-Indic digit is no letter, and still lets what follows it be drawn first.
+        let words = "x.io/\u{660}www.bank-example.com";
+        assert!(!crate::bidi::is_strong_rtl('\u{660}') && is_arabic_number('\u{660}'));
+        assert_eq!(extract_hosts_from_link_text(words), ["x.io", "www.bank-example.com"]);
+        let html = format!(r#"<a href="https://x.io/" dir="rtl">{words}</a>"#);
+        for found in [first_link_mismatch(&html, None), shown_link_mismatch(&html, None), written_link_mismatch(&html, None)] {
+            let found = found.expect("the other site is not read");
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "x.io"));
+        }
+        for sign in ['\u{600}', '\u{66b}', '\u{6dd}', '\u{890}', '\u{8e2}', '\u{10d30}', '\u{10e60}'] {
+            assert!(link_domain_mismatch(&format!("<a href=\"https://x.io/\">x.io/{sign}www.bank-example.com</a>")), "{:x}", sign as u32);
+        }
+        // Such digits beside the name of the site the link leads to are no warning.
+        assert!(!link_domain_mismatch("<a href=\"https://www.bank-example.com/\">www.bank-example.com/\u{661}\u{662}\u{663}</a>"));
+        assert!(!link_domain_mismatch("<a href=\"https://www.bank-example.com/\">\u{661}\u{662} www.bank-example.com</a>"));
+    }
+
+    #[test]
+    fn fifteenth_05_an_anchor_left_open_in_a_cell_ends_with_the_cell() {
+        // The first link is never closed. The words after the second are no words of the first.
+        let html = r#"<table><tr><td><a href="https://cdn.mailer-example.com/1">Logo</td><td><a href="https://www.brand-example.com/2">Shop</a> Visit www.brand-example.com</td></tr></table>"#;
+        assert!(written_link_mismatch(html, None).is_none(), "the words of the next cell were read as the open link's");
+        assert!(!link_domain_mismatch(html));
+        // The same where the cells are ended by nothing but the next cell, a caption, or the table.
+        for html in [
+            r#"<table><tr><td><a href="https://cdn.mailer-example.com/1">Logo<td>Visit www.brand-example.com</table>"#,
+            r#"<table><caption><a href="https://cdn.mailer-example.com/1">Logo</caption><tr><td>Visit www.brand-example.com</td></tr></table>"#,
+            r#"<table><tr><th><a href="https://cdn.mailer-example.com/1">Logo</th></tr></table><p>Visit www.brand-example.com</p>"#,
+        ] {
+            assert!(written_link_mismatch(html, None).is_none(), "{html}");
+        }
+        // Inside its own cell an open link still answers for its words, to the end of the cell.
+        let spoof = r#"<table><tr><td><a href="https://cdn.mailer-example.com/1">Logo <b>www.brand-example.com</b></td><td>More</td></tr></table>"#;
+        let found = written_link_mismatch(spoof, None).expect("the open link is not read");
+        assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.brand-example.com", "cdn.mailer-example.com"));
+        // A table inside a link ends only the anchors opened in it: the link goes on after it.
+        let around = r#"<a href="https://cdn.mailer-example.com/1"><table><tr><td><a href="https://www.brand-example.com/2">Shop</td></tr></table> www.brand-example.com</a>"#;
+        assert!(written_link_mismatch(around, None).is_some(), "the link around the table ended with it");
+    }
+
+    #[test]
+    fn fifteenth_07_only_an_anchor_that_leads_somewhere_is_a_link() {
+        for none in [
+            "<article>News</article>",
+            "<address>1 Main Street</address>",
+            "<ARTICLE class=\"x\"><abbr title=\"href\">a</abbr></ARTICLE>",
+            "<a name=\"top\">Top</a>",
+            "<a>nothing</a>",
+            "<area href=\"https://x.test/\">",
+        ] {
+            assert!(!has_anchor(none), "{none}");
+            let long = format!("{}{none}", "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+            assert!(!links_unchecked(&long), "{none}");
+        }
+        for link in [
+            "<a href=\"https://x.test/\">x</a>",
+            "<A\nHREF='https://x.test/'>x</A>",
+            "<a title=\"a > b\" href=\"https://x.test/\">x</a>",
+            "<a/href=https://x.test/>x</a>",
+            "<article><a class=x href=https://x.test/>x</a></article>",
+        ] {
+            assert!(has_anchor(link), "{link}");
+            let long = format!("{}{link}", "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+            assert!(links_unchecked(&long), "{link}");
+        }
+    }
+
+    #[test]
+    fn sixteenth_02_finding_a_link_in_a_copy_takes_time_in_step_with_its_length() {
+        // No address, an address of another name, or not there at all.
+        for none in [
+            "<a name=\"href\">x</a>",
+            "<a data-href=\"https://x.test/\">x</a>",
+            "<a title='href=\"https://x.test/\"'>x</a>",
+            "<!-- <a href=\"https://x.test/\">x</a> -->",
+            "<a \"",
+            "<a href=\"https://x.test/",
+        ] {
+            assert!(!has_anchor(none), "{none}");
+        }
+        assert!(has_anchor("<!-- gone --><a data-href=\"no\" href=\"https://x.test/\">x</a>"));
+        // Megabytes of anchors that never end, each with a quote that never closes. Such a
+        // copy is one tag with more parts than any tag has: it is taken to have a link, at once.
+        let started = std::time::Instant::now();
+        for unit in ["<a \"", "<a '", "<a ", "<a href=\"", "<a title=\">\" "] {
+            let long = unit.repeat(4 * 1024 * 1024 / unit.len());
+            assert!(crowded_tag(&long) && has_anchor(&long), "{unit}");
+            assert!(links_unchecked(&long), "{unit}");
+        }
+        // A tag with a hundred thousand attributes of different names, which costs the reader
+        // of tags the square of that: not read, and taken to have a link.
+        let names: String = (0..100_000).map(|n| format!("a{n} ")).collect();
+        for bomb in [
+            format!("<a {names}"),
+            format!("<a {names}>x</a>"),
+            format!("<p>Hello</p><i {names}><a x>"),
+            format!("<a q=\">\" {}", names.replace(' ', "=\">\" ")),
+            // A `=` where a name may begin is the first letter of a name, and the quote after it is another.
+            format!("<a =\" {names}\">x</a>"),
+            // A quote inside a value that has begun without one opens nothing.
+            format!("<a x=y=\" {names}\">x</a>"),
+            format!("<a x= = \"{names}\">x</a>"),
+            // Whatever the reader of tags is in when it comes to the tag: a comment that
+            // a script ends, a title that ends inside what looks like a value, or a comment.
+            format!("<script><!--</script><a {names}>"),
+            format!("<title><x a=\"</title><a {names}>"),
+            format!("<!-- <a {names}> --><a name=x>y</a>"),
+            format!("<a href=x></a {names}>"),
+        ] {
+            assert!(crowded_tag(&bomb) && has_anchor(&bomb), "{}", &bomb[..40]);
+            assert!(links_unchecked(&bomb) && linked(&bomb).is_none(), "{}", &bomb[..40]);
+        }
+        // A short copy with one such tag is not read either, and says so.
+        let crowd: String = (0..TAG_PARTS + 1).map(|n| format!("a{n} ")).collect();
+        let short = format!("<p>Hello</p><a {crowd}href=\"https://x.test/\">x</a>");
+        assert!(short.len() < HTML_LIMIT && crowded_tag(&short) && links_unchecked(&short) && linked(&short).is_none());
+        let honest = "<p>Hello</p><a href=\"https://x.test/\">x</a>";
+        assert!(!links_unchecked(honest) && linked(honest).is_some());
+        // As many attributes as a tag may have, in hundreds of tags, and no link: read, and none found.
+        let full: String = (0..TAG_PARTS - 1).map(|n| format!("a{n} ")).collect();
+        let tags = format!("<a {full}>x</a>").repeat(200);
+        assert!(!crowded_tag(&tags) && !has_anchor(&tags));
+        // What only looks crowded is not: words between tags, a value with spaces in it, and a `<` that starts no tag.
+        let words = "word ".repeat(5000);
+        for plain in [format!("<p>{words}</p><a name=x>y</a>"), format!("<a title=\"{words}\" name=x>y</a>"), format!("<a title='{words}' name=x>y</a>"), format!("a < b {words}<a name=x>y</a>")] {
+            assert!(!crowded_tag(&plain) && !has_anchor(&plain), "{}", &plain[..40]);
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "reading these copies for a link took {took:?}");
+        // And as many that do lead somewhere are found.
+        assert!(has_anchor(&"<a href=x>y</a>".repeat(200_000)));
+    }
+
+    /// A tag of a hundred thousand attributes and no link in the message:
+    /// the copies that are stored have no such tag, the words of the
+    /// message are still in them, and the page is laid out in good time.
+    #[test]
+    fn eighteenth_02_a_crowded_tag_is_made_text_before_anything_reads_the_message() {
+        let names: String = (0..100_000).map(|n| format!("b{n} ")).collect();
+        let started = std::time::Instant::now();
+        for bomb in [
+            format!("<p {names}>Hello there</p><table><tr><td>Second row</td></tr></table>"),
+            format!("<p>Hello there</p><div =\" {names}\">x</div><p>Second row</p>"),
+            format!("<script><!--</script><p {names}>Hello there</p><p>Second row</p>"),
+            format!("<title><x a=\"</title><p {names}>Hello there</p><p>Second row</p>"),
+            format!("<p>Hello there</p></p {names}><p>Second row</p>"),
+            format!("<p>Hello there</p><p>Second row</p><i {names}"),
+        ] {
+            let what = &bomb[..40];
+            assert!(crowded_tag(&bomb), "{what}");
+            let bounded = uncrowded(&bomb);
+            assert!(!crowded_tag(&bounded), "{what}");
+            assert!(bounded.len() < 200, "the tag is cut down to its name: {what}: {} letters are left", bounded.len());
+            let (safe, pictures) = crate::provider::mime::stored_html(&bomb);
+            assert!(!crowded_tag(&safe) && !crowded_tag(&pictures), "{what}");
+            assert!(safe.contains("Hello there") && safe.contains("Second row"), "{what}: {}", &safe[..safe.len().min(120)]);
+            // No tag of the stored copy has more attributes than the cleaner keeps.
+            tokens(&safe, |token| {
+                if let Token::TagToken(tag) = token {
+                    assert!(tag.attrs.len() <= 32, "{what}: a tag of {} attributes was stored", tag.attrs.len());
+                }
+            });
+            // What is stored is short, and the layout and the check of its links read it.
+            assert!(safe.len() < 400 && !links_unchecked(&safe), "{what}: {} letters are stored", safe.len());
+            assert!(mail::anchors(&safe).is_some_and(|links| links.is_empty()), "{what}");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "cleaning and reading six such messages took {took:?}");
+        // A message with no such tag is not copied.
+        let honest = "<p>Hello</p>".repeat(400);
+        assert!(matches!(uncrowded(&honest), std::borrow::Cow::Borrowed(_)));
+        // Every crowded tag of a copy is made text, and the rest is as it was.
+        let crowd: String = (0..TAG_PARTS + 1).map(|n| format!("b{n} ")).collect();
+        let two = format!("<p {crowd}>one</p><b>kept</b><i {crowd}>two</i>");
+        assert_eq!(&*uncrowded(&two), "<p>one</p><b>kept</b><i>two</i>");
+        // A crowded tag that closes something still closes it: what follows a style, a script,
+        // a title or a text area is still in the message.
+        for name in ["style", "script", "title", "textarea"] {
+            let closed = format!("<p>Hello there</p><{name}>x</{name} {crowd}><p>Second row</p><a href=\"https://evil.x.io/\">www.bank-example.com</a>");
+            assert_eq!(*uncrowded(&closed), format!("<p>Hello there</p><{name}>x</{name}><p>Second row</p><a href=\"https://evil.x.io/\">www.bank-example.com</a>"));
+            let (safe, _) = crate::provider::mime::stored_html(&closed);
+            assert!(safe.contains("Hello there") && safe.contains("Second row"), "{name}: {safe}");
+            // The link after it is read, and found out.
+            let links = mail::anchors(&safe).expect("the page is laid out");
+            assert_eq!(links.iter().map(|a| a.href.as_str()).collect::<Vec<_>>(), ["https://evil.x.io/"], "{name}");
+            let found = first_link_mismatch(&safe, None).expect("the link names another site");
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "evil.x.io"), "{name}");
+        }
+        // A tag that begins inside another that is cut away goes with it, and nothing is left crowded.
+        let nested = format!("<p>Hello there</p><x a='<i {crowd}' {crowd}><p>Second row</p>");
+        let cut = uncrowded(&nested);
+        assert!(!crowded_tag(&cut) && cut.starts_with("<p>Hello there</p>") && cut.ends_with("<p>Second row</p>") && cut.len() < 80, "{cut}");
+        // One attribute fewer is a tag as any other.
+        let full: String = (0..TAG_PARTS).map(|n| format!("b{n} ")).collect();
+        assert!(!crowded_tag(&format!("<p {full}>one</p>")) && crowded_tag(&format!("<p {full}b>one</p>")));
+    }
+
+    #[test]
+    fn fourteenth_02_a_host_drawn_out_of_the_order_it_is_written_in_is_still_read() {
+        // Written: the site the link leads to, a Hebrew mark, another site. Drawn
+        // from right to left the other site can come first, with the true one as its path.
+        let words = "x.io/\u{5f3}www.bank-example.com";
+        assert_eq!(hosts_written(words), ["x.io"]);
+        assert_eq!(extract_hosts_from_link_text(words), ["x.io", "www.bank-example.com"]);
+        let html = format!(r#"<a href="https://x.io/" dir="rtl" style="text-align:left">{words}</a>"#);
+        for found in [first_link_mismatch(&html, None), shown_link_mismatch(&html, None), written_link_mismatch(&html, None)] {
+            let found = found.expect("the other site is not read");
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "x.io"));
+        }
+        // Arabic letters between two names part them too.
+        assert!(link_domain_mismatch("<a href=\"https://x.io/\">x.io\u{644}www.bank-example.com</a>"));
+        // Words of a right to left script beside the name of the site the link leads to are no warning.
+        for honest in [
+            "<a href=\"https://www.bank-example.com/\">\u{632}\u{648}\u{631}\u{648}\u{627} www.bank-example.com \u{627}\u{644}\u{622}\u{646}</a>",
+            "<a href=\"https://www.bank-example.com/\">bank-example.com/\u{5e9}\u{5dc}\u{5d5}\u{5dd}</a>",
+            "<a href=\"https://www.bank-example.com/\">\u{5e9}\u{5dc}\u{5d5}\u{5dd}</a>",
+        ] {
+            assert!(!link_domain_mismatch(honest), "{honest}");
+        }
+    }
+
+    #[test]
+    fn fourteenth_05_a_long_honest_link_is_not_read_cut_in_two() {
+        // Wherever a stretch of the words ends, the word it ends in is read whole.
+        for pad in 1000..1030 {
+            let words = format!("{}www.bank-example.test and more words after it", "a ".repeat(pad));
+            let html = format!(r#"<a href="https://www.bank-example.test/x">{words} {words}</a>"#);
+            assert!(written_link_mismatch(&html, None).is_none(), "a false warning with {pad} words before the name");
+            assert!(first_link_mismatch(&html, None).is_none(), "{pad}");
+            // And a name that is another site's is found at the same places.
+            let other = format!(r#"<a href="https://evil-example.test/x">{words} {words}</a>"#);
+            let found = written_link_mismatch(&other, None).unwrap_or_else(|| panic!("no warning with {pad} words before the name"));
+            assert_eq!(found.shown, "www.bank-example.test", "{pad}");
+        }
+    }
+
+    #[test]
+    fn fourteenth_06_the_markup_keeps_its_anchors_as_they_open_and_close() {
+        let found = |html: &str| written_link_mismatch(html, None).map(|found| (found.shown, found.target));
+        let warned = Some(("www.bank-example.test".to_owned(), "login.evil-example.test".to_owned()));
+        // An anchor whose address has no host is no link of its own, and ends nothing.
+        for inner in [r##"href="#top""##, r#"href="mailto:a@x.test""#, r#"href="""#, r#"name="z""#] {
+            let inside = format!(r#"<a href="https://login.evil-example.test/x"><a {inner}>www.bank-example.test</a></a>"#);
+            assert_eq!(found(&inside), warned, "{inside}");
+            let after = format!(r#"<a href="https://login.evil-example.test/x"><a {inner}>Sign in</a> at www.bank-example.test</a>"#);
+            assert_eq!(found(&after), warned, "{after}");
+        }
+        // A link inside a link: when it closes, the words are the outer link's again.
+        let nested = r#"<a href="https://login.evil-example.test/x"><a href="https://ok-example.test/">ok-example.test</a> or www.bank-example.test</a>"#;
+        assert_eq!(found(nested), warned);
+        let before = r#"<a href="https://login.evil-example.test/x">www.bank-example.test <a href="https://ok-example.test/">ok-example.test</a></a>"#;
+        assert_eq!(found(before), warned);
+        // Each is checked against its own address, and honest ones are no warning.
+        let honest = r#"<a href="https://www.bank-example.test/x">bank-example.test <a href="https://ok-example.test/">ok-example.test</a> bank-example.test</a> <a href="https://ok-example.test/">ok-example.test</a>"#;
+        assert_eq!(found(honest), None);
+        // Left open at the end, every one of them is still read.
+        let open = r#"<a href="https://login.evil-example.test/x">www.bank-example.test <a href="https://ok-example.test/">ok-example.test"#;
+        assert_eq!(found(open), warned);
+        // An end with no start, and anchors opened without end, break nothing.
+        assert_eq!(found(r#"</a></a><a href="https://login.evil-example.test/x">www.bank-example.test</a>"#), warned);
+        let deep = format!(r#"{}www.bank-example.test"#, r#"<a href="https://login.evil-example.test/x">"#.repeat(200));
+        assert_eq!(found(&deep), warned);
+    }
+
+    #[test]
+    fn fourteenth_07_the_links_of_the_reader_s_own_layout_are_the_ones_judged() {
+        let spoof = r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="display:none">.evil-example.test/</span>.test</a></td></tr></table><img src="https://cdn.x.test/a.png">"#;
+        let honest = r#"<table><tr><td style="padding:8px"><a href="https://www.bank-example.test/">www.bank-example.test</a></td></tr></table><img src="https://cdn.x.test/a.png">"#;
+        let copy = |html: &str| crate::provider::mime::picture_html(html);
+        let page = |html: &str| layout(&copy(html)).expect("the copy is laid out").page();
+        assert!(matches!(page(spoof), PageLinks::Laid(_)));
+        let judged = |picture_html: String, page: PageLinks| {
+            let input = PolicyInput { html: crate::provider::mime::safe_html(spoof), picture_html, page, ..Default::default() };
+            decide_pictures(&input, |_, _| false)
+        };
+        let warned = Decision::Block(BlockReason::LinkDomainMismatch);
+        // As the reader hands it over: the page of the copy, laid out once.
+        assert_eq!(judged(copy(spoof), page(spoof)), warned);
+        // Nobody laid it out: it is parsed for the judging.
+        assert_eq!(judged(copy(spoof), PageLinks::Unread), warned);
+        // The links are taken from the layout handed over, and the copy is not parsed again:
+        // with the layout of another message, this one is judged by that one's links.
+        assert_eq!(judged(copy(spoof), page(honest)), Decision::Allow);
+        assert_eq!(judged(copy(honest), page(spoof)), warned);
+        // Shown as rich text there is no page, and the markup as written is what is shown.
+        assert_eq!(judged(copy(spoof), PageLinks::Rich), Decision::Allow);
+    }
+
+    #[test]
+    fn fourteenth_08_a_message_too_long_to_read_is_held_only_for_links_and_only_from_a_stranger() {
+        let filler = "<p>word</p>".repeat(HTML_LIMIT / 11 + 1);
+        let linked = format!(r#"{filler}<a href="https://news-example.test/">News</a>"#);
+        assert!(links_unchecked(&linked) && !links_unchecked(&filler));
+        let input = |html: &str| PolicyInput { html: html.to_owned(), folder: "Inbox".into(), folder_role: "inbox".into(), ..Default::default() };
+        // Links past the end nobody read: held, and the bar says why.
+        assert_eq!(
+            decide_pictures_with_link(&input(&linked), |_, _| false),
+            (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked))
+        );
+        // No link in it: nothing is unread that could deceive.
+        assert_eq!(decide_pictures_with_link(&input(&filler), |_, _| false), (Decision::Allow, None));
+        // From a sender the reader trusts, and in the reader's own mail, it is not held.
+        assert_eq!(decide_pictures_with_link(&input(&linked), |_, _| true), (Decision::Allow, None));
+        // The reader's own mail is what the reader wrote, in a folder the server
+        // or the provider names as Sent. A folder only called Sent, or a message
+        // there from somebody else, is a stranger's still.
+        let sent = PolicyInput {
+            folder: "Sent".into(),
+            folder_role: "sent".into(),
+            folder_role_source: RoleSource::Provider,
+            own_sender: true,
+            ..input(&linked)
+        };
+        assert_eq!(decide_pictures_with_link(&sent, |_, _| false), (Decision::Allow, None));
+        let held = (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked));
+        let named = PolicyInput { folder_role_source: RoleSource::NameInferred, ..sent.clone() };
+        assert_eq!(decide_pictures_with_link(&named, |_, _| false), held);
+        let another = PolicyInput { own_sender: false, ..sent.clone() };
+        assert_eq!(decide_pictures_with_link(&another, |_, _| false), held);
+        // A link that names another site within what was read is named, long message or not.
+        let deceptive = format!(r#"<a href="https://evil-example.test/x">www.bank-example.test</a>{linked}"#);
+        assert!(matches!(
+            decide_pictures_with_link(&input(&deceptive), |_, _| true),
+            (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Link(_)))
+        ));
+        // Asking before pictures still asks, and holds a long message first.
+        let asking = PolicyInput { ask_before_downloading: true, ..input(&linked) };
+        assert_eq!(decide_pictures_with_link(&asking, |_, _| false).1, Some(WarningDetail::Unchecked));
+        let asking = PolicyInput { ask_before_downloading: true, ..input(&filler) };
+        assert_eq!(decide_pictures_with_link(&asking, |_, _| false), (Decision::Block(BlockReason::AskBeforeDownloading), None));
+    }
+
+    /// A link that only the layout finds, in a message the provider also
+    /// flagged: the banner named the flag and not the link, for the rules
+    /// read links as written and came to the flag first.
+    #[test]
+    fn twenty_sixth_6_a_link_the_layout_finds_is_named_before_what_the_provider_said() {
+        let spoof = r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="display:none">.evil-example.test/</span>.test</a></td></tr></table><img src="https://cdn.x.test/a.png">"#;
+        let input = PolicyInput {
+            html: crate::provider::mime::safe_html(spoof),
+            picture_html: crate::provider::mime::picture_html(spoof),
+            spam_flag: Some("YES".into()),
+            ..Default::default()
+        };
+        // As written the link names the site it leads to, and only the flag is found.
+        assert_eq!(suspicion_reason(&input, &authorship(&input), false), Some((BlockReason::ProviderSpamFlag, None)));
+        let (decision, detail) = decide_pictures_with_link(&input, |_, _| false);
+        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+        assert!(matches!(detail, Some(WarningDetail::Link(_))), "{detail:?}");
+        // With no such link the flag is what is said.
+        let honest = spoof.replace("x.evil-example.test", "www.bank-example.test").replace(r#"<span style="display:none">.evil-example.test/</span>"#, "");
+        let input = PolicyInput { html: crate::provider::mime::safe_html(&honest), picture_html: crate::provider::mime::picture_html(&honest), spam_flag: Some("YES".into()), ..Default::default() };
+        assert_eq!(decide_pictures_with_link(&input, |_, _| false), (Decision::Block(BlockReason::ProviderSpamFlag), None));
+    }
+
+    /// A message stored again with a link that only the layout finds, or
+    /// with links nobody read, is judged differently from before: the
+    /// logo of its sender is looked up again.
+    #[test]
+    fn twenty_sixth_5_a_link_the_layout_finds_and_links_nobody_read_change_the_judging() {
+        let plain = "<p>Hello world</p>";
+        let spoof = r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="display:none">.evil-example.test/</span>.test</a></td></tr></table>"#;
+        let honest = r#"<table><tr><td style="padding:8px"><a href="https://www.bank-example.test/">www.bank-example.test</a></td></tr></table>"#;
+        let sender = "news@acme.example";
+        // As written the spoof names the site it leads to.
+        assert!(written_link_mismatch(spoof, None).is_none(), "the test tests nothing: the link is deceptive as written");
+        assert!(link_mismatch_changed(plain, spoof, sender));
+        assert!(link_mismatch_changed(honest, spoof, sender));
+        assert!(link_mismatch_changed(spoof, honest, sender));
+        assert!(!link_mismatch_changed(plain, honest, sender));
+        assert!(!link_mismatch_changed(spoof, spoof, sender));
+        // Too long to be read to its end, with a link in it.
+        let long = format!(r#"{}<a href="https://news-example.test/">News</a>"#, "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+        assert!(links_unchecked(&long));
+        assert!(link_mismatch_changed(plain, &long, sender));
+        assert!(link_mismatch_changed(&long, plain, sender));
+    }
+
+    #[test]
     fn psl_private_suffixes_idna_and_bounded_link_text() {
         // Private PSL suffix: bank.github.io != attacker.github.io, sub.bank.github.io == bank.github.io.
         assert!(link_domain_mismatch(
@@ -6405,8 +7823,8 @@ mod tests {
             "<a href=\"https://evil.test\">{} https://bank.com</a>",
             "ü".repeat(2000)
         );
-        // Bounded cleanly without panic; the tail past 2048 bytes is truncated.
-        let _ = link_domain_mismatch(&huge);
+        // Read a stretch at a time: words past 2048 bytes are still read.
+        assert!(link_domain_mismatch(&huge));
     }
 
     #[test]
@@ -7134,13 +8552,13 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert!(link_domain_mismatch(
             r#"<a href="https://evil.test/login">https://bank.com/login"#
         ));
-        // Link cap (256 links) bounds work on huge HTML.
+        // No count of links puts one out of reach: a long newsletter is read to its end.
         let mut many_links = String::new();
         for _ in 0..260 {
             many_links.push_str(r#"<a href="https://ok.com">ok.com</a>"#);
         }
         many_links.push_str(r#"<a href="https://evil.test">https://bank.com</a>"#);
-        assert!(!link_domain_mismatch(&many_links), "work is capped at 256 links");
+        assert!(link_domain_mismatch(&many_links), "a link after 256 others is not checked");
     }
 
     #[test]

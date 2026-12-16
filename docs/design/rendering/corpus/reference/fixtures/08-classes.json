@@ -1,0 +1,77 @@
+{
+ "width": 680,
+ "height": 92,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 239.33,
+     "y": 24,
+     "w": 201.34,
+     "h": 25
+    }
+   ],
+   "link": false,
+   "text": "Workshop confirmed",
+   "tag": "div",
+   "x": 239.33,
+   "y": 24,
+   "w": 201.34,
+   "h": 25,
+   "box": {
+    "x": 8,
+    "y": 8,
+    "w": 664,
+    "h": 58
+   },
+   "size": 22,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 78,
+     "w": 132.73,
+     "h": 14
+    }
+   ],
+   "link": false,
+   "text": "Booking 447 · Print room",
+   "tag": "p",
+   "x": 8,
+   "y": 78,
+   "w": 132.73,
+   "h": 14,
+   "box": {
+    "x": 8,
+    "y": 78,
+    "w": 664,
+    "h": 14
+   },
+   "size": 12,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 8,
+   "y": 8,
+   "w": 664,
+   "h": 58,
+   "tag": "div",
+   "bg": "#452969",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

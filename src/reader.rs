@@ -284,9 +284,21 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
         (_, Ok(Data::Detail(i, value, interim))) => {
+            let blocked = value["pictureBlock"].as_str().map(str::to_owned);
+            let expected = blocked.is_none();
+            let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
             let result = w.detail_arrived(generation, i, value, ui);
             if result.is_ok() {
+                // Pictures already shown were allowed: only the worker may take them back.
+                if let Some(reason) = blocked.filter(|_| w.picture_version.is_none() && !w.detail_pending()) {
+                    ui.set_blocked_pictures(true);
+                    ui.set_picture_block_reason(reason.into());
+                    ui.set_known_sender(!sender.is_empty());
+                    ui.set_picture_sender(crate::bidi::safe_address(&sender).into());
+                }
                 if let Some(blocks) = interim {
+                    // Pictures known to be blocked keep no room of unknown height.
+                    crate::pictures::mail::expect_pictures(expected);
                     w.install_interim(ui, blocks);
                 }
             }
@@ -460,6 +472,7 @@ fn read_selected(
                                 provider,
                                 check_html,
                             );
+                            policy.picture_html = pictures.clone();
                             policy.own_domain =
                                 store.account_domain(&account).ok().flatten().unwrap_or_default();
                             policy.own_tenant = store.account_tenant(&account).ok().flatten();
@@ -480,9 +493,18 @@ fn read_selected(
                             // Only mark `pictureJobPending = true` when `layout(&html)` actually
                             // produces a job so layout failures never hold avatars forever.
                             if let Some(prepared) = crate::pictures::layout(&html) {
+                                // The links of this one layout serve every judging of the message.
+                                policy.page = prepared.page();
                                 fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                                 fields.insert("pictureJobPending".into(), Value::Bool(true));
                                 interim = prepared.interim();
+                                // The banner belongs to the first frame, not to the
+                                // moment the worker has gone through the pictures.
+                                if let Some(reason) =
+                                    crate::pictures::early_block(store, &prepared, &policy, &account, &sender, &html, permission)
+                                {
+                                    fields.insert("pictureBlock".into(), Value::String(reason.into()));
+                                }
                                 *job = Some(crate::pictures::Request {
                                     prepared,
                                     account,

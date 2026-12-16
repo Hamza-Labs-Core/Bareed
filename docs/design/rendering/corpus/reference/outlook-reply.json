@@ -1,0 +1,469 @@
+{
+ "width": 680,
+ "height": 400,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 8,
+     "w": 57.05,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Hi Dana,",
+   "tag": "p",
+   "x": 8,
+   "y": 8,
+   "w": 57.05,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 8,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 40,
+     "w": 644.56,
+     "h": 16
+    },
+    {
+     "x": 8,
+     "y": 56,
+     "w": 418.03,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Thursday works for me. I have booked the small room on the second floor from ten until noon, and I will bring the printed drawings so we can mark them up together.",
+   "tag": "p",
+   "x": 8,
+   "y": 40,
+   "w": 644.56,
+   "h": 32,
+   "box": {
+    "x": 8,
+    "y": 40,
+    "w": 664,
+    "h": 32
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 88,
+     "w": 621,
+     "h": 16
+    }
+   ],
+   "link": true,
+   "text": "The revised schedule is on the shared drive. Please check the delivery dates before we meet.",
+   "tag": "p",
+   "x": 8,
+   "y": 88,
+   "w": 621,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 88,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 120,
+     "w": 59.5,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Regards,",
+   "tag": "p",
+   "x": 8,
+   "y": 120,
+   "w": 59.5,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 120,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 136,
+     "w": 30.16,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Sam",
+   "tag": "p",
+   "x": 8,
+   "y": 136,
+   "w": 30.16,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 136,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 173,
+     "w": 291.94,
+     "h": 16
+    },
+    {
+     "x": 8,
+     "y": 189,
+     "w": 260.52,
+     "h": 16
+    },
+    {
+     "x": 8,
+     "y": 205,
+     "w": 250.34,
+     "h": 16
+    },
+    {
+     "x": 8,
+     "y": 221,
+     "w": 143.41,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "From: Dana Whitlock <dana@example.test> Sent: Tuesday, 8 December 2026 16:42To: Sam Okafor <sam@example.test>Subject: Site meeting",
+   "tag": "p",
+   "x": 8,
+   "y": 173,
+   "w": 291.94,
+   "h": 64,
+   "box": {
+    "x": 8,
+    "y": 173,
+    "w": 664,
+    "h": 64
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 253,
+     "w": 52.14,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Hi Sam,",
+   "tag": "p",
+   "x": 8,
+   "y": 253,
+   "w": 52.14,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 253,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 285,
+     "w": 551.44,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Could we meet on Thursday morning to go through the drawings? I am free until one.",
+   "tag": "p",
+   "x": 8,
+   "y": 285,
+   "w": 551.44,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 285,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16.19,
+     "y": 318,
+     "w": 30.16,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Item",
+   "tag": "p",
+   "x": 16.19,
+   "y": 318,
+   "w": 30.16,
+   "h": 16,
+   "box": {
+    "x": 16.19,
+    "y": 318,
+    "w": 151.17,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 182.73,
+     "y": 318,
+     "w": 27.7,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Due",
+   "tag": "p",
+   "x": 182.73,
+   "y": 318,
+   "w": 27.7,
+   "h": 16,
+   "box": {
+    "x": 182.73,
+    "y": 318,
+    "w": 226.77,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16.19,
+     "y": 335,
+     "w": 74.97,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Steel frame",
+   "tag": "p",
+   "x": 16.19,
+   "y": 335,
+   "w": 74.97,
+   "h": 16,
+   "box": {
+    "x": 16.19,
+    "y": 335,
+    "w": 151.17,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 182.73,
+     "y": 335,
+     "w": 88.02,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "14 December",
+   "tag": "p",
+   "x": 182.73,
+   "y": 335,
+   "w": 88.02,
+   "h": 16,
+   "box": {
+    "x": 182.73,
+    "y": 335,
+    "w": 226.77,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 368,
+     "w": 52.16,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Thanks,",
+   "tag": "p",
+   "x": 8,
+   "y": 368,
+   "w": 52.16,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 368,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 384,
+     "w": 35.05,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "Dana",
+   "tag": "p",
+   "x": 8,
+   "y": 384,
+   "w": 35.05,
+   "h": 16,
+   "box": {
+    "x": 8,
+    "y": 384,
+    "w": 664,
+    "h": 16
+   },
+   "size": 14.6667,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 8,
+   "y": 168,
+   "w": 664,
+   "h": 69,
+   "tag": "div",
+   "bg": null,
+   "image": false,
+   "border": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "stroke": "#e1e1e1",
+   "radius": 0
+  },
+  {
+   "x": 8.5,
+   "y": 317.5,
+   "w": 166.55,
+   "h": 17,
+   "tag": "td",
+   "bg": null,
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#a6a6a6",
+   "radius": 0
+  },
+  {
+   "x": 175.05,
+   "y": 317.5,
+   "w": 242.14,
+   "h": 17,
+   "tag": "td",
+   "bg": null,
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    0
+   ],
+   "stroke": "#a6a6a6",
+   "radius": 0
+  },
+  {
+   "x": 8.5,
+   "y": 334.5,
+   "w": 166.55,
+   "h": 17,
+   "tag": "td",
+   "bg": null,
+   "image": false,
+   "border": [
+    0,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#a6a6a6",
+   "radius": 0
+  },
+  {
+   "x": 175.05,
+   "y": 334.5,
+   "w": 242.14,
+   "h": 17,
+   "tag": "td",
+   "bg": null,
+   "image": false,
+   "border": [
+    0,
+    1,
+    1,
+    0
+   ],
+   "stroke": "#a6a6a6",
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

@@ -112,14 +112,20 @@ export global Toolbar {
 export global Tips {
     in-out property <int> generation;
     in-out property <string> message;
+    // Shown before the message and never cut short: the host a link leads to.
+    in-out property <string> lead;
     in-out property <length> center;
     in-out property <length> top;
     in-out property <length> bottom;
+    // Who put the tip up: 1 the pointer over a link of a message, 2 the
+    // link the keyboard is on, 0 anything else or nobody. Each of the two
+    // takes away only a tip that is its own, whatever the tip says.
+    in-out property <int> owner;
     // 0 = toolbar/control/other tip, 1 = list-row VerifiedBadge, 2 = reader VerifiedBadge.
     // Set when scheduled (pending) as well as when shown so owner-scoped dismissal
     // cancels pending timers and visible tooltips for that owner without clobbering others.
     in-out property <int> badge-kind;
-    public function dismiss() { generation += 1; message = ""; badge-kind = 0; }
+    public function dismiss() { generation += 1; message = ""; lead = ""; owner = 0; badge-kind = 0; }
     public function dismiss-non-badge() { if (badge-kind == 0) { dismiss(); } }
     public function dismiss-except-badge(kind: int) { if (badge-kind != kind) { dismiss(); } }
     public function dismiss-badge(kind: int) { if (badge-kind == kind) { dismiss(); } }
@@ -307,6 +313,11 @@ export component InfoBar inherits Rectangle {
     in property <string> message;
     in property <image> icon: @image-url("icons/info.svg");
     in property <string> action1-text;
+    // What the bar says and what its first action is called in its other
+    // state, when it has two: room is kept for the longer of each, so the
+    // bar is as high and its action as wide in both.
+    in property <string> message-other;
+    in property <string> action1-other;
     in property <string> action1-hint: action1-text;
     in property <string> action2-text;
     in property <string> action2-hint: action2-text;
@@ -315,6 +326,9 @@ export component InfoBar inherits Rectangle {
     // Lets a long message grow the bar over several lines. Off by default,
     // because most bars sit in rows of a fixed height.
     in property <bool> wrap;
+    // Lets the actions go under the message when the bar is too narrow to
+    // hold both side by side. The message then wraps, and the bar grows.
+    in property <bool> stack;
     callback action1;
     callback action2;
     property <bool> has-a1: root.action1-text != "";
@@ -324,32 +338,44 @@ export component InfoBar inherits Rectangle {
     property <length> icon-size: 14px;
     property <length> pair-gap: (root.has-a1 && root.has-a2) ? root.gap : 0px;
     property <length> min-msg-w: min(80px, max(0px, root.width * 0.28));
-    property <length> actions-budget: max(
+    // Beside the actions at their full width, the message would have less
+    // than this: they go under it.
+    property <length> least-msg-w: 150px;
+    out property <bool> stacked: root.stack && (root.has-a1 || root.has-a2)
+        && root.width - 2 * root.pad - root.icon-size - 7px - 8px - root.sum-nat - root.pair-gap < root.least-msg-w;
+    // Two actions that do not fit one row under the message take a row each.
+    property <bool> split: root.stacked && root.has-a1 && root.has-a2 && root.sum-nat + root.gap > root.width - 2 * root.pad;
+    property <length> actions-row: !root.stacked ? 0px : root.split ? 52px : 26px;
+    property <length> actions-budget: root.stacked ? max(0px, root.width - 2 * root.pad) : max(
         0px,
         root.width - 2 * root.pad - root.icon-size - 7px
             - ((root.has-a1 || root.has-a2) ? 8px : 0px)
             - root.min-msg-w
     );
     property <length> net-budget: max(0px, root.actions-budget - root.pair-gap);
-    property <length> nat-a1: root.has-a1 ? min(168px, a1-measure.preferred-width + 8px) : 0px;
+    property <length> nat-a1: root.has-a1 ? min(168px, max(a1-measure.preferred-width, a1-other-measure.preferred-width) + 8px) : 0px;
     property <length> nat-a2: root.has-a2 ? min(180px, a2-measure.preferred-width + 8px) : 0px;
     property <length> sum-nat: root.nat-a1 + root.nat-a2;
-    property <length> a1-w: root.has-a1
+    property <length> a1-w: root.split ? min(root.nat-a1, root.width - 2 * root.pad) : root.has-a1
         ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
             ? root.net-budget * (root.nat-a1 / root.sum-nat)
             : root.nat-a1)
         : 0px;
-    property <length> a2-w: root.has-a2
+    property <length> a2-w: root.split ? min(root.nat-a2, root.width - 2 * root.pad) : root.has-a2
         ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
             ? max(0px, root.net-budget - root.a1-w)
             : root.nat-a2)
         : 0px;
     property <length> actions-w: root.a1-w + root.a2-w + root.pair-gap;
+    // The room the actions take beside the message: none when they are under it.
+    property <length> beside: root.stacked ? 0px : root.actions-w;
     property <length> a2-pos-x: root.rtl ? root.pad : root.width - root.pad - root.a2-w;
-    property <length> a1-pos-x: root.rtl
+    property <length> a1-pos-x: root.split ? (root.rtl ? root.pad : root.width - root.pad - root.a1-w) : root.rtl
         ? root.pad + root.a2-w + root.pair-gap
         : root.width - root.pad - root.a2-w - root.pair-gap - root.a1-w;
-    height: root.wrap ? max(30px, msg.preferred-height + 10px) : 30px;
+    height: ((root.wrap || root.stacked)
+        ? max(30px, max(msg.preferred-height, root.message-other != "" ? msg-other.preferred-height : 0px) + 10px)
+        : 30px) + root.actions-row;
     clip: true;
     border-radius: 5px;
     border-width: 1px;
@@ -361,6 +387,14 @@ export component InfoBar inherits Rectangle {
     out property <length> icon-width: glyph.width;
     out property <length> message-x: msg.x;
     out property <length> message-width: msg.width;
+    // The top of each action: half way down the bar beside the message,
+    // or in rows of their own under it.
+    property <length> a2-pos-y: root.stacked ? root.height - 26px : (root.height - 22px) / 2;
+    property <length> a1-pos-y: root.a2-pos-y - (root.split ? 26px : 0px);
+    out property <length> action1-y: root.a1-pos-y;
+    out property <length> action2-y: root.a2-pos-y;
+    out property <bool> split-rows: root.split;
+    out property <length> message-height: msg.height;
     out property <length> action1-x: root.a1-pos-x;
     out property <length> action1-width: root.a1-w;
     out property <length> action2-x: root.a2-pos-x;
@@ -370,31 +404,41 @@ export component InfoBar inherits Rectangle {
     out property <string> action2-label: root.has-a2 ? (root.action2-hint != "" ? root.action2-hint : root.action2-text) : "";
     a1-measure := Text { visible: false; width: 0px; height: 0px; text: root.action1-text; font-size: 11.5px; font-weight: 600; }
     a2-measure := Text { visible: false; width: 0px; height: 0px; text: root.action2-text; font-size: 11.5px; font-weight: 600; }
+    a1-other-measure := Text { visible: false; width: 0px; height: 0px; text: root.action1-other; font-size: 11.5px; font-weight: 600; }
+    // The other message, broken into lines in the room this one has.
+    msg-other := Label {
+        visible: false;
+        x: msg.x; y: 0px; width: msg.width; height: 0px;
+        text: root.message-other;
+        font-size: 11.5px;
+        font-weight: root.emphasized ? 600 : 400;
+        wrap: (root.wrap || root.stacked) ? word-wrap : no-wrap;
+    }
     glyph := Image {
         width: root.icon-size;
         height: root.icon-size;
         x: root.rtl ? root.width - root.pad - root.icon-size : root.pad;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - root.actions-row - self.height) / 2;
         source: root.icon;
         colorize: root.emphasized ? Colors.chip-ink : Colors.accent;
     }
     msg := Label {
         x: root.rtl
-            ? root.pad + root.actions-w + (root.actions-w > 0px ? 8px : 0px)
+            ? root.pad + root.beside + (root.beside > 0px ? 8px : 0px)
             : root.pad + root.icon-size + 7px;
         y: 0px;
         width: max(0px,
             root.rtl
                 ? glyph.x - 7px - self.x
-                : root.width - root.pad - root.actions-w - (root.actions-w > 0px ? 8px : 0px) - self.x);
-        height: parent.height;
+                : root.width - root.pad - root.beside - (root.beside > 0px ? 8px : 0px) - self.x);
+        height: parent.height - root.actions-row;
         text: root.message;
         font-size: 11.5px;
         font-weight: root.emphasized ? 600 : 400;
         color: root.emphasized ? Colors.chip-ink : Colors.body;
         horizontal-alignment: root.rtl ? right : left;
-        wrap: root.wrap ? word-wrap : no-wrap;
-        overflow: root.wrap ? clip : elide;
+        wrap: (root.wrap || root.stacked) ? word-wrap : no-wrap;
+        overflow: (root.wrap || root.stacked) ? clip : elide;
     }
     property <int> msg-tip-request: -1;
     function schedule-msg-tip() {
@@ -420,7 +464,7 @@ export component InfoBar inherits Rectangle {
         x: msg.x;
         y: 0px;
         width: msg.width;
-        height: parent.height;
+        height: msg.height;
         changed has-hover => { if (self.has-hover) { root.schedule-msg-tip(); } else { root.cancel-msg-tip(); } }
     }
     if root.has-a1: InfoLink {
@@ -429,7 +473,7 @@ export component InfoBar inherits Rectangle {
         emphasized: root.emphasized;
         max-link-width: root.a1-w;
         width: root.a1-w;
-        y: (root.height - self.height) / 2;
+        y: root.a1-pos-y;
         x: root.a1-pos-x;
         trigger => { root.action1(); }
     }
@@ -439,7 +483,7 @@ export component InfoBar inherits Rectangle {
         emphasized: root.emphasized;
         max-link-width: root.a2-w;
         width: root.a2-w;
-        y: (root.height - self.height) / 2;
+        y: root.a2-pos-y;
         x: root.a2-pos-x;
         trigger => { root.action2(); }
     }

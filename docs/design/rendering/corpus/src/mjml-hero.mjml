@@ -1,0 +1,10 @@
+<mjml>
+  <mj-head><mj-title>Hero</mj-title><mj-attributes><mj-all font-family="Arial, sans-serif" /></mj-attributes></mj-head>
+  <mj-body background-color="#ffffff">
+    <mj-hero mode="fixed-height" height="300px" background-width="600px" background-height="300px" background-url="https://via.placeholder.com/600x300/20343d/20343d" background-color="#20343d" padding="60px 0px">
+      <mj-text padding="20px" color="#ffffff" align="center" font-size="36px" line-height="44px" font-weight="900">Winter timetable</mj-text>
+      <mj-button href="https://example.test/timetable" align="center" background-color="#f45e43">See the changes</mj-button>
+    </mj-hero>
+    <mj-section><mj-column><mj-text font-size="15px" line-height="24px">Services on the coast line run every thirty minutes from the first of the month.</mj-text><mj-divider border-color="#f45e43" border-width="2px" /><mj-text font-size="13px" color="#666666">Check before you travel.</mj-text></mj-column></mj-section>
+  </mj-body>
+</mjml>

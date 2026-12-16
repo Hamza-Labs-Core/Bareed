@@ -15117,10 +15117,27 @@ mod toolbar {
         export component InfoBarProbe inherits Window {
             in property <bool> rtl;
             in property <string> warning: @tr("Pictures were blocked to protect your privacy");
+            // What the bar says and calls its first action in its other state.
+            in property <string> warning-other;
+            in property <string> a1-other;
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
+            in property <string> a1-text: @tr("Download pictures");
+            in property <string> a1-hint: @tr("Download pictures for this message");
+            in property <string> a2-hint: @tr("Always allow pictures from {}", root.sender);
             in property <bool> wrap;
+            in property <bool> stack;
+            out property <bool> stacked: bar.stacked;
+            out property <bool> split: bar.split-rows;
+            out property <length> a1-y: bar.action1-y;
+            out property <length> a2-y: bar.action2-y;
+            out property <length> msg-h: bar.message-height;
+            in-out property <int> hits1;
+            in-out property <int> hits2;
+            // Takes the keys away from the bar.
+            public function unfocus() { away.focus(); }
+            away := FocusScope { x: 0px; y: 0px; width: 0px; height: 0px; }
             out property <length> bar-h: bar.bar-height;
             out property <length> icon-x: bar.icon-x;
             out property <length> icon-w: bar.icon-width;
@@ -15140,11 +15157,16 @@ mod toolbar {
                 width: root.bar-w;
                 rtl: root.rtl;
                 wrap: root.wrap;
+                stack: root.stack;
+                action1 => { root.hits1 += 1; }
+                action2 => { root.hits2 += 1; }
                 message: root.warning;
-                action1-text: @tr("Download pictures");
-                action1-hint: @tr("Download pictures for this message");
+                message-other: root.warning-other;
+                action1-other: root.a1-other;
+                action1-text: root.a1-text;
+                action1-hint: root.a1-hint;
                 action2-text: root.a2-text;
-                action2-hint: @tr("Always allow pictures from {}", root.sender);
+                action2-hint: root.a2-hint;
             }
         }
     }
@@ -15424,6 +15446,212 @@ mod toolbar {
         ] {
             pictures::set_authorship_note(&desktop, &quiet, sender);
             assert_eq!(desktop.get_authorship_message(), "", "{quiet:?}");
+        }
+    }
+
+    /// The bar at widths set by the test, a little over and a little under
+    /// each of the two widths where its arrangement changes. The keys reach
+    /// both actions and take them, however they are arranged.
+    #[test]
+    fn sixteenth_05_a_bar_puts_its_actions_under_its_words_exactly_where_they_stop_fitting_beside() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let rtl = lang == crate::i18n::Lang::Ar;
+            let ui = InfoBarProbe::new().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(900., 300.));
+            ui.show().unwrap();
+            ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+            ui.set_rtl(rtl);
+            ui.set_stack(true);
+            // The words of the app in this language, as far as the probe is given them.
+            ui.set_warning(crate::i18n::tr("This sender is blocked. Pictures were blocked to help protect your privacy.").into());
+            ui.set_a2_text(crate::i18n::tr("Always allow sender").into());
+            ui.set_a1_text(crate::i18n::tr("Download pictures").into());
+            if rtl {
+                let shown = [crate::i18n::tr("Download pictures"), crate::i18n::tr("Always allow sender")];
+                assert!(shown.iter().all(|text| !text.is_ascii()), "the buttons are not translated: {shown:?}");
+            }
+            let hints = [crate::i18n::tr("Download pictures for this message").to_owned(), crate::i18n::tr1("Always allow pictures from {}", &"alice@example.test")];
+            ui.set_a1_hint(hints[0].as_str().into());
+            ui.set_a2_hint(hints[1].as_str().into());
+            if rtl {
+                assert!(!ui.get_bar_label().is_ascii(), "the words are not translated: {:?}", ui.get_bar_label());
+                assert!(hints.iter().all(|h| !h.starts_with("Download") && !h.starts_with("Always")) && hints[1].contains("alice@example.test"), "the hints are not translated: {hints:?}");
+            }
+            // How wide each action is where there is room for everything.
+            ui.set_bar_w(900.);
+            let (n1, n2) = (ui.get_a1_w(), ui.get_a2_w());
+            assert!(!ui.get_stacked() && n1 > 40. && n2 > 40., "{n1} and {n2}");
+            // Under this the words have less than 150 beside the actions; under that the actions do not fit one row.
+            let (under, apart) = (n1 + n2 + 199., n1 + n2 + 20.);
+            assert!(apart + 10. < under);
+            for (width, stacked, split) in [(under + 3., false, false), (under - 3., true, false), (apart + 3., true, false), (apart - 3., true, true)] {
+                ui.set_bar_w(width);
+                let what = format!("{width} wide, right to left {rtl}");
+                assert_eq!((ui.get_stacked(), ui.get_split()), (stacked, split), "{what}");
+                let (a1, a2) = ((ui.get_a1_x(), ui.get_a1_y(), ui.get_a1_w()), (ui.get_a2_x(), ui.get_a2_y(), ui.get_a2_w()));
+                let (msg_x, msg_w, msg_h, bar_h) = (ui.get_msg_x(), ui.get_msg_w(), ui.get_msg_h(), ui.get_bar_h());
+                // Neither action is cut short, and both are whole on the bar.
+                assert!((a1.2 - n1).abs() < 0.5 && (a2.2 - n2).abs() < 0.5, "{what}: the actions are {} and {} wide, of {n1} and {n2}", a1.2, a2.2);
+                for a in [a1, a2] {
+                    assert!(a.0 >= 7.5 && a.0 + a.2 <= width - 7.5 && a.1 >= 0. && a.1 + 22. <= bar_h + 0.5, "{what}: an action is at {a:?} on a bar {width} by {bar_h}");
+                }
+                if !stacked {
+                    // Beside the words, on one line with each other.
+                    assert!((a1.1 - a2.1).abs() < 0.5 && (bar_h - msg_h).abs() < 0.5, "{what}");
+                    assert!(msg_w >= 149.5, "{what}: the words have {msg_w}");
+                    if rtl {
+                        assert!(msg_x >= a1.0 + a1.2 + 7.5 && a2.0 + a2.2 <= a1.0, "{what}: {msg_x}, {a1:?}, {a2:?}");
+                    } else {
+                        assert!(msg_x + msg_w <= a1.0 - 7.5 && a1.0 + a1.2 <= a2.0, "{what}: {msg_x} + {msg_w}, {a1:?}, {a2:?}");
+                    }
+                } else {
+                    // Under the words, which have the bar's whole width beside the icon.
+                    assert!(a1.1 >= msg_h - 0.5 && a2.1 >= msg_h - 0.5, "{what}: the actions are at {} and {} under words {msg_h} high", a1.1, a2.1);
+                    assert!(msg_w >= width - 38., "{what}: the words have {msg_w}");
+                    let (icon, icon_w) = (ui.get_icon_x(), ui.get_icon_w());
+                    assert!(if rtl { icon >= msg_x + msg_w } else { icon + icon_w <= msg_x }, "{what}: the icon at {icon} is not beside the words");
+                    let rows = if split { 2. } else { 1. };
+                    assert!((bar_h - msg_h - 26. * rows).abs() < 0.5, "{what}: the bar is {bar_h} high for words {msg_h} high and {rows} rows");
+                    if split {
+                        // A row each, the first over the second, both at the far edge.
+                        assert!((a2.1 - a1.1 - 26.).abs() < 0.5, "{what}: {a1:?} and {a2:?}");
+                        for a in [a1, a2] {
+                            let edge = if rtl { a.0 - 8. } else { width - 8. - a.0 - a.2 };
+                            assert!(edge.abs() < 0.5, "{what}: an action is {edge} from the far edge");
+                        }
+                    } else {
+                        assert!((a1.1 - a2.1).abs() < 0.5, "{what}");
+                        assert!(if rtl { a2.0 + a2.2 <= a1.0 - 3. } else { a1.0 + a1.2 <= a2.0 - 3. }, "{what}: {a1:?} and {a2:?}");
+                    }
+                }
+                // Each button tells a screen reader what it does, in this language. The probe is
+                // compiled without its tree of elements, so nothing can be looked up in it: a
+                // button is known by what the bar says of it, and where each stands, the first
+                // before the second as they are read, is held by the places checked above. The
+                // order a screen reader goes through them is checked where there is a tree to
+                // look in: on the bar of the window itself, in `fourteenth_09` and `fifteenth_04`.
+                assert_eq!([ui.get_a1_label().to_string(), ui.get_a2_label().to_string()], hints, "{what}");
+                // Tab goes to the first action and then the second, Shift+Tab back, and Enter and Space take them.
+                let (h1, h2) = (ui.get_hits1(), ui.get_hits2());
+                let key = |text: slint::SharedString| {
+                    ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                    ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+                };
+                // The keys start outside the bar.
+                ui.invoke_unfocus();
+                key(Key::Tab.into());
+                key(Key::Return.into());
+                assert_eq!((ui.get_hits1(), ui.get_hits2()), (h1 + 1, h2), "{what}: Tab and Enter");
+                key(Key::Tab.into());
+                key(" ".into());
+                assert_eq!((ui.get_hits1(), ui.get_hits2()), (h1 + 1, h2 + 1), "{what}: Tab again and Space");
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
+                key(Key::Backtab.into());
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
+                key(Key::Return.into());
+                assert_eq!((ui.get_hits1(), ui.get_hits2()), (h1 + 2, h2 + 1), "{what}: Shift+Tab and Enter");
+            }
+            ui.hide().unwrap();
+        }
+    }
+
+    /// The bar about colours has two states: other words and another name
+    /// for its button. It keeps room for the longer of each, so it is one
+    /// size in both, on either side of the width where its button goes
+    /// under its words and on that width itself. The width is reckoned
+    /// from how wide each caption is found to be, alone. The keys stay on
+    /// the button while the bar turns from one state to the other.
+    #[test]
+    fn twenty_first_08_the_bar_about_colours_is_one_size_in_both_states_and_keeps_the_keys() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let rtl = lang == crate::i18n::Lang::Ar;
+            let ui = InfoBarProbe::new().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(900., 300.));
+            ui.show().unwrap();
+            ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+            ui.set_rtl(rtl);
+            ui.set_stack(true);
+            ui.set_a2_text("".into());
+            ui.set_a2_hint("".into());
+            let states = [
+                (crate::i18n::tr("Colors were adapted to the dark theme."), crate::i18n::tr("Show original colors"), crate::i18n::tr("Show this message in the colors its sender chose")),
+                (crate::i18n::tr("This message is shown in its original colors."), crate::i18n::tr("Adapt colors"), crate::i18n::tr("Adapt the colors of this message to the dark theme")),
+            ];
+            if rtl {
+                assert!(states.iter().all(|s| !s.0.is_ascii() && !s.1.is_ascii() && !s.2.is_ascii()), "the bar is not translated: {states:?}");
+            }
+            // One state of the bar, with or without room kept for the other.
+            let show = |state: usize, kept: bool| {
+                let (says, button, hint) = states[state];
+                let (other_says, other_button, _) = states[1 - state];
+                ui.set_warning(says.into());
+                ui.set_a1_text(button.into());
+                ui.set_a1_hint(hint.into());
+                ui.set_warning_other(if kept { other_says } else { "" }.into());
+                ui.set_a1_other(if kept { other_button } else { "" }.into());
+            };
+            // How wide each caption is alone, where there is room for everything.
+            ui.set_bar_w(900.);
+            show(0, false);
+            let first = ui.get_a1_w();
+            show(1, false);
+            let second = ui.get_a1_w();
+            assert!(first > 40. && second > 40. && (first - second).abs() > 2., "right to left {rtl}: the captions are {first} and {second} wide, and the test tests nothing");
+            let wider = first.max(second);
+            // Beside the button the words have what is left of the bar after its padding
+            // (8 each side), its icon (14 and 7), and 8 before the button: under 150 of
+            // that, the button goes under the words.
+            let boundary = wider + 8. + 8. + 14. + 7. + 8. + 150.;
+            // Without room kept, a bar between the two captions' own boundaries is another shape in each state.
+            ui.set_bar_w(first.min(second) + 195. + (first - second).abs() / 2.);
+            show(0, false);
+            let one = ui.get_stacked();
+            show(1, false);
+            assert_ne!(one, ui.get_stacked(), "right to left {rtl}: both states have one shape without room kept, and the test tests nothing");
+            for width in [900., boundary + 0.5, boundary, boundary - 0.5, boundary - 40.] {
+                ui.set_bar_w(width);
+                let what = format!("{width} wide where the button goes under at {boundary}, right to left {rtl}");
+                let mut seen = Vec::new();
+                for state in [0, 1, 0] {
+                    show(state, true);
+                    assert_eq!(ui.get_a1_label(), states[state].2, "{what}");
+                    assert_eq!(ui.get_bar_label(), states[state].0, "{what}");
+                    seen.push((ui.get_stacked(), ui.get_a1_w(), ui.get_a1_x(), ui.get_a1_y(), ui.get_bar_h(), ui.get_msg_x(), ui.get_msg_w()));
+                }
+                assert_eq!(seen[0], seen[1], "{what}: the bar is another size in its other state");
+                assert_eq!(seen[0], seen[2], "{what}");
+                assert_eq!(seen[0].0, width < boundary, "{what}: the button is under the words");
+                assert!((seen[0].1 - wider).abs() < 0.5, "{what}: the button is {} wide, and the wider caption needs {wider}", seen[0].1);
+            }
+            // The keys: Tab reaches the button and Enter takes it. The bar turns to its other
+            // state, and the keys are still on the button: Space takes it. It turns back and
+            // its button goes beside its words in a wider bar: Enter takes it still.
+            let key = |text: slint::SharedString| {
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            };
+            let taken = ui.get_hits1();
+            ui.set_bar_w(boundary - 0.5);
+            show(0, true);
+            ui.invoke_unfocus();
+            key(Key::Tab.into());
+            key(Key::Return.into());
+            assert_eq!(ui.get_hits1(), taken + 1, "right to left {rtl}: Tab and Enter");
+            show(1, true);
+            key(" ".into());
+            assert_eq!(ui.get_hits1(), taken + 2, "right to left {rtl}: the keys left the button when the bar turned");
+            show(0, true);
+            ui.set_bar_w(boundary + 40.);
+            key(Key::Return.into());
+            assert_eq!(ui.get_hits1(), taken + 3, "right to left {rtl}: the keys left the button when it went beside the words");
+            assert_eq!(ui.get_hits2(), 0, "right to left {rtl}");
+            ui.hide().unwrap();
         }
     }
 

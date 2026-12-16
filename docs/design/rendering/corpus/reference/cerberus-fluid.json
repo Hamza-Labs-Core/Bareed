@@ -1,0 +1,672 @@
+{
+ "width": 680,
+ "height": 1558,
+ "images": [
+  {
+   "x": 240,
+   "y": 20,
+   "w": 200,
+   "h": 50
+  },
+  {
+   "x": 40,
+   "y": 94,
+   "w": 600,
+   "h": 300
+  },
+  {
+   "x": 95,
+   "y": 839,
+   "w": 200,
+   "h": 200
+  },
+  {
+   "x": 385,
+   "y": 839,
+   "w": 200,
+   "h": 200
+  }
+ ],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 415,
+     "w": 400.23,
+     "h": 28
+    }
+   ],
+   "link": false,
+   "text": "Praesent laoreet malesuada cursus.",
+   "tag": "h1",
+   "x": 60,
+   "y": 415,
+   "w": 400.23,
+   "h": 28,
+   "box": {
+    "x": 60,
+    "y": 414,
+    "w": 560,
+    "h": 30
+   },
+   "size": 25,
+   "color": "#333333"
+  },
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 455,
+     "w": 547.03,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 475,
+     "w": 540.34,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 495,
+     "w": 499.47,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 515,
+     "w": 369.34,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 60,
+   "y": 455,
+   "w": 547.03,
+   "h": 77,
+   "box": {
+    "x": 60,
+    "y": 454,
+    "w": 560,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 290.39,
+     "y": 567,
+     "w": 99.2,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Primary Button",
+   "tag": "a",
+   "x": 290.39,
+   "y": 567,
+   "w": 99.2,
+   "h": 17,
+   "box": {
+    "x": 272.39,
+    "y": 554,
+    "w": 135.2,
+    "h": 43
+   },
+   "size": 15,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 618,
+     "w": 484.09,
+     "h": 20
+    }
+   ],
+   "link": false,
+   "text": "Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "h2",
+   "x": 60,
+   "y": 618,
+   "w": 484.09,
+   "h": 20,
+   "box": {
+    "x": 60,
+    "y": 617,
+    "w": 560,
+    "h": 22
+   },
+   "size": 18,
+   "color": "#333333"
+  },
+  {
+   "lines": [
+    {
+     "x": 90,
+     "y": 650,
+     "w": 68.36,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "A list item.",
+   "tag": "li",
+   "x": 90,
+   "y": 650,
+   "w": 68.36,
+   "h": 17,
+   "box": {
+    "x": 90,
+    "y": 649,
+    "w": 530,
+    "h": 20
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 90,
+     "y": 680,
+     "w": 145.91,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Another list item here.",
+   "tag": "li",
+   "x": 90,
+   "y": 680,
+   "w": 145.91,
+   "h": 17,
+   "box": {
+    "x": 90,
+    "y": 679,
+    "w": 530,
+    "h": 20
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 90,
+     "y": 710,
+     "w": 321.8,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Everyone gets a list item, list items for everyone!",
+   "tag": "li",
+   "x": 90,
+   "y": 710,
+   "w": 321.8,
+   "h": 17,
+   "box": {
+    "x": 90,
+    "y": 709,
+    "w": 530,
+    "h": 20
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 740,
+     "w": 547.03,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 760,
+     "w": 540.34,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 780,
+     "w": 499.47,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 800,
+     "w": 369.34,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 60,
+   "y": 740,
+   "w": 547.03,
+   "h": 77,
+   "box": {
+    "x": 60,
+    "y": 739,
+    "w": 560,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 1054,
+     "w": 224.33,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1074,
+     "w": 195.98,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor.",
+   "tag": "p",
+   "x": 60,
+   "y": 1054,
+   "w": 224.33,
+   "h": 37,
+   "box": {
+    "x": 60,
+    "y": 1053,
+    "w": 270,
+    "h": 40
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 350,
+     "y": 1054,
+     "w": 224.33,
+     "h": 17
+    },
+    {
+     "x": 350,
+     "y": 1074,
+     "w": 195.98,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor.",
+   "tag": "p",
+   "x": 350,
+   "y": 1054,
+   "w": 224.33,
+   "h": 37,
+   "box": {
+    "x": 350,
+    "y": 1053,
+    "w": 270,
+    "h": 40
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 1194,
+     "w": 547.03,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1214,
+     "w": 540.34,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1234,
+     "w": 499.47,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1254,
+     "w": 369.34,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 60,
+   "y": 1194,
+   "w": 547.03,
+   "h": 77,
+   "box": {
+    "x": 60,
+    "y": 1193,
+    "w": 560,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#555555"
+  },
+  {
+   "lines": [
+    {
+     "x": 282.86,
+     "y": 1313,
+     "w": 114.28,
+     "h": 14
+    },
+    {
+     "x": 296.64,
+     "y": 1343,
+     "w": 86.7,
+     "h": 14
+    },
+    {
+     "x": 221.27,
+     "y": 1358,
+     "w": 237.47,
+     "h": 14
+    },
+    {
+     "x": 298.97,
+     "y": 1373,
+     "w": 82.06,
+     "h": 14
+    },
+    {
+     "x": 307.64,
+     "y": 1403,
+     "w": 64.72,
+     "h": 14
+    }
+   ],
+   "link": false,
+   "text": "View as a Web Page Company Name123 Fake Street, SpringField, OR, 97477 US(123) 456-7890unsubscribe",
+   "tag": "td",
+   "x": 221.27,
+   "y": 1313,
+   "w": 237.47,
+   "h": 104,
+   "box": {
+    "x": 40,
+    "y": 1293,
+    "w": 600,
+    "h": 145
+   },
+   "size": 12,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 60,
+     "y": 1459,
+     "w": 547.03,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1479,
+     "w": 540.34,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1499,
+     "w": 499.47,
+     "h": 17
+    },
+    {
+     "x": 60,
+     "y": 1519,
+     "w": 369.34,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Maecenas sed ante pellentesque, posuere leo id, eleifend dolor. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Praesent laoreet malesuada cursus. Maecenas scelerisque congue eros eu posuere. Praesent in felis ut velit pretium lobortis rhoncus ut erat.",
+   "tag": "p",
+   "x": 60,
+   "y": 1459,
+   "w": 547.03,
+   "h": 77,
+   "box": {
+    "x": 60,
+    "y": 1458,
+    "w": 560,
+    "h": 80
+   },
+   "size": 15,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 1558,
+   "tag": "center",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 240,
+   "y": 20,
+   "w": 200,
+   "h": 50,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 94,
+   "w": 600,
+   "h": 300,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 94,
+   "w": 600,
+   "h": 300,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 394,
+   "w": 600,
+   "h": 445,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 272.39,
+   "y": 554,
+   "w": 135.2,
+   "h": 43,
+   "tag": "td",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  },
+  {
+   "x": 272.39,
+   "y": 554,
+   "w": 135.2,
+   "h": 43,
+   "tag": "a",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#000000",
+   "radius": 4
+  },
+  {
+   "x": 40,
+   "y": 839,
+   "w": 600,
+   "h": 294,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 95,
+   "y": 839,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 385,
+   "y": 839,
+   "w": 200,
+   "h": 200,
+   "tag": "img",
+   "bg": "#dddddd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 1173,
+   "w": 600,
+   "h": 120,
+   "tag": "td",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 1438,
+   "w": 680,
+   "h": 120,
+   "tag": "table",
+   "bg": "#709f2b",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#222222"
+}

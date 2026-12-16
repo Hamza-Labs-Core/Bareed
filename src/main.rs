@@ -1409,6 +1409,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     };
     let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
+    pictures::mail::wire(&ui);
     apply_theme(&ui, initial);
     workspace::install_ribbon_menus(&ui);
     message_view::install_clipboard(&ui);
@@ -1477,6 +1478,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
+            let adapt_mail = store.adapt_mail()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
             Ok((
@@ -1486,7 +1488,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, show_logos, bimi_use_doh),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh),
             ))
         });
         let reveal = move |ui: &Desktop| {
@@ -1504,7 +1506,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, show_logos, bimi_use_doh),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
                 apply_theme(&ui, &theme);
@@ -1515,6 +1517,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_show_contact_photos(show_contact_photos);
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
+                ui.set_adapt_mail(adapt_mail);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
@@ -1662,6 +1665,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
                                     settings_store.set_hijri_dates(on == "1")
+                                } else if let Some(on) = mode.strip_prefix("adapt-mail:") {
+                                    settings_store.set_adapt_mail(on == "1")
                                 } else if let Some(rest) = mode.strip_prefix("contact-photos:") {
                                     let mut parts = rest.splitn(2, ':');
                                     let on = parts.next() == Some("1");
@@ -1851,6 +1856,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 chrome(&ui, &s);
                 #[cfg(unix)]
                 unix::chrome(&ui, &s);
+            }
+        }
+    });
+    // The colours are both in the page already: the window paints the
+    // other set at once, and the choice is kept for the next start.
+    ui.on_toggle_adapt_mail({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_adapt_mail(on);
+                let _ = theme_tx.send(format!("adapt-mail:{}", u8::from(on)));
             }
         }
     });
