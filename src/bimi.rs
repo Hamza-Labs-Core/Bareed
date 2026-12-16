@@ -6698,7 +6698,8 @@ mod tests {
                 "{tag}: reading text geometry shifted! bbox=({rx0}..={rx1}, {ry0}..={ry1})"
             );
             if rtl {
-                assert!(lx0 >= 845 && lx1 <= 900 && ly0 >= 125 && ly1 <= 185, "{tag}: RTL list avatar out of bounds: ({lx0}..={lx1}, {ly0}..={ly1})");
+                // 96px RTL row (y≈124..=220) vertically centers the 36px avatar slot (y≈154..=190).
+                assert!(lx0 >= 845 && lx1 <= 900 && ly0 >= 125 && ly1 <= 195, "{tag}: RTL list avatar out of bounds: ({lx0}..={lx1}, {ly0}..={ly1})");
                 assert!(rx0 >= 490 && rx1 <= 560 && ry0 >= 95 && ry1 <= 185, "{tag}: RTL reading avatar out of bounds: ({rx0}..={rx1}, {ry0}..={ry1})");
             } else {
                 assert!(lx0 >= 280 && lx1 <= 335 && ly0 >= 125 && ly1 <= 185, "{tag}: LTR list avatar out of bounds: ({lx0}..={lx1}, {ly0}..={ly1})");
