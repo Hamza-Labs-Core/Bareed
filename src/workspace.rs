@@ -9309,6 +9309,16 @@ mod view_tests {
             assert!(!sender.is_empty());
             let hints = [crate::i18n::tr("Download pictures for this message").to_owned(), crate::i18n::tr1("Always allow pictures from {}", &sender)];
             assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}");
+            // And in the order a screen reader goes through them, which is the order
+            // they stand in the window's tree of elements, whatever side they are drawn on.
+            let gone: Vec<String> = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "InfoLink")
+                .filter(|e| {
+                    let (p, s) = (e.absolute_position(), e.size());
+                    s.width > 1. && p.y >= at.y - 0.5 && p.y + s.height <= at.y + size.height + 0.5 && p.x >= at.x - 0.5 && p.x + s.width <= at.x + size.width + 0.5
+                })
+                .map(|e| e.accessible_label().unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(gone, hints, "{what}: the order the buttons are gone through");
             assert!(hints[1].contains(sender.as_str()), "{what}: {hints:?}");
             if rtl {
                 assert!(hints.iter().all(|h| !h.starts_with("Download") && !h.starts_with("Always")), "{what}: the hints are not translated: {hints:?}");
@@ -10137,6 +10147,44 @@ mod view_tests {
         assert_eq!(bars(&v, ADAPTED) + bars(&v, ORIGINAL), 0);
         let (white, _) = white_in_page(&v);
         assert_eq!(white, 0, "a dark message has no white surface");
+        v.ui.hide().unwrap();
+    }
+
+    /// A message opened while the dark theme is already on: the first
+    /// frame it is painted in has no white surface, and the bar that
+    /// offers its own colours is there with it.
+    #[test]
+    fn twenty_first_p3_a_message_opened_in_the_dark_theme_is_dark_on_its_first_frame() {
+        use slint::ComponentHandle;
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        // The newer one opens first; the newsletter is the older.
+        let plain = message("Lunch", "Ann", "2026-12-10T09:00:00Z", "<p@x>", "");
+        let mut letter = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<n@x>", "");
+        let safe = crate::provider::mime::safe_html(crate::pictures::mail::SOCIAL);
+        letter["body"]["content"] = json!(crate::rich::plain(&safe));
+        letter["html"] = json!(safe);
+        letter["pictureHtml"] = json!(crate::provider::mime::picture_html(crate::pictures::mail::SOCIAL));
+        let mut v = View::new(false, &[("p", plain), ("n", letter)]);
+        let row = v.rows().iter().position(|id| id == "n").expect("the newsletter is in the list");
+        assert_ne!(v.w.selected_id, "n", "the plain message is the one open");
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 900));
+        v.ui.show().unwrap();
+        v.ui.set_dark(true);
+        settled(&v);
+        assert!(!v.ui.get_mail_adaptable(), "nothing of a plain message is adapted");
+        // The newsletter is opened, and painted for the first time.
+        v.w.pick(row, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job = v.picture_job.take().expect("the newsletter reaches the picture worker");
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        assert!(v.ui.get_mail_adaptable() && !v.ui.get_mail_original());
+        let (white, all) = white_in_page(&v);
+        assert!(all > 20_000, "the page is on screen: {all} pixels of it");
+        assert_eq!(white, 0, "the first frame of a message opened in the dark theme: {white} of {all} pixels are white");
+        let (bar, links) = bar_saying(&v, "Colors were adapted to the dark theme.");
+        assert!(bar.size().height <= 36. && links.len() == 1);
+        assert_eq!(white_in_page(&v).0, 0, "settled");
         v.ui.hide().unwrap();
     }
 

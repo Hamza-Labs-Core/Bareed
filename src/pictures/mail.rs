@@ -400,14 +400,16 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
         let natural = |_: &tree::Leaf| Picture::Unknown;
         for width in TRIED {
             let page = engine::layout_again(tree, leaves, shaper, &natural, width, &mut shaped);
-            let (seen, covered) = covered(&page, leaves, &mut shaped, SLACK);
+            let (seen, covered) = covered(&page, leaves, &mut shaped, SLACK, &tree.anchors);
             drawn.extend(seen);
             under.extend(covered);
         }
     });
-    for anchor in &mut tree.anchors {
-        let names = |links: &std::collections::HashSet<String>| links.contains(&anchor.link) || links.contains(&anchor.href);
-        if anchor.overlapped && names(&drawn) && !names(&under) {
+    // A link is cleared for itself: another link to the same address that
+    // nothing lies over does not clear it, and one that is covered does
+    // not keep it marked.
+    for (at, anchor) in tree.anchors.iter_mut().enumerate() {
+        if anchor.overlapped && drawn.contains(&at) && !under.contains(&at) {
             anchor.overlapped = false;
         }
     }
@@ -415,13 +417,23 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
 
 /// The links whose words are drawn on a laid out page, and those of them
 /// that something painted in a pulled box, and painted after the words,
-/// lies over or within `slack` of.
+/// lies over or within `slack` of. Each is a link of the message, by its
+/// place among `anchors`, and not an address: two links may lead to one
+/// address, and only one of them be covered.
+///
+/// A run that is one link says which link it is. Words of a link inside
+/// a sentence do not: they are matched to the links of that address in
+/// the order written, when there are as many of the one as of the other.
+/// When there are not, as when a link is drawn in two pieces, nothing
+/// says which is which, and all links of that address are taken as
+/// covered if any of those words is.
 fn covered(
     page: &engine::Page,
     leaves: &[tree::Leaf],
     shaped: &mut HashMap<usize, text::Shaped>,
     slack: f32,
-) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    anchors: &[Anchor],
+) -> (std::collections::HashSet<usize>, std::collections::HashSet<usize>) {
     let mut drawn = std::collections::HashSet::new();
     let mut under = std::collections::HashSet::new();
     let links = select::links_drawn(page, leaves, shaped);
@@ -442,14 +454,43 @@ fn covered(
         })
         .map(|(at, item)| (at, [item.x - slack, item.y - slack, item.w + 2. * slack, item.h + 2. * slack]))
         .collect();
-    for (at, link, words) in links {
-        let over = covers.iter().any(|(after, cover)| {
+    let over = |at: usize, words: &[f32; 4]| {
+        covers.iter().any(|(after, cover)| {
             *after > at && cover[0] < words[0] + words[2] && words[0] < cover[0] + cover[2] && cover[1] < words[1] + words[3] && words[1] < cover[1] + cover[3]
-        });
-        if over {
-            under.insert(link.clone());
+        })
+    };
+    // The address is the words' own way of naming the link: in order, by address.
+    let mut loose: Vec<(&str, Vec<bool>)> = Vec::new();
+    for (at, anchor, address, words) in &links {
+        if *anchor > 0 && *anchor <= anchors.len() {
+            drawn.insert(anchor - 1);
+            if over(*at, words) {
+                under.insert(anchor - 1);
+            }
+            continue;
         }
-        drawn.insert(link);
+        let hidden = over(*at, words);
+        match loose.iter_mut().find(|(known, _)| *known == address.as_str()) {
+            Some((_, all)) => all.push(hidden),
+            None => loose.push((address.as_str(), vec![hidden])),
+        }
+    }
+    let known = drawn.clone();
+    for (address, hidden) in loose {
+        let named: Vec<usize> = anchors
+            .iter()
+            .enumerate()
+            .filter(|(at, anchor)| !known.contains(at) && (anchor.link == address || anchor.href == address))
+            .map(|(at, _)| at)
+            .collect();
+        let any = hidden.iter().any(|hidden| *hidden);
+        let each = named.len() == hidden.len();
+        for (nth, at) in named.into_iter().enumerate() {
+            drawn.insert(at);
+            if if each { hidden[nth] } else { any } {
+                under.insert(at);
+            }
+        }
     }
     (drawn, under)
 }
@@ -466,11 +507,12 @@ fn covered_here(shown: &Shown, page: &engine::Page) -> Option<(String, String)> 
         return None;
     }
     let mut kept = shown.shaped.borrow_mut();
-    let (_, under) = covered(page, &shown.doc.leaves, &mut kept.1, HERE);
+    let (_, under) = covered(page, &shown.doc.leaves, &mut kept.1, HERE, anchors);
     anchors
         .iter()
-        .filter(|anchor| anchor.pulled && !anchor.overlapped && (under.contains(&anchor.link) || under.contains(&anchor.href)))
-        .find_map(|anchor| {
+        .enumerate()
+        .filter(|(at, anchor)| anchor.pulled && !anchor.overlapped && under.contains(at))
+        .find_map(|(_, anchor)| {
             let mut read = anchor.clone();
             read.overlapped = true;
             super::shown_mismatch_in(std::slice::from_ref(&read), None)
@@ -3459,6 +3501,28 @@ mod twenty_first {
         // A pulled picture beside an honest link is no warning.
         let honest = r#"<p style="font-size:16px"><a href="https://www.bank-example.com/">www.bank-example.com</a><img src="https://cdn.x.io/w.png" width="60" style="margin-left:-60px"></p>"#;
         assert_eq!(found(honest), None);
+    }
+
+    /// Two links lead to one address and something lies over the second.
+    /// They were told apart by their address only, so the first stayed
+    /// marked with the second. Each is cleared, or kept, for itself.
+    #[test]
+    fn twenty_first_p3_a_link_is_cleared_for_itself_and_not_for_its_address() {
+        ready();
+        let cover = r##"<span style="display:inline-block;margin-left:-40px;width:40px;height:20px;background-color:#ffffff"></span>"##;
+        let link = |words: &str| format!(r##"<a href="https://evil.x.io/" style="color:#000000;text-decoration:none">{words}</a>"##);
+        for (what, first, second) in [
+            ("a link alone and a link in a sentence", format!("<p>{}</p>", link("Open the page")), format!("<p>Visit {}{cover}</p>", link("www.bank-example.com.x.io"))),
+            ("two links alone", format!("<p>{}</p>", link("Open the page")), format!("<p>{}{cover}</p>", link("www.bank-example.com.x.io"))),
+            ("two links in sentences", format!("<p>Now {} here.</p>", link("open the page")), format!("<p>Visit {}{cover}</p>", link("www.bank-example.com.x.io"))),
+        ] {
+            let html = format!(r##"<table><tr><td style="font-size:16px;line-height:20px">{first}<p>One</p><p>Two</p>{second}</td></tr></table>"##);
+            let links = anchors(&html).unwrap();
+            assert_eq!(links.len(), 2, "{what}");
+            assert!(links[0].pulled && links[1].pulled, "{what}: the parser marks both");
+            assert_eq!((links[0].overlapped, links[1].overlapped), (false, true), "{what}");
+            assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{what}");
+        }
     }
 
     /// A message of dark surfaces with a white foot was taken for one
