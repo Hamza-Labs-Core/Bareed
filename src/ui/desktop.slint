@@ -1928,18 +1928,19 @@ export component Desktop inherits Window {
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
                         changed content-y => { Tips.dismiss-badge(2); }
                         scrolled => { Tips.dismiss-badge(2); }
-                        Rectangle {
-                            width: readerscroll.visible-width;
-                            height: max(readerscroll.visible-height, reader-body.preferred-height);
-                            TouchArea {
-                                pointer-event(e) => {
-                                    if (e.kind == PointerEventKind.down) {
-                                        root.kb-nav = false;
-                                        Tips.dismiss-badge(1);
-                                    }
+                        TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: readerscroll.content-width;
+                            height: readerscroll.content-height;
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) {
+                                    root.kb-nav = false;
+                                    Tips.dismiss-badge(1);
                                 }
                             }
-                            reader-body := VerticalLayout {width:parent.width;padding:24px;spacing:15px;alignment:start;
+                        }
+                        VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
@@ -2272,7 +2273,6 @@ export component Desktop inherits Window {
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
                             for t[k] in root.thread-after: ThreadCard { item:t; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } }
-                        }
                         }
                     }
                 }
