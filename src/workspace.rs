@@ -11846,6 +11846,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.w.pick(idx, &v.ui).unwrap();
         v.command("Duplicate").unwrap();
         update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
         let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
         assert_eq!(req["change"]["kind"], "create");
         // Drive the REAL raw ManageSieve refusal through provider::server::execute -> jobs::checked_reply.
@@ -11886,6 +11887,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         );
         // Verify accessible-description and focus move onto the offending control.
         update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
         let err_label = v.w.fields[err_idx as usize].label.to_string();
         let matches: Vec<_> = ElementHandle::find_by_accessible_label(&v.ui, &err_label).collect();
         let offending = matches
@@ -11903,12 +11905,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                         )
                     })
                     .collect();
-                let _ = v.ui.window().take_snapshot();
-                let after_snap: Vec<_> = ElementHandle::find_by_accessible_label(&v.ui, &err_label)
-                    .map(|e| (e.type_name(), e.accessible_role(), e.accessible_description()))
-                    .collect();
                 panic!(
-                    "offending control {err_label:?} (idx={err_idx}, form={:?}, rule_err={:?}) must expose accessible-description {err_text:?}; found={diag:?}; after_snap={after_snap:?}",
+                    "offending control {err_label:?} (idx={err_idx}, form={:?}, rule_err={:?}) must expose accessible-description {err_text:?}; found={diag:?}",
                     v.ui.get_form(),
                     v.ui.get_rule_error(),
                 )
@@ -12507,6 +12505,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             v.w.pick(hdr_idx, &v.ui).unwrap();
             v.command("New").unwrap();
             update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
             v.w.edit_field(0, "Focus Rule".into(), &v.ui);
             if v.w.fields.len() > 1 {
                 v.w.edit_field(1, "focus".into(), &v.ui);
