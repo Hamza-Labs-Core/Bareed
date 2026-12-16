@@ -17,6 +17,13 @@ export global Colors {
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
     out property <color> chip-disabled: dark ? #aba2d2 : #5d5480;
 }
+export global Modal {
+    in-out property <string> form;
+    out property <bool> open: form != "";
+    in-out property <string> opener;
+    in-out property <string> pending-restore;
+    in-out property <int> restore-seq;
+}
 export global Dir {
     in-out property <bool> rtl;
     out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
@@ -38,6 +45,11 @@ export global Toolbar {
         return label-width == 0px ? 43px : 18px + 6px + label-width + (menu ? 16px : 0px) + (primary ? 18px : 12px);
     }
     public pure function lookup(name: string) -> Tool {
+        if (name == "Server rules") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Open or refresh server rules") }; }
+        if (name == "Test rule") { return { icon: @image-url("icons/run.svg"), hint: @tr("Test rule") }; }
+        if (name == "Duplicate") { return { icon: @image-url("icons/new.svg"), hint: @tr("Duplicate") }; }
+        if (name == "Move up") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move up") }; }
+        if (name == "Move down") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move down") }; }
         if (name == "Compose") { return { icon: @image-url("icons/compose.svg"), hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
         if (name == "New folder") { return { icon: @image-url("icons/new-folder.svg"), hint: @tr("New folder") }; }
         if (name == "Reply") { return { icon: Dir.rtl ? @image-url("icons/forward.svg") : @image-url("icons/reply.svg"), hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
@@ -140,12 +152,13 @@ export component Action inherits Rectangle {
     in property <bool> checked;
     in property <length> min-btn-width: 52px;
     in property <string> hint: text;
+    in property <string> description;
     callback trigger;
-    accessible-role: button; accessible-label: hint; accessible-checkable: root.checkable; accessible-checked: root.checked;
+    accessible-role: button; accessible-label: hint; accessible-description: root.description; accessible-checkable: root.checkable; accessible-checked: root.checked;
     in property <bool> enabled: true;
     accessible-enabled: enabled;
     opacity: enabled ? 1 : 0.5;
-    accessible-action-default => { if (root.enabled) { Tips.dismiss(); root.trigger(); } }
+    accessible-action-default => { root.activate(true); }
     preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
@@ -212,13 +225,43 @@ export component Action inherits Rectangle {
             }
         }
     }
+    in property <bool> modal: false;
+    in property <string> focus-id;
+    property <int> modal-restore: Modal.restore-seq;
+    changed modal-restore => {
+        if (!Modal.open && !root.modal && root.focus-id != "" && Modal.pending-restore == root.focus-id) {
+            keys.focus();
+            Modal.pending-restore = "";
+        }
+    }
+    function activate(focus-self: bool) {
+        if (!root.enabled) { return; }
+        Tips.dismiss();
+        if (focus-self && !root.preserve-focus) { keys.focus(); }
+        if (!root.modal && !Modal.open) {
+            Modal.opener = root.focus-id;
+            Modal.pending-restore = "";
+        }
+        root.trigger();
+    }
     keys := FocusScope {
-        enabled: root.enabled;
-        changed has-focus => { if (self.has-focus && !root.hovered) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        enabled: root.enabled && (root.modal || !Modal.open);
+        changed has-focus => {
+            if (self.has-focus && !root.hovered) { root.schedule(); }
+            else if (!self.has-focus) {
+                root.cancel();
+                if (!Modal.open && !root.modal && root.focus-id != "" && Modal.opener == root.focus-id) {
+                    Modal.opener = "";
+                }
+            }
+        }
         key-pressed(e) => {
             if (!root.enabled) { return reject; }
             if (e.text == Key.Escape) { Tips.dismiss(); }
-            if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
+            if (e.text == Key.Return || e.text == " ") {
+                root.activate(false);
+                return accept;
+            }
             return reject;
         }
     }
@@ -227,11 +270,12 @@ export component Action inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
-        clicked => { if (!root.enabled) { return; } if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
+        clicked => { root.activate(true); }
     }
 }
 export component IconAction inherits Action {
     in property <string> command;
+    focus-id: command;
     property <Tool> tool: Toolbar.lookup(command);
     icon: tool.icon;
     hint: tool.hint;
@@ -295,6 +339,7 @@ component InfoLink inherits Rectangle {
         }
     }
     keys := FocusScope {
+        enabled: !Modal.open;
         changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (e.text == Key.Escape) { Tips.dismiss(); }

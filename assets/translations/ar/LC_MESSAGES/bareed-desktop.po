@@ -3440,6 +3440,570 @@ msgstr "{} محظور عبر إدخال النطاق {}. أزِله من الح�
 msgid "{} is still blocked. Remove it in Accounts → Junk email or More → Junk email options…"
 msgstr "{} لا يزال محظورًا. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"
 
+msgid "Account missing"
+msgstr "الحساب غير موجود"
+
+msgid "Add"
+msgstr "إضافة"
+
+msgid "Add an If group first"
+msgstr "أضف مجموعة شروط أولًا"
+
+msgid "Add condition or action"
+msgstr "إضافة شرط أو إجراء"
+
+msgid "Add condition, exception or action"
+msgstr "إضافة شرط أو استثناء أو إجراء"
+
+msgid "Add flag"
+msgstr "إضافة علامة"
+
+msgid "Add header"
+msgstr "إضافة ترويسة"
+
+msgid "Add to"
+msgstr "إضافة إلى"
+
+msgid "Address"
+msgstr "عنوان البريد الإلكتروني"
+
+msgid "Address part"
+msgstr "جزء العنوان"
+
+msgid "Addresses"
+msgstr "العناوين"
+
+msgid "Advanced"
+msgstr "متقدم"
+
+msgid "All of"
+msgstr "جميع الشروط"
+
+msgid "Any of"
+msgstr "أيّ من الشروط"
+
+msgid "Assign categories"
+msgstr "تعيين الفئات"
+
+msgid "Auto-reply"
+msgstr "رد تلقائي"
+
+msgid "Bareed rules"
+msgstr "قواعد بريد"
+
+msgid "Body"
+msgstr "نص الرسالة"
+
+msgid "Body contains"
+msgstr "نص الرسالة يحتوي على"
+
+msgid "Body format"
+msgstr "تنسيق نص الرسالة"
+
+msgid "Body or subject contains"
+msgstr "نص الرسالة أو موضوعها يحتوي على"
+
+msgid "Categories"
+msgstr "الفئات"
+
+msgid "Changed elsewhere, reloaded"
+msgstr "تغيّرت القاعدة في مكان آخر، فأُعيد تحميلها"
+
+msgid "Check"
+msgstr "تحقق"
+
+msgid "Check the email address"
+msgstr "تحقق من عنوان البريد الإلكتروني"
+
+msgid "Check the size range"
+msgstr "تحقق من نطاق الحجم"
+
+msgid "Choose a folder"
+msgstr "اختر مجلدًا"
+
+msgid "Choose a folder or redirect action"
+msgstr "اختر مجلدًا أو إجراء إعادة توجيه"
+
+msgid "Choose an action"
+msgstr "اختر إجراءً"
+
+msgid "Comparator"
+msgstr "طريقة المقارنة"
+
+msgid "Contains"
+msgstr "يحتوي على"
+
+msgid "Content types"
+msgstr "أنواع المحتوى"
+
+msgid "Copy"
+msgstr "نسخ"
+
+msgid "Copy a message"
+msgstr "نسخ رسالة"
+
+msgid "Copy to folder"
+msgstr "نسخ إلى مجلد"
+
+msgid "Create missing folder"
+msgstr "إنشاء المجلد إن لم يكن موجودًا"
+
+msgid "Create rule from this message"
+msgstr "إنشاء قاعدة من هذه الرسالة"
+
+msgid "Current date"
+msgstr "التاريخ الحالي"
+
+msgid "Date"
+msgstr "التاريخ"
+
+msgid "Date part"
+msgstr "جزء التاريخ"
+
+msgid "Days"
+msgstr "أيام"
+
+msgid "Delete server rule?"
+msgstr "هل تريد حذف قاعدة الخادم؟"
+
+msgid "Detail"
+msgstr "التفصيل"
+
+msgid "Domain"
+msgstr "النطاق"
+
+msgid "Drag to reorder or use the arrow keys"
+msgstr "اسحب لإعادة الترتيب أو استخدم مفاتيح الأسهم"
+
+msgid "Duplicate"
+msgstr "إنشاء نسخة"
+
+msgid "Edit in Outlook on the web"
+msgstr "تعديل في Outlook على الويب"
+
+msgid "Edit server rule"
+msgstr "تعديل قاعدة الخادم"
+
+msgid "Editor closed"
+msgstr "المحرر مغلق"
+
+msgid "Else"
+msgstr "وإلا"
+
+msgid "End of script"
+msgstr "نهاية البرنامج النصي"
+
+msgid "Enter a rule name"
+msgstr "أدخل اسمًا للقاعدة"
+
+msgid "Enter a value"
+msgstr "أدخل قيمة"
+
+msgid "Enter minimum–maximum in KB"
+msgstr "أدخل الحد الأدنى والأقصى بالكيلوبايت"
+
+msgid "Envelope"
+msgstr "بيانات تسليم الرسالة"
+
+msgid "Environment"
+msgstr "البيئة"
+
+msgid "Equals"
+msgstr "يساوي"
+
+msgid "Escape regular expression"
+msgstr "معاملة رموز التعبير النمطي كنص عادي"
+
+msgid "Escape wildcards"
+msgstr "معاملة أحرف البدل كنص عادي"
+
+msgid "Exists"
+msgstr "موجود"
+
+msgid "Expected Sieve string"
+msgstr "يجب إدخال نص بصيغة Sieve"
+
+msgid "Expected a Sieve command or test"
+msgstr "يجب إدخال أمر أو اختبار بصيغة Sieve"
+
+msgid "Expire"
+msgstr "تعيين تاريخ انتهاء الصلاحية"
+
+msgid "False"
+msgstr "غير صحيح"
+
+msgid "Folder exists"
+msgstr "المجلد موجود"
+
+msgid "Forward as attachment to"
+msgstr "إعادة توجيه كمرفق إلى"
+
+msgid "Forward to"
+msgstr "إعادة توجيه إلى"
+
+msgid "From addresses"
+msgstr "عناوين المرسلين"
+
+msgid "Full address"
+msgstr "العنوان الكامل"
+
+msgid "Global"
+msgstr "عام"
+
+msgid "Gmail filters: coming soon"
+msgstr "فلاتر Gmail قريبًا"
+
+msgid "Group"
+msgstr "مجموعة"
+
+msgid "Handle"
+msgstr "المعرّف"
+
+msgid "Has attachments"
+msgstr "تحتوي على مرفقات"
+
+msgid "Has flag"
+msgstr "تحمل علامة"
+
+msgid "Header"
+msgstr "الترويسة"
+
+msgid "Header contains"
+msgstr "الترويسة تحتوي على"
+
+msgid "If"
+msgstr "إذا"
+
+msgid "Importance"
+msgstr "الأهمية"
+
+msgid "In list"
+msgstr "ضمن القائمة"
+
+msgid "Inbox missing"
+msgstr "البريد الوارد غير موجود"
+
+msgid "Include"
+msgstr "تضمين"
+
+msgid "Incomplete ManageSieve response"
+msgstr "استجابة ManageSieve غير مكتملة"
+
+msgid "Incomplete Sieve string"
+msgstr "النص في Sieve غير مكتمل"
+
+msgid "Index"
+msgstr "رقم الترويسة"
+
+msgid "Interval"
+msgstr "المدة"
+
+msgid "Interval unit"
+msgstr "وحدة المدة"
+
+msgid "Invalid number"
+msgstr "الرقم غير صالح"
+
+msgid "Invalid option"
+msgstr "الخيار غير صالح"
+
+msgid "Invalid position"
+msgstr "الموضع غير صالح"
+
+msgid "Invalid rule"
+msgstr "القاعدة غير صالحة"
+
+msgid "Invalid rule field"
+msgstr "حقل القاعدة غير صالح"
+
+msgid "Invalid script name"
+msgstr "اسم البرنامج النصي غير صالح"
+
+msgid "Is approval request"
+msgstr "طلب موافقة"
+
+msgid "Is automatic forward"
+msgstr "رسالة أُعيد توجيهها تلقائيًا"
+
+msgid "Is automatic reply"
+msgstr "رد تلقائي"
+
+msgid "Is encrypted"
+msgstr "رسالة مشفّرة"
+
+msgid "Is meeting request"
+msgstr "دعوة اجتماع"
+
+msgid "Is meeting response"
+msgstr "رد على دعوة اجتماع"
+
+msgid "Is non delivery report"
+msgstr "تقرير بعدم التسليم"
+
+msgid "Is permission controlled"
+msgstr "رسالة مقيّدة الأذونات"
+
+msgid "Is read receipt"
+msgstr "إيصال بالقراءة"
+
+msgid "Is signed"
+msgstr "رسالة موقّعة"
+
+msgid "Is voicemail"
+msgstr "رسالة صوتية"
+
+msgid "KB"
+msgstr "ك.ب."
+
+msgid "Keep"
+msgstr "الاحتفاظ بالرسالة"
+
+msgid "Keep at least one condition in this group"
+msgstr "اترك شرطًا واحدًا على الأقل في هذه المجموعة"
+
+msgid "Last"
+msgstr "بدء العد من النهاية"
+
+msgid "Length"
+msgstr "الطول"
+
+msgid "Local part"
+msgstr "الجزء قبل علامة @"
+
+msgid "Lowercase"
+msgstr "تحويل إلى أحرف صغيرة"
+
+msgid "Lowercase first"
+msgstr "تحويل الحرف الأول إلى حرف صغير"
+
+msgid "MIME"
+msgstr "MIME"
+
+msgid "Manage filters in Proton"
+msgstr "إدارة الفلاتر في Proton"
+
+msgid "ManageSieve authentication failed"
+msgstr "تعذّر تسجيل الدخول إلى ManageSieve"
+
+msgid "ManageSieve response too large"
+msgstr "استجابة ManageSieve كبيرة جدًا"
+
+msgid "Mark importance"
+msgstr "تعيين الأهمية"
+
+msgid "Message"
+msgstr "الرسالة"
+
+msgid "Message action flag"
+msgstr "علامة إجراء الرسالة"
+
+msgid "Message size"
+msgstr "حجم الرسالة"
+
+msgid "Missing OAuth token endpoint"
+msgstr "عنوان الحصول على رمز OAuth مفقود"
+
+msgid "Missing client ID"
+msgstr "معرّف العميل مفقود"
+
+msgid "Missing condition group"
+msgstr "مجموعة الشروط مفقودة"
+
+msgid "Missing dot after text"
+msgstr "نقطة نهاية النص مفقودة"
+
+msgid "Missing refresh token"
+msgstr "رمز التحديث مفقود"
+
+msgid "Missing rule ID"
+msgstr "معرّف القاعدة مفقود"
+
+msgid "Missing rules"
+msgstr "القواعد مفقودة"
+
+msgid "Missing script"
+msgstr "البرنامج النصي مفقود"
+
+msgid "Missing state"
+msgstr "الحالة مفقودة"
+
+msgid "Missing string in list"
+msgstr "نص مفقود في القائمة"
+
+msgid "Missing test"
+msgstr "الاختبار مفقود"
+
+msgid "Missing text body"
+msgstr "محتوى النص مفقود"
+
+msgid "Move down"
+msgstr "نقل لأسفل"
+
+msgid "Move up"
+msgstr "نقل لأعلى"
+
+msgid "New server rule"
+msgstr "قاعدة خادم جديدة"
+
+msgid "No compatible ManageSieve sign-in method"
+msgstr "لا تتوفر طريقة متوافقة لتسجيل الدخول إلى ManageSieve"
+
+msgid "Not"
+msgstr "عكس الشرط"
+
+msgid "Not sent to me"
+msgstr "لم تُرسل إليّ"
+
+msgid "Notification capability"
+msgstr "إمكانات الإشعارات"
+
+msgid "Notify"
+msgstr "إرسال إشعار"
+
+msgid "Once"
+msgstr "مرة واحدة"
+
+msgid "Only one Sieve script can be active."
+msgstr "يمكن تفعيل برنامج Sieve واحد فقط في كل مرة."
+
+msgid "Open Server rules first"
+msgstr "افتح قواعد الخادم أولًا"
+
+msgid "Open or refresh server rules"
+msgstr "فتح قواعد الخادم أو تحديثها"
+
+msgid "Optional"
+msgstr "اختياري"
+
+msgid "Options"
+msgstr "خيارات"
+
+msgid "Original zone"
+msgstr "المنطقة الزمنية الأصلية"
+
+msgid "Otherwise if"
+msgstr "وإلا إذا"
+
+msgid "Outlook reported a rule error. Edit in Outlook on the web."
+msgstr "اكتشف Outlook خطأً في القاعدة. عدّلها في Outlook على الويب."
+
+msgid "Percent"
+msgstr "نسبة مئوية"
+
+msgid "Permanent delete"
+msgstr "حذف نهائي"
+
+msgid "Personal"
+msgstr "شخصي"
+
+msgid "Proton did not return this filter's Sieve source."
+msgstr "لم يُرسل Proton نص Sieve لهذا الفلتر."
+
+msgid "Raw content"
+msgstr "المحتوى الأصلي"
+
+msgid "Recipient contains"
+msgstr "عنوان المستلم يحتوي على"
+
+msgid "Reconnect"
+msgstr "إعادة الاتصال"
+
+msgid "Reconnect this account"
+msgstr "أعد توصيل هذا الحساب"
+
+msgid "Reconnect this account to allow Bareed to manage server rules."
+msgstr "أعد توصيل هذا الحساب للسماح لبريد بإدارة قواعد الخادم."
+
+msgid "Redirect"
+msgstr "تحويل الرسالة"
+
+msgid "Redirect to"
+msgstr "تحويل الرسالة إلى"
+
+msgid "Regular expression"
+msgstr "تعبير نمطي"
+
+msgid "Reject"
+msgstr "رفض الرسالة"
+
+msgid "Reject during delivery"
+msgstr "رفض الرسالة عند التسليم"
+
+msgid "Remove flag"
+msgstr "إزالة العلامة"
+
+msgid "Remove header"
+msgstr "إزالة الترويسة"
+
+msgid "Return"
+msgstr "عودة"
+
+msgid "Rule contains an error"
+msgstr "يوجد خطأ في القاعدة"
+
+msgid "Run in Bareed while it's open, on all accounts."
+msgstr "تعمل على جميع الحسابات ما دام تطبيق بريد مفتوحًا."
+
+msgid "Run on %1's servers, even when Bareed is closed."
+msgstr "تعمل على خوادم %1 حتى عند إغلاق بريد."
+
+msgid "Script is valid"
+msgstr "البرنامج النصي صالح"
+
+msgid "Script too large"
+msgstr "البرنامج النصي كبير جدًا"
+
+msgid "Seconds"
+msgstr "ثوانٍ"
+
+msgid "Select a condition group"
+msgstr "اختر مجموعة شروط"
+
+msgid "Select a condition or action"
+msgstr "اختر شرطًا أو إجراءً"
+
+msgid "Sender contains"
+msgstr "عنوان المرسل يحتوي على"
+
+msgid "Sensitivity"
+msgstr "السرّية"
+
+msgid "Sent cc me"
+msgstr "تلقيت نسخة منها"
+
+msgid "Sent only to me"
+msgstr "أُرسلت إليّ وحدي"
+
+msgid "Sent to"
+msgstr "أُرسلت إلى"
+
+msgid "Sent to addresses"
+msgstr "عناوين المستلمين"
+
+msgid "Sent to me"
+msgstr "أُرسلت إليّ"
+
+msgid "Sent to or cc me"
+msgstr "أُرسلت إليّ أو تلقيت نسخة منها"
+
+msgid "Server rules"
+msgstr "قواعد الخادم"
+
+msgid "Server rules not supported"
+msgstr "هذا الحساب لا يدعم قواعد الخادم"
+
+msgid "Set"
+msgstr "تعيين"
+
+msgid "Set flags"
+msgstr "تعيين العلامات"
+
+msgid "Set variable"
+msgstr "تعيين متغيّر"
+
+msgid "Sieve nesting too deep"
+msgstr "مستويات التداخل في Sieve كثيرة جدًا"
+
 msgid "Verified brand: {}"
 msgstr "علامة تجارية موثّقة: {}"
 
@@ -3537,6 +4101,222 @@ msgstr "معرّف الرسالة"
 msgid "Size"
 msgstr "الحجم"
 
+msgid "Spam score"
+msgstr "درجة احتمال البريد المزعج"
+
+msgid "Stop"
+msgstr "توقّف"
+
+msgid "Stop processing rules"
+msgstr "إيقاف تطبيق القواعد"
+
+msgid "String"
+msgstr "نص"
+
+msgid "Subject contains"
+msgstr "الموضوع يحتوي على"
+
+msgid "Test rule"
+msgstr "اختبار القاعدة"
+
+msgid "Text"
+msgstr "نص"
+
+msgid "This rule is read-only. Edit in Outlook on the web."
+msgstr "هذه القاعدة للقراءة فقط. عدّلها في Outlook على الويب."
+
+msgid "Time zone"
+msgstr "المنطقة الزمنية"
+
+msgid "Too many Sieve tokens"
+msgstr "عدد عناصر Sieve أكبر من المسموح"
+
+msgid "True"
+msgstr "صحيح"
+
+msgid "Unclosed comment"
+msgstr "التعليق غير مغلق"
+
+msgid "Unclosed quoted string"
+msgstr "علامة الاقتباس الختامية مفقودة"
+
+msgid "Unexpected Sieve character"
+msgstr "حرف غير متوقع في Sieve"
+
+msgid "Unexpected data before STARTTLS"
+msgstr "بيانات غير متوقعة قبل STARTTLS"
+
+msgid "Unexpire"
+msgstr "إلغاء انتهاء الصلاحية"
+
+msgid "Unique ID"
+msgstr "المعرّف الفريد"
+
+msgid "Unknown rule field"
+msgstr "حقل قاعدة غير معروف"
+
+msgid "Unknown rule operation"
+msgstr "عملية غير معروفة على القاعدة"
+
+msgid "Unknown rule property"
+msgstr "خاصية قاعدة غير معروفة"
+
+msgid "Unsupported extension"
+msgstr "إضافة غير مدعومة"
+
+msgid "Uppercase"
+msgstr "تحويل إلى أحرف كبيرة"
+
+msgid "Uppercase first"
+msgstr "تحويل الحرف الأول إلى حرف كبير"
+
+msgid "User"
+msgstr "المستخدم"
+
+msgid "Vacation"
+msgstr "خارج المكتب"
+
+msgid "Valid external list"
+msgstr "قائمة خارجية صالحة"
+
+msgid "Valid notification method"
+msgstr "طريقة إشعار صالحة"
+
+msgid "Value"
+msgstr "القيمة"
+
+msgid "Variable"
+msgstr "المتغيّر"
+
+msgid "Virus score"
+msgstr "درجة احتمال وجود فيروس"
+
+msgid "Wildcard"
+msgstr "أحرف البدل"
+
+msgid "Within size range"
+msgstr "ضمن نطاق الحجم"
+
+msgid "needs message body"
+msgstr "تحتاج إلى نص الرسالة"
+
+msgid "requires server data"
+msgstr "تحتاج إلى بيانات الخادم"
+
+msgid "Reapply my changes"
+msgstr "إعادة تطبيق تعديلاتي"
+
+msgid "Uses variables"
+msgstr "استخدام المتغيّرات"
+
+msgid "Literal text"
+msgstr "نص حرفي"
+
+msgid "Field content"
+msgstr "محتوى الحقل"
+
+msgid "Invalid branch position"
+msgstr "موضع الفرع الشرطي غير صالح"
+
+msgid "The rule was deleted on the server."
+msgstr "حُذفت القاعدة من الخادم."
+
+msgid "The same part changed on the server. Review both versions before saving."
+msgstr "تغيّر الجزء نفسه على الخادم. راجع النسختين قبل الحفظ."
+
+msgid "Server changes"
+msgstr "تغييرات الخادم"
+
+msgid "Under"
+msgstr "أصغر من"
+
+msgid "Over"
+msgstr "أكبر من"
+
+msgid "Interval is too large"
+msgstr "المدة طويلة جدًا"
+
+msgid "Interval must be a whole number of days"
+msgstr "يجب أن تكون المدة عددًا صحيحًا من الأيام"
+
+msgid "Position"
+msgstr "الموضع"
+
+msgid "Add a condition"
+msgstr "إضافة شرط"
+
+msgid "Check script"
+msgstr "التحقق من البرنامج النصي"
+
+msgid "Low"
+msgstr "منخفضة"
+
+msgid "Normal"
+msgstr "عادية"
+
+msgid "High"
+msgstr "عالية"
+
+msgid "Private"
+msgstr "خاص"
+
+msgid "Confidential"
+msgstr "سرّي"
+
+msgid "Any"
+msgstr "أي قيمة"
+
+msgid "Call"
+msgstr "اتصال"
+
+msgid "Do not forward"
+msgstr "عدم إعادة التوجيه"
+
+msgid "Follow up"
+msgstr "متابعة"
+
+msgid "For your information"
+msgstr "للعلم"
+
+msgid "No response necessary"
+msgstr "لا حاجة إلى رد"
+
+msgid "Reply to all"
+msgstr "الرد على الكل"
+
+msgid "Review"
+msgstr "مراجعة"
+
+msgid "Hour"
+msgstr "الساعة"
+
+msgid "Minute"
+msgstr "الدقيقة"
+
+msgid "Second"
+msgstr "الثانية"
+
+msgid "Time"
+msgstr "الوقت"
+
+msgid "Weekday"
+msgstr "يوم الأسبوع"
+
+msgid "Modified Julian day"
+msgstr "اليوم اليولياني المعدّل"
+
+msgid "Already changed on the server"
+msgstr "تغيّرت القاعدة على الخادم"
+
+msgid "Missing condition block"
+msgstr "كتلة الشروط مفقودة"
+
+msgid "Empty script"
+msgstr "البرنامج النصي فارغ"
+
+msgid "Editor unavailable"
+msgstr "المحرر غير متاح"
+
 msgid "{} bytes"
 msgstr "{} بايت"
 
@@ -3596,9 +4376,6 @@ msgstr "تأخير قدره {} ث"
 
 msgid "{} of {}"
 msgstr "{} من {}"
-
-msgid "Copy"
-msgstr "نسخ"
 
 msgid "Loading message…"
 msgstr "جارٍ تحميل الرسالة…"
@@ -3694,6 +4471,405 @@ msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
 
 msgid "Version {}"
 msgstr "الإصدار {}"
+
+msgid "Missing condition separator"
+msgstr "فاصل الشروط مفقود"
+
+msgid "Zone"
+msgstr "المنطقة الزمنية"
+
+msgid "value"
+msgstr "القيمة"
+
+msgid "count"
+msgstr "العدد"
+
+msgid "Expected {} at line {}"
+msgstr "متوقع {} في السطر {}"
+
+msgid "Load server version"
+msgstr "تحميل نسخة الخادم"
+
+msgid "Your draft"
+msgstr "مسودتك"
+
+msgid "Server version"
+msgstr "نسخة الخادم"
+
+msgid "A rule with this name already exists. Choose another name."
+msgstr "توجد قاعدة بهذا الاسم بالفعل. اختر اسمًا آخر."
+
+msgid "Loaded server version. Your previous draft is shown below to copy."
+msgstr "تم تحميل نسخة الخادم. مسودتك السابقة معروضة أدناه للنسخ."
+
+msgid "ManageSieve operation timed out"
+msgstr "انتهت مهلة عملية ManageSieve"
+
+msgid "Too many ManageSieve literals"
+msgstr "عدد النصوص الحرفية في ManageSieve أكبر من المسموح"
+
+msgid "Too many Sieve scripts"
+msgstr "عدد برامج Sieve النصية أكبر من المسموح"
+
+msgid "Apply"
+msgstr "تطبيق"
+
+msgid "Use an app password instead"
+msgstr "استخدام كلمة مرور تطبيق بدلًا من ذلك"
+
+msgid "Server settings"
+msgstr "إعدادات الخادم"
+
+msgid "Sign in"
+msgstr "تسجيل الدخول"
+
+msgid "Your previous draft"
+msgstr "مسودتك السابقة"
+
+msgid "Hide previous draft"
+msgstr "إخفاء المسودة السابقة"
+
+msgid "Choose a header"
+msgstr "اختر ترويسة"
+
+msgid "Details"
+msgstr "التفاصيل"
+
+msgid "Hide details"
+msgstr "إخفاء التفاصيل"
+
+msgid "Can't tell here; this rule will be checked on the server"
+msgstr "لا يمكن التحقق هنا؛ سيُتحقق من هذه القاعدة على الخادم"
+
+msgid "Rule syntax error on line {}"
+msgstr "خطأ في صياغة القاعدة في السطر {}"
+
+msgid "Sign-in rejected by the server. Check your password or reconnect this account."
+msgstr "رفض الخادم تسجيل الدخول. تحقق من كلمة المرور أو أعد توصيل هذا الحساب."
+
+msgid "The server took too long to respond. Try again."
+msgstr "استغرق الخادم وقتًا طويلًا للاستجابة. حاول مرة أخرى."
+
+msgid "Can't reach the server. Check your connection and try again."
+msgstr "تعذّر الاتصال بالخادم. تحقق من اتصالك بالإنترنت وحاول مرة أخرى."
+
+msgid "Couldn't verify a secure connection to the server."
+msgstr "تعذّر التحقق من أمان الاتصال بالخادم."
+
+msgid "The server rejected this rule change."
+msgstr "رفض الخادم هذا التعديل على القاعدة."
+
+msgid "Activate"
+msgstr "تفعيل"
+
+msgid "Turn off and delete"
+msgstr "إيقاف وحذف"
+
+msgid "Activate server rule?"
+msgstr "تفعيل قاعدة الخادم؟"
+
+msgid "Turn off all server rules?"
+msgstr "إيقاف جميع قواعد الخادم؟"
+
+msgid "Delete active server rule?"
+msgstr "حذف قاعدة الخادم النشطة؟"
+
+msgid "Only one Sieve script can be active on this server. Activating \"{}\" will turn off \"{}\"."
+msgstr "يمكن تفعيل برنامج Sieve واحد فقط على هذا الخادم. سيؤدي تفعيل \"{}\" إلى إيقاف \"{}\"."
+
+msgid "Turning off \"{}\" leaves no active Sieve script on this server. No server rules will run until you activate one."
+msgstr "إيقاف \"{}\" يعني عدم وجود أي برنامج Sieve نشط على هذا الخادم. لن تعمل أي قواعد خادم حتى تفعّل إحداها."
+
+msgid "\"{}\" is currently active. Turn it off before deleting it, or choose \"Turn off and delete\" to turn off all server rules and delete it."
+msgstr "\"{}\" مفعّلة حاليًا. أوقفها قبل حذفها، أو اختر \"إيقاف وحذف\" لإيقاف جميع قواعد الخادم وحذفها."
+
+msgid "Active script \"{}\" runs on {}'s servers, even when Bareed is closed. Only one script can be active."
+msgstr "يعمل البرنامج النصي النشط \"{}\" على خوادم {} حتى عند إغلاق بريد. يمكن تفعيل برنامج واحد فقط."
+
+msgid "No script is active yet. Activate a script to run rules on {}'s servers when Bareed is closed."
+msgstr "لا يوجد برنامج نصي نشط بعد. فعّل برنامجًا لتشغيل القواعد على خوادم {} عند إغلاق بريد."
+
+msgid "Active — runs on server"
+msgstr "نشطة — تعمل على الخادم"
+
+msgid "Inactive — does not run"
+msgstr "غير نشطة — لا تعمل"
+
+msgid "Unsupported command"
+msgstr "أمر غير مدعوم"
+
+msgid "Preserved as-is on save (unsupported command)"
+msgstr "يُحفظ كما هو عند الحفظ (أمر غير مدعوم)"
+
+msgid "Resolve the conflict before editing this rule."
+msgstr "احسم التعارض قبل تعديل هذه القاعدة."
+
+msgid "Test rule results"
+msgstr "نتائج اختبار القاعدة"
+
+msgid "Close results"
+msgstr "إغلاق النتائج"
+
+msgid "No matching messages in this inbox."
+msgstr "لا توجد رسائل مطابقة في صندوق الوارد هذا."
+
+msgid "Turn this rule off before deleting it."
+msgstr "أوقف هذه القاعدة قبل حذفها."
+
+msgid "Unknown or invalid condition"
+msgstr "شرط غير معروف أو غير صالح"
+
+msgid "Unknown or invalid action"
+msgstr "إجراء غير معروف أو غير صالح"
+
+msgid "This server does not support a required rule feature"
+msgstr "لا يدعم هذا الخادم ميزة مطلوبة في القاعدة"
+
+msgid "Invalid email address"
+msgstr "عنوان بريد إلكتروني غير صالح"
+
+msgid "Invalid regular expression"
+msgstr "تعبير نمطي غير صالح"
+
+msgid "The script exceeds the server size limit"
+msgstr "يتجاوز البرنامج النصي حد الحجم المسموح به على الخادم"
+
+msgid "Invalid rule syntax"
+msgstr "صياغة القاعدة غير صالحة"
+
+msgid "Turn back on"
+msgstr "إعادة التفعيل"
+
+msgid "Filtering is now off"
+msgstr "التصفية متوقفة الآن"
+
+msgid "\"{}\" was turned off, but deleting it failed. No server rules are currently running. Turn \"{}\" back on?"
+msgstr "تم إيقاف \"{}\"، لكن فشل حذفها. لا تعمل أي قواعد خادم حاليًا. هل تريد إعادة تفعيل \"{}\"؟"
+
+msgid "This rule changed on the server. Review both versions before saving."
+msgstr "تغيّرت هذه القاعدة على الخادم. راجع النسختين قبل الحفظ."
+
+msgid "This script is inactive and won't run until you activate it."
+msgstr "هذا البرنامج النصي غير نشط ولن يعمل حتى تقوم بتفعيله."
+
+msgid "No recent messages to check"
+msgstr "لا توجد رسائل حديثة للفحص"
+
+msgid "Matched {} of {}"
+msgstr "تطابقت {} رسالة من أصل {}"
+
+msgid "Checked the {} most recent messages."
+msgstr "تم فحص أحدث {} رسالة."
+
+msgid "Can't tell here for {} (depends on server-only data)."
+msgstr "لا يمكن التحقق هنا لـ {} رسالة (تعتمد على بيانات لا تتوفر إلا على الخادم)."
+
+msgid "No recent messages in this inbox to check."
+msgstr "لا توجد رسائل حديثة في صندوق الوارد هذا للفحص."
+
+msgid "Can't tell here for any of the checked messages."
+msgstr "لا يمكن التحقق محليًا من أيٍّ من الرسائل التي تم فحصها."
+
+msgid "None of the messages that could be checked here matched."
+msgstr "لم تطابق أيٌّ من الرسائل التي أمكن فحصها هنا."
+
+msgid "None of the checked recent messages matched."
+msgstr "لم تطابق أيٌّ من الرسائل الحديثة التي تم فحصها."
+
+msgid "Raw"
+msgstr "خام"
+
+msgid "Content"
+msgstr "المحتوى"
+
+msgid "Flags"
+msgstr "الوسوم"
+
+msgid "Quote wildcards"
+msgstr "تضمين أحرف البدل كنص"
+
+msgid "Encode URL"
+msgstr "ترميز الرابط"
+
+msgid "Matched {0} of {1}"
+msgid_plural "Matched {0} of {1}"
+msgstr[0] "لم تطابق أي رسالة من أصل {1}"
+msgstr[1] "تطابقت رسالة واحدة من أصل {1}"
+msgstr[2] "تطابقت رسالتان من أصل {1}"
+msgstr[3] "تطابقت {0} رسائل من أصل {1}"
+msgstr[4] "تطابقت {0} رسالة من أصل {1}"
+msgstr[5] "تطابقت {0} رسالة من أصل {1}"
+
+msgid "Checked a local sample of {} recent message."
+msgid_plural "Checked a local sample of {} recent messages."
+msgstr[0] "لم تُفحص أي رسالة حديثة في العيّنة المحلية."
+msgstr[1] "تم فحص عيّنة محلية من رسالة حديثة واحدة."
+msgstr[2] "تم فحص عيّنة محلية من رسالتين حديثتين."
+msgstr[3] "تم فحص عيّنة محلية من {} رسائل حديثة."
+msgstr[4] "تم فحص عيّنة محلية من {} رسالة حديثة."
+msgstr[5] "تم فحص عيّنة محلية من {} رسالة حديثة."
+
+msgid "Unsupported rule for local preview"
+msgstr "قاعدة غير مدعومة في المعاينة المحلية"
+
+msgid "Couldn't evaluate locally"
+msgstr "تعذّر التقييم محليًا"
+
+msgid "Unsupported rule for local preview ({} message)."
+msgid_plural "Unsupported rule for local preview ({} messages)."
+msgstr[0] "القاعدة غير مدعومة في المعاينة المحلية."
+msgstr[1] "القاعدة غير مدعومة في المعاينة المحلية (رسالة واحدة)."
+msgstr[2] "القاعدة غير مدعومة في المعاينة المحلية (رسالتان)."
+msgstr[3] "القاعدة غير مدعومة في المعاينة المحلية ({} رسائل)."
+msgstr[4] "القاعدة غير مدعومة في المعاينة المحلية ({} رسالة)."
+msgstr[5] "القاعدة غير مدعومة في المعاينة المحلية ({} رسالة)."
+
+msgid "Can't tell here for {} message (required data unavailable locally)."
+msgid_plural "Can't tell here for {} messages (required data unavailable locally)."
+msgstr[0] "لا يمكن التحقق هنا (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[1] "لا يمكن التحقق هنا لرسالة واحدة (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[2] "لا يمكن التحقق هنا لرسالتين (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[3] "لا يمكن التحقق هنا لـ {} رسائل (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[4] "لا يمكن التحقق هنا لـ {} رسالة (البيانات المطلوبة غير متاحة محليًا)."
+msgstr[5] "لا يمكن التحقق هنا لـ {} رسالة (البيانات المطلوبة غير متاحة محليًا)."
+
+msgid "No recent messages in this local sample to check."
+msgstr "لا توجد رسائل حديثة في هذه العيّنة المحلية للفحص."
+
+msgid "This rule uses features that local preview cannot evaluate."
+msgstr "تستخدم هذه القاعدة ميزات لا يمكن للمعاينة المحلية تقييمها."
+
+msgid "Can't tell here for any of the sampled messages."
+msgstr "لا يمكن التحقق محليًا من أيٍّ من رسائل العيّنة."
+
+msgid "Deleting \"{}\" will turn off server filtering until you activate another script."
+msgstr "سيؤدي حذف البرنامج النصي «{}» إلى إيقاف التصفية على الخادم حتى تفعّل برنامجًا آخر."
+
+msgid "Delete \"{}\" from this server?"
+msgstr "هل تريد حذف «{}» من هذا الخادم؟"
+
+msgid "Delete failed"
+msgstr "فشل الحذف"
+
+msgid "Filtering may be off"
+msgstr "قد تكون التصفية متوقفة"
+
+msgid "No server script is active. Filtering is off until you activate one."
+msgstr "لا يوجد برنامج نصي نشط على الخادم. التصفية متوقفة حتى تفعّل برنامجًا."
+
+msgid "\"{}\" was turned off and is no longer on the server, though deleting it returned an error. No server rules are currently running."
+msgstr "تم إيقاف «{}» ولم يعد موجودًا على الخادم، رغم أن حذفه أعاد خطأ. لا توجد تصفية نشطة على الخادم حاليًا."
+
+msgid "\"{}\" was turned off, but deleting it failed. \"{}\" is now active on this server."
+msgstr "تم إيقاف «{}»، لكن فشل حذفه. البرنامج النصي «{}» نشط الآن على هذا الخادم."
+
+msgid "Deleting \"{}\" returned an error, and it is no longer on the server. \"{}\" is now active on this server."
+msgstr "أعاد حذف «{}» خطأ، ولم يعد موجودًا على الخادم. البرنامج النصي «{}» نشط الآن على هذا الخادم."
+
+msgid "Deleting \"{}\" failed. \"{}\" is still active on this server."
+msgstr "فشل حذف «{}». ما يزال «{}» نشطًا على هذا الخادم."
+
+msgid "\"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover."
+msgstr "تم إيقاف «{}»، لكن فشل حذفه وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق والاستعادة."
+
+msgid "\"{}\" may have been turned off and the server state couldn't be confirmed. Server filtering may now be off. Reconnect or refresh Server rules to recover."
+msgstr "ربما تم إيقاف «{}» وتعذّر تأكيد حالة الخادم. قد تكون التصفية على الخادم متوقفة الآن. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "Server filtering may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover."
+msgstr "ربما تم إيقاف التصفية على الخادم وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "{} message needs message body."
+msgid_plural "{} messages need message body."
+msgstr[0] "لا توجد رسائل تحتاج إلى نص الرسالة."
+msgstr[1] "رسالة واحدة تحتاج إلى نص الرسالة."
+msgstr[2] "رسالتان تحتاجان إلى نص الرسالة."
+msgstr[3] "{} رسائل تحتاج إلى نص الرسالة."
+msgstr[4] "{} رسالة تحتاج إلى نص الرسالة."
+msgstr[5] "{} رسالة تحتاج إلى نص الرسالة."
+
+msgid "Filtering is off"
+msgstr "التصفية متوقفة"
+
+msgid "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover."
+msgstr "قد تكون التصفية متوقفة. تعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover."
+msgstr "قد تكون التصفية متوقفة. ربما تم إيقاف «{}» وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للاستعادة."
+
+msgid "Filtering may be off. \"{}\" was turned off, but deleting it failed and the server state couldn't be confirmed. Reconnect or refresh Server rules to check and recover."
+msgstr "قد تكون التصفية متوقفة. تم إيقاف «{}»، لكن فشل حذفه وتعذّر تأكيد حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق والاستعادة."
+
+msgid "Couldn't update rule \"{}\". Check your connection and refresh Server rules."
+msgstr "تعذّر تحديث القاعدة «{}». تحقق من اتصالك وحدّث قواعد الخادم."
+
+msgid "Filtering state unconfirmed"
+msgstr "حالة التصفية غير مؤكدة"
+
+msgid "Filtering state unconfirmed. The server state couldn't be confirmed. Reconnect or refresh Server rules to check."
+msgstr "حالة التصفية غير مؤكدة. تعذّر التحقق من حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق."
+
+msgid "Filtering state unconfirmed. \"{}\" may now be active, but the server state couldn't be confirmed. Reconnect or refresh Server rules to check."
+msgstr "حالة التصفية غير مؤكدة. قد يكون «{}» نشطًا الآن، لكن تعذّر التحقق من حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق."
+
+msgid "Unconfirmed — refresh to check"
+msgstr "غير مؤكد — حدّث للتحقق"
+
+msgid "This rule may have been created. Refreshing…"
+msgstr "ربما تم إنشاء هذه القاعدة. جارٍ التحديث…"
+
+msgid "Couldn't check whether the rule was created. Try again."
+msgstr "تعذّر التحقق مما إذا كانت القاعدة قد أُنشئت. حاول مرة أخرى."
+
+msgid "The rule wasn't created. You can save again."
+msgstr "لم يتم إنشاء القاعدة. يمكنك الحفظ مرة أخرى."
+
+msgid "Editing is paused while Bareed checks whether the rule was created."
+msgstr "التعديل متوقف مؤقتًا بينما يتحقق بريد مما إذا كانت القاعدة قد أُنشئت."
+
+msgid "Rule created. Waiting for it to appear on the server…"
+msgstr "تم إنشاء القاعدة. بانتظار ظهورها على الخادم…"
+
+msgid "Rule created, but it hasn't appeared on the server yet. Refresh to check again."
+msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخادم بعد. حدّث للتحقق مرة أخرى."
+
+msgid "Rule created, but it hasn't appeared on the server yet."
+msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخادم بعد."
+
+msgid "Rule created."
+msgstr "تم إنشاء القاعدة."
+
+msgid "Sign-in matched a different account. Sign in with the original account."
+msgstr "تطابق تسجيل الدخول مع حساب مختلف. سجّل الدخول بالحساب الأصلي."
+
+msgid "Rule created, but Bareed couldn't refresh the server list. Try again."
+msgstr "تم إنشاء القاعدة، لكن تعذّر على بريد تحديث قائمة الخادم. حاول مرة أخرى."
+
+msgid "Editing is paused while Bareed waits for the new rule to appear on the server."
+msgstr "التعديل متوقف مؤقتًا ريثما ينتظر بريد ظهور القاعدة الجديدة على الخادم."
+
+msgid "Editing is paused until Refresh confirms whether the rule was created."
+msgstr "التعديل متوقف مؤقتًا حتى يؤكد التحديث ما إذا كانت القاعدة قد أُنشئت."
+
+msgid "Editing is paused until Refresh loads the updated server list."
+msgstr "التعديل متوقف مؤقتًا حتى يحمّل التحديث قائمة الخادم المحدّثة."
+
+msgid "Editing is paused until you reconnect and Bareed checks whether the rule was created."
+msgstr "التعديل متوقف مؤقتًا حتى تعيد التوصيل ويتحقق بريد مما إذا كانت القاعدة قد أُنشئت."
+
+msgid "Editing is paused until you reconnect and Bareed refreshes the server list."
+msgstr "التعديل متوقف مؤقتًا حتى تعيد التوصيل ويحدّث بريد قائمة الخادم."
+
+msgid "Rule created. Reconnect this account to refresh server rules."
+msgstr "تم إنشاء القاعدة. أعد توصيل هذا الحساب لتحديث قواعد الخادم."
+
+msgid "Browser sign-in received. Checking your mailbox..."
+msgstr "تم استلام تسجيل الدخول من المتصفح. جارٍ التحقق من صندوق بريدك..."
+
+msgid "Rule wasn't found yet. Refresh once more to confirm before saving again."
+msgstr "لم يتم العثور على القاعدة بعد. حدّث مرة أخرى للتأكيد قبل الحفظ مجددًا."
+
+msgid "Editing is paused until a second Refresh confirms the rule wasn't created."
+msgstr "التعديل متوقف مؤقتًا حتى يؤكد تحديث ثانٍ أن القاعدة لم تُنشأ."
 
 msgid "Copy link address"
 msgstr "نسخ عنوان الرابط"
@@ -3912,9 +5088,6 @@ msgstr "لم تتم إضافة عناوين بديلة بعد."
 
 msgid "Alias email address"
 msgstr "عنوان البريد الإلكتروني البديل"
-
-msgid "Add"
-msgstr "إضافة"
 
 msgid "Enter a valid email address."
 msgstr "أدخل عنوان بريد إلكتروني صالحاً."

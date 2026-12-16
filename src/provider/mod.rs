@@ -10,6 +10,9 @@ pub mod mime;
 pub mod net;
 pub mod oauth;
 mod proton;
+mod server;
+#[cfg(test)]
+pub(crate) use server::{test_create_confirmed_reload_fail, test_sieve_create_refusal};
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
@@ -312,7 +315,8 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
         "status":graph::status_of(e),
-        "permanent":e.is::<smtp::Permanent>()
+        "permanent":e.is::<smtp::Permanent>(),
+        "needsConsent":oauth::is_consent_required(e)
     })
 }
 
@@ -520,8 +524,8 @@ fn with_settings<T>(
             io.refresh(config, true, |c| oauth::settings_access(c, env, needs_consent))?;
             *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
             f(g).map_err(|err| {
-                if graph::status_of(err.as_ref()) == Some(403) {
-                    needs_consent.to_owned().into()
+                if graph::status_of(err.as_ref()) == Some(403) || (needs_consent == crate::server_rules::CONSENT && graph::status_of(err.as_ref()) == Some(401)) {
+                    oauth::ConsentRequired(needs_consent.to_owned()).into()
                 } else {
                     err
                 }
@@ -530,7 +534,7 @@ fn with_settings<T>(
         Err(e) => Err(e),
     })();
     if needs_consent == crate::categories::NEEDS_CONSENT {
-        let missing = matches!(&result, Err(e) if e.to_string() == needs_consent);
+        let missing = matches!(&result, Err(e) if oauth::is_consent_required(e.as_ref()));
         if missing || (result.is_ok() && config["categoryConsentMissing"] == true) {
             config["categoryConsentMissing"] = json!(missing);
             io.emit(&json!({"credentials":{"categoryConsentMissing":missing}}))?;
@@ -732,7 +736,22 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
                 return io.emit(&json!({"autoReplies":setting}));
             }
-            if op != "connect" && !oauth::usable(&config["oauth"]) {
+            if op == "server-rules" && data["change"]["kind"] != "list" {
+                if let Err(e) = io.refresh(&mut config, true, |c| {
+                    oauth::settings_access(c, env, crate::server_rules::CONSENT)
+                }) {
+                    let msg = e.to_string();
+                    let needs_consent = oauth::is_consent_required(e.as_ref());
+                    if data["change"]["kind"] != "check" {
+                        return io.emit(&server::not_applied_json(
+                            json!({"graph": true, "reorder": true}),
+                            &msg,
+                            needs_consent,
+                        ));
+                    }
+                    return Err(e);
+                }
+            } else if op != "connect" && !oauth::usable(&config["oauth"]) {
                 io.refresh(&mut config, false, |c| oauth::access(c, env))?;
             }
             let token = val(&config, "/oauth/accessToken");
@@ -786,6 +805,77 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         }
                     }
                     io.emit(&json!({"folders":g.folders()?}))
+                }
+                "server-rules" => {
+                    let consent = crate::server_rules::CONSENT;
+                    let change = &data["change"];
+                    let kind = val(change, "/kind");
+                    let id = server::identity(&change["before"]).to_owned();
+                    let caps = json!({"graph": true, "reorder": true});
+                    // A failed refetch may retry GET, never replay a successful mutation.
+                    let outcome = match with_settings(io, &mut config, &mut g, env, consent, |g| {
+                        server::mutate(&mut server::Microsoft(g), change)
+                    }) {
+                        Ok(outcome) => outcome,
+                        Err(e) if kind != "list" && kind != "check" => {
+                            let out = server::classify_mutation_error(
+                                caps,
+                                &id,
+                                kind == "toggle" && change["enabled"] == true,
+                                e.as_ref(),
+                            );
+                            return io.emit(&out);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let mut result = match with_settings(io, &mut config, &mut g, env, consent, |g| {
+                        server::reload(&mut server::Microsoft(g), outcome.conflict())
+                    }) {
+                        Ok(mut v) => {
+                            if outcome.is_created() {
+                                v["created"] = json!(true);
+                                if let Some(cid) = outcome.created_id() {
+                                    v["createdId"] = json!(cid);
+                                }
+                            }
+                            v
+                        }
+                        Err(reload_err) if kind != "list" && kind != "check" => {
+                            let msg = reload_err.to_string();
+                            let needs_consent = oauth::is_consent_required(reload_err.as_ref());
+                            let out = if outcome.pre_write_conflict() {
+                                server::not_applied_json(caps, &msg, needs_consent)
+                            } else if outcome.is_created() {
+                                server::create_confirmed_json(
+                                    caps,
+                                    outcome.created_id(),
+                                    &msg,
+                                    needs_consent,
+                                )
+                            } else {
+                                server::outcome_unknown_json(
+                                    caps,
+                                    &id,
+                                    kind == "toggle" && change["enabled"] == true,
+                                    &msg,
+                                    needs_consent,
+                                    false,
+                                )
+                            };
+                            return io.emit(&out);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    // This header isn't normally synced. Fetch it only for
+                    // the message explicitly chosen as a template.
+                    let remote=val(change,"/sourceMessage");
+                    if !remote.is_empty() && change["kind"]=="list" {
+                        let path=format!("/me/messages/{}",graph::quote(&remote));
+                        if let Ok(message)=g.req("GET",&path,&[("$select","internetMessageHeaders")],None) {
+                            result["listHeader"]=crate::server_rules::prefill(&message)["headerContains"].clone();
+                        }
+                    }
+                    io.emit(&result)
                 }
                 "categories" => {
                     let list = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
@@ -874,6 +964,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in(env, grant(&config)?)?;
+            }
+            if op == "server-rules" {
+                let rules=server::manage::run(&mut config, &data["change"],io,env)?;
+                return io.emit(&rules);
             }
             imap::check(&mut config)?;
             if op == "send" {

@@ -4,8 +4,8 @@ use crate::{
     categories::{self, Category},
     store::{val, Account, Cursor, Entry, PAGE},
     Agenda, AgendaRow, Attachment, AutocompleteItem, CalAllDay, CalBar, CalBlock, CalCol, CalDay,
-    CalSource, CategoryChip, CategoryOption, ColorPreset, Desktop, Field, MiniDay, Nav,
-    RecipientChip, Result, Row, ThreadItem,
+    CalSource, CategoryChip, CategoryOption, ColorPreset, ConflictLine, Desktop, Field, MiniDay,
+    Nav, RecipientChip, Result, Row, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
@@ -235,7 +235,7 @@ pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: 
     } else {
         field.value = value;
     }
-    if field.choices.row_count() > 0 {
+    if field.choices.row_count() > 0 && !field.editable_choices {
         // Keep the source model current even after the widget has changed
         // its own selection, so another change to Custom is observable.
         model.set_row_data(i, field.clone());
@@ -479,6 +479,8 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+mod server;
+pub(crate) use server::{LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
     source_account: String,
@@ -565,6 +567,7 @@ impl DisplayedDetailBimi {
 }
 
 pub struct Workspace {
+    server: server::State,
     pub reader: crate::reader::Reader,
     pub view_version: u64,
     pub form_version: u64,
@@ -634,6 +637,7 @@ pub struct Workspace {
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
     setup_email: String,
+    reconnect_account: Option<String>,
     /// Settings behind the open setup form, and which config key each field edits.
     setup: Value,
     setup_keys: Vec<&'static str>,
@@ -861,6 +865,7 @@ impl Workspace {
             selected_id: String::new(),
             text_part: 0,
             consent: None,
+            server: Default::default(),
             fields: vec![],
             editing: String::new(),
             draft_base: Value::Null,
@@ -888,6 +893,7 @@ impl Workspace {
             new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
+            reconnect_account: None,
             setup: Value::Null,
             setup_keys: vec![],
             compose_files: vec![],
@@ -3075,6 +3081,7 @@ impl Workspace {
     }
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
         self.view_version += 1;
+        self.server = Default::default();
         self.section = section.into();
         self.clear_list_view(ui);
         ui.set_search("".into());
@@ -4242,6 +4249,9 @@ impl Workspace {
             }
         }
         entries.truncate(end);
+        if self.section == "Rules" {
+            self.rule_sections(&mut entries, ui);
+        }
         if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
             self.expanded.clear();
         }
@@ -4483,6 +4493,9 @@ impl Workspace {
             .iter()
             .position(|e| e.id == self.row_id && e.child == self.row_child)
             .or_else(|| self.entries.iter().position(|e| e.id == self.row_id))
+            .or_else(|| {
+                (self.section == "Rules").then(|| self.entries.iter().position(|e| !e.id.starts_with("@rules/"))).flatten()
+            })
             .unwrap_or(0);
         self.open_row(idx, ui)
     }
@@ -4530,6 +4543,10 @@ impl Workspace {
             // keyboard moves on from it.
             self.row_id = row.id.clone();
             self.row_child = row.child;
+            if self.section == "Rules" && row.id.starts_with("@rules/") {
+                self.loading.detail_settled();
+                return self.show_rule_section(i, ui);
+            }
             if self.section != "Accounts" {
                 let thread = if self.section == "Mail" && !row.conversation.is_empty() {
                     row.conversation.clone()
@@ -4635,6 +4652,7 @@ impl Workspace {
     }
     /// A detail read answered.
     pub fn detail_arrived(&mut self, token: u64, i: usize, v: Value, ui: &Desktop) -> Result<()> {
+        if self.section == "Rules" && self.row_id.starts_with("@rules/") { return Ok(()) }
         self.loading.detail_done(token);
         self.show_detail(i, v, ui)
     }
@@ -4784,6 +4802,7 @@ impl Workspace {
     // Account and list state can change while the reading pane stays identical.
     fn sync_ribbon(&self, ui: &Desktop) {
         if self.section != "Mail" { return; }
+        ui.set_can_create_rule(self.rules_supported());
         let target = self.list_target();
         ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
         ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
@@ -5355,6 +5374,7 @@ impl Workspace {
             ui.set_busy(false);
         }
         ui.set_sign_in_status("".into());
+        ui.set_sign_in_announcement("".into());
         true
     }
 
@@ -5368,29 +5388,74 @@ impl Workspace {
         ui.set_sign_in_status(
             crate::i18n::tr("Waiting for sign-in in your browser. Choose Cancel to stop.").into(),
         );
+        ui.set_sign_in_announcement(
+            crate::i18n::tr("Waiting for sign-in in your browser. Choose Cancel to stop.").into(),
+        );
         true
     }
 
     /// Sign-in belongs to the form, independent of the selected mailbox or view.
-    pub fn finish_sign_in(&mut self, form: u64, result: std::result::Result<Value, String>, ui: &Desktop) {
+    /// Returns a follow-up background reconcile request when a pending server-rule create
+    /// was waiting on Outlook consent.
+    pub fn finish_sign_in(
+        &mut self,
+        form: u64,
+        result: std::result::Result<Value, String>,
+        ui: &Desktop,
+    ) -> Option<(String, Value)> {
         if form != self.form_version || self.sign_in.is_none() {
-            return;
+            return None;
         }
         self.sign_in = None;
         ui.set_busy(false);
         match result {
-            Err(error) => ui.set_sign_in_status(
-                crate::i18n::tr_str(&crate::bidi::strip_bidi_controls(&error)).into(),
-            ),
-            Ok(v) => {
-                if let Some(aid) = v["account"].as_str().filter(|s| !s.is_empty()) {
+            Err(error) => {
+                ui.set_sign_in_status(
+                    crate::i18n::tr_str(&crate::bidi::strip_bidi_controls(&error)).into(),
+                );
+                ui.set_sign_in_announcement(
+                    crate::i18n::tr_str(&crate::bidi::strip_bidi_controls(&error)).into(),
+                );
+                None
+            }
+            Ok(val) => {
+                let expected = self.pending_create_consent_account().or_else(|| {
+                    (ui.get_form() == "Server rules")
+                        .then(|| self.reconnect_account.clone())
+                        .flatten()
+                });
+                let expected_required =
+                    expected.is_some() || ui.get_form() == "Server rules";
+                if expected_required {
+                    let returned = val["account"].as_str().filter(|s| !s.is_empty());
+                    if expected.as_deref().is_none() || returned != expected.as_deref() {
+                        ui.set_sign_in_status(
+                            crate::i18n::tr(
+                                "Sign-in matched a different account. Sign in with the original account.",
+                            )
+                            .into(),
+                        );
+                        ui.set_sign_in_announcement(
+                            crate::i18n::tr(
+                                "Sign-in matched a different account. Sign in with the original account.",
+                            )
+                            .into(),
+                        );
+                        return None;
+                    }
+                }
+                if let Some(aid) = val["account"].as_str().filter(|s| !s.is_empty()) {
                     self.purge_account_avatars(aid);
+                }
+                if let Some(follow) = self.resume_pending_create_after_reconnect(ui) {
+                    return Some(follow);
                 }
                 self.close_form(ui);
                 match self.refresh(ui) {
                     Ok(()) => ui.set_status(crate::i18n::tr("Account connected.").into()),
                     Err(e) => ui.set_status(e.to_string().into()),
                 }
+                None
             }
         }
     }
@@ -5420,6 +5485,34 @@ impl Workspace {
         }
         ui.set_cat_menu_open(false);
         self.form_version += 1;
+        self.server.seed=None;
+        self.server.editor=None;
+        self.reconnect_account = None;
+        ui.set_form_message("".into());
+        ui.set_form_lock_dismiss(false);
+        ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_active(false);
+        ui.set_rule_conflict_mine("".into());
+        ui.set_rule_conflict_server("".into());
+        ui.set_rule_conflict_mine_lines(model(vec![]));
+        ui.set_rule_conflict_server_lines(model(vec![]));
+        ui.set_rule_draft_open(true);
+        ui.set_rule_error_rule_index(-1);
+        ui.set_rule_error_focus(0);
+        ui.set_rule_error_focus_pending(false);
+        ui.set_rule_picker_open_index(-1);
+        ui.set_rule_preview_open(false);
+        ui.set_rule_preview_summary("".into());
+        ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_empty("".into());
+        ui.set_rule_preview_items(model(vec![]));
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
+        ui.set_rule_reconcile_kind("".into());
+        ui.set_rule_reconcile_text("".into());
+        ui.set_rule_reconcile_hint("".into());
+        ui.set_form_focus_target("".into());
+        ui.set_form_focus_tick(0);
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
         let fields_height: f32 = self
@@ -5557,6 +5650,37 @@ impl Workspace {
         ui.set_preview_blocks(model(vec![]));
         ui.set_has_quote(false);
         ui.set_busy(false);
+        ui.set_form_lock_dismiss(false);
+        ui.set_rule_error("".into());
+        ui.set_rule_error_index(-1);
+        self.server.editor = None;
+        self.server.seed=None;
+        self.reconnect_account = None;
+        ui.set_form_message("".into());
+        ui.set_form_lock_dismiss(false);
+        ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_active(false);
+        ui.set_rule_conflict_mine("".into());
+        ui.set_rule_conflict_server("".into());
+        ui.set_rule_conflict_mine_lines(model(vec![]));
+        ui.set_rule_conflict_server_lines(model(vec![]));
+        ui.set_rule_draft_open(true);
+        ui.set_rule_error_rule_index(-1);
+        ui.set_rule_error_focus(0);
+        ui.set_rule_error_focus_pending(false);
+        ui.set_rule_picker_open_index(-1);
+        ui.set_rule_preview_open(false);
+        ui.set_rule_preview_summary("".into());
+        ui.set_rule_preview_note("".into());
+        ui.set_rule_preview_empty("".into());
+        ui.set_rule_preview_items(model(vec![]));
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
+        ui.set_rule_reconcile_kind("".into());
+        ui.set_rule_reconcile_text("".into());
+        ui.set_rule_reconcile_hint("".into());
+        ui.set_form_focus_target("".into());
+        ui.set_form_focus_tick(0);
         self.fields.clear();
         self.editing.clear();
         self.junk_edit = None;
@@ -5626,6 +5750,12 @@ impl Workspace {
     pub fn edit_field(&mut self, i: usize, value: SharedString, ui: &Desktop) {
         use slint::Model;
         let model = ui.get_fields();
+        if ui.get_rule_conflict_active() || (self.server.editor.is_some() && ui.get_busy()) {
+            if let Some(f) = self.fields.get(i) {
+                model.set_row_data(i, f.clone());
+            }
+            return;
+        }
         change_field(&mut self.fields, i, value, model.clone());
         let form = ui.get_form();
         if matches!(form.as_str(), "New rule" | "Edit rule") && i == 4 && self.fields.len() > 5 {
@@ -5678,6 +5808,13 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "Create rule from this message" && self.section == "Mail" {
+            return self.rule_from_message(ui);
+        }
+        if self.section == "Rules" && self.row_id.starts_with("@rules/") && !(self.row_id == "@rules/" && action == "New") &&
+            matches!(action, "New"|"Edit"|"Toggle"|"Delete"|"Server rules"|"Move up"|"Move down"|"Duplicate"|"Test rule"|"Run on folder") {
+            return self.server_command(action,ui);
+        }
         if let Some(step_id) = action.strip_prefix("Quick step ") {
             if let Some(wait) = self.loading.wait("Reply") {
                 self.ask_again(ui)?;
@@ -6597,12 +6734,43 @@ impl Workspace {
         }
         if self.sign_in.is_none() {
             ui.set_sign_in_status("".into());
+            ui.set_sign_in_announcement("".into());
         }
         if action == "Cancel" {
+            if ui.get_busy() && ui.get_form_lock_dismiss() {
+                return Ok(None);
+            }
+            if self.sign_in.is_some() && self.has_pending_create_consent() {
+                let _ = self.cancel_sign_in(ui);
+                return Ok(None);
+            }
             self.close_form(ui);
             ui.set_status("".into());
             self.refresh(ui)?;
             return Ok(None);
+        }
+        if ui.get_form()=="Server rules" && action=="Reconnect" {
+            let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.id == id && a.provider == "outlook")
+            }) else {
+                return Err(crate::i18n::tr("Account not found").into());
+            };
+            let login_hint = if !a.email.is_empty() {
+                a.email.as_str()
+            } else {
+                self.setup_email.as_str()
+            };
+            let body = json!({
+                "provider": "outlook",
+                "loginHint": login_hint,
+                "expectedAccount": a.id
+            });
+            return Ok(Some(json!({"op":"account","body":body})));
+        }
+        if self.server.editor.is_some() {
+            return self.submit_server(action,ui);
         }
         let form = ui.get_form().to_string();
         if form == "New message" && self.attaching == 0 {
@@ -9806,6 +9974,7 @@ fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
         sender_actions(&mut items, ui.get_ribbon_virtual());
         delete_actions(&mut items, ui);
         items.extend(["Message details", "View message source", "New folder", "Run on folder"]);
+        if ui.get_can_create_rule() { items.push("Create rule from this message"); }
         if ui.get_ribbon_unplaced() { items.extend(["Retry placing", "Discard waiting changes"]); }
     }
     for item in items {
@@ -11471,6 +11640,7 @@ mod view_tests {
             store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
+            ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
             crate::pictures::mail::wire(&ui);
             install_ribbon_menus(&ui);
             ui.on_write_clipboard(|text| TEST_CLIPBOARD.with(|s| *s.borrow_mut() = text.to_string()));
@@ -15004,6 +15174,8816 @@ mod view_tests {
     }
 
     #[test]
+    fn sieve_corpus() {
+        for (source,old) in [
+            r#"# Fastmail
+require ["fileinto","imap4flags"];
+if anyof (address :is "from" "boss@example.org", header :contains "Subject" "urgent") { addflag "\\Flagged"; fileinto "Work"; stop; }"#,
+            r#"require ["envelope", "fileinto", "mailbox", "copy"];
+/* Dovecot */ if envelope :matches "to" "*+*@example.org" { fileinto :copy :create "Lists"; }"#,
+            r#"require ["variables", "include", "imap4flags"];
+set "label" "Work"; include :personal "shared"; if string :is "${label}" "Work" { setflag ["\\Seen","foo"]; }"#,
+            r#"require ["vacation"];
+vacation :days 5 :subject "Away" :from "me@example.org" :addresses ["one@x","two@x"] text:
+Out of office
+.
+;"#,
+            r#"require ["body", "regex", "date", "relational"];
+if not exists "Subject" { discard; } elsif body :regex "sale.*" { if currentdate :is "weekday" "1" { keep; } else { stop; } } else { redirect "a@x"; }"#,
+            r#"require ["spamtest","virustest","duplicate","editheader","enotify","reject"];
+if anyof (duplicate, spamtest :is "9", virustest :is "5") { addheader "X-Test" "yes"; notify "mailto:a@x"; reject "No"; }"#,
+        ].into_iter().zip(["urgent","Lists","shared","Away","sale.*","yes"]){
+            let mut view=completion_editor(source);
+            assert!(!view.w.fields.iter().any(|f|f.advanced),"{source}");
+            let field=view.w.fields.iter_mut().find(|f|f.value==old).unwrap();
+            field.value="changed".into();
+            assert_eq!(review_save(&mut view),source.replacen(old,"changed",1));
+        }
+    }
+    // Adapted from the public examples, using synthetic addresses.
+    // https://www.fastmail.help/hc/en-us/articles/360058753794-Sieve-examples
+    // https://doc.dovecot.org/main/howto/sieve.html
+    // https://proton.me/support/sieve-advanced-custom-filters
+    // Generated spam guard: https://www.reddit.com/r/ProtonMail/comments/1vjz2c4/
+    #[test]
+    fn review_real_world_roundtrip() {
+        for (name,script) in [
+     ("Fastmail",r#"require ["fileinto","copy"];
+# domain filing
+if address :domain :is "From" "domain.com" { fileinto :copy "INBOX.Folder Name"; }"#),
+     ("Pigeonhole",r#"require ["comparator-i;ascii-numeric","relational","fileinto"];
+if allof (not header :matches "X-Spam-Score" "-*", /* score */ header :value "ge" :comparator "i;ascii-numeric" "X-Spam-Score" "10") { fileinto "spam"; stop; }"#),
+     ("Proton",r#"require ["include","environment","variables","relational","comparator-i;ascii-numeric","fileinto","imap4flags"];
+# Generated: skip spam
+if allof (environment :matches "vnd.proton.spam-threshold" "*", spamtest :value "ge" :comparator "i;ascii-numeric" "${1}") { return; }
+if address :all :comparator "i;unicode-casemap" :contains "From" "store" { addflag "\\Seen"; fileinto "Purchases"; }"#),
+     ("Vacation","require [\"vacation\",\"vacation-seconds\"];\r\nvacation :seconds 7200 :subject \"Holiday\" :from \"u@example.org\" :addresses [\"a@x\",\"b@x\"] :mime :handle \"out\" text:\r\nContent-Type: text/plain\r\n\r\n..hello\r\n.\r\n;"),
+     ("Nested",r#"require ["include","enotify","variables","mailbox","duplicate","editheader","foreverypart"];
+global "result"; include :optional :once :personal "common";
+if duplicate :header "message-id" :seconds 90 :last { discard; }
+elsif mailboxexists "Shop" { if valid_notify_method "mailto:x@y" { notify :importance "1" :message "New" "mailto:x@y"; } else { keep; } }
+else { deleteheader :last :index 1 "X-Old"; stop; }"#)
+     ] {
+
+        let (old,new)=match name{
+            "Fastmail"=>("domain.com","example.net"),
+            "Pigeonhole"=>("10","11"),
+            "Proton"=>("store","shop"),
+            "Vacation"=>("Holiday","Rest"),
+            _=>("New","Alert")
+        };
+        let mut view=completion_editor(script);
+        assert!(!view.w.fields.iter().any(|f|f.advanced),"{name}");
+        let field=view.w.fields.iter_mut().find(|f|f.value==old).unwrap_or_else(||panic!("{name}: missing {old}"));
+        field.value=new.into();
+        assert_eq!(review_save(&mut view),script.replacen(old,new,1),"{name}");
+     }
+    }
+
+    fn review_save(v: &mut View) -> String {
+        v.w.submit_server("Save", &v.ui).unwrap().unwrap()["change"]["patch"]["script"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    #[test]
+    fn review_dot_twice() {
+        let mut src = "vacation text:\r\n..x\r\n.\r\n;".to_string();
+        for suffix in ["1", "2"] {
+            let mut v = completion_editor(&src);
+            let f =
+                v.w.fields
+                    .iter_mut()
+                    .find(|f| f.label.trim() == "Message")
+                    .unwrap();
+            f.value = format!("{}{suffix}", f.value).into();
+            src = review_save(&mut v);
+        }
+        assert_eq!(src, "vacation text:\r\n..x12\r\n.\r\n;");
+    }
+    #[test]
+    fn review_option_newline() {
+        let mut v = completion_editor("vacation :subject \"old\" \"away\";");
+        v.w.fields
+            .iter_mut()
+            .find(|f| f.label.trim() == "Subject")
+            .unwrap()
+            .value = "first\n.second".into();
+        assert!(review_save(&mut v).contains("text:\r\nfirst\r\n..second\r\n.\r\n"));
+    }
+    #[test]
+    fn review_general_escape_roundtrip() {
+        let src = r#"if header :is "Subject" "\a" { keep; }"#;
+        let mut v = completion_editor(src);
+        assert!(
+            v.w.fields.iter().any(|f| f.value == "a"),
+            "escape not decoded"
+        );
+        assert_eq!(review_save(&mut v), src);
+    }
+    #[test]
+    fn review_remove_after_advanced() {
+        let mut v = completion_editor(r#"x-test; if allof (exists "From", exists "To") { discard; }"#);
+        let i =
+            v.w.fields
+                .iter()
+                .position(|f| f.heading && f.node_index == 3)
+                .unwrap();
+        v.w.submit_server(&format!("Remove {i}"), &v.ui).unwrap();
+        assert_eq!(
+            review_save(&mut v),
+            r#"x-test; if allof ( exists "To") { discard; }"#
+        );
+    }
+    #[test]
+    fn review_move_after_regex() {
+        let mut v = completion_editor(
+            r#"if allof (header :contains "Subject" "sale", exists "To") { discard; }"#,
+        );
+        v.w.fields
+            .iter_mut()
+            .find(|f| f.label.trim() == "Match type")
+            .unwrap()
+            .value = "Regular expression".into();
+        v.w.submit_server("Down 2", &v.ui).unwrap();
+        assert!(review_save(&mut v).contains(r#"allof (exists "To", header :regex "Subject" "sale")"#));
+    }
+    #[test]
+    fn review_last_condition() {
+        let mut v = completion_editor(r#"if exists "To" { discard; }"#);
+        let i =
+            v.w.fields
+                .iter()
+                .position(|f| f.heading && f.node_index == 1)
+                .unwrap();
+        assert!(
+            v.w.submit_server(&format!("Remove {i}"), &v.ui).is_err(),
+            "removed the final condition"
+        );
+        assert_eq!(review_save(&mut v), r#"if exists "To" { discard; }"#);
+    }
+    fn neon_edit(src: &str, label: &str, value: &str) -> Result<String> {
+        let mut v = completion_editor(src);
+        v.w.fields
+            .iter_mut()
+            .find(|f| f.label.trim() == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .value = value.into();
+        Ok(
+            v.w.submit_server("Save", &v.ui)?.unwrap()["change"]["patch"]["script"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    }
+    #[test]
+    fn neon_literals() {
+        let src = neon_edit(
+            r#"require "variables"; if header :is "Subject" "old" { discard; }"#,
+            "Value",
+            "${x}",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::server_rules::outcome(
+                &json!({"script":src}),
+                &json!({"ruleHeaders":[["Subject","${x}"]]})
+            ),
+            Ok(true),
+            "{src}"
+        );
+    }
+    #[test]
+    fn neon_cr() {
+        let src = neon_edit("vacation \"out\";", "Message", "a\r.x").unwrap();
+        assert!(src.contains("a\r\n..x"), "{src:?}");
+    }
+    #[test]
+    fn neon_newline() {
+        let src = neon_edit("vacation \"out\";", "Subject", "Out\nnow").unwrap();
+        assert!(crate::server_rules::Script::parse(&src).is_ok())
+    }
+    #[test]
+    fn neon_ui_numbers() {
+        for n in ["10KK", "+100"] {
+            assert!(
+                neon_edit("if size :over 10K {keep;}", "Value", n).is_err(),
+                "{n}"
+            )
+        }
+    }
+    #[test]
+    fn neon_exclusive() {
+        let mut bad = vec![];
+        for (src, label, val, remove) in [
+            (
+                r#"if body :raw "x" {keep;}"#,
+                "Content types",
+                "text/plain",
+                ":raw",
+            ),
+            (
+                r#"if body :content "image" "x" {keep;}"#,
+                "Body format",
+                "Raw content",
+                ":content",
+            ),
+            (
+                r#"if date :originalzone "Date" "year" "2026" {keep;}"#,
+                "Time zone",
+                "+0200",
+                ":originalzone",
+            ),
+            (
+                r#"if date :zone "+0200" "Date" "year" "2026" {keep;}"#,
+                "Original zone",
+                "On",
+                ":zone",
+            ),
+            (r#"set :lower "x" "a";"#, "Uppercase", "On", ":lower"),
+            (
+                r#"set :upperfirst "x" "a";"#,
+                "Lowercase first",
+                "On",
+                ":upperfirst",
+            ),
+        ] {
+            let result = neon_edit(src, label, val).unwrap();
+            if result.contains(remove) {
+                bad.push(result)
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+    #[test]
+    fn neon_last() {
+        let src = neon_edit(r#"if header "From" "x" {keep;}"#, "Last", "On").unwrap();
+        assert!(src.contains("require \"index\"") && src.contains(":index 1"), "{src}");
+    }
+    #[test]
+    fn neon_seed() {
+        let mail = message("Briefing", "Ada", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let mut v = View::new(false, &[("a", mail)]);
+        v.command("Create rule from this message").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a", Err("offline".into()), &v.ui);
+        v.w.server_result(
+            "a",
+            Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),
+            &v.ui,
+        );
+        assert!(v.ui.get_form().is_empty(), "stale seed opened an editor");
+    }
+    #[test]
+    fn neon_sparse_create() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("a",&json!({"id":"a","provider":"outlook","email":"me@x.test","folders":[{"id":"i","name":"Inbox","role":"inbox"}]})).unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"capabilities":{"graph":true,"reorder":true},"rules":[{"id":"one","displayName":"one","actions":{"delete":true},"sequence":1},{"id":"two","sequence":5},{"id":"three","sequence":10}]})),&v.ui);
+        v.run(Lane::List);
+        let i =
+            v.ui.get_rows()
+                .iter()
+                .position(|r| r.title == "one")
+                .unwrap();
+        v.w.pick(i, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"]["sequence"], 11);
+    }
+    #[test]
+    fn repro_double_escape_on_reedit(){
+        let src=neon_edit(r#"require "variables"; if header :is "Subject" "old" {keep;}"#,"Value","Cost ${x}").unwrap();
+        let v=completion_editor(&src);
+        assert!(v.w.fields.iter().any(|f|f.value=="Cost ${x}"),"{src}");
+        let next=neon_edit(&src,"Value","New cost ${x}").unwrap();
+        assert_eq!(next.matches("set \"bareed_dollar").count(),1,"{next}");
+        assert_eq!(crate::server_rules::outcome(&json!({"script":next}),&json!({"ruleHeaders":[["Subject","New cost ${x}"]]})),Ok(true));
+    }
+    #[test]
+    fn repro_destroys_existing_variable_reference(){
+        let src=r#"require ["variables","fileinto"]; fileinto "Orders/${1}";"#;
+        let out=neon_edit(src,"Folder","Shop/${1}").unwrap();
+        assert_eq!(out,src.replace("Orders","Shop"));
+    }
+    #[test]
+    fn repro_variable_mode(){
+        let v=completion_editor(r#"require "variables"; if header :is "Subject" "${name}" {keep;}"#);
+        assert!(v.w.fields.iter().any(|f|f.value=="Uses variables" && f.choices.iter().any(|s|s=="Literal text")));
+    }
+    #[test]
+    fn repro_no_version_autocheck(){
+        let mut v=completion_editor("keep;");
+        let rev=v.w.rule_edited(0,&v.ui).unwrap();
+        assert!(v.w.rule_check(rev,&v.ui).is_none(),"CHECKSCRIPT scheduled");
+        assert!(!v.ui.get_form_actions().iter().any(|s|s=="Check"));
+    }
+    #[test]
+    fn repro_exclusive_quoting(){
+        let src=neon_edit(r#"require ["variables","regex"]; set :quotewildcard "x" "a";"#,"Escape regular expression","On").unwrap();
+        assert!(!src.contains(":quotewildcard"),"{src}");
+    }
+    #[test]
+    fn repro_line_resync(){
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let type_char = |ui: &Desktop, ch: &str| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: ch.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: ch.into() });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // 1. Shared LineEdit: real typing breaks the one-way binding; programmatic replacement
+        //    must resync visible text with caret at end (no mid-string insertion), and clearing
+        //    via the mutually exclusive Body format combo must resync back to empty.
+        let mut v = completion_editor(r#"if body :raw "x" {keep;}"#);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        let last_edit: std::rc::Rc<std::cell::RefCell<Option<(i32, String)>>> = Default::default();
+        let last_edit_c = last_edit.clone();
+        v.ui.on_change_field(move |idx, val| {
+            *last_edit_c.borrow_mut() = Some((idx, val.to_string()));
+        });
+        let index = |label: &str| v.w.fields.iter().position(|f| f.label.trim() == label).unwrap();
+        let content = index("Content types");
+        let format = index("Body format");
+        let content_label = v.w.fields[content].label.to_string();
+        let content_el = ElementHandle::find_by_accessible_label(&v.ui, &content_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+            .expect("Content types LineEdit must exist");
+        content_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        type_char(&v.ui, "a");
+        assert_eq!(last_edit.borrow().clone(), Some((content as i32, "a".to_owned())));
+
+        v.w.edit_field(content, "text/plain".into(), &v.ui);
+        v.w.rule_edited(content as i32, &v.ui);
+        assert_eq!(v.ui.get_fields().row_data(content).unwrap().value.as_str(), "text/plain");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        type_char(&v.ui, "!");
+        assert_eq!(
+            last_edit.borrow().clone(),
+            Some((content as i32, "text/plain!".to_owned())),
+            "LineEdit must resync to programmatic replacement with caret at end"
+        );
+
+        v.w.edit_field(format, "Raw content".into(), &v.ui);
+        v.w.rule_edited(format as i32, &v.ui);
+        assert_eq!(v.ui.get_fields().row_data(content).unwrap().value.as_str(), "");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        type_char(&v.ui, "z");
+        assert_eq!(
+            last_edit.borrow().clone(),
+            Some((content as i32, "z".to_owned())),
+            "LineEdit must resync back to empty after mutually exclusive combo clear"
+        );
+        v.ui.hide().unwrap();
+
+        // 2. HeaderPicker LineEdit: programmatic replacement after short typed text must resync
+        //    and place the caret at the end (no mid-string insertion).
+        let mut vh = completion_editor(r#"if header :contains "Subject" "old" { keep; }"#);
+        vh.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        vh.ui.show().unwrap();
+        update_timers_and_animations();
+        let _ = vh.ui.window().take_snapshot();
+        let hdr_edit: std::rc::Rc<std::cell::RefCell<Option<(i32, String)>>> = Default::default();
+        let hdr_edit_c = hdr_edit.clone();
+        vh.ui.on_change_field(move |idx, val| {
+            *hdr_edit_c.borrow_mut() = Some((idx, val.to_string()));
+        });
+        let hdr_idx = vh
+            .w
+            .fields
+            .iter()
+            .position(|f| f.editable_choices)
+            .expect("HeaderPicker field must exist");
+        let hdr_label = vh.w.fields[hdr_idx].label.to_string();
+        vh.w.edit_field(hdr_idx, "S".into(), &vh.ui);
+        vh.ui.get_fields().set_row_data(hdr_idx, vh.w.fields[hdr_idx].clone());
+        update_timers_and_animations();
+        let _ = vh.ui.window().take_snapshot();
+        let hdr_el = ElementHandle::find_by_accessible_label(&vh.ui, &hdr_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+            .expect("HeaderPicker LineEdit must exist");
+        hdr_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        type_char(&vh.ui, "u");
+        assert_eq!(
+            hdr_edit.borrow().as_ref().map(|(i, s)| (*i, s.len())),
+            Some((hdr_idx as i32, 2))
+        );
+
+        vh.w.edit_field(hdr_idx, "Subject".into(), &vh.ui);
+        vh.ui.get_fields().set_row_data(hdr_idx, vh.w.fields[hdr_idx].clone());
+        update_timers_and_animations();
+        let _ = vh.ui.window().take_snapshot();
+        type_char(&vh.ui, "2");
+        assert_eq!(
+            hdr_edit.borrow().clone(),
+            Some((hdr_idx as i32, "Subject2".to_owned())),
+            "HeaderPicker LineEdit must resync to programmatic replacement with caret at end"
+        );
+        vh.ui.hide().unwrap();
+    }
+    #[test]
+    fn repro_stale_dialog(){
+        let mail=message("Briefing","Ada","2026-12-09T09:00:00Z","<a@x>","");
+        let mut v=View::new(false,&[("a",mail)]);
+        v.command("Create rule from this message").unwrap();v.run(Lane::List);
+        v.w.dialog(&v.ui,"Other",vec![],None,&["Cancel"]);v.w.close_form(&v.ui);
+        v.w.server_result("a",Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),&v.ui);
+        assert!(v.ui.get_form().is_empty(),"stale seed reopened editor");
+    }
+    #[test]
+    fn repro_conflict(){
+        let mut v=completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f|f.value=="old").unwrap().value="mine".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        let remote=r#"if header :is "Subject" "old" { stop; }"#;
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),&v.ui);
+        assert!(v.w.fields.iter().any(|f|f.value=="mine"),"draft lost");
+        assert!(v.ui.get_form_actions().iter().any(|s|s=="Reapply my changes"));
+        assert!(v.ui.get_status().contains("stop")||v.ui.get_rule_error().contains("stop"));
+        v.w.submit_server("Reapply my changes",&v.ui).unwrap();
+        assert_eq!(review_save(&mut v),remote.replace("old","mine"));
+    }
+    #[test]
+    fn repro_operands(){
+        let v=completion_editor(r#"if address :is ["From","To"] ["a@x","b@x"] {keep;}"#);
+        for s in ["a@x","b@x"]{let f=v.w.fields.iter().find(|f|f.value==s).unwrap();assert_eq!(f.label.trim(),"Address");}
+    }
+    #[test]
+    fn repro_uppercase(){
+        let v=completion_editor("if size :OVER 10K {keep;}");
+        assert!(v.w.fields.iter().any(|f|f.choices.iter().any(|s|s==":under" || s=="Under")),"missing size picker");
+    }
+    #[test]
+    fn repro_vacation_convert(){
+        let src=neon_edit(r#"vacation :days 7 "out";"#,"Interval unit","Seconds").unwrap();
+        assert!(src.contains(":seconds 604800"),"{src}");
+    }
+    #[test]
+    fn repro_ar_catalog(){
+        let _lang=crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let v=completion_editor("if true {discard;}");
+        assert!(v.ui.get_rtl());
+        for key in ["Edit server rule","Add condition or action","Reapply my changes","Uses variables","Discard"]{
+           assert_ne!(crate::i18n::tr_str(key),key,"{key}");
+        }
+    }
+    // ---- Round 4 review repros (Claude + Neon) ----
+    #[test]
+    fn r4_reapply_same_span_server_edit_is_not_silently_dropped(){
+        let mut v=completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f|f.value=="old").unwrap().value="mine".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        let remote=r#"if header :is "Subject" "theirs" { keep; }"#;
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),&v.ui);
+        if v.w.submit_server("Reapply my changes",&v.ui).is_ok() {
+            let saved=review_save(&mut v);
+            assert!(saved.contains("theirs"),"server edit silently discarded; would save: {saved}");
+        }
+    }
+    #[test]
+    fn r4_mixed_literal_and_variable_survive_edit(){
+        let src=r#"require "variables"; set "bareed_dollar" "$"; if header :is "Subject" "${bareed_dollar}{x} ${y}" {keep;}"#;
+        assert_eq!(crate::server_rules::outcome(&json!({"script":src}),&json!({"ruleHeaders":[["Subject","${x} "]],"ruleHeadersDecoded":true})),Ok(true));
+        let v=completion_editor(src);
+        let shown=v.w.fields.iter().find(|f|f.label.trim()=="Value").unwrap().value.to_string();
+        let out=neon_edit(src,"Value",&format!("{shown}!")).unwrap();
+        assert_eq!(crate::server_rules::outcome(&json!({"script":out}),&json!({"ruleHeaders":[["Subject","${x} !"]]})),Ok(true),"literal ${{x}} became a variable: {out}");
+        let dept_src=r#"require "variables"; set "bareed_dollar" "$"; set "dept" "Sales"; if header :is "Subject" "${dept}/Cost ${bareed_dollar}{x}" {keep;}"#;
+        let mut dv=completion_editor(dept_src);
+        let field=dv.w.fields.iter_mut().find(|f|f.value.contains("Cost")).unwrap();
+        field.value=field.value.replace("Cost","Price").into();
+        let dout=review_save(&mut dv);
+        assert_eq!(crate::server_rules::outcome(&json!({"script":dout}),&json!({"ruleHeaders":[["Subject","Sales/Price ${x}"]]})),Ok(true),"mixed literal broken: {dout}");
+    }
+    #[test]
+    fn r4_other_clients_roundtrip(){
+        for (name,script,old,new) in [
+            ("Roundcube","require [\"fileinto\",\"date\",\"relational\"];\r\n# rule:[spam]\r\nif anyof (header :contains \"subject\" \"SPAM\", currentdate :value \"ge\" \"date\" \"2026-01-01\")\r\n{\r\n\tfileinto \"Junk\";\r\n\tstop;\r\n}\r\n","Junk","Spam"),
+            ("Thunderbird","require [\"fileinto\"];\n\n# Sieve Filter\nif not anyof (address :domain :is \"from\" \"example.test\", not exists \"List-Id\") {\n  fileinto \"Other\";\n}\n","Other","Else"),
+            ("Dovecot","require [\"variables\",\"fileinto\",\"mailbox\"];\nif header :matches \"List-Id\" \"*<*.example.test>*\" {\n  set :lower \"list\" \"${2}\";\n  fileinto :create \"Lists/${list}\";\n}\n","Lists/${list}","L/${list}"),
+            ("Opaque","require [\"vnd.dovecot.pipe\",\"fileinto\"];\r\nif header :is \"X-A\" \"b\" {\r\n  pipe :try \"x\"   [\"a\",\t\"b\"] ;  # c\r\n  fileinto \"F\";\r\n}\r\nforeverypart { if header :contains \"Content-Type\" \"zip\" { break; } }\r\n","F","G"),
+        ]{
+            let mut v=completion_editor(script);
+            let f=v.w.fields.iter_mut().find(|f|f.value==old).unwrap_or_else(||panic!("{name}: missing {old}"));
+            f.value=new.into();
+            assert_eq!(review_save(&mut v),script.replacen(&format!("\"{old}\""),&format!("\"{new}\""),1),"{name}");
+        }
+    }
+    #[test]
+    fn round4_repro_create_conflict_keeps_form_open_and_draft(){
+        let mut v=View::new(false,&[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":"keep;"}]})),&v.ui);
+        v.run(Lane::List);
+        let i=v.ui.get_rows().iter().position(|r|r.title.starts_with("Server rules")).unwrap();
+        v.w.pick(i,&v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.fields[0].value="main".into();
+        v.w.fields.iter_mut().find(|f|f.label.trim()=="Value").unwrap().value="important".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":"keep;"}]})),&v.ui);
+        assert!(!v.ui.get_form().is_empty(),"create conflict closed form and discarded draft");
+        assert!(v.w.fields.iter().any(|f|f.value=="important"),"draft field lost");
+        assert!(v.ui.get_rule_conflict().to_lowercase().contains("name"),"missing rename prompt: {}",v.ui.get_rule_conflict());
+    }
+    #[test]
+    fn round4_repro_conflict_overlap_offers_load_server_and_keeps_draft(){
+        let mut v=completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f|f.value=="old").unwrap().value="mine".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        let remote=r#"if header :is "Subject" "theirs" { keep; }"#;
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),&v.ui);
+        assert!(v.ui.get_form_actions().iter().any(|s|s=="Load server version"),"missing Load server version action: {:?}",v.ui.get_form_actions().iter().collect::<Vec<_>>());
+        assert!(v.ui.get_rule_conflict_mine().contains("mine"),"side-by-side draft missing");
+        assert!(v.ui.get_rule_conflict_server().contains("theirs"),"side-by-side server version missing");
+        v.w.submit_server("Load server version",&v.ui).unwrap();
+        assert!(v.w.fields.iter().any(|f|f.value=="theirs"),"server version not loaded");
+        assert!(v.ui.get_rule_conflict_mine().contains("mine"),"previous draft not kept available to copy");
+    }
+    #[test]
+    fn round4_repro_date_currentdate_key_lists(){
+        for (src, expect_header) in [
+            (r#"require "date"; if currentdate :is "weekday" ["0","6"] { keep; }"#, false),
+            (r#"require "date"; if date :is "Date" "weekday" ["0","6"] { keep; }"#, true),
+        ] {
+            let v=completion_editor(src);
+            if expect_header {
+                let h=v.w.fields.iter().find(|f|f.value=="Date").unwrap();
+                assert_eq!(h.label.trim(),"Header","{src}");
+            }
+            let dp=v.w.fields.iter().find(|f|f.value_key=="weekday" || f.value=="weekday" || f.value=="Weekday").unwrap();
+            assert_eq!(dp.label.trim(),"Date part","{src}");
+            assert!(dp.choices.row_count()>0,"Date part missing picker: {src}");
+            for k in ["0","6"] {
+                let f=v.w.fields.iter().find(|f|f.value==k).unwrap();
+                assert_eq!(f.label.trim(),"Value","key {k} mislabeled in {src}");
+                assert_eq!(f.choices.row_count(),0,"key {k} got picker in {src}");
+            }
+        }
+    }
+    #[test]
+    fn round4_repro_vacation_unit_switch_and_number_resync(){
+        let mut v=completion_editor(r#"require ["vacation","vacation-seconds"]; vacation :seconds 3600 "out";"#);
+        let unit=v.w.fields.iter().position(|f|f.label.trim()=="Interval unit").unwrap();
+        let num=v.w.fields.iter().position(|f|f.label.trim()=="Interval").unwrap();
+        v.w.edit_field(unit,"Days".into(),&v.ui);
+        v.w.rule_edited(unit as i32,&v.ui);
+        v.w.edit_field(num,"2".into(),&v.ui);
+        v.w.rule_edited(num as i32,&v.ui);
+        assert_eq!(v.ui.get_fields().row_data(num).unwrap().value.as_str(),"2","number field did not resync to UI model");
+        let saved=review_save(&mut v);
+        assert!(saved.contains(":days 2"),"failed switching 3600s -> Days -> 2: {saved}");
+    }
+    #[test]
+    fn round4_repro_fileinto_mailboxexists_uses_variables_clears_choices(){
+        for src in [
+            r#"require ["variables","fileinto"]; fileinto "Archive";"#,
+            r#"require ["variables","mailbox"]; if mailboxexists "Archive" { keep; }"#,
+        ] {
+            let mut v=completion_editor(src);
+            let folder=v.w.fields.iter().position(|f|f.label.trim()=="Folder").unwrap();
+            assert!(v.w.fields[folder].choices.row_count()>0,"expected initial folder choices for {src}");
+            let mode=folder+1;
+            v.w.edit_field(mode,"Uses variables".into(),&v.ui);
+            v.w.rule_edited(mode as i32,&v.ui);
+            assert_eq!(v.w.fields[folder].choices.row_count(),0,"choices not cleared in workspace for {src}");
+            assert_eq!(v.ui.get_fields().row_data(folder).unwrap().choices.row_count(),0,"choices not cleared in UI model for {src}");
+        }
+    }
+    #[test]
+    fn round4_repro_rtl_and_arabic_strings(){
+        let slint=include_str!("ui/desktop.slint");
+        let multi=slint.lines().find(|l|l.contains("field.multiline && !field.advanced")).unwrap();
+        assert!(multi.contains("horizontal-alignment:Dir.start") || multi.contains("horizontal-alignment: Dir.start"),"multiline TextEdit missing Dir.start: {multi}");
+        let err_line=slint.lines().find(|l|l.contains("i==root.rule-error-index")).unwrap();
+        assert!(err_line.contains("horizontal-alignment:Dir.start") || err_line.contains("horizontal-alignment: Dir.start"),"rule-error Label missing Dir.start: {err_line}");
+        let adv=slint.lines().find(|l|l.contains("advanced-code :=")).unwrap();
+        assert!(!adv.contains("Dir.start"),"advanced Sieve code must stay LTR: {adv}");
+        let _lang=crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        for key in ["Missing condition separator","Zone","value","count"] {
+            assert_ne!(crate::i18n::tr_str(key),key,"missing Arabic translation for {key}");
+        }
+        let parse_err=crate::server_rules::Script::parse("keep").unwrap_err().to_string();
+        assert!(!parse_err.starts_with("Expected "), "parser Expected message not translated in Arabic: {parse_err}");
+    }
+    // ---- Round 5 review repros (Astra) ----
+    #[test]
+    fn r5_conflict_dialog_panes_visible_and_all_three_actions() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let remote = r#"if header :is "Subject" "theirs" { keep; }"#;
+            v.w.server_result(
+                "a",
+                Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+                &v.ui,
+            );
+            let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+            for expected in ["Cancel", "Load server version", "Reapply my changes"] {
+                assert!(actions.iter().any(|a| a == expected), "rtl={rtl} missing action {expected} in {actions:?}");
+            }
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let shot = v.ui.window().take_snapshot().unwrap();
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "conflict-ar.png" } else { "conflict-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+            v.ui.hide().unwrap();
+            // Both side-by-side script bodies (below the pane headings: y=210..335,
+            // left pane x=195..530, right pane x=555..890) must render visible text ink.
+            let body_ink = |x0: usize, x1: usize, y0: usize, y1: usize| {
+                (y0..y1)
+                    .flat_map(|y| (x0..x1).map(move |x| y * 1100 + x))
+                    .filter(|&i| {
+                        let p = shot.as_slice()[i];
+                        p.g < 180
+                    })
+                    .count()
+            };
+            let left_ink = body_ink(195, 530, 210, 335);
+            let right_ink = body_ink(555, 890, 210, 335);
+            assert!(left_ink > 120 && right_ink > 120, "rtl={rtl} side-by-side panes look empty: left_ink={left_ink}, right_ink={right_ink}");
+            // Primary Reapply button must be visibly rendered in the footer (y=680..775).
+            let (ax0, ax1) = if rtl { (180, 420) } else { (680, 920) };
+            let primary_px = (680..775)
+                .flat_map(|y| (ax0..ax1).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert!(primary_px > 400, "rtl={rtl} conflict primary button not visible: primary_px={primary_px}");
+        }
+    }
+    #[test]
+    fn r5_load_server_version_long_script_keeps_actions_on_screen() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let prefix = "keep;\n".repeat(40);
+            let base = format!(r#"{prefix}if header :is "Subject" "old" {{ keep; }}"#);
+            let remote = base.replace("old", "theirs");
+            let mut v = completion_localized_editor(&base, rtl);
+            v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            v.w.server_result(
+                "a",
+                Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+                &v.ui,
+            );
+            v.w.submit_server("Load server version", &v.ui).unwrap();
+            assert!(
+                v.ui.get_status().lines().count() <= 3,
+                "rtl={rtl} footer status must stay bounded, got {} lines",
+                v.ui.get_status().lines().count()
+            );
+            assert!(v.ui.get_rule_conflict_mine().contains("mine"));
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let shot = v.ui.window().take_snapshot().unwrap();
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "long-load-ar.png" } else { "long-load-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+            v.ui.hide().unwrap();
+            // Primary Save button (accent purple/blue #2a00e0) must remain visible in the dialog footer (y=680..775).
+            let (x0, x1) = if rtl { (250, 450) } else { (650, 850) };
+            let accent_pixels = (680..775)
+                .flat_map(|y| (x0..x1).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert!(accent_pixels > 400, "rtl={rtl} primary Save button pushed off-screen: accent_pixels={accent_pixels}");
+        }
+    }
+    #[test]
+    fn r5_modal_focus_trap_and_escape_returns_focus() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let remote = r#"if header :is "Subject" "theirs" { keep; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+            &v.ui,
+        );
+        let ui = &v.ui;
+        let minimized = std::rc::Rc::new(std::cell::Cell::new(false));
+        let min_flag = minimized.clone();
+        ui.on_chrome(move |c| {
+            if c == "minimize" {
+                min_flag.set(true);
+            }
+        });
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel_flag = cancelled.clone();
+        let weak = ui.as_weak();
+        ui.on_submit(move |a| {
+            if a == "Cancel" {
+                cancel_flag.set(true);
+                if let Some(u) = weak.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+        let main_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let hits = main_hits.clone();
+        ui.on_shortcut(move |text, _, _, _, typing| {
+            if text == "r" && !typing {
+                hits.set(hits.get() + 1);
+                return "Handled".into();
+            }
+            "".into()
+        });
+        ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        ui.show().unwrap();
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+        };
+        // Tabbing repeatedly inside the conflict modal must never reach the titlebar minimize button.
+        for _ in 0..2 {
+            press(Key::Tab.into());
+        }
+        let shot = ui.window().take_snapshot().unwrap();
+        // Titlebar minimize button area (x=990..1035, y=0..38) must not have focus ring accent color.
+        let min_focus_px = (0..38)
+            .flat_map(|y| (990..1035).map(move |x| y * 1100 + x))
+            .filter(|&i| {
+                let p = shot.as_slice()[i];
+                p.b > 180 && p.r < 90 && p.g < 60
+            })
+            .count();
+        assert_eq!(min_focus_px, 0, "Tab escaped modal to titlebar minimize button ({min_focus_px} focus px)");
+        assert!(!minimized.get(), "minimize button activated inside modal");
+        press(Key::Escape.into());
+        assert!(cancelled.get(), "Escape must cancel the conflict modal");
+        assert!(ui.get_form().is_empty(), "form must close on Escape");
+        press("r".into());
+        assert_eq!(main_hits.get(), 1, "focus must return to main window after closing modal");
+        ui.hide().unwrap();
+    }
+    #[test]
+    fn r5_server_syntax_error_maps_to_rule_and_field_inline() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            v.w.server_result("a", Err(r#"NO "line 1: Invalid test""#.into()), &v.ui);
+            assert!(
+                v.ui.get_rule_error_index() >= 0,
+                "rtl={rtl} syntax error stayed in footer with field index {}",
+                v.ui.get_rule_error_index()
+            );
+            assert!(
+                v.ui.get_rule_error_rule_index() >= 0,
+                "rtl={rtl} rule heading was not highlighted"
+            );
+            assert!(
+                !v.ui.get_rule_error().is_empty(),
+                "rtl={rtl} inline rule_error message was empty"
+            );
+            assert!(
+                v.ui.get_status_details().contains("line 1: Invalid test"),
+                "rtl={rtl} raw details missing"
+            );
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "syntax-error-ar.png" } else { "syntax-error-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r5_header_name_is_editable_picker() {
+        use slint::ComponentHandle;
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if exists "Subject" { keep; }"#, rtl);
+            let idx = v
+                .w
+                .fields
+                .iter()
+                .position(|f| f.value == "Subject")
+                .unwrap();
+            assert!(v.w.fields[idx].editable_choices, "Header field must be editable picker");
+            let choices: Vec<String> = v.w.fields[idx].choices.iter().map(|s| s.to_string()).collect();
+            for hdr in [
+                "Subject",
+                "From",
+                "To",
+                "Cc",
+                "Reply-To",
+                "List-Id",
+                "List-Unsubscribe",
+                "X-Spam-Flag",
+                "X-Spam-Status",
+                "Return-Path",
+                "Received",
+                "Message-ID",
+                "Delivered-To",
+                "Sender",
+            ] {
+                assert!(choices.iter().any(|c| c == hdr), "missing header choice {hdr} in {choices:?}");
+            }
+            if let Some(out) = std::env::var_os("BAREED_R5_SHOTS") {
+                v.ui.set_rule_picker_open_index(idx as i32);
+                v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(out).join(if rtl { "header-picker-ar.png" } else { "header-picker-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+            }
+            v.w.edit_field(idx, "X-Custom-Tag".into(), &v.ui);
+            v.w.rule_edited(idx as i32, &v.ui);
+            assert!(review_save(&mut v).contains(r#""X-Custom-Tag""#));
+        }
+    }
+    #[test]
+    fn r5_preview_undecidable_friendly_en_and_ar() {
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = View::new(false, &[]);
+            v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
+            let st = v.ui.get_status().to_string();
+            assert!(!st.contains("requires server data"), "old alarming copy remained: {st}");
+            assert!(st.to_lowercase().contains("can't tell here"), "unexpected EN copy: {st}");
+            assert!(!st.to_lowercase().contains("will be checked on the server"), "false server promise remained: {st}");
+        }
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut v = View::new(false, &[]);
+            v.w.server_result("a", Ok(json!({"preview":[],"serverOnly":3,"total":3})), &v.ui);
+            let st = v.ui.get_status().to_string();
+            assert!(!st.contains("requires server data") && !st.contains("Can't tell here"), "untranslated AR copy: {st}");
+            assert!(st.contains("غير متاحة محليًا"), "missing natural Arabic copy: {st}");
+        }
+    }
+    #[test]
+    fn r5_all_action_labels_translated_in_arabic() {
+        let slint = include_str!("ui/desktop.slint");
+        let fn_start = slint.find("pure function tr-action(").unwrap();
+        let fn_end = slint[fn_start..].find("return id;").unwrap() + fn_start;
+        let tr_action_body = &slint[fn_start..fn_end];
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        for action in [
+            "Load server version",
+            "Reapply my changes",
+            "Apply",
+            "Use an app password instead",
+            "Server settings",
+            "Sign in",
+            "Cancel",
+            "Save",
+            "Add",
+            "Test rule",
+            "Check",
+            "Delete",
+            "Reconnect",
+            "Duplicate",
+            "Move up",
+            "Move down",
+            "Server rules",
+            "Activate",
+            "Turn off",
+            "Turn off and delete",
+            "Turn back on",
+            "Refresh",
+        ] {
+            assert!(
+                tr_action_body.contains(&format!("if (id == \"{action}\")")),
+                "tr-action in desktop.slint missing {action}"
+            );
+            assert_ne!(
+                crate::i18n::tr_str(action),
+                action,
+                "missing Arabic translation in .po for action {action}"
+            );
+        }
+    }
+    #[test]
+    fn r5_friendly_connection_and_auth_errors() {
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            v.w.server_result(
+                "a",
+                Err("No connection could be made because the target machine actively refused it. (os error 10061)".into()),
+                &v.ui,
+            );
+            let down = v.ui.get_status().to_string();
+            assert!(!down.contains("os error 10061") && !down.contains("actively refused"), "rtl={rtl} raw OS error shown: {down}");
+            assert!(v.ui.get_status_details().contains("10061"), "rtl={rtl} details missing raw OS error");
+            v.w.server_result("a", Err(r#"NO "Authentication failed""#.into()), &v.ui);
+            let auth = v.ui.get_status().to_string();
+            assert!(!auth.starts_with("NO "), "rtl={rtl} raw NO response shown: {auth}");
+            assert!(v.ui.get_status_details().contains("Authentication failed"), "rtl={rtl} details missing raw auth error");
+        }
+    }
+    #[test]
+    fn r6_single_active_appends_new_and_confirms_activation_and_deactivation() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let rc_script = r#"if header :is "Subject" "rc" { keep; }"#;
+        let extra_script = r#"if header :is "Subject" "extra" { keep; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "roundcube", "enabled": true, "script": rc_script, "structured": true},
+                    {"id": "extra", "enabled": false, "script": extra_script, "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        // Header subtitle must truthfully describe single-active behavior (not claim all scripts run).
+        let hdr = v.ui.get_rows().iter().find(|r| r.title.starts_with("Server rules")).unwrap();
+        assert!(
+            hdr.subtitle.contains("roundcube") || hdr.subtitle.to_lowercase().contains("active"),
+            "header subtitle must be truthful about singleActive script: {}",
+            hdr.subtitle
+        );
+        // 1. Clicking New on a singleActive server with an active script appends to the active script by default.
+        let hdr_idx = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.fields
+            .iter_mut()
+            .rev()
+            .find(|f| f.value.is_empty() && f.label.trim() == "Value")
+            .unwrap()
+            .value = "alerts".into();
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "update", "New on singleActive with active script should append to active script");
+        assert_eq!(req["change"]["before"]["id"], "roundcube");
+        assert!(req["change"]["patch"]["script"].as_str().unwrap().contains("rc"));
+        v.w.close_form(&v.ui);
+
+        // 2. Activating an inactive script while roundcube is active must prompt confirmation naming roundcube.
+        let extra_idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(extra_idx, &v.ui).unwrap();
+        let immediate = v.command("Toggle").unwrap();
+        assert!(immediate.is_none(), "Toggle on inactive singleActive script must confirm first, not send SETACTIVE immediately");
+        assert!(!v.ui.get_form().is_empty(), "confirmation modal must open");
+        assert!(
+            v.ui.get_form_message().contains("roundcube")
+                || v.ui.get_status().contains("roundcube")
+                || v.ui.get_form_title().contains("roundcube")
+                || v.ui.get_rule_conflict().contains("roundcube"),
+            "confirmation must name the script that will be turned off (roundcube)"
+        );
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let mut sv = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&sv.ui);
+                sv.command("Rules").unwrap();
+                sv.run(Lane::List);
+                sv.w.server_result(
+                    "a",
+                    Ok(json!({
+                        "capabilities": {"sieve": "fileinto", "singleActive": true},
+                        "rules": [
+                            {"id": "roundcube", "enabled": true, "script": rc_script, "structured": true},
+                            {"id": "extra", "enabled": false, "script": extra_script, "structured": true}
+                        ]
+                    })),
+                    &sv.ui,
+                );
+                sv.run(Lane::List);
+                let ei = sv.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+                sv.w.pick(ei, &sv.ui).unwrap();
+                sv.command("Toggle").unwrap();
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "activate-confirm-ar.png" } else { "activate-confirm-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+        let confirmed = v.w.submit_server("Activate", &v.ui).unwrap().unwrap();
+        assert_eq!(confirmed["change"]["kind"], "toggle");
+        assert_eq!(confirmed["change"]["enabled"], true);
+        v.w.close_form(&v.ui);
+
+        // 3. Turning off the active script must also confirm before sending SETACTIVE "".
+        let rc_idx = v.ui.get_rows().iter().position(|r| r.title == "roundcube").unwrap();
+        v.w.pick(rc_idx, &v.ui).unwrap();
+        let immediate_off = v.command("Toggle").unwrap();
+        assert!(immediate_off.is_none(), "Deactivating the only active script must confirm before SETACTIVE \"\"");
+        assert!(!v.ui.get_form().is_empty(), "deactivation confirmation modal must open");
+        let confirmed_off = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+        assert_eq!(confirmed_off["change"]["kind"], "toggle");
+        assert_eq!(confirmed_off["change"]["enabled"], false);
+    }
+    #[test]
+    fn r6_unsupported_sieve_command_is_readonly_card_not_textedit() {
+        let slint = include_str!("ui/desktop.slint");
+        let adv_line = slint.lines().find(|l| l.contains("advanced-code :=")).unwrap();
+        assert!(
+            !adv_line.contains("TextEdit") && !adv_line.contains("LineEdit"),
+            "unsupported Sieve command must not use an editable raw text box: {adv_line}"
+        );
+        let src = r#"if header :is "Subject" "old" { x-future :tag "body"; keep; }"#;
+        let mut v = completion_editor(src);
+        let adv = v.w.fields.iter_mut().find(|f| f.advanced).unwrap();
+        adv.value = "hacked;".into();
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "new".into();
+        let saved = review_save(&mut v);
+        assert!(
+            saved.contains(r#"x-future :tag "body";"#) && !saved.contains("hacked"),
+            "unsupported command must be preserved byte-for-byte: {saved}"
+        );
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            let card_src = r#"if exists "Subject" { x-future :tag "body"; keep; }"#;
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let sv = completion_localized_editor(card_src, rtl);
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "unsupported-card-ar.png" } else { "unsupported-card-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_conflict_load_server_ignores_invalid_draft_and_disables_structural_edits() {
+        let base = r#"require ["vacation","vacation-seconds"]; vacation :seconds 3600 "out";"#;
+        let remote = r#"require ["vacation","vacation-seconds"]; vacation :seconds 7200 "away";"#;
+        let mut v = completion_editor(base);
+        v.w.fields.iter_mut().find(|f| f.value == "out").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict":true,"capabilities":{"sieve":"vacation vacation-seconds"},"rules":[{"id":"main","enabled":true,"script":remote}]})),
+            &v.ui,
+        );
+        // Make the draft invalid (bad interval number), then click Load server version: must NOT be blocked!
+        v.w.fields.iter_mut().find(|f| f.label.trim() == "Interval").unwrap().value = "abc".into();
+        // Structural edits during conflict must be rejected cleanly without mutating.
+        assert!(v.w.submit_server("Add", &v.ui).is_err(), "Add must be blocked during conflict");
+        assert!(v.w.submit_server("Remove 1", &v.ui).is_err(), "Remove must be blocked during conflict");
+        assert!(v.w.submit_server("Up 1", &v.ui).is_err(), "Up must be blocked during conflict");
+        // Now Load server version must succeed even though draft has invalid number "abc"!
+        v.w.submit_server("Load server version", &v.ui)
+            .expect("Load server version must not validate draft first");
+        assert!(v.w.fields.iter().any(|f| f.value == "away"), "server version must load");
+        assert!(v.ui.get_rule_conflict_mine().contains("mine"), "previous draft must be preserved");
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            let two_base = "keep;\nstop;\nif header :is \"Subject\" \"old\" { keep; }\n";
+            let two_remote = "keep;\nstop;\nif header :is \"Subject\" \"theirs\" { keep; }\n";
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let mut sv = completion_localized_editor(two_base, rtl);
+                sv.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+                let _ = sv.w.submit_server("Save", &sv.ui).unwrap().unwrap();
+                sv.w.server_result(
+                    "a",
+                    Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":two_remote}]})),
+                    &sv.ui,
+                );
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "conflict-disabled-ar.png" } else { "conflict-disabled-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_test_rule_results_scrollable_not_truncated_in_footer() {
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let titles: Vec<String> = (1..=15).map(|i| format!("Matching email #{i}")).collect();
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": titles, "serverOnly": 3, "total": 20})),
+            &v.ui,
+        );
+        assert!(
+            v.ui.get_status().lines().count() <= 2,
+            "Test-rule results must not dump 15 lines into the 54px footer: {}",
+            v.ui.get_status()
+        );
+        assert!(v.ui.get_rule_preview_open(), "scrollable results card must open");
+        assert_eq!(v.ui.get_rule_preview_items().row_count(), 15, "all 15 matched emails must be listed");
+        assert!(v.ui.get_rule_preview_summary().contains("Matched 15 of 17"));
+        assert!(v.ui.get_rule_preview_note().contains("Checked a local sample of 20 recent messages"));
+        assert!(v.ui.get_rule_preview_note().contains("Can't tell here"));
+        if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+            use slint::ComponentHandle;
+            for rtl in [false, true] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                    crate::i18n::Lang::Ar
+                } else {
+                    crate::i18n::Lang::En
+                });
+                let mut sv = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+                sv.w.server_result(
+                    "a",
+                    Ok(json!({"preview": titles, "serverOnly": 3, "total": 20})),
+                    &sv.ui,
+                );
+                sv.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                sv.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = sv.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "results-ar.png" } else { "results-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                sv.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_main_rules_view_shows_expandable_details_on_connection_error() {
+        let slint = include_str!("ui/desktop.slint");
+        let bar_start = slint.find(r#"if root.profile-loaded && root.status!="" && root.form=="" && !root.cat-manage-open:"#).unwrap();
+        let bar_end = slint[bar_start..].find("menu := RibbonMenu").unwrap() + bar_start;
+        let main_bar = &slint[bar_start..bar_end];
+        assert!(
+            main_bar.contains("status-details"),
+            "Main Rules view status bar must include expandable Details control"
+        );
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Err("No connection could be made because the target machine actively refused it. (os error 10061)".into()),
+                &v.ui,
+            );
+            assert!(v.ui.get_form().is_empty());
+            assert!(v.ui.get_status_details().contains("10061"));
+            if let Some(out) = std::env::var_os("BAREED_R6_SHOTS") {
+                use slint::ComponentHandle;
+                v.ui.set_status_details_open(true);
+                v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(if rtl { "main-details-ar.png" } else { "main-details-en.png" }),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+    #[test]
+    fn r6_inline_syntax_error_maps_against_submitted_script_after_require_shift() {
+        let src = "if header :is \"Subject\" \"a\" { keep; }\nif header :is \"Subject\" \"b\" { keep; }\n";
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto regex", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        // Changing rule 1 Match type to Regular expression causes collect() to prepend `require "regex";\n`,
+        // shifting rule 2 from line 2 to line 3 in the submitted script!
+        let mt = v.w.fields.iter().position(|f| f.label.trim() == "Match type").unwrap();
+        v.w.edit_field(mt, "Regular expression".into(), &v.ui);
+        let rev = v.w.rule_edited(mt as i32, &v.ui).unwrap();
+        let req = v.w.rule_check(rev, &v.ui).expect("rule_check should produce request");
+        let submitted = req["change"]["patch"]["script"].as_str().unwrap();
+        assert!(submitted.lines().next().unwrap().contains("require"), "expected require line added: {submitted}");
+        assert!(submitted.lines().nth(2).unwrap().contains("\"b\""), "rule 2 should be on line 3: {submitted}");
+        v.w.rule_checked(Some(rev), Err(r#"NO "line 3: Invalid test""#.into()), &v.ui);
+        let err_idx = v.ui.get_rule_error_index() as usize;
+        let b_idx = v.w.fields.iter().position(|f| f.value == "b").unwrap();
+        let b_heading = (0..=b_idx).rev().find(|&k| v.w.fields[k].heading).unwrap();
+        assert!(
+            err_idx >= b_heading && err_idx <= b_idx,
+            "line 3 error should map to rule 2 ({b_heading}..={b_idx}), got {err_idx}"
+        );
+    }
+    #[test]
+    fn r6_live_syntax_check_debounced_and_rate_capped_while_explicit_check_works() {
+        let main_rs = include_str!("main.rs");
+        assert!(
+            !main_rs.contains("Duration::from_millis(700)"),
+            "live syntax check debounce must not be 700ms (fail2ban lockout risk)"
+        );
+        let src = r#"if header :is "Subject" "old" { keep; }"#;
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        let mut fired = 0;
+        for n in 0..6 {
+            v.w.edit_field(val_idx, format!("v{n}").into(), &v.ui);
+            let rev = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+            if v.w.rule_check(rev, &v.ui).is_some() {
+                fired += 1;
+            }
+        }
+        assert!(fired <= 1, "rapid live checks must be rate-capped, fired {fired} times");
+        // Explicit Check button must still work immediately!
+        let explicit = v.w.submit_server("Check", &v.ui).unwrap();
+        assert!(explicit.is_some(), "explicit Check button must still work immediately");
+    }
+    #[test]
+    fn r6_delete_active_script_offers_turn_off_and_delete_and_translates_no_active() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            actions.iter().any(|a| a == "Turn off and delete"),
+            "deleting active singleActive script must offer 'Turn off and delete', got {actions:?}"
+        );
+        // Check typed notApplied NO (ACTIVE) handling through the real job decoder in BOTH EN and AR.
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.run(Lane::List);
+            let row_idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+            v.w.pick(row_idx, &v.ui).unwrap();
+            v.command("Delete").unwrap();
+            let req = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+            assert_eq!(req["change"]["kind"], "deactivate-and-delete");
+            let raw_reply = json!({
+                "notApplied": true,
+                "detail": r#"NO (ACTIVE) "Cannot delete active script""#,
+                "needsConsent": false,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            });
+            let decoded = crate::jobs::checked_reply(raw_reply).map_err(|e| e.to_string());
+            assert!(
+                decoded.is_ok(),
+                "rtl={rtl}: jobs::checked_reply must preserve typed notApplied, got {decoded:?}"
+            );
+            v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+            let st = v.ui.get_status().to_string();
+            assert!(!st.starts_with("NO "), "rtl={rtl}: raw NO (ACTIVE) leaked: {st}");
+            assert!(
+                v.ui.get_form().is_empty(),
+                "rtl={rtl}: notApplied must close confirmation dialog without opening recovery dialog"
+            );
+            v.run(Lane::List);
+            assert!(
+                v.ui.get_rows().iter().any(|r| r.title == "main"),
+                "rtl={rtl}: notApplied must keep cached rule intact"
+            );
+            if rtl {
+                assert!(st.contains("أوقف"), "missing Arabic active-delete hint: {st}");
+            } else {
+                assert!(st.contains("Turn this rule off before deleting it"), "missing EN active-delete hint: {st}");
+            }
+        }
+    }
+    #[test]
+    fn r6_focus_restores_to_opener_and_full_tab_shift_tab_with_header_picker() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": r#"if exists "Subject" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let row_idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(row_idx, &v.ui).unwrap();
+        let weak = v.ui.as_weak();
+        let reopened = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let reopened_c = reopened.clone();
+        v.ui.on_cmd(move |c| {
+            if c == "Edit" {
+                reopened_c.set(reopened_c.get() + 1);
+            }
+        });
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                if let Some(u) = weak.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edit_pos = slint::LogicalPosition::new(487.0, 59.0);
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: edit_pos });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: edit_pos, button: slint::platform::PointerEventButton::Left });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: edit_pos, button: slint::platform::PointerEventButton::Left });
+        update_timers_and_animations();
+        assert_eq!(reopened.get(), 1, "clicking Edit toolbar button should trigger Edit");
+        v.command("Edit").unwrap();
+        let ui = &v.ui;
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+        };
+        assert!(!ui.get_form().is_empty());
+        // Expand header picker and cycle Tab + Backtab repeatedly; minimize button must NEVER get focus!
+        let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
+        ui.set_rule_picker_open_index(hdr_idx as i32);
+        update_timers_and_animations();
+        for _ in 0..24 {
+            press(Key::Tab.into());
+            let shot = ui.window().take_snapshot().unwrap();
+            let min_focus_px = (0..38)
+                .flat_map(|y| (990..1035).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert_eq!(min_focus_px, 0, "Tab escaped modal with HeaderPicker open");
+        }
+        for _ in 0..24 {
+            press(Key::Backtab.into());
+            let shot = ui.window().take_snapshot().unwrap();
+            let min_focus_px = (0..38)
+                .flat_map(|y| (990..1035).map(move |x| y * 1100 + x))
+                .filter(|&i| {
+                    let p = shot.as_slice()[i];
+                    p.b > 180 && p.r < 90 && p.g < 60
+                })
+                .count();
+            assert_eq!(min_focus_px, 0, "Shift+Tab escaped modal with HeaderPicker open");
+        }
+        // First Escape closes HeaderPicker; second Escape closes modal and restores focus to Edit button!
+        press(Key::Escape.into());
+        assert_eq!(ui.get_rule_picker_open_index(), -1, "first Escape closes HeaderPicker");
+        assert!(!ui.get_form().is_empty(), "modal stays open when Escape closes HeaderPicker");
+        press(Key::Escape.into());
+        assert!(ui.get_form().is_empty(), "second Escape closes modal");
+        // Pressing Space/Enter on the restored Edit button must trigger Edit again!
+        press(" ".into());
+        assert_eq!(reopened.get(), 2, "focus must return to the Edit button that opened the modal");
+        ui.hide().unwrap();
+    }
+    #[test]
+    fn r6_arabic_server_diagnostic_translated_and_load_notice_shown_once() {
+        // 1. Arabic syntax error must translate recognized diagnostic ("Invalid test"), keeping raw in Details.
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+            v.w.server_result("a", Err(r#"NO "line 1: Invalid test""#.into()), &v.ui);
+            assert!(
+                !v.ui.get_rule_error().contains("Invalid test"),
+                "Arabic inline error leaked English diagnostic: {}",
+                v.ui.get_rule_error()
+            );
+            assert!(
+                !v.ui.get_status().contains("Invalid test"),
+                "Arabic status leaked English diagnostic: {}",
+                v.ui.get_status()
+            );
+            assert!(
+                v.ui.get_status_details().contains("Invalid test"),
+                "raw server diagnostic must be preserved in Details"
+            );
+        }
+        // 2. Load server version notice must appear once (not both above and below the editor).
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":r#"if header :is "Subject" "theirs" { keep; }"#}]})),
+            &v.ui,
+        );
+        v.w.submit_server("Load server version", &v.ui).unwrap();
+        assert!(!v.ui.get_rule_conflict().is_empty(), "notice should appear in top banner");
+        assert!(
+            v.ui.get_status().is_empty(),
+            "Load server version notice must not be duplicated in footer status: {}",
+            v.ui.get_status()
+        );
+    }
+    #[test]
+    fn r7_activation_sends_expected_active_and_reconfirms_on_conflict() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "roundcube", "enabled": true, "script": "keep;", "structured": true},
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let extra_idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(extra_idx, &v.ui).unwrap();
+        assert!(v.command("Toggle").unwrap().is_none());
+        assert!(v.ui.get_form_message().contains("roundcube"));
+        let req = v.w.submit_server("Activate", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "toggle");
+        assert_eq!(req["change"]["enabled"], true);
+        assert_eq!(
+            req["change"]["expectedActive"], "roundcube",
+            "Activate request must include expectedActive"
+        );
+        // Simulate another client activating "z_filters" before SETACTIVE ran -> server returns conflict + fresh rules.
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "conflict": true,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "roundcube", "enabled": false, "script": "keep;", "structured": true},
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true},
+                    {"id": "z_filters", "enabled": true, "script": "keep;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "conflict must re-prompt confirmation");
+        assert!(
+            v.ui.get_form_message().contains("z_filters"),
+            "re-confirmation must name the new active script z_filters: {}",
+            v.ui.get_form_message()
+        );
+        let req2 = v.w.submit_server("Activate", &v.ui).unwrap().unwrap();
+        assert_eq!(req2["change"]["expectedActive"], "z_filters");
+    }
+    #[test]
+    fn r7_failed_turn_off_and_delete_reloads_warns_off_and_offers_turn_back_on() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "partial failure must open warning dialog");
+        assert!(
+            v.ui.get_form_message().to_lowercase().contains("turned off")
+                && v.ui.get_form_message().to_lowercase().contains("no server rules"),
+            "dialog must plainly state filtering is now off: {}",
+            v.ui.get_form_message()
+        );
+        assert!(
+            v.ui.get_status_details().contains("Delete denied"),
+            "raw delete error must be in Details"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            actions.iter().any(|a| a == "Turn back on"),
+            "dialog must offer Turn back on, got {actions:?}"
+        );
+        let req = v.w.submit_server("Turn back on", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "toggle");
+        assert_eq!(req["change"]["enabled"], true);
+        assert_eq!(req["change"]["before"]["id"], "main");
+    }
+    #[test]
+    fn r7_untouched_new_sieve_rule_refuses_save_with_enter_a_value() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "roundcube", "enabled": true, "script": r#"if header :is "Subject" "rc" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let hdr_idx = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let err = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect_err("untouched New rule with empty match value must refuse to save");
+        assert!(
+            err.to_string().contains("Enter a value"),
+            "expected 'Enter a value', got: {err}"
+        );
+        assert!(v.ui.get_rule_error_index() >= 0, "empty Value field should be highlighted inline");
+        v.w.fields
+            .iter_mut()
+            .rev()
+            .find(|f| f.value.is_empty() && f.label.trim() == "Value")
+            .unwrap()
+            .value = "invoices".into();
+        let ok = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert!(ok["change"]["patch"]["script"].as_str().unwrap().contains("invoices"));
+    }
+    #[test]
+    fn r7_conflict_mode_locks_deleted_and_locked_rules_without_duplicate_banners() {
+        let slint = include_str!("ui/desktop.slint");
+        assert!(
+            slint.contains("conflict-locked: root.rule-conflict-active"),
+            "conflict-locked must use explicit rule-conflict-active state"
+        );
+        // 1. Deleted rule on server: conflict-active must be true and banner not duplicated in status.
+        let mut v = completion_editor(r#"keep; if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({"conflict": true, "capabilities": {"sieve": "fileinto"}, "rules": []})),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_conflict_active(), "deleted rule conflict must lock structural controls");
+        assert!(!v.ui.get_rule_conflict().is_empty());
+        assert!(
+            v.ui.get_status().is_empty(),
+            "deleted banner must not repeat in footer: {}",
+            v.ui.get_status()
+        );
+        assert!(v.w.submit_server("Remove 0", &v.ui).is_err());
+
+        // 2. Locked rule on server: conflict-active must be true and banner not duplicated in status.
+        let mut v2 = completion_editor(r#"keep; if header :is "Subject" "old" { keep; }"#);
+        v2.w.fields.iter_mut().find(|f| f.value == "old").unwrap().value = "mine".into();
+        let _ = v2.w.submit_server("Save", &v2.ui).unwrap().unwrap();
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "conflict": true,
+                "capabilities": {"sieve": "fileinto"},
+                "rules": [{"id": "main", "enabled": true, "isReadOnly": true, "script": "keep;"}]
+            })),
+            &v2.ui,
+        );
+        assert!(v2.ui.get_rule_conflict_active(), "locked rule conflict must lock structural controls");
+        assert!(v2.ui.get_status().is_empty(), "locked banner must not repeat in footer");
+        assert!(v2.w.submit_server("Up 0", &v2.ui).is_err());
+
+        // 3. Create conflict: banner not duplicated in status.
+        let mut v3 = View::new(false, &[]);
+        v3.command("Rules").unwrap();
+        v3.run(Lane::List);
+        v3.w.server_result(
+            "a",
+            Ok(json!({"capabilities": {"sieve": "fileinto"}, "rules": [{"id": "main", "enabled": true, "script": "keep;"}]})),
+            &v3.ui,
+        );
+        v3.run(Lane::List);
+        let i = v3.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules")).unwrap();
+        v3.w.pick(i, &v3.ui).unwrap();
+        v3.command("New").unwrap();
+        v3.w.fields[0].value = "main".into();
+        v3.w.fields.iter_mut().find(|f| f.label.trim() == "Value").unwrap().value = "x".into();
+        let _ = v3.w.submit_server("Save", &v3.ui).unwrap().unwrap();
+        v3.w.server_result(
+            "a",
+            Ok(json!({"conflict": true, "capabilities": {"sieve": "fileinto"}, "rules": [{"id": "main", "enabled": true, "script": "keep;"}]})),
+            &v3.ui,
+        );
+        assert!(!v3.ui.get_rule_conflict().is_empty());
+        assert!(v3.ui.get_status().is_empty(), "create conflict must not repeat in footer");
+    }
+    #[test]
+    fn r7_test_results_clear_on_edit_and_ignore_stale_revisions() {
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let req1 = v.w.submit_server("Test rule", &v.ui).unwrap().unwrap();
+        let rev1 = req1["revision"].as_u64().expect("Test rule must carry revision");
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": ["Match 1"], "total": 10, "revision": rev1})),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_preview_open(), "matching revision preview should display");
+        // Edit a field -> preview must clear immediately and bump revision.
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "new".into(), &v.ui);
+        let rev2 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        assert!(rev2 > rev1);
+        assert!(!v.ui.get_rule_preview_open(), "editing must clear stale preview results");
+        // Late response for rev1 must be ignored.
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": ["Stale match"], "total": 10, "revision": rev1})),
+            &v.ui,
+        );
+        assert!(!v.ui.get_rule_preview_open(), "stale preview revision must be ignored");
+        // Response for rev2 displays normally.
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": ["Fresh match"], "total": 10, "revision": rev2})),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_preview_open());
+        assert_eq!(v.ui.get_rule_preview_items().row_count(), 1);
+    }
+    #[test]
+    fn r7_arabic_match_count_uses_localized_phrase_not_reversed_slash() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+        let titles: Vec<String> = (1..=15).map(|i| format!("رسالة #{i}")).collect();
+        v.w.server_result(
+            "a",
+            Ok(json!({"preview": titles, "total": 20, "serverOnly": 0})),
+            &v.ui,
+        );
+        let summary = v.ui.get_rule_preview_summary().to_string();
+        assert_eq!(summary, "تطابقت 15 رسالة من أصل 20");
+        assert!(!summary.contains('/'), "Arabic match count must not use reversible slash: {summary}");
+    }
+    #[test]
+    fn r7_inline_errors_target_exact_operand_or_heading_and_reset_local_index() {
+        // 1. Ambiguous multi-operand error on line 1 must highlight the command heading, not blindly the first operand.
+        let mut v = completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        let hdr_heading = (0..=hdr_idx).rev().find(|&k| v.w.fields[k].heading).unwrap();
+        v.w.server_result("a", Err(r#"NO "line 1: Invalid test""#.into()), &v.ui);
+        assert_eq!(
+            v.ui.get_rule_error_index() as usize,
+            hdr_heading,
+            "ambiguous line error must highlight command heading ({hdr_heading}), not arbitrary operand"
+        );
+        // 2. Error naming a specific operand ("old") or column targets that exact operand.
+        v.w.server_result("a", Err(r#"NO "line 1: Invalid pattern \"old\"""#.into()), &v.ui);
+        assert_eq!(
+            v.ui.get_rule_error_index() as usize,
+            val_idx,
+            "error quoting 'old' must target Value operand ({val_idx})"
+        );
+        // 3. Local validation error on field B must NOT inherit the index of a previously edited valid field A.
+        let mut v2 = View::new(false, &[]);
+        v2.command("Rules").unwrap();
+        v2.run(Lane::List);
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "vacation", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": r#"require "vacation"; vacation :days 7 "Away";"#, "structured": true}]
+            })),
+            &v2.ui,
+        );
+        v2.run(Lane::List);
+        let row = v2.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v2.w.pick(row, &v2.ui).unwrap();
+        v2.command("Edit").unwrap();
+        let num_idx = v2.w.fields.iter().position(|f| f.value == "7").unwrap();
+        let msg_idx = v2.w.fields.iter().position(|f| f.value == "Away").unwrap();
+        v2.w.edit_field(num_idx, "notanumber".into(), &v2.ui);
+        // Now edit the valid Message field last so msg_idx is the last-edited field.
+        v2.w.edit_field(msg_idx, "Still away".into(), &v2.ui);
+        let rev = v2.w.rule_edited(msg_idx as i32, &v2.ui).unwrap();
+        assert_eq!(v2.ui.get_rule_error_index(), -1, "valid edit must not leave stale error index");
+        let _ = v2.w.rule_check(rev, &v2.ui);
+        assert_eq!(
+            v2.ui.get_rule_error_index() as usize,
+            num_idx,
+            "local validation error must point at invalid number field ({num_idx}), not last edited ({msg_idx})"
+        );
+    }
+    #[test]
+    fn r7_preview_describes_sample_and_separates_no_match_from_undecidable() {
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            // Case A: 50 recent messages checked, all 50 undecidable (can't tell here).
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 50, "needsBody": 0})),
+                &v.ui,
+            );
+            let note_u = v.ui.get_rule_preview_note().to_string();
+            let empty_u = v.ui.get_rule_preview_empty().to_string();
+            assert!(note_u.contains("50"), "rtl={rtl} note must describe 50-message sample: {note_u}");
+            assert!(!note_u.to_lowercase().contains("will be checked on the server"));
+            // Case B: 50 recent messages checked, 0 undecidable, 0 matched (definite non-match).
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 0, "needsBody": 0})),
+                &v.ui,
+            );
+            let empty_m = v.ui.get_rule_preview_empty().to_string();
+            assert_ne!(
+                empty_u, empty_m,
+                "rtl={rtl} undecidable empty state and definite non-match must be distinct"
+            );
+            assert!(!empty_m.contains("in this inbox"), "must not claim entire inbox was checked: {empty_m}");
+        }
+    }
+    #[test]
+    fn r7_screen_reader_default_action_uses_unified_activate_handler() {
+        let widgets = include_str!("ui/widgets.slint");
+        assert!(
+            widgets.contains("accessible-action-default => { root.activate(true); }"),
+            "screen-reader default action must call unified activate()"
+        );
+        assert!(
+            widgets.contains("clicked => { root.activate(true); }"),
+            "pointer click must call unified activate()"
+        );
+        assert!(
+            widgets.contains("root.activate(false);"),
+            "keyboard activation must call unified activate()"
+        );
+    }
+    #[test]
+    fn r7_confirmation_dialog_uses_wrapping_form_message_without_54px_clip() {
+        let slint = include_str!("ui/desktop.slint");
+        let msg_line = slint
+            .lines()
+            .find(|l| l.contains("if root.form-message!=\"\":"))
+            .expect("form-message element missing in desktop.slint");
+        assert!(msg_line.contains("wrap:word-wrap"), "form-message must wrap: {msg_line}");
+        assert!(
+            !msg_line.contains("max-height: 54px") && !msg_line.contains("overflow: elide"),
+            "form-message must not be capped at 54px with ellipsis: {msg_line}"
+        );
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let long_a = "very_long_roundcube_production_filter_script_name_2026";
+        let long_b = "another_very_long_custom_department_rule_script_name_2026";
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": long_a, "enabled": true, "script": "keep;", "structured": true},
+                    {"id": long_b, "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == long_b).unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        assert!(
+            v.ui.get_form_message().contains(long_a) && v.ui.get_form_message().contains(long_b),
+            "confirmation message must show both script names in form-message: {}",
+            v.ui.get_form_message()
+        );
+        assert!(
+            v.ui.get_status().is_empty(),
+            "confirmation message must not live in the 54px footer status: {}",
+            v.ui.get_status()
+        );
+        assert!(
+            v.ui.get_form_height() >= 170.0 && v.ui.get_form_height() <= 420.0,
+            "confirmation dialog height should size cleanly to content: {}",
+            v.ui.get_form_height()
+        );
+    }
+    #[test]
+    fn r7_arabic_rule_summary_translates_operators_and_headers_keeps_user_values() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "extra", "enabled": false, "script": r#"if header :is "Subject" "extra" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let body = v.ui.get_body().to_string();
+        assert!(!body.contains(":is"), "raw Sieve operator leaked in Arabic summary: {body}");
+        assert!(!body.contains("Subject"), "untranslated header name leaked in Arabic summary: {body}");
+        assert!(body.contains("يساوي") && body.contains("الموضوع"), "missing Arabic operator/header: {body}");
+        assert!(body.contains("extra"), "user match value must be preserved verbatim: {body}");
+    }
+    #[test]
+    fn r7_new_with_unparseable_active_script_explains_inactive() {
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": "broken", "enabled": true, "script": "if {{{ broken syntax", "structured": false}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr = v.ui.get_rows().iter().position(|r| r.title.starts_with("Server rules") || r.title.starts_with("قواعد الخادم")).unwrap();
+            v.w.pick(hdr, &v.ui).unwrap();
+            v.command("New").unwrap();
+            let msg = v.ui.get_form_message().to_string();
+            if rtl {
+                assert!(msg.contains("غير نشط"), "missing Arabic inactive notice: {msg}");
+            } else {
+                assert!(
+                    msg.contains("This script is inactive and won't run until you activate it."),
+                    "missing EN inactive notice: {msg}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r7_rate_limited_live_check_returns_retry_delay_and_main_rearms_timer() {
+        let main_rs = include_str!("main.rs");
+        assert!(
+            main_rs.contains("LiveCheck::RetryAfter") && main_rs.contains("schedule_rule_check"),
+            "main.rs must re-arm rule_timer on LiveCheck::RetryAfter"
+        );
+        let src = r#"if header :is "Subject" "old" { keep; }"#;
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "first".into(), &v.ui);
+        let rev1 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        assert!(matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::Request(_)));
+        v.w.edit_field(val_idx, "second".into(), &v.ui);
+        let rev2 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        match v.w.rule_check_step(rev2, &v.ui) {
+            LiveCheck::RetryAfter(wait) => {
+                assert!(wait.as_millis() >= 250, "retry delay should reflect remaining cooldown: {wait:?}");
+            }
+            _ => panic!("rate-limited live check must return LiveCheck::RetryAfter"),
+        }
+    }
+    #[test]
+    fn r8_partial_delete_failed_reload_and_err_timeout_clear_cache_and_warn() {
+        // Part A: deactivatedButDeleteFailed with reloadFailed: true and no rules clears cache,
+        // records persistent warning, and opens recovery dialog offering Refresh.
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "reloadFailed": true,
+                "reloadError": "connection dropped",
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(!v.ui.get_form().is_empty(), "failed reload partial delete must open recovery warning");
+        let msg = v.ui.get_form_message().to_string();
+        assert!(
+            msg.contains("main") && msg.to_lowercase().contains("confirmed"),
+            "warning must name script and state server state couldn't be confirmed: {msg}"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions.iter().any(|a| a == "Refresh"), "must offer Refresh recovery: {actions:?}");
+        assert!(!actions.iter().any(|a| a == "Turn back on"), "must not offer Turn back on when unconfirmed");
+        assert!(
+            v.ui.get_status_details().contains("Delete denied")
+                && v.ui.get_status_details().contains("connection dropped"),
+            "Details must carry both delete and reload errors: {}",
+            v.ui.get_status_details()
+        );
+        let refresh_req = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        assert_eq!(refresh_req["change"]["kind"], "list");
+        // Dismiss the recovery dialog so Lane::List presents the refreshed Rules list.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert!(
+            !v.ui.get_rows().iter().any(|r| r.title == "main"),
+            "account rule cache must be cleared after failed reload"
+        );
+
+        // Part B: Err timeout on toggle(enabled: false) clears cache, persists warning, and offers recovery.
+        let mut v2 = View::new(false, &[]);
+        v2.command("Rules").unwrap();
+        v2.run(Lane::List);
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v2.ui,
+        );
+        v2.run(Lane::List);
+        let idx2 = v2.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v2.w.pick(idx2, &v2.ui).unwrap();
+        v2.command("Toggle").unwrap();
+        let _ = v2.w.submit_server("Turn off", &v2.ui).unwrap().unwrap();
+        v2.w.server_result("a", Err("ManageSieve operation timed out".into()), &v2.ui);
+        assert!(!v2.ui.get_form().is_empty(), "timed-out deactivation must warn user");
+        let actions2: Vec<String> = v2.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions2.iter().any(|a| a == "Refresh"), "must offer Refresh: {actions2:?}");
+        v2.w.submit("Cancel", &v2.ui).unwrap();
+        v2.run(Lane::List);
+        assert!(
+            !v2.ui.get_rows().iter().any(|r| r.title == "main"),
+            "cache must be cleared after timed-out set_enabled(false)"
+        );
+    }
+    #[test]
+    fn r8_cancel_or_escape_during_destructive_op_preserves_warning_and_locks_dismiss() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle,
+            platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Delete").unwrap();
+        let _ = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+
+        let submits = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let submits_cb = submits.clone();
+        v.ui.on_submit(move |a| submits_cb.borrow_mut().push(a.to_string()));
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        v.ui.set_busy(true);
+        v.ui.set_form_lock_dismiss(true);
+        update_timers_and_animations();
+
+        // Real widget accessibility + pointer click + default action + real Escape key while locked.
+        let cancel_btn = ElementHandle::find_by_accessible_label(&v.ui, "Cancel")
+            .next()
+            .expect("Cancel button must exist in confirmation dialog");
+        assert_eq!(
+            cancel_btn.accessible_enabled(),
+            Some(false),
+            "Cancel button must expose disabled accessibility state while destructive op runs"
+        );
+        cancel_btn.mock_single_click(PointerEventButton::Left);
+        cancel_btn.invoke_accessible_default_action();
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert!(
+            submits.borrow().is_empty(),
+            "neither Cancel click/a11y nor Escape may submit while dismiss-locked: {:?}",
+            submits.borrow()
+        );
+        assert!(
+            !v.ui.get_form().is_empty(),
+            "dialog must stay open while destructive op runs"
+        );
+        let _ = v.w.submit("Cancel", &v.ui).unwrap();
+        assert!(!v.ui.get_form().is_empty(), "backend Cancel must also be blocked while locked");
+
+        // Once unlocked, Cancel re-enables and real Escape triggers Cancel.
+        v.ui.set_busy(false);
+        v.ui.set_form_lock_dismiss(false);
+        update_timers_and_animations();
+        let cancel_unlocked = ElementHandle::find_by_accessible_label(&v.ui, "Cancel")
+            .next()
+            .expect("Cancel button must remain present");
+        assert_eq!(cancel_unlocked.accessible_enabled(), Some(true));
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert_eq!(
+            submits.borrow().as_slice(),
+            ["Cancel"],
+            "real Escape key must trigger Cancel once unlocked"
+        );
+        v.ui.hide().unwrap();
+
+        // Even if the dialog was closed (same_context = false), the arriving partial-delete result
+        // must STILL open the warning dialog and persist the account-level filtering-off notice.
+        v.w.close_form(&v.ui);
+        assert!(v.ui.get_form().is_empty());
+        let op = ServerRuleOp {
+            kind: "deactivate-and-delete".into(),
+            enabled: None,
+            id: "main".into(),
+            label: "main".into(),
+            single_active: true,
+            background: false,
+            token: None,
+            ..Default::default()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&op),
+            false,
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(
+            !v.ui.get_form().is_empty(),
+            "partial delete warning must still surface even when dialog closed (same_context=false)"
+        );
+        // Dismiss the recovery dialog and verify the persistent account-level warning remains in Rules.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
+        let hdr = v
+            .ui
+            .get_rows()
+            .iter()
+            .find(|r| r.title.starts_with("Server rules"))
+            .unwrap();
+        assert!(
+            hdr.subtitle.to_lowercase().contains("filtering is off"),
+            "persistent account-level status line must warn filtering is off: {}",
+            hdr.subtitle
+        );
+    }
+    #[test]
+    fn r8_outlook_empty_whitespace_or_semicolon_condition_blocked_while_removed_allowed() {
+        let mut v = View::new(false, &[]);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"reorder": true},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["old"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "Invoices").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let subj_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        // Set subjectContains to whitespace + semicolons only -> must NOT save as [].
+        v.w.edit_field(subj_idx, "   ; ;  ".into(), &v.ui);
+        let err = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect_err("whitespace/semicolon Outlook condition must be rejected on Save");
+        assert!(err.to_string().contains("Enter a value"), "unexpected error: {err}");
+        assert_eq!(
+            v.ui.get_rule_error_index() as usize,
+            subj_idx,
+            "incomplete Outlook condition field must be highlighted inline"
+        );
+        // Explicitly removing the condition via Remove must still allow Save cleanly.
+        assert!(v.w.submit_server(&format!("Remove {subj_idx}"), &v.ui).unwrap().is_none());
+        let saved = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect("explicitly removed Outlook condition must save cleanly")
+            .unwrap();
+        assert_eq!(saved["change"]["patch"]["conditions"]["subjectContains"], json!([]));
+    }
+    #[test]
+    fn r8_empty_sieve_check_ignores_existing_and_string_environment_hasflag() {
+        let script = concat!(
+            "require [\"variables\",\"environment\",\"imap4flags\"];\n",
+            "if string :is \"${x}\" \"\" { keep; }\n",
+            "if environment :is \"name\" \"\" { keep; }\n",
+            "if hasflag :is \"\" { keep; }\n",
+            "if header :is \"Subject\" \"\" { keep; }\n",
+            "if header :is \"From\" \"old@example.test\" { keep; }\n",
+        );
+        let mut v = completion_editor(script);
+        // Edit an unrelated field ("old@example.test" -> "new@example.test") -> must save cleanly!
+        let from_idx = v
+            .w
+            .fields
+            .iter()
+            .position(|f| f.value == "old@example.test")
+            .unwrap();
+        v.w.edit_field(from_idx, "new@example.test".into(), &v.ui);
+        let saved = v
+            .w
+            .submit_server("Save", &v.ui)
+            .expect("editing an unrelated field must not be blocked by pre-existing empty values or string/environment/hasflag")
+            .unwrap();
+        assert!(saved["change"]["patch"]["script"]
+            .as_str()
+            .unwrap()
+            .contains("new@example.test"));
+
+        // Clearing a previously non-empty header value to "" IS edited and must still be blocked.
+        let mut v2 = completion_editor(script);
+        let from_idx2 = v2
+            .w
+            .fields
+            .iter()
+            .position(|f| f.value == "old@example.test")
+            .unwrap();
+        v2.w.edit_field(from_idx2, "".into(), &v2.ui);
+        assert!(
+            v2.w.submit_server("Save", &v2.ui).is_err(),
+            "newly emptied header value must still be flagged"
+        );
+    }
+    #[test]
+    fn r8_locked_conflict_disables_inputs_pickers_combos_and_blocks_edits() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let script = "keep;\nstop;\nif header :is \"Subject\" \"old\" { keep; }\n";
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let rule_row = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(rule_row, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
+        let match_idx = v
+            .w
+            .fields
+            .iter()
+            .position(|f| {
+                f.choices.row_count() > 0
+                    && !f.editable_choices
+                    && f.label.trim() == "Match type"
+            })
+            .unwrap();
+        let val_label = v.w.fields[val_idx].label.to_string();
+        let hdr_label = v.w.fields[hdr_idx].label.to_string();
+        let match_label = v.w.fields[match_idx].label.to_string();
+
+        v.w.edit_field(val_idx, "mine".into(), &v.ui);
+        v.ui.get_fields().set_row_data(val_idx, v.w.fields[val_idx].clone());
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "conflict": true,
+                "capabilities": {"sieve": "fileinto"},
+                "rules": [{
+                    "id": "main",
+                    "enabled": true,
+                    "script": "keep;\nstop;\nif header :is \"Subject\" \"theirs\" { keep; }\n"
+                }]
+            })),
+            &v.ui,
+        );
+        assert!(v.ui.get_rule_conflict_active());
+        assert_eq!(v.ui.get_rule_picker_open_index(), -1);
+
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let changes_cb = changes.clone();
+        v.ui.on_change_field(move |_, _| changes_cb.set(changes_cb.get() + 1));
+        let submits = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let submits_cb = submits.clone();
+        v.ui.on_submit(move |a| submits_cb.borrow_mut().push(a.to_string()));
+
+        v.ui.set_form_height(840.0);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 1000));
+        v.ui.show().unwrap();
+        update_timers_and_animations();
+
+        // 1. LineEdit: disabled a11y, read-only (blocks typing), yet allows selection + copy.
+        let val_el = ElementHandle::find_by_accessible_label(&v.ui, &val_label)
+            .find(|e| e.accessible_value().as_deref() == Some("mine"))
+            .expect("value LineEdit must exist");
+        assert_eq!(val_el.accessible_enabled(), Some(false));
+        assert_eq!(val_el.accessible_read_only(), Some(true));
+        val_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Z".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "Z".into() });
+        update_timers_and_animations();
+        assert_eq!(changes.get(), 0, "typing into read-only LineEdit during conflict must not emit change-field");
+        assert_eq!(val_el.accessible_value().as_deref(), Some("mine"));
+
+        // Real Select-All + Copy on the read-only LineEdit must populate clipboard.
+        TEST_CLIPBOARD.with(|c| c.borrow_mut().clear());
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "c".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "c".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        update_timers_and_animations();
+        let copied = TEST_CLIPBOARD.with(|c| c.borrow().clone());
+        assert_eq!(copied, "mine", "read-only conflict LineEdit must still allow select-all + copy");
+
+        // 2. HeaderPicker input (read-only + disabled a11y + copyable) & dropdown button (disabled).
+        let hdr_el = ElementHandle::find_by_accessible_label(&v.ui, &hdr_label)
+            .find(|e| e.accessible_value().as_deref() == Some("Subject"))
+            .expect("HeaderPicker LineEdit must exist");
+        assert_eq!(hdr_el.accessible_enabled(), Some(false));
+        assert_eq!(hdr_el.accessible_read_only(), Some(true));
+        let picker_btn = ElementHandle::find_by_accessible_label(&v.ui, "Choose a header")
+            .next()
+            .expect("HeaderPicker dropdown button must exist");
+        assert_eq!(picker_btn.accessible_enabled(), Some(false));
+        picker_btn.mock_single_click(PointerEventButton::Left);
+        picker_btn.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert_eq!(
+            v.ui.get_rule_picker_open_index(),
+            -1,
+            "HeaderPicker dropdown must not open while conflict-locked"
+        );
+
+        // 3. ComboBox (Match) exposes disabled accessibility state.
+        let combo_el = ElementHandle::find_by_accessible_label(&v.ui, &match_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+            .expect("Match ComboBox must exist");
+        assert_eq!(combo_el.accessible_enabled(), Some(false));
+
+        // 4. RuleGrip and Remove buttons expose disabled a11y and ignore pointer/key/default events.
+        let grip = ElementHandle::find_by_accessible_label(
+            &v.ui,
+            "Drag to reorder or use the arrow keys",
+        )
+        .next()
+        .expect("RuleGrip must exist for 2-rule script");
+        assert_eq!(grip.accessible_enabled(), Some(false));
+        grip.mock_single_click(PointerEventButton::Left);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::DownArrow.into() });
+        let rem = ElementHandle::find_by_accessible_label(&v.ui, "Remove")
+            .next()
+            .expect("Remove button must exist");
+        assert_eq!(rem.accessible_enabled(), Some(false));
+        rem.mock_single_click(PointerEventButton::Left);
+        rem.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert!(
+            submits.borrow().is_empty(),
+            "locked reorder/remove controls must not submit actions: {:?}",
+            submits.borrow()
+        );
+        v.ui.hide().unwrap();
+
+        // 5. Backend guard rejects edits while conflict-locked.
+        v.w.edit_field(val_idx, "tampered".into(), &v.ui);
+        assert_eq!(v.w.fields[val_idx].value.as_str(), "mine");
+        assert!(v.w.rule_edited(val_idx as i32, &v.ui).is_none());
+    }
+    #[test]
+    fn r8_recovery_dialog_matches_refreshed_state_and_omits_restore_when_gone() {
+        // Case 1: Refreshed state shows another script ("other_active") is now active.
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete denied""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "main", "enabled": false, "script": "keep;", "structured": true},
+                    {"id": "other_active", "enabled": true, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        let msg = v.ui.get_form_message().to_string();
+        assert!(msg.contains("other_active"), "must name replacement active script: {msg}");
+        assert!(
+            !msg.to_lowercase().contains("no server rules"),
+            "must not claim filtering is off when another script is active: {msg}"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(!actions.iter().any(|a| a == "Turn back on"), "must not offer restore when another script is active: {actions:?}");
+
+        // Case 2: Refreshed state shows original script is GONE and no script is active.
+        let mut v2 = View::new(false, &[]);
+        v2.command("Rules").unwrap();
+        v2.run(Lane::List);
+        v2.w.server_result(
+            "a",
+            Ok(json!({
+                "deactivatedButDeleteFailed": true,
+                "deactivatedId": "main",
+                "deleteError": r#"NO "Delete error""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": []
+            })),
+            &v2.ui,
+        );
+        let msg2 = v2.ui.get_form_message().to_string();
+        assert!(
+            msg2.to_lowercase().contains("no longer on the server")
+                && msg2.to_lowercase().contains("no server rules"),
+            "must report original gone and filtering off: {msg2}"
+        );
+        let actions2: Vec<String> = v2.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            !actions2.iter().any(|a| a == "Turn back on"),
+            "must NOT offer Turn back on when original script is gone: {actions2:?}"
+        );
+    }
+    #[test]
+    fn r8_preview_describes_local_sample_splits_unsupported_and_never_zero_of_n() {
+        // Evaluator distinguishes unsupported rule from unavailable data.
+        let mut ev_unsup = crate::server_rules::Evaluator::prepare(&json!({
+            "script": r#"if header :mime :is "Subject" "x" { keep; }"#
+        }))
+        .unwrap();
+        assert_eq!(
+            ev_unsup.outcome(&json!({"ruleHeaders":[["Subject","x"]]})),
+            Err("unsupported"),
+            "unknown :mime tag must report unsupported"
+        );
+        let mut ev_unavail = crate::server_rules::Evaluator::prepare(&json!({
+            "script": r#"if header :is "X-Custom" "x" { keep; }"#
+        }))
+        .unwrap();
+        assert_eq!(
+            ev_unavail.outcome(&json!({})),
+            Err("server"),
+            "missing headers must report server/data-unavailable"
+        );
+
+        // UI summary never says "Matched 0 of 50" when nothing could be evaluated, says local sample,
+        // and reports unsupported rule separately from unavailable data in EN and AR.
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, rtl);
+            // All 50 unsupported:
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 0, "unsupported": 50, "needsBody": 0})),
+                &v.ui,
+            );
+            let sum_u = v.ui.get_rule_preview_summary().to_string();
+            let note_u = v.ui.get_rule_preview_note().to_string();
+            assert!(!sum_u.contains("0 of 50") && !sum_u.contains("0 من أصل 50"), "rtl={rtl} must not show 0 of 50: {sum_u}");
+            // All 50 data-unavailable:
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": [], "total": 50, "serverOnly": 50, "unsupported": 0, "needsBody": 0})),
+                &v.ui,
+            );
+            let sum_d = v.ui.get_rule_preview_summary().to_string();
+            let note_d = v.ui.get_rule_preview_note().to_string();
+            assert!(!sum_d.contains("0 of 50") && !sum_d.contains("0 من أصل 50"), "rtl={rtl} must not show 0 of 50: {sum_d}");
+            assert_ne!(sum_u, sum_d, "rtl={rtl} unsupported rule vs data unavailable summaries must be distinct");
+            assert_ne!(note_u, note_d, "rtl={rtl} unsupported rule vs data unavailable notes must be distinct");
+            if !rtl {
+                assert!(note_d.to_lowercase().contains("local sample"), "EN note must say local sample: {note_d}");
+                assert!(note_u.to_lowercase().contains("unsupported"), "EN unsupported note must say unsupported: {note_u}");
+                assert!(note_d.to_lowercase().contains("unavailable"), "EN data-unavailable note must say unavailable: {note_d}");
+            } else {
+                assert!(note_d.contains("عيّنة محلية"), "AR note must say local sample: {note_d}");
+                assert!(note_u.contains("غير مدعومة"), "AR unsupported note must say unsupported: {note_u}");
+            }
+        }
+    }
+    #[test]
+    fn r8_details_grows_recovery_dialog_without_collapsing_message() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, update_timers_and_animations},
+        };
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "deactivatedButDeleteFailed": true,
+                    "deactivatedId": "main",
+                    "deleteError": r#"NO "Delete denied by server""#,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            // Render at minimum supported window size (870x510) in both LTR and RTL.
+            v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
+            v.ui.show().unwrap();
+            update_timers_and_animations();
+
+            let card_closed = ElementHandle::find_by_element_id(&v.ui, "Desktop::formcard")
+                .next()
+                .expect("dialog card must be rendered");
+            let msg_closed = ElementHandle::find_by_element_id(&v.ui, "Desktop::formmsg")
+                .next()
+                .expect("recovery message must be rendered");
+            assert_eq!(
+                msg_closed.accessible_label().as_deref(),
+                Some(v.ui.get_form_message().as_str()),
+                "rtl={rtl} recovery message must be exposed to accessibility"
+            );
+            assert!(
+                card_closed.size().height >= 190.0
+                    && card_closed.absolute_position().y + card_closed.size().height <= 510.5,
+                "rtl={rtl} closed card out of 510px bounds: pos={:?} size={:?}",
+                card_closed.absolute_position(),
+                card_closed.size()
+            );
+            assert!(
+                msg_closed.size().height >= 14.0,
+                "rtl={rtl} recovery message collapsed before expanding Details: {:?}",
+                msg_closed.size()
+            );
+            let card_h_before = card_closed.size().height;
+            let msg_h_before = msg_closed.size().height;
+
+            // Click the real Details button (not direct property mutation).
+            let details_lbl = crate::i18n::tr_str("Details");
+            let details_btn = ElementHandle::find_by_accessible_label(&v.ui, &details_lbl)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .unwrap_or_else(|| panic!("rtl={rtl} missing Details button ({details_lbl})"));
+            details_btn.mock_single_click(PointerEventButton::Left);
+            update_timers_and_animations();
+            assert!(v.ui.get_status_details_open(), "rtl={rtl} clicking Details must expand details");
+
+            let card_open = ElementHandle::find_by_element_id(&v.ui, "Desktop::formcard")
+                .next()
+                .unwrap();
+            let msg_open = ElementHandle::find_by_element_id(&v.ui, "Desktop::formmsg")
+                .next()
+                .unwrap();
+            let details_box = ElementHandle::find_by_element_id(&v.ui, "Desktop::formdetails")
+                .next()
+                .expect("expanded Details TextEdit must be rendered");
+            let card_top = card_open.absolute_position().y;
+            let card_bottom = card_top + card_open.size().height;
+            let card_left = card_open.absolute_position().x;
+            let card_right = card_left + card_open.size().width;
+
+            assert!(
+                card_open.size().height > card_h_before + 40.0,
+                "rtl={rtl} dialog must grow when Details opens: before={card_h_before} after={}",
+                card_open.size().height
+            );
+            assert!(
+                card_bottom <= 510.5,
+                "rtl={rtl} expanded dialog must stay within 510px min window height: bottom={card_bottom}"
+            );
+            assert!(
+                msg_open.size().height >= msg_h_before - 0.5 && msg_open.size().height >= 14.0,
+                "rtl={rtl} recovery message must not collapse when Details opens: before={msg_h_before} after={}",
+                msg_open.size().height
+            );
+            assert!(
+                details_box.size().height >= 70.0
+                    && details_box.absolute_position().y
+                        >= msg_open.absolute_position().y + msg_open.size().height - 0.5,
+                "rtl={rtl} Details box must render cleanly below message without clipping: msg={:?}/{:?} details={:?}/{:?}",
+                msg_open.absolute_position(),
+                msg_open.size(),
+                details_box.absolute_position(),
+                details_box.size()
+            );
+
+            // Both action buttons must stay fully inside the dialog bounds and below Details.
+            for action in ["Cancel", "Turn back on"] {
+                let lbl = crate::i18n::tr_str(action);
+                let btn = ElementHandle::find_by_accessible_label(&v.ui, &lbl)
+                    .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                    .unwrap_or_else(|| panic!("rtl={rtl} missing button {lbl}"));
+                let p = btn.absolute_position();
+                let s = btn.size();
+                assert!(
+                    p.x >= card_left - 0.5
+                        && p.x + s.width <= card_right + 0.5
+                        && p.y >= details_box.absolute_position().y + details_box.size().height - 0.5
+                        && p.y + s.height <= card_bottom + 0.5,
+                    "rtl={rtl} button {action} clipped or overlapping: btn={p:?}/{s:?} card=({card_left}..{card_right}, {card_top}..{card_bottom}) details_bottom={}",
+                    details_box.absolute_position().y + details_box.size().height
+                );
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+    #[test]
+    fn r8_live_validation_reschedules_after_busy_and_only_marks_checked_on_accept() {
+        let src = r#"if header :is "Subject" "old" { keep; }"#;
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": src, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+        v.w.edit_field(val_idx, "first".into(), &v.ui);
+        let rev1 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+
+        // 1. If busy when timer fires, rule_check_step must return RetryAfter and mark pending.
+        v.ui.set_busy(true);
+        assert!(
+            matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::RetryAfter(_)),
+            "busy UI must trigger RetryAfter instead of silently skipping"
+        );
+        assert!(v.w.take_pending_live_check().is_some(), "busy retry must record pending live check");
+
+        // 2. Once busy clears, request fires — but script is NOT marked checked until accepted.
+        v.ui.set_busy(false);
+        assert!(matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::Request(_)));
+
+        // 3. If result arrives while UI became busy again, rule_checked rejects it, requests retry,
+        //    and does NOT mark the script as checked.
+        v.ui.set_busy(true);
+        let needs_retry = v.w.rule_checked(Some(rev1), Ok(json!({"checked": true})), &v.ui);
+        assert!(needs_retry, "result dropped due to busy must request reschedule");
+        assert!(v.w.take_pending_live_check().is_some());
+
+        // 4. After busy clears, the same script is NOT skipped (it was never accepted) — wait/retry is returned.
+        v.ui.set_busy(false);
+        assert!(
+            matches!(v.w.rule_check_step(rev1, &v.ui), LiveCheck::RetryAfter(_)),
+            "unaccepted script must not be skipped as already checked"
+        );
+
+        // 5. Simulate an edit and accepted check: only after accept does the script skip re-checking.
+        v.w.edit_field(val_idx, "second".into(), &v.ui);
+        let rev2 = v.w.rule_edited(val_idx as i32, &v.ui).unwrap();
+        // Reset rate-limit by testing accept directly on rev2 after busy clears:
+        assert!(matches!(v.w.rule_check_step(rev2, &v.ui), LiveCheck::RetryAfter(_)));
+        let _ = v.w.rule_checked(Some(rev2), Ok(json!({"checked": true})), &v.ui);
+    }
+    #[test]
+    fn r8_pending_activate_only_cleared_by_matching_toggle_token() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "extra").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let req = v.command("Toggle").unwrap().unwrap();
+        let tok = req["token"].as_u64().expect("Toggle activation must carry a request token");
+
+        // An unrelated successful `list` reply arrives first -> must NOT clear pending_activate!
+        let list_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: true,
+            background: false,
+            token: None,
+            ..Default::default()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&list_op),
+            true,
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+
+        // Now the matching toggle conflict arrives with `tok` -> pending_activate must still be intact
+        // and open the activation confirmation naming "z_other".
+        let toggle_op = ServerRuleOp {
+            kind: "toggle".into(),
+            enabled: Some(true),
+            id: "extra".into(),
+            label: "extra".into(),
+            single_active: true,
+            background: false,
+            token: Some(tok),
+            ..Default::default()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&toggle_op),
+            true,
+            Ok(json!({
+                "conflict": true,
+                "token": tok,
+                "opKind": "toggle",
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [
+                    {"id": "extra", "enabled": false, "script": "stop;", "structured": true},
+                    {"id": "z_other", "enabled": true, "script": "keep;", "structured": true}
+                ]
+            })),
+            &v.ui,
+        );
+        assert!(
+            !v.ui.get_form().is_empty() && v.ui.get_form_message().contains("z_other"),
+            "matching toggle token conflict must still re-prompt naming z_other: {}",
+            v.ui.get_form_message()
+        );
+    }
+    #[test]
+    fn r8_delete_confirmation_short_title_isolated_name_and_arabic_copy() {
+        let script_name = "roundcube_very_long_production_filters_2026";
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": script_name, "enabled": true, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let idx = v.ui.get_rows().iter().position(|r| r.title == script_name).unwrap();
+            v.w.pick(idx, &v.ui).unwrap();
+            v.command("Delete").unwrap();
+            let title = v.ui.get_form_title().to_string();
+            let body = v.ui.get_form_message().to_string();
+            assert!(
+                !title.contains(script_name),
+                "rtl={rtl} delete dialog title must be short without full script name: {title}"
+            );
+            let isolated = format!("{}{script_name}{}", crate::bidi::FSI, crate::bidi::PDI);
+            assert!(
+                body.contains(&isolated),
+                "rtl={rtl} delete body must contain bidi-isolated script name: {body:?}"
+            );
+            if rtl {
+                assert!(
+                    body.contains("سيؤدي حذف البرنامج النصي")
+                        && body.contains("إلى إيقاف التصفية على الخادم حتى تفعّل برنامجًا آخر."),
+                    "Arabic delete confirmation copy mismatch: {body}"
+                );
+                assert!(
+                    !body.contains("جميع قواعد الخادم"),
+                    "Arabic delete confirmation must avoid 'جميع قواعد الخادم': {body}"
+                );
+            } else {
+                assert!(
+                    body.contains("will turn off server filtering"),
+                    "EN delete confirmation copy mismatch: {body}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r8_preview_plurals_en_and_ar() {
+        // English singular/plural for sample size.
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, false);
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One"], "total": 1, "serverOnly": 0})),
+                &v.ui,
+            );
+            let note1 = v.ui.get_rule_preview_note().to_string();
+            assert!(
+                note1.contains("1 recent message.") && !note1.contains("1 recent messages"),
+                "EN singular sample failed: {note1}"
+            );
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One", "Two"], "total": 5, "serverOnly": 0})),
+                &v.ui,
+            );
+            let note5 = v.ui.get_rule_preview_note().to_string();
+            assert!(note5.contains("5 recent messages."), "EN plural sample failed: {note5}");
+        }
+        // Arabic plural forms for matched count (1, 2, 3, 15) and sample count (1, 2, 3).
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut v = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+            for (count, expected) in [
+                (1usize, "تطابقت رسالة واحدة من أصل 20"),
+                (2usize, "تطابقت رسالتان من أصل 20"),
+                (3usize, "تطابقت 3 رسائل من أصل 20"),
+                (15usize, "تطابقت 15 رسالة من أصل 20"),
+            ] {
+                let items: Vec<String> = (1..=count).map(|i| format!("رسالة {i}")).collect();
+                v.w.server_result(
+                    "a",
+                    Ok(json!({"preview": items, "total": 20, "serverOnly": 0})),
+                    &v.ui,
+                );
+                assert_eq!(
+                    v.ui.get_rule_preview_summary().as_str(),
+                    expected,
+                    "Arabic plural mismatch for count={count}"
+                );
+            }
+            v.w.server_result(
+                "a",
+                Ok(json!({"preview": ["واحدة"], "total": 1, "serverOnly": 0})),
+                &v.ui,
+            );
+            assert!(
+                v.ui.get_rule_preview_note().contains("رسالة حديثة واحدة"),
+                "AR singular sample mismatch: {}",
+                v.ui.get_rule_preview_note()
+            );
+        }
+    }
+    #[test]
+    fn r9_outcome_unknown_clears_cache_persists_warning_and_reconciles_on_list() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let long_name = "very_long_production_sieve_script_name_for_team_routing_2026_v9";
+        for rtl in [false, true] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
+                crate::i18n::Lang::Ar
+            } else {
+                crate::i18n::Lang::En
+            });
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": long_name, "enabled": true, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            // Provider returns typed outcomeUnknown: true (e.g. EOF / BYE / reset / post-write reload failure).
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": true,
+                    "deactivatedId": long_name,
+                    "error": "Incomplete ManageSieve response",
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert!(!v.ui.get_form().is_empty(), "rtl={rtl} outcomeUnknown must open recovery dialog");
+            let dialog_msg = v.ui.get_form_message().to_string();
+            assert!(
+                dialog_msg.contains(long_name),
+                "rtl={rtl} recovery dialog must name script: {dialog_msg}"
+            );
+            if !rtl {
+                assert!(
+                    dialog_msg.starts_with("Filtering may be off."),
+                    "EN recovery dialog must lead with short status: {dialog_msg}"
+                );
+            }
+            assert!(v.ui.get_status_details().contains("Incomplete ManageSieve response"));
+            let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+            assert!(actions.iter().any(|a| a == "Refresh"), "rtl={rtl} must offer Refresh: {actions:?}");
+
+            // Dismiss dialog: cache is cleared, header shows short status, detail body wraps full recovery text.
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.run(Lane::List);
+            assert!(
+                !v.ui.get_rows().iter().any(|r| r.title == long_name),
+                "rtl={rtl} outcomeUnknown must invalidate account cache"
+            );
+            let hdr_idx = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .expect("Rules section header row must exist");
+            let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+            assert!(
+                !hdr_sub.contains(long_name),
+                "rtl={rtl} list row subtitle must stay short so long script name never pushes status out: {hdr_sub}"
+            );
+            assert_eq!(hdr_sub, crate::i18n::tr_str("Filtering may be off"));
+
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            assert_eq!(v.ui.get_sender().as_str(), hdr_sub);
+            assert!(
+                v.ui.get_body().contains(long_name),
+                "rtl={rtl} detail body must carry full recovery text naming script: {}",
+                v.ui.get_body()
+            );
+            v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
+            v.ui.show().unwrap();
+            update_timers_and_animations();
+            let detail_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::detailbody")
+                .next()
+                .expect("wrapping accessible detail body must be rendered");
+            assert_eq!(
+                detail_el.accessible_label().as_deref(),
+                Some(v.ui.get_body().as_str()),
+                "rtl={rtl} detail recovery body must be accessible"
+            );
+            assert!(
+                detail_el.size().height > 20.0 && detail_el.size().width <= 870.0,
+                "rtl={rtl} detail body must wrap within window bounds: {:?}",
+                detail_el.size()
+            );
+            v.ui.hide().unwrap();
+
+            // Reconcile on authoritative list with NO active script -> replaces with confirmed-off copy.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": long_name, "enabled": false, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx2 = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .unwrap();
+            assert_eq!(
+                v.ui.get_rows().row_data(hdr_idx2).unwrap().subtitle.as_str(),
+                crate::i18n::tr_str("Filtering is off")
+            );
+            v.w.pick(hdr_idx2, &v.ui).unwrap();
+            assert_eq!(
+                v.ui.get_body().as_str(),
+                crate::i18n::tr_str("No server script is active. Filtering is off until you activate one.")
+            );
+
+            // Reconcile on authoritative list WITH an active script while the account header stays selected ->
+            // clears BOTH the list row warning AND the selected header's visible + accessible detail body.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": long_name, "enabled": true, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx3 = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .unwrap();
+            let sub3 = v.ui.get_rows().row_data(hdr_idx3).unwrap().subtitle.to_string();
+            assert!(
+                sub3 != crate::i18n::tr_str("Filtering is off")
+                    && sub3 != crate::i18n::tr_str("Filtering may be off"),
+                "rtl={rtl} active script list must clear persistent warning: {sub3}"
+            );
+            assert!(
+                v.ui.get_body().is_empty(),
+                "rtl={rtl} selected account header body must clear when warning clears: {}",
+                v.ui.get_body()
+            );
+            v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
+            v.ui.show().unwrap();
+            update_timers_and_animations();
+            let cleared_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::detailbody")
+                .next()
+                .expect("detail body element must remain present");
+            assert_eq!(
+                cleared_el.accessible_label().as_deref(),
+                Some(""),
+                "rtl={rtl} accessible label of selected account header body must clear"
+            );
+            v.ui.hide().unwrap();
+        }
+    }
+    #[test]
+    fn r10_activation_outcome_unknown_replaces_confirmed_off_clears_cache_and_offers_refresh() {
+        for (label, err_detail) in [
+            ("dropped_ack", "Incomplete ManageSieve response"),
+            ("failed_reload", "BYE \"reload failed after SETACTIVE\""),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            // Start in confirmed-off state after partial delete failure.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "deactivatedButDeleteFailed": true,
+                    "deactivatedId": "main",
+                    "deleteError": r#"NO "Delete denied""#,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            let req = v.w.submit_server("Turn back on", &v.ui).unwrap().unwrap();
+            assert_eq!(req["change"]["kind"], "toggle");
+            assert_eq!(req["change"]["enabled"], true);
+
+            // Activation loses ack or fails post-activation reload -> typed outcomeUnknown.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "outcomeAction": "activate",
+                    "singleActive": true,
+                    "deactivatedId": "main",
+                    "scriptId": "main",
+                    "error": err_detail,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert!(!v.ui.get_form().is_empty(), "{label}: must open unconfirmed recovery dialog");
+            let msg = v.ui.get_form_message().to_string();
+            assert!(
+                msg.starts_with("Filtering state unconfirmed.") && msg.contains("main"),
+                "{label}: must replace confirmed-off with unconfirmed activation notice: {msg}"
+            );
+            let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+            assert!(actions.iter().any(|a| a == "Refresh"), "{label}: must offer Refresh: {actions:?}");
+            assert!(!actions.iter().any(|a| a == "Turn back on"), "{label}: must not offer Turn back on: {actions:?}");
+            assert!(v.ui.get_status_details().contains(err_detail));
+
+            // Dismiss dialog: stale inactive cache is invalidated and header shows unconfirmed warning.
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.run(Lane::List);
+            assert!(
+                !v.ui.get_rows().iter().any(|r| r.title == "main"),
+                "{label}: stale inactive script cache must be invalidated"
+            );
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            assert_eq!(
+                v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.as_str(),
+                "Filtering state unconfirmed",
+                "{label}: definite Filtering is off warning must be replaced with unconfirmed status"
+            );
+        }
+    }
+    #[test]
+    fn r10_per_rule_failures_preserve_consent_friendly_errors_and_mark_unconfirmed_with_refresh() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        // Part A: Outlook toggle returning CONSENT opens Reconnect dialog (not "check your connection").
+        let mut v = View::new(false, &[]);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let typed_consent: Box<dyn std::error::Error> =
+            crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+        let decoded_consent = crate::jobs::checked_reply(crate::provider::provider_error(
+            typed_consent.as_ref(),
+        ))
+        .map_err(|e| e.to_string());
+        let follow_consent = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            decoded_consent,
+            &v.ui,
+        );
+        assert!(follow_consent.is_none(), "CONSENT must not queue blind refresh");
+        assert_eq!(v.ui.get_form().as_str(), "Server rules", "CONSENT must open Reconnect dialog");
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions.iter().any(|a| a == "Reconnect"), "must offer Reconnect: {actions:?}");
+        assert!(
+            !v.ui.get_status().to_lowercase().contains("check your connection"),
+            "CONSENT must not be masked as connection error: {}",
+            v.ui.get_status()
+        );
+        v.w.submit("Cancel", &v.ui).unwrap();
+
+        // Part B: Outlook read-only error shows friendly read-only message prefixed with isolated rule name.
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let follow_ro = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err("This rule is read-only. Edit in Outlook on the web.".into()),
+            &v.ui,
+        );
+        assert!(follow_ro.is_none(), "read-only error must not queue blind refresh");
+        let ro_status = v.ui.get_status().to_string();
+        let isolated = format!("{}VIP Invoices{}", crate::bidi::FSI, crate::bidi::PDI);
+        assert!(
+            ro_status.contains(&isolated) && ro_status.contains("read-only"),
+            "read-only error must keep friendly message prefixed with isolated rule name: {ro_status:?}"
+        );
+        assert!(!ro_status.to_lowercase().contains("check your connection"));
+
+        // Part C: Transport timeout marks row unconfirmed AND returns background list refresh request,
+        // failed background refresh preserves status, and successful refresh reconciles row state.
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let follow_refresh = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err("Connection timed out".into()),
+            &v.ui,
+        );
+        let req = follow_refresh.expect("transport failure on per-rule toggle must trigger background list refresh");
+        assert_eq!(req["op"], "server-rules");
+        assert_eq!(req["backgroundRefresh"], true);
+        assert_eq!(req["change"]["kind"], "list");
+        v.run(Lane::List);
+        let row_unconfirmed = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(
+            row_unconfirmed.subtitle.as_str(),
+            "Unconfirmed — refresh to check",
+            "timed-out per-rule toggle must mark row unconfirmed"
+        );
+        let saved_status = v.ui.get_status().to_string();
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+            ..Default::default()
+        };
+        assert!(v.w.finish_server_rule("a", Some(&bg_op), true, Err("still offline".into()), &v.ui).is_none());
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            saved_status,
+            "failed background refresh must not clobber the user's status message"
+        );
+        // Authoritative list response clears the unconfirmed marker and reflects actual server state.
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": false,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let row_reconciled = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(row_reconciled.subtitle.as_str(), "Disabled");
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            saved_status,
+            "successful background refresh must not clear the user's status message"
+        );
+    }
+    #[test]
+    fn r11_job_decoder_preserves_not_applied_and_outcome_unknown() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        // 1. Both detail-keyed AND legacy error-keyed notApplied survive jobs::checked_reply as Ok(...).
+        for payload in [
+            json!({
+                "notApplied": true,
+                "detail": r#"NO "Refused""#,
+                "needsConsent": false,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            }),
+            json!({
+                "notApplied": true,
+                "error": r#"NO "Refused""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            }),
+        ] {
+            let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+            v.w.pick(idx, &v.ui).unwrap();
+            v.command("Toggle").unwrap();
+            let _ = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+            let decoded = crate::jobs::checked_reply(payload).map_err(|e| e.to_string());
+            assert!(
+                decoded.is_ok(),
+                "jobs::checked_reply must NOT convert typed notApplied into Err: {decoded:?}"
+            );
+            v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+            v.run(Lane::List);
+            assert!(v.ui.get_form().is_empty(), "notApplied must close confirmation and not open recovery");
+            assert!(v.ui.get_rows().iter().any(|r| r.title == "main"), "notApplied must keep cache");
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+            assert!(!hdr_sub.to_lowercase().contains("filtering"), "no warning on refusal: {hdr_sub}");
+            assert!(v.ui.get_status_details().contains("Refused"));
+        }
+        // 2. Typed outcomeUnknown survives jobs::checked_reply as Ok(...) and opens recovery dialog.
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        let _ = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+        let unknown_payload = json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": true,
+            "deactivatedId": "main",
+            "scriptId": "main",
+            "detail": "Incomplete ManageSieve response",
+            "needsConsent": false,
+            "capabilities": {"sieve": "fileinto", "singleActive": true},
+            "conflict": false
+        });
+        let decoded = crate::jobs::checked_reply(unknown_payload).map_err(|e| e.to_string());
+        assert!(
+            decoded.is_ok(),
+            "jobs::checked_reply must preserve typed outcomeUnknown: {decoded:?}"
+        );
+        v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+        assert!(
+            !v.ui.get_form().is_empty(),
+            "outcomeUnknown must open recovery dialog"
+        );
+        // Dismiss the recovery dialog so Lane::List renders the refreshed Rules list.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert!(
+            !v.ui.get_rows().iter().any(|r| r.title == "main"),
+            "outcomeUnknown on singleActive must clear stale cached script"
+        );
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+        assert!(
+            hdr_sub.to_lowercase().contains("filtering may be off"),
+            "expected filtering-may-be-off warning on header, got: {hdr_sub}"
+        );
+    }
+    #[test]
+    fn r11_outlook_504_and_reload_errors_mark_unconfirmed_with_background_refresh() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let seed_list = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [{
+                "id": "r1",
+                "displayName": "VIP Invoices",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["invoice"]},
+                "actions": {"markAsRead": true}
+            }]
+        });
+        v.w.server_result("a", Ok(seed_list.clone()), &v.ui);
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+
+        // Case 1 & 2: Raw Err("Microsoft Graph returned HTTP 504.") and Err("protocol: unexpected frame")
+        // default to unconfirmed + background list refresh.
+        for err_msg in [
+            "Microsoft Graph returned HTTP 504.",
+            "protocol: unexpected frame",
+            "body data reading stalled",
+        ] {
+            v.w.server_result("a", Ok(seed_list.clone()), &v.ui);
+            v.run(Lane::List);
+            v.w.pick(idx, &v.ui).unwrap();
+            let _ = v.command("Toggle").unwrap().unwrap();
+            let req = v
+                .w
+                .finish_server_rule("a", None, true, Err(err_msg.into()), &v.ui)
+                .unwrap_or_else(|| panic!("{err_msg}: must trigger background refresh"));
+            assert_eq!(req["backgroundRefresh"], true, "{err_msg}");
+            assert_eq!(req["change"]["kind"], "list", "{err_msg}");
+            v.run(Lane::List);
+            let row = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+            assert_eq!(
+                row.subtitle.as_str(),
+                "Unconfirmed — refresh to check",
+                "{err_msg}: row must be marked unconfirmed"
+            );
+        }
+
+        // Case 3: Typed outcomeUnknown (mutation OK + reload HTTP 500) through jobs::checked_reply.
+        v.w.server_result("a", Ok(seed_list.clone()), &v.ui);
+        v.run(Lane::List);
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let decoded_500 = crate::jobs::checked_reply(json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": false,
+            "deactivatedId": "r1",
+            "scriptId": "r1",
+            "detail": "Microsoft Graph returned HTTP 500.",
+            "needsConsent": false,
+            "capabilities": {"graph": true, "reorder": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        assert!(decoded_500.is_ok());
+        let req_500 = v
+            .w
+            .finish_server_rule("a", None, true, decoded_500, &v.ui)
+            .expect("reload 500 outcomeUnknown must trigger background refresh");
+        assert_eq!(req_500["backgroundRefresh"], true);
+        v.run(Lane::List);
+        let row_500 = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(row_500.subtitle.as_str(), "Unconfirmed — refresh to check");
+
+        // Case 4: Typed outcomeUnknown (mutation OK + reload HTTP 403 / CONSENT) marks row unconfirmed
+        // AND opens Reconnect dialog.
+        v.w.server_result("a", Ok(seed_list), &v.ui);
+        v.run(Lane::List);
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let decoded_403 = crate::jobs::checked_reply(json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": false,
+            "deactivatedId": "r1",
+            "scriptId": "r1",
+            "detail": crate::server_rules::CONSENT,
+            "needsConsent": true,
+            "capabilities": {"graph": true, "reorder": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        assert!(decoded_403.is_ok());
+        assert!(v.w.finish_server_rule("a", None, true, decoded_403, &v.ui).is_none());
+        assert_eq!(v.ui.get_form().as_str(), "Server rules", "reload 403 must open Reconnect dialog");
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
+        let row_403 = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(
+            row_403.subtitle.as_str(),
+            "Unconfirmed — refresh to check",
+            "mutation OK + reload 403 must still mark row unconfirmed"
+        );
+    }
+    #[test]
+    fn r11_reconnect_dialog_in_en_and_ar_for_toggle_and_delete_confirmation() {
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            for op_case in ["toggle", "delete"] {
+                let mut v = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&v.ui);
+                let mut cfg = v.store.config("a").unwrap();
+                cfg["provider"] = json!("outlook");
+                v.store.save_config("a", &cfg).unwrap();
+                v.w.accounts[0].provider = "outlook".into();
+                v.command("Rules").unwrap();
+                v.run(Lane::List);
+                v.w.server_result(
+                    "a",
+                    Ok(json!({
+                        "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                        "rules": [{
+                            "id": "r1",
+                            "displayName": "VIP Invoices",
+                            "isEnabled": true,
+                            "sequence": 1,
+                            "conditions": {"subjectContains": ["invoice"]},
+                            "actions": {"markAsRead": true}
+                        }]
+                    })),
+                    &v.ui,
+                );
+                v.run(Lane::List);
+                let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+                v.w.pick(idx, &v.ui).unwrap();
+                if op_case == "toggle" {
+                    let _ = v.command("Toggle").unwrap().unwrap();
+                } else {
+                    v.command("Delete").unwrap();
+                    assert!(
+                        !v.ui.get_form().is_empty(),
+                        "{label}/{op_case}: delete confirmation modal must be open"
+                    );
+                    let req = v.w.submit_server("Delete", &v.ui).unwrap().unwrap();
+                    assert_eq!(req["change"]["kind"], "delete");
+                    assert!(
+                        !v.ui.get_form().is_empty(),
+                        "{label}/{op_case}: delete confirmation modal stays open while request runs"
+                    );
+                }
+                // Drive through the real provider_error + jobs::checked_reply path with typed ConsentRequired.
+                let typed_err: Box<dyn std::error::Error> =
+                    crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into())
+                        .into();
+                let decoded = crate::jobs::checked_reply(crate::provider::provider_error(
+                    typed_err.as_ref(),
+                ))
+                .map_err(|e| e.to_string());
+                assert!(
+                    decoded.is_ok(),
+                    "{label}/{op_case}: jobs::checked_reply must preserve needsConsent discriminator: {decoded:?}"
+                );
+                let follow = v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+                assert!(follow.is_none(), "{label}/{op_case}: CONSENT must not queue background refresh");
+                assert_eq!(
+                    v.ui.get_form().as_str(),
+                    "Server rules",
+                    "{label}/{op_case}: Reconnect dialog must open (replacing delete confirmation if open)"
+                );
+                let actions: Vec<String> = v
+                    .ui
+                    .get_form_actions()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                assert!(
+                    actions.iter().any(|a| a == "Reconnect"),
+                    "{label}/{op_case}: Reconnect button missing: {actions:?}"
+                );
+                let expected_status = crate::i18n::tr_str(crate::server_rules::CONSENT);
+                assert_eq!(
+                    v.ui.get_status().as_str(),
+                    expected_status,
+                    "{label}/{op_case}: status must show localized CONSENT message"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r11_background_refresh_preserves_status_details_and_open_form() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let _ = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Err("Microsoft Graph returned HTTP 504.".into()),
+                &v.ui,
+            )
+            .expect("504 must queue background refresh");
+        v.run(Lane::List);
+        // Simulate an active foreground operation (busy=true) and visible status/details while
+        // the background refresh finishes.
+        v.ui.set_busy(true);
+        v.ui.set_status("Foreground action in progress".into());
+        v.ui.set_status_details("HTTP 504 detail".into());
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+            ..Default::default()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": false,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_busy(), "background refresh must not clear busy");
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Foreground action in progress",
+            "background refresh must not clear status"
+        );
+        assert_eq!(
+            v.ui.get_status_details().as_str(),
+            "HTTP 504 detail",
+            "background refresh must not clear status details"
+        );
+        let row = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(
+            row.subtitle.as_str(),
+            "Disabled",
+            "background refresh must still reconcile cache and row state"
+        );
+        // Also ensure an open editor form stays open when a background refresh succeeds.
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        assert!(!v.ui.get_form().is_empty());
+        v.ui.set_status("Editing draft".into());
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "background refresh must not close an open editor form");
+        assert_eq!(v.ui.get_status().as_str(), "Editing draft");
+    }
+    #[test]
+    fn r12_unknown_create_blocks_duplicate_save_reconciles_found_and_reenables_when_missing() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+            ..Default::default()
+        };
+
+        // Part A: Create succeeds on server, reload fails (outcomeUnknown) -> Save blocked ->
+        // background reconcile finds the created rule -> closes form and selects it -> no 2nd POST.
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "VIP Invoices".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "invoice".into(), &v.ui);
+        }
+        let first_post = v.w.submit_server("Save", &v.ui).unwrap().expect("first Save must emit create job");
+        assert_eq!(first_post["change"]["kind"], "create");
+        let unknown_reply = crate::jobs::checked_reply(json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": false,
+            "deactivatedId": "",
+            "scriptId": "",
+            "detail": "Microsoft Graph returned HTTP 504.",
+            "needsConsent": false,
+            "capabilities": {"graph": true, "reorder": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        let bg_req = v
+            .w
+            .finish_server_rule("a", None, true, unknown_reply, &v.ui)
+            .expect("unknown create must trigger background list refresh");
+        assert_eq!(bg_req["backgroundRefresh"], true);
+        assert_eq!(bg_req["change"]["kind"], "list");
+        assert!(!v.ui.get_form().is_empty(), "create form must stay open while reconciling");
+        let pending_actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            !pending_actions.iter().any(|a| a == "Save"),
+            "Save must be blocked while create reconciliation is pending: {pending_actions:?}"
+        );
+        assert!(
+            v.ui.get_status().contains("may have been created"),
+            "status must explain pending reconciliation: {}",
+            v.ui.get_status()
+        );
+        // Attempting Save during reconciliation must NOT emit a second POST.
+        assert!(
+            v.w.submit_server("Save", &v.ui).unwrap().is_none(),
+            "second Save while reconciling must not emit a duplicate POST"
+        );
+        // Background list returns with the newly created rule -> closes form and selects it.
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [
+                    existing,
+                    {
+                        "id": "r-created",
+                        "displayName": "VIP Invoices",
+                        "isEnabled": true,
+                        "sequence": 2,
+                        "conditions": {"subjectContains": ["invoice"]},
+                        "actions": {"markAsRead": true}
+                    }
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_form().is_empty(), "finding the created rule must close the create form");
+        assert_eq!(
+            v.w.row_id, "@rules/a/r-created",
+            "reconciled create must select the newly created rule"
+        );
+        assert!(
+            v.w.submit_server("Save", &v.ui).is_err(),
+            "after reconcile closes the form, Save cannot send a second POST"
+        );
+
+        // Part B: Unknown create followed by background list where the rule was NOT created ->
+        // keeps draft open and re-enables Save so the user can retry.
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "Retry Rule".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "retry".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let bg_req_b = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "Microsoft Graph returned HTTP 504.",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .expect("unknown create must request background refresh");
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "Save must be hidden before reconciliation"
+        );
+        let bg_op_b = ServerRuleOp {
+            reconcile_token: bg_req_b["reconcileToken"].as_u64(),
+            reconcile_gen: bg_req_b["reconcileGen"].as_u64(),
+            ..bg_op.clone()
+        };
+        // 1st missing background refresh keeps Save locked (requires 2 consecutive missing checks).
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op_b),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "1st missing list must keep Save locked until a second Refresh confirms"
+        );
+        let bg_req_b2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let bg_op_b2 = ServerRuleOp {
+            reconcile_token: bg_req_b2["reconcileToken"].as_u64(),
+            reconcile_gen: bg_req_b2["reconcileGen"].as_u64(),
+            ..bg_op.clone()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op_b2),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "draft must remain open when rule was not created");
+        assert!(
+            v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "Save must re-enable after two consecutive missing reconciled lists"
+        );
+        let retry_post = v
+            .w
+            .submit_server("Save", &v.ui)
+            .unwrap()
+            .expect("Save must work again once re-enabled");
+        assert_eq!(retry_post["change"]["kind"], "create");
+    }
+    #[test]
+    fn r12_background_delete_reconcile_repairs_selection_without_jumping_accounts_or_local_rules() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let folders: Vec<Value> = ["inbox", "trash", "archive"]
+            .iter()
+            .map(|r| json!({"id": title(r), "name": title(r), "role": r}))
+            .collect();
+        v.store
+            .save_config(
+                "a",
+                &json!({"id":"a","email":"a@x.test","provider":"outlook","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .save_config(
+                "b",
+                &json!({"id":"b","email":"b@x.test","provider":"outlook","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .save_item(
+                "a",
+                "Rules",
+                json!({
+                    "id": "local-1",
+                    "name": "Local First Rule",
+                    "enabled": true,
+                    "conditions": [{"field":"subject","op":"contains","value":"local"}],
+                    "actions": [{"type":"read"}]
+                }),
+            )
+            .unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let a_rules = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [{"id":"a1","displayName":"Acct A Rule","isEnabled":true,"sequence":1}]
+        });
+        let b_rules_before = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [
+                {"id":"b1","displayName":"Acct B Deleted","isEnabled":true,"sequence":1},
+                {"id":"b2","displayName":"Acct B Kept","isEnabled":true,"sequence":2}
+            ]
+        });
+        v.w.server_result("a", Ok(a_rules), &v.ui);
+        v.w.server_result("b", Ok(b_rules_before), &v.ui);
+        v.run(Lane::List);
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+            ..Default::default()
+        };
+
+        // Case 1: Selected rule on account "b" disappears in a background refresh ->
+        // selection moves to account "b"'s header, NEVER jumping to local-1 or account "a".
+        let b1_idx = v.w.entries.iter().position(|e| e.id == "@rules/b/b1").unwrap();
+        v.w.pick(b1_idx, &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/b/b1");
+        v.w.finish_server_rule(
+            "b",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [
+                    {"id":"b2","displayName":"Acct B Kept","isEnabled":true,"sequence":1}
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert_eq!(
+            v.w.row_id, "@rules/b",
+            "background delete of selected rule must select affected account's header, not local rule or another account"
+        );
+        let picked = v.ui.get_picked() as usize;
+        assert_eq!(v.w.entries[picked].id, "@rules/b");
+
+        // Case 2: Another account's rule disappears in a background refresh while "@rules/b/b2" is selected ->
+        // selection stays on "@rules/b/b2".
+        let b2_idx = v.w.entries.iter().position(|e| e.id == "@rules/b/b2").unwrap();
+        v.w.pick(b2_idx, &v.ui).unwrap();
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": []
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert_eq!(
+            v.w.row_id, "@rules/b/b2",
+            "background refresh on another account must not disturb current selection"
+        );
+    }
+    #[test]
+    fn r12_complete_server_rules_job_busy_gate() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let payload = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [{"id":"r1","displayName":"VIP","isEnabled":true,"sequence":1}]
+        });
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+            ..Default::default()
+        };
+        let fg_op = ServerRuleOp {
+            background: false,
+            ..bg_op.clone()
+        };
+        // Background completion must NOT clear busy.
+        v.ui.set_busy(true);
+        let (view, form) = (v.w.view_version, v.w.form_version);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&bg_op),
+            Ok(payload.clone()),
+        );
+        assert!(
+            v.ui.get_busy(),
+            "complete_server_rules_job must NOT clear busy for background refresh"
+        );
+        // Foreground completion MUST clear busy.
+        let (view, form) = (v.w.view_version, v.w.form_version);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&fg_op),
+            Ok(payload),
+        );
+        assert!(
+            !v.ui.get_busy(),
+            "complete_server_rules_job must clear busy for foreground completion"
+        );
+    }
+    #[test]
+    fn r12_rule_checked_treats_not_applied_and_outcome_unknown_as_failure() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let rev = v.w.rule_revision();
+        for reply in [
+            json!({"notApplied": true, "detail": "line 1: unknown test"}),
+            json!({"outcomeUnknown": true, "detail": "Connection timed out"}),
+        ] {
+            v.ui.set_rule_error("".into());
+            let decoded = crate::jobs::checked_reply(reply).map_err(|e| e.to_string());
+            assert!(decoded.is_ok());
+            v.w.rule_checked(Some(rev), decoded, &v.ui);
+            assert!(
+                !v.ui.get_rule_error().is_empty(),
+                "rule_checked must treat typed failure envelopes as check failure, not clear error"
+            );
+        }
+    }
+    #[test]
+    fn r13_managesieve_create_refusal_sets_line_error_and_keeps_save() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle,
+            platform::{WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edited_field = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+        let edited_field_c = edited_field.clone();
+        v.ui.on_change_field(move |idx, _| edited_field_c.set(idx));
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = "if header :contains \"Subject\" \"invoice\" {\r\n  keep;\r\n  redirect \"bob@example.org\";\r\n}";
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "base", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "base").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "create");
+        // Drive the REAL raw ManageSieve refusal through provider::server::execute -> jobs::checked_reply.
+        let raw_classified = crate::provider::test_sieve_create_refusal(
+            r#"NO "line 3: unknown extension""#,
+            &req["change"],
+        );
+        let reply = match raw_classified {
+            Ok(v) => crate::jobs::checked_reply(v).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        assert!(
+            reply.is_ok(),
+            "ManageSieve create refusal must classify to typed Ok(notApplied), got {reply:?}"
+        );
+        let follow = v.w.finish_server_rule("a", None, true, reply, &v.ui);
+        assert!(follow.is_none(), "refused ManageSieve create must NOT trigger background reconcile");
+        let err_idx = v.ui.get_rule_error_index();
+        assert!(
+            err_idx >= 0,
+            "line 3 refusal must highlight the offending field, got index {err_idx}"
+        );
+        let err_text = v.ui.get_rule_error().to_string();
+        assert!(!err_text.is_empty(), "line 3 refusal must set inline rule error");
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            actions.iter().any(|a| a == "Save"),
+            "Save must remain available after a refused create: {actions:?}"
+        );
+        assert!(
+            !v.ui.get_rule_conflict_active(),
+            "refused create must not lock fields read-only"
+        );
+        assert!(
+            !v.ui.get_status().contains("may have been created"),
+            "refused create must not claim it may have been created: {}",
+            v.ui.get_status()
+        );
+        // Verify accessible-description and focus move onto the offending control.
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        let err_label = v.w.fields[err_idx as usize].label.to_string();
+        let matches: Vec<_> = ElementHandle::find_by_accessible_label(&v.ui, &err_label).collect();
+        let offending = matches
+            .iter()
+            .find(|e| e.accessible_description().as_deref() == Some(err_text.as_str()))
+            .unwrap_or_else(|| {
+                let diag: Vec<_> = matches
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.type_name(),
+                            e.accessible_role(),
+                            e.accessible_value(),
+                            e.accessible_description(),
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "offending control {err_label:?} (idx={err_idx}, form={:?}, rule_err={:?}) must expose accessible-description {err_text:?}; found={diag:?}",
+                    v.ui.get_form(),
+                    v.ui.get_rule_error(),
+                )
+            });
+        assert_eq!(
+            offending.accessible_description().as_deref(),
+            Some(err_text.as_str())
+        );
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "X".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "X".into() });
+        update_timers_and_animations();
+        assert_eq!(
+            edited_field.get(),
+            err_idx,
+            "focus must move to offending control {err_idx} on line refusal"
+        );
+    }
+    #[test]
+    fn r13_pending_create_refresh_clears_busy_handles_failure_timeout_locks_edits_clears_details_and_consent() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "VIP Invoices".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "invoice".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let init_bg = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "Microsoft Graph returned HTTP 504.",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .expect("unknown create must request background refresh");
+        let init_token = init_bg["reconcileToken"].as_u64().expect("must include reconcileToken");
+
+        // Item 4: Fields are locked read-only during reconcile so edits cannot be lost.
+        assert!(
+            v.ui.get_rule_conflict_active(),
+            "pending-create reconcile must lock editor fields read-only"
+        );
+        v.w.edit_field(name_idx, "Unsaved Edit During Reconcile".into(), &v.ui);
+        assert_eq!(
+            v.w.fields[name_idx].value.as_str(),
+            "VIP Invoices",
+            "edits while reconciling must be blocked so nothing can be thrown away"
+        );
+
+        // Item 2 & 3: Manual Refresh + failed background list driven through complete_server_rules_job
+        // with busy set beforehand must clear busy, show retryable error, and keep duplicate protection.
+        let retry_req = v
+            .w
+            .submit_server("Refresh", &v.ui)
+            .unwrap()
+            .expect("Refresh during reconcile must emit background list request");
+        assert_eq!(retry_req["backgroundRefresh"], true);
+        let retry_token = retry_req["reconcileToken"].as_u64().expect("Refresh must carry fresh reconcileToken");
+        let retry_gen = retry_req["reconcileGen"].as_u64().expect("Refresh must carry reconcileGen");
+        assert_ne!(retry_token, init_token);
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: Some(retry_token),
+            reconcile_gen: Some(retry_gen),
+            ..Default::default()
+        };
+        v.ui.set_busy(true);
+        let (view, form) = (v.w.view_version, v.w.form_version);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&bg_op),
+            Err("Network offline".into()),
+        );
+        assert!(
+            !v.ui.get_busy(),
+            "complete_server_rules_job must clear busy when pending-create reconcile fails"
+        );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Couldn't check whether the rule was created. Try again.",
+            "failed reconcile must leave Refreshing… and show failure message"
+        );
+        assert!(
+            v.ui.get_status_details().contains("Network offline"),
+            "failed reconcile must preserve failure details"
+        );
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "failed reconcile must keep Save blocked"
+        );
+        assert!(
+            v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"),
+            "failed reconcile must keep Refresh available to retry"
+        );
+
+        // Item 3: Missing completion (timeout) must also recover cleanly and clear busy.
+        let retry_req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let timeout_token = retry_req2["reconcileToken"].as_u64().unwrap();
+        let timeout_gen = retry_req2["reconcileGen"].as_u64().unwrap();
+        assert!(
+            !v.w.timeout_pending_create_reconcile("a", init_token, &v.ui),
+            "stale reconcile token must be ignored"
+        );
+        v.ui.set_busy(true);
+        assert!(
+            v.w.timeout_pending_create_reconcile("a", timeout_token, &v.ui),
+            "matching reconcile timeout must fire"
+        );
+        assert!(!v.ui.get_busy(), "reconcile timeout must clear busy");
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Couldn't check whether the rule was created. Try again."
+        );
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+        // Item 2 & 5: Reconcile finds rule is NOT on server -> clears busy, unlocks fields,
+        // shows clear not-created message, clears BOTH status_details and status_details_open,
+        // and re-enables Save.
+        let retry_req3 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let bg_op3 = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: retry_req3["reconcileToken"].as_u64(),
+            reconcile_gen: retry_req3["reconcileGen"].as_u64().or(Some(timeout_gen)),
+            ..Default::default()
+        };
+        v.ui.set_busy(true);
+        v.ui.set_status_details("Stale 504 detail".into());
+        v.ui.set_status_details_open(true);
+        let (view, form) = (v.w.view_version, v.w.form_version);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&bg_op3),
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+        );
+        assert!(!v.ui.get_busy(), "1st missing-rule reconcile must clear busy");
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+        let retry_req4 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let bg_op4 = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: retry_req4["reconcileToken"].as_u64(),
+            reconcile_gen: retry_req4["reconcileGen"].as_u64().or(Some(timeout_gen)),
+            ..Default::default()
+        };
+        v.ui.set_busy(true);
+        v.ui.set_status_details("Stale 504 detail".into());
+        v.ui.set_status_details_open(true);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&bg_op4),
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+        );
+        assert!(!v.ui.get_busy(), "2nd missing-rule reconcile must clear busy");
+        assert!(
+            !v.ui.get_rule_conflict_active(),
+            "missing-rule reconcile must unlock editor fields"
+        );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "The rule wasn't created. You can save again."
+        );
+        assert!(
+            v.ui.get_status_details().is_empty(),
+            "missing-rule reconcile must clear stale status_details"
+        );
+        assert!(
+            !v.ui.get_status_details_open(),
+            "missing-rule reconcile must close status_details_open"
+        );
+        assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+        // Item 7: Consent during pending create hides Refresh and shows Reconnect.
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let consent_follow = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Ok(json!({
+                "outcomeUnknown": true,
+                "singleActive": false,
+                "scriptId": "",
+                "detail": crate::server_rules::CONSENT,
+                "needsConsent": true,
+                "capabilities": {"graph": true, "reorder": true},
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        assert!(consent_follow.is_none(), "consent pending create must not launch doomed refresh");
+        let consent_actions: Vec<String> =
+            v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            consent_actions.iter().any(|a| a == "Reconnect"),
+            "consent pending create must offer Reconnect: {consent_actions:?}"
+        );
+        assert!(
+            !consent_actions.iter().any(|a| a == "Refresh" || a == "Save"),
+            "consent pending create must hide Refresh and Save: {consent_actions:?}"
+        );
+        let reconnect_job = v
+            .w
+            .submit_server("Reconnect", &v.ui)
+            .unwrap()
+            .expect("Reconnect button must emit Outlook account reconnect request");
+        assert_eq!(reconnect_job["op"], "account");
+        assert_eq!(reconnect_job["body"]["provider"], "outlook");
+        v.w.submit("Cancel", &v.ui).unwrap();
+
+        // Item 6: Untyped raw Err matching CONSENT text does NOT spoof Reconnect dialog.
+        let r_idx = v.ui.get_rows().iter().position(|r| r.title == "Existing").unwrap();
+        v.w.pick(r_idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let _ = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err(crate::server_rules::CONSENT.into()),
+            &v.ui,
+        );
+        assert_ne!(
+            v.ui.get_form().as_str(),
+            "Server rules",
+            "untyped Err text matching CONSENT must NOT open Reconnect dialog"
+        );
+    }
+    #[test]
+    fn r14_stale_untokened_and_older_reconcile_completions_are_ignored_until_current_resolves() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        let base_list = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [existing]
+        });
+        v.w.server_result("a", Ok(base_list.clone()), &v.ui);
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "NoDup Rule".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "nodup".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let req_a = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "HTTP 504",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .expect("must start reconcile A");
+        let tok_a = req_a["reconcileToken"].as_u64().unwrap();
+        let gen = req_a["reconcileGen"].as_u64().unwrap();
+
+        // 1. Untokened stale list without the rule MUST NOT re-enable Save.
+        let untokened = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&untokened), true, Ok(base_list.clone()), &v.ui);
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "untokened stale list must leave Save locked"
+        );
+        assert!(v.ui.get_rule_conflict_active());
+
+        // 2. Time out A, start retry B -> deliver A's late missing, failure, and consent results:
+        //    EVERY ONE of A's late results must be ignored!
+        assert!(v.w.timeout_pending_create_reconcile("a", tok_a, &v.ui));
+        let req_b = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let tok_b = req_b["reconcileToken"].as_u64().unwrap();
+        assert!(tok_b > tok_a);
+        let op_a = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: Some(tok_a),
+            reconcile_gen: Some(gen),
+            ..Default::default()
+        };
+        let op_b = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: Some(tok_b),
+            reconcile_gen: Some(gen),
+            ..Default::default()
+        };
+
+        // Late A missing -> ignored.
+        v.w.finish_server_rule("a", Some(&op_a), true, Ok(base_list.clone()), &v.ui);
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+        assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "progress");
+
+        // Late A failure -> ignored.
+        v.w.finish_server_rule("a", Some(&op_a), true, Err("late A timeout".into()), &v.ui);
+        assert_eq!(
+            v.ui.get_rule_reconcile_kind().as_str(),
+            "progress",
+            "late A failure must not overwrite active retry B"
+        );
+
+        // Late A consent -> ignored.
+        v.w.finish_server_rule(
+            "a",
+            Some(&op_a),
+            true,
+            Ok(json!({
+                "notApplied": true,
+                "needsConsent": true,
+                "detail": crate::server_rules::CONSENT,
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"),
+            "late A consent must not hijack active retry B"
+        );
+        assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "progress");
+
+        // 3. Deliver B's result (1st missing), then a 2nd Refresh -> resolves missing and restores Save!
+        v.w.finish_server_rule("a", Some(&op_b), true, Ok(base_list.clone()), &v.ui);
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+        let req_c = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let op_c = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req_c["reconcileToken"].as_u64(),
+            reconcile_gen: req_c["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&op_c), true, Ok(base_list), &v.ui);
+        assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+        assert!(!v.ui.get_rule_conflict_active());
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "The rule wasn't created. You can save again."
+        );
+
+        // 4. Any list (even untokened) that CONTAINS the created rule safely resolves "found".
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let _ = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "HTTP 504",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .unwrap();
+        v.w.finish_server_rule(
+            "a",
+            Some(&untokened),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [
+                    existing,
+                    {
+                        "id": "r-new",
+                        "displayName": "NoDup Rule",
+                        "isEnabled": true,
+                        "sequence": 2
+                    }
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_form().is_empty(), "found rule in any list safely closes form");
+        assert_eq!(v.w.row_id, "@rules/a/r-new");
+    }
+    #[test]
+    fn r14_reconnect_preserves_pending_create_draft_and_reconciles_found_and_missing() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for found_after_reconnect in [true, false] {
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Existing",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                    "rules": [existing]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+            v.w.edit_field(name_idx, "Consent Rule".into(), &v.ui);
+            if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+                v.w.edit_field(subj_idx, "consent".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let follow = v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": crate::server_rules::CONSENT,
+                    "needsConsent": true,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert!(follow.is_none());
+            // Opus P3: fail_pending_create_reconcile while needs_consent is set keeps consent state & Reconnect.
+            assert!(v.w.fail_pending_create_reconcile("a", "err", &v.ui));
+            assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"));
+            assert!(!v.ui.get_status().contains("Try again"));
+
+            // Failed sign-in keeps pending create draft and consent state.
+            assert!(v.w.begin_sign_in(&v.ui));
+            let form_v = v.w.form_version;
+            assert!(v.w.finish_sign_in(form_v, Err("Browser closed".into()), &v.ui).is_none());
+            assert!(!v.ui.get_form().is_empty(), "failed sign-in must keep draft open");
+            assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"));
+
+            // Cancelled sign-in keeps pending create draft and consent state.
+            assert!(v.w.begin_sign_in(&v.ui));
+            v.w.submit("Cancel", &v.ui).unwrap();
+            assert!(!v.ui.get_form().is_empty(), "cancelling sign-in must keep pending create draft");
+            assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"));
+
+            // Successful sign-in keeps draft, stays locked, and immediately returns a tokened reconcile request!
+            assert!(v.w.begin_sign_in(&v.ui));
+            let form_v = v.w.form_version;
+            let (acc, req) = v
+                .w
+                .finish_sign_in(form_v, Ok(json!({"account": "a"})), &v.ui)
+                .expect("successful reconnect must start reconcile list without closing draft");
+            assert_eq!(acc, "a");
+            assert_eq!(req["backgroundRefresh"], true);
+            assert_eq!(req["change"]["kind"], "list");
+            assert!(!v.ui.get_form().is_empty(), "draft must stay open until reconcile settles");
+            assert!(v.ui.get_rule_conflict_active(), "duplicate protection must stay active");
+            assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"));
+            assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+            let op = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req["reconcileToken"].as_u64(),
+                reconcile_gen: req["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            let rules = if found_after_reconnect {
+                vec![
+                    existing,
+                    json!({"id": "r-consented", "displayName": "Consent Rule", "isEnabled": true, "sequence": 2}),
+                ]
+            } else {
+                vec![existing]
+            };
+            v.w.finish_server_rule(
+                "a",
+                Some(&op),
+                true,
+                Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": rules})),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            if found_after_reconnect {
+                assert!(v.ui.get_form().is_empty(), "found rule must close editor");
+                assert_eq!(v.w.row_id, "@rules/a/r-consented");
+            } else {
+                assert!(!v.ui.get_form().is_empty(), "1st missing rule must keep draft open");
+                assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+                let req_confirm = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+                let op_confirm = ServerRuleOp {
+                    kind: "list".into(),
+                    background: true,
+                    reconcile_token: req_confirm["reconcileToken"].as_u64(),
+                    reconcile_gen: req_confirm["reconcileGen"].as_u64(),
+                    ..Default::default()
+                };
+                v.w.finish_server_rule(
+                    "a",
+                    Some(&op_confirm),
+                    true,
+                    Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": rules})),
+                    &v.ui,
+                );
+                assert!(!v.ui.get_form().is_empty(), "missing rule must keep draft open");
+                assert!(!v.ui.get_rule_conflict_active(), "missing rule must unlock fields");
+                assert_eq!(v.w.fields[name_idx].value.as_str(), "Consent Rule");
+                assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+                let retry = v.w.submit_server("Save", &v.ui).unwrap().expect("Save must work again");
+                assert_eq!(retry["change"]["kind"], "create");
+            }
+        }
+    }
+    #[test]
+    fn r14_focus_moves_on_reconcile_transitions_in_en_and_ar_and_dispatch_bg_never_sets_busy() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            let submitted = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let submitted_c = submitted.clone();
+            v.ui.on_submit(move |a| *submitted_c.borrow_mut() = a.to_string());
+            let changed_idx = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+            let changed_idx_c = changed_idx.clone();
+            v.ui.on_change_field(move |idx, _| changed_idx_c.set(idx));
+
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Existing",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                    "rules": [existing]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+            v.w.edit_field(0, "Focus Rule".into(), &v.ui);
+            if v.w.fields.len() > 1 {
+                v.w.edit_field(1, "focus".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let req1 = v
+                .w
+                .finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "outcomeUnknown": true,
+                        "singleActive": false,
+                        "scriptId": "",
+                        "detail": "HTTP 504",
+                        "needsConsent": false,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                )
+                .unwrap();
+            update_timers_and_animations();
+            assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "progress", "{label}");
+            assert!(!v.ui.get_rule_reconcile_hint().is_empty(), "{label}: lock hint must be set");
+
+            // 1. Entering reconcile focuses Refresh.
+            submitted.borrow_mut().clear();
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+            update_timers_and_animations();
+            assert_eq!(
+                submitted.borrow().as_str(),
+                "Refresh",
+                "{label}: entering reconcile must focus Refresh"
+            );
+
+            // 2. Failure focuses Refresh and non-Refresh action does NOT overwrite the error message.
+            let op1 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req1["reconcileToken"].as_u64(),
+                reconcile_gen: req1["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&op1), true, Err("offline".into()), &v.ui);
+            update_timers_and_animations();
+            assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "error", "{label}");
+            let err_status = v.ui.get_status().to_string();
+            assert!(v.w.submit_server("Save", &v.ui).unwrap().is_none());
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                err_status,
+                "{label}: non-Refresh action must not overwrite failed reconcile status"
+            );
+            submitted.borrow_mut().clear();
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+            update_timers_and_animations();
+            assert_eq!(
+                submitted.borrow().as_str(),
+                "Refresh",
+                "{label}: failure must focus Refresh"
+            );
+
+            // 3. Starting Refresh clears stale Details AND real main::dispatch does NOT set busy!
+            v.ui.set_status_details("Stale offline error".into());
+            v.ui.set_status_details_open(true);
+            let refresh_res = v.w.submit_server("Refresh", &v.ui);
+            assert!(v.ui.get_status_details().is_empty(), "{label}: Refresh must clear stale details");
+            assert!(!v.ui.get_status_details_open(), "{label}: Refresh must close details");
+            let status_before_dispatch = v.ui.get_status().to_string();
+            let dispatched = crate::dispatch_for_test(&mut v.w, &v.ui, refresh_res)
+                .expect("dispatch must submit background refresh to provider queue");
+            assert_eq!(dispatched["backgroundRefresh"], true);
+            assert!(
+                !v.ui.get_busy(),
+                "{label}: main::dispatch must NOT set busy for backgroundRefresh"
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                status_before_dispatch,
+                "{label}: main::dispatch must NOT overwrite Refreshing… with Working..."
+            );
+
+            // 4. Timeout focuses Refresh.
+            let tok2 = dispatched["reconcileToken"].as_u64().unwrap();
+            assert!(v.w.timeout_pending_create_reconcile("a", tok2, &v.ui));
+            update_timers_and_animations();
+            submitted.borrow_mut().clear();
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+            update_timers_and_animations();
+            assert_eq!(
+                submitted.borrow().as_str(),
+                "Refresh",
+                "{label}: timeout must focus Refresh"
+            );
+
+            // 5. Missing rule (two consecutive missing lists) focuses first editable field (i == 0).
+            let req3 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op3 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req3["reconcileToken"].as_u64(),
+                reconcile_gen: req3["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule(
+                "a",
+                Some(&op3),
+                true,
+                Ok(json!({
+                    "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                    "rules": [existing]
+                })),
+                &v.ui,
+            );
+            let req4 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op4 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req4["reconcileToken"].as_u64(),
+                reconcile_gen: req4["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule(
+                "a",
+                Some(&op4),
+                true,
+                Ok(json!({
+                    "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                    "rules": [existing]
+                })),
+                &v.ui,
+            );
+            update_timers_and_animations();
+            assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "", "{label}");
+            changed_idx.set(-1);
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Q".into() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "Q".into() });
+            update_timers_and_animations();
+            assert_eq!(
+                changed_idx.get(),
+                0,
+                "{label}: missing-rule reconcile must focus first editable field"
+            );
+
+            // 6. Consent during pending create focuses Reconnect.
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let _ = v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": crate::server_rules::CONSENT,
+                    "needsConsent": true,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            update_timers_and_animations();
+            assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "warning", "{label}");
+            submitted.borrow_mut().clear();
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+            update_timers_and_animations();
+            assert_eq!(
+                submitted.borrow().as_str(),
+                "Reconnect",
+                "{label}: consent reconcile must focus Reconnect"
+            );
+
+            // 7. Contrast: real main::dispatch DOES set busy for a foreground server-rules request.
+            let fg_dispatched = crate::dispatch_for_test(
+                &mut v.w,
+                &v.ui,
+                Ok(Some(json!({"op": "server-rules", "account": "a", "change": {"kind": "list"}}))),
+            );
+            assert!(fg_dispatched.is_some());
+            assert!(v.ui.get_busy(), "{label}: foreground dispatch with open form must set busy");
+        }
+    }
+    #[test]
+    fn r15_confirmed_create_reload_failure_retains_id_and_never_reenables_save_on_missing_list() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Lag Rule",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        let base_list = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [existing]
+        });
+        v.w.server_result("a", Ok(base_list.clone()), &v.ui);
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "Lag Rule".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "lag".into(), &v.ui);
+        }
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "create");
+
+        // Real provider path: POST succeeds returning id "r-confirmed-42", then reload GET fails.
+        let raw = crate::provider::test_create_confirmed_reload_fail(
+            Some("r-confirmed-42"),
+            "Microsoft Graph returned HTTP 503.",
+            &req["change"],
+        )
+        .unwrap();
+        assert_eq!(raw["createConfirmed"], true);
+        assert_eq!(raw["createdId"], "r-confirmed-42");
+        assert!(raw.get("outcomeUnknown").is_none());
+        let decoded = crate::jobs::checked_reply(raw).map_err(|e| e.to_string());
+        assert!(decoded.is_ok());
+
+        let bg_req = v
+            .w
+            .finish_server_rule("a", None, true, decoded, &v.ui)
+            .expect("confirmed create with failed reload must start reconcile list");
+        assert_eq!(bg_req["backgroundRefresh"], true);
+        assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "progress");
+        assert!(
+            v.ui.get_rule_reconcile_text().contains("Rule created"),
+            "must tell user rule was created: {}",
+            v.ui.get_rule_reconcile_text()
+        );
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "Save must be blocked after confirmed create"
+        );
+
+        // Reconcile list arrives WITHOUT "r-confirmed-42" (server visibility lag),
+        // even containing an older same-named rule "r-old".
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: bg_req["reconcileToken"].as_u64(),
+            reconcile_gen: bg_req["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&bg_op), true, Ok(base_list), &v.ui);
+        assert!(!v.ui.get_form().is_empty(), "form must stay open while waiting for confirmed id");
+        assert!(
+            v.ui.get_rule_conflict_active(),
+            "fields must stay locked after confirmed create even if list temporarily omits it"
+        );
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "Save must NEVER re-enable for a confirmed create when list omits the new id"
+        );
+        assert!(
+            v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"),
+            "Refresh must stay available"
+        );
+        assert!(
+            v.w.submit_server("Save", &v.ui).unwrap().is_none(),
+            "second Save must not be possible after confirmed create"
+        );
+        assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "warning");
+        assert!(
+            v.ui.get_rule_reconcile_text().contains("hasn't appeared on the server yet"),
+            "must report pending appearance, got: {}",
+            v.ui.get_rule_reconcile_text()
+        );
+
+        // Next Refresh returns the created rule by its retained id (even with normalized name) -> closes and selects!
+        let retry_req = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let retry_op = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: retry_req["reconcileToken"].as_u64(),
+            reconcile_gen: retry_req["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&retry_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [
+                    existing,
+                    {
+                        "id": "r-confirmed-42",
+                        "displayName": "Lag Rule (server normalized)",
+                        "isEnabled": true,
+                        "sequence": 2
+                    }
+                ]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_form().is_empty(), "finding confirmed id must close editor");
+        assert_eq!(v.w.row_id, "@rules/a/r-confirmed-42");
+    }
+    #[test]
+    fn r15_expired_cache_on_save_does_not_falsely_match_existing_same_named_rule() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for remove_cache in [false, true] {
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-existing-vip",
+                "displayName": "VIP",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            let list_with_only_old = json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            });
+            v.w.server_result("a", Ok(list_with_only_old.clone()), &v.ui);
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+
+            // Cache expires (>300s) or is evicted before user clicks Save!
+            v.w.expire_server_cache("a", remove_cache);
+
+            let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+            v.w.edit_field(name_idx, "VIP".into(), &v.ui);
+            if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+                v.w.edit_field(subj_idx, "new-vip".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let bg_req = v
+                .w
+                .finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "outcomeUnknown": true,
+                        "singleActive": false,
+                        "scriptId": "",
+                        "detail": "Microsoft Graph returned HTTP 504.",
+                        "needsConsent": false,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                )
+                .expect("uncertain create must trigger reconcile");
+
+            // Reconcile list contains ONLY the pre-existing same-named rule "r-existing-vip".
+            let bg_op = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: bg_req["reconcileToken"].as_u64(),
+                reconcile_gen: bg_req["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&bg_op), true, Ok(list_with_only_old.clone()), &v.ui);
+            assert!(
+                !v.ui.get_form().is_empty(),
+                "remove_cache={remove_cache}: old same-named rule must NOT falsely close form after cache expiry"
+            );
+            let bg_req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let bg_op2 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: bg_req2["reconcileToken"].as_u64(),
+                reconcile_gen: bg_req2["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&bg_op2), true, Ok(list_with_only_old), &v.ui);
+            assert!(
+                !v.ui.get_form().is_empty(),
+                "remove_cache={remove_cache}: 2nd list with only old same-named rule must NOT falsely close form"
+            );
+            assert!(
+                !v.ui.get_rule_conflict_active(),
+                "remove_cache={remove_cache}: missing new rule must unlock editor fields"
+            );
+            assert!(
+                v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "remove_cache={remove_cache}: Save must be restored when only old rule exists"
+            );
+            assert_eq!(v.w.fields[name_idx].value.as_str(), "VIP");
+        }
+    }
+    #[test]
+    fn r15_passive_background_validation_does_not_steal_focus_while_explicit_save_does() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edited_field = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+        let edited_field_c = edited_field.clone();
+        v.ui.on_change_field(move |idx, _| edited_field_c.set(idx));
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = concat!(
+            "require [\"vacation\",\"vacation-seconds\",\"fileinto\"];\n",
+            "if header :contains \"Subject\" \"r1\" { fileinto \"A\"; }\n",
+            "if header :contains \"Subject\" \"r2\" { fileinto \"B\"; }\n",
+            "if header :contains \"Subject\" \"r3\" { fileinto \"C\"; }\n",
+            "if header :contains \"Subject\" \"r4\" { fileinto \"D\"; }\n",
+            "if header :contains \"Subject\" \"r5\" { fileinto \"E\"; }\n",
+            "vacation :seconds 3600 \"out\";\n"
+        );
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "vacation vacation-seconds fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "ooo", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "ooo").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        let name_idx = v.w.fields.iter().position(|f| f.label.trim() == "Rule name").unwrap();
+        let num_idx = v.w.fields.iter().position(|f| f.label.trim() == "Interval").unwrap();
+        let name_label = v.w.fields[name_idx].label.to_string();
+
+        // Leave an invalid number in Interval, then move focus to Rule name.
+        v.w.edit_field(num_idx, "abc".into(), &v.ui);
+        let rev = v.w.rule_edited(num_idx as i32, &v.ui).unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        let name_el = ElementHandle::find_by_accessible_label(&v.ui, &name_label)
+            .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::TextInput))
+            .expect("Rule name LineEdit must exist");
+        name_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        let name_y_before = name_el.absolute_position().y;
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "A".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "A".into() });
+        update_timers_and_animations();
+        assert_eq!(edited_field.get(), name_idx as i32, "Rule name must hold focus before passive check");
+
+        // Trigger the 3.5s passive validation (both local collect error and async rule_checked error).
+        let _ = v.w.rule_check(rev, &v.ui);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(v.ui.get_rule_error_index(), num_idx as i32, "passive validation must highlight invalid number");
+        assert!(!v.ui.get_rule_error().is_empty());
+        assert!(
+            (name_el.absolute_position().y - name_y_before).abs() < 0.5,
+            "passive local validation must NOT scroll viewport (before={name_y_before}, after={})",
+            name_el.absolute_position().y
+        );
+
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "B".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "B".into() });
+        update_timers_and_animations();
+        assert_eq!(
+            edited_field.get(),
+            name_idx as i32,
+            "passive local validation must NOT steal focus from Rule name"
+        );
+
+        let _ = v.w.rule_checked(Some(rev), Err(r#"NO "line 7: '3600' invalid""#.into()), &v.ui);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(
+            v.ui.get_rule_error_index(),
+            num_idx as i32,
+            "passive async rule_checked must still highlight offending field"
+        );
+        assert!(
+            (name_el.absolute_position().y - name_y_before).abs() < 0.5,
+            "passive async rule_checked must NOT scroll viewport (before={name_y_before}, after={})",
+            name_el.absolute_position().y
+        );
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "C".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "C".into() });
+        update_timers_and_animations();
+        assert_eq!(
+            edited_field.get(),
+            name_idx as i32,
+            "passive async rule_checked must NOT steal focus from Rule name"
+        );
+
+        // Contrast: explicit Save DOES scroll viewport and move focus to the offending number field.
+        assert!(v.w.submit_server("Save", &v.ui).is_err());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(
+            name_el.absolute_position().y < name_y_before - 50.0,
+            "explicit Save must scroll viewport to off-screen offending field (before={name_y_before}, after={})",
+            name_el.absolute_position().y
+        );
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "9".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "9".into() });
+        update_timers_and_animations();
+        assert_eq!(
+            edited_field.get(),
+            num_idx as i32,
+            "explicit Save must move focus to offending Interval field"
+        );
+    }
+    #[test]
+    fn r15_reconcile_live_region_recovery_descriptions_per_state_hints_and_stable_height_en_and_ar() {
+        use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Existing",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                    "rules": [existing]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+
+            let slot_height = |ui: &Desktop| -> f32 {
+                ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
+                    .next()
+                    .expect("rule-status-slot must exist")
+                    .size()
+                    .height
+            };
+            let live_el = |ui: &Desktop| -> ElementHandle {
+                ElementHandle::find_by_element_id(ui, "Desktop::rule-status-live")
+                    .next()
+                    .expect("rule-status-live must exist")
+            };
+
+            // State 0: ordinary empty editor.
+            let h_ordinary = slot_height(&v.ui);
+            assert!(h_ordinary >= 70.0, "{label}: reserved status slot too short: {h_ordinary}");
+            assert_eq!(
+                live_el(&v.ui).accessible_live_region(),
+                Some(AccessibleLiveness::Polite),
+                "{label}: reconcile status region must be a polite live region"
+            );
+
+            // State 1: progress (uncertain create).
+            v.w.edit_field(0, "Live Rule".into(), &v.ui);
+            if v.w.fields.len() > 1 {
+                v.w.edit_field(1, "live".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let req1 = v
+                .w
+                .finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "outcomeUnknown": true,
+                        "singleActive": false,
+                        "scriptId": "",
+                        "detail": "HTTP 504",
+                        "needsConsent": false,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                )
+                .unwrap();
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+            let check_slot_height = |ui: &Desktop, state: &str, h_state: f32| {
+                if lang == crate::i18n::Lang::En {
+                    assert!(
+                        (h_state - h_ordinary).abs() < 0.5,
+                        "{label}: status slot height changed on {state}: ordinary={h_ordinary} {state}={h_state}"
+                    );
+                } else {
+                    assert!(
+                        h_state >= h_ordinary - 0.5,
+                        "{label}: status slot shrank on {state}: ordinary={h_ordinary} {state}={h_state}"
+                    );
+                }
+                let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot").next().unwrap();
+                let slot_top = slot.absolute_position().y;
+                let slot_bottom = slot_top + slot.size().height;
+                let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary").next().unwrap();
+                let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint").next().unwrap();
+                assert!(
+                    primary.absolute_position().y >= slot_top - 0.5
+                        && hint.absolute_position().y + hint.size().height <= slot_bottom + 0.5,
+                    "{label}/{state}: labels overflow slot (slot={slot_top}..{slot_bottom}, primary={}..{}, hint={}..{})",
+                    primary.absolute_position().y,
+                    primary.absolute_position().y + primary.size().height,
+                    hint.absolute_position().y,
+                    hint.absolute_position().y + hint.size().height,
+                );
+                let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(actions_top.is_finite(), "{label}/{state}: modal action buttons must be present");
+                assert!(
+                    slot_bottom <= actions_top + 0.5,
+                    "{label}/{state}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                );
+            };
+            let h_progress = slot_height(&v.ui);
+            check_slot_height(&v.ui, "progress", h_progress);
+            let prog_hint = v.ui.get_rule_reconcile_hint().to_string();
+            let prog_expected = format!("{} {}", v.ui.get_rule_reconcile_text(), prog_hint);
+            assert_eq!(
+                prog_hint,
+                crate::i18n::tr_str("Editing is paused while Bareed checks whether the rule was created."),
+                "{label}: progress lock hint mismatch"
+            );
+            assert_eq!(live_el(&v.ui).accessible_label().as_deref(), Some(prog_expected.as_str()));
+            let modal_action = |ui: &Desktop, lbl: &str| -> ElementHandle {
+                ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
+                    .find(|e| {
+                        e.accessible_role() == Some(AccessibleRole::Button)
+                            && e.accessible_label().as_deref() == Some(lbl)
+                    })
+                    .unwrap_or_else(|| panic!("{label}: modal action button {lbl:?} must exist"))
+            };
+            let refresh_lbl = crate::i18n::tr_str("Refresh");
+            let refresh_prog = modal_action(&v.ui, &refresh_lbl);
+            assert_eq!(
+                refresh_prog.accessible_description().as_deref(),
+                Some(prog_expected.as_str()),
+                "{label}: Refresh button must carry progress status + hint description"
+            );
+
+            // State 2: failure + collapsed Details.
+            let op1 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req1["reconcileToken"].as_u64(),
+                reconcile_gen: req1["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&op1), true, Err("HTTP 503 Service Unavailable".into()), &v.ui);
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+            let h_error = slot_height(&v.ui);
+            check_slot_height(&v.ui, "error+Details", h_error);
+            let err_hint = v.ui.get_rule_reconcile_hint().to_string();
+            assert_ne!(err_hint, prog_hint, "{label}: error lock hint must differ from progress checking hint");
+            assert_eq!(
+                err_hint,
+                crate::i18n::tr_str("Editing is paused until Refresh confirms whether the rule was created."),
+                "{label}: error lock hint mismatch"
+            );
+            let err_expected = format!("{} {}", v.ui.get_rule_reconcile_text(), err_hint);
+            assert_eq!(live_el(&v.ui).accessible_label().as_deref(), Some(err_expected.as_str()));
+            let refresh_err = modal_action(&v.ui, &refresh_lbl);
+            assert_eq!(
+                refresh_err.accessible_description().as_deref(),
+                Some(err_expected.as_str()),
+                "{label}: Refresh button description must update to failure status + error hint"
+            );
+
+            // State 3: consent (warning).
+            let req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op2 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req2["reconcileToken"].as_u64(),
+                reconcile_gen: req2["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule(
+                "a",
+                Some(&op2),
+                true,
+                Ok(json!({
+                    "notApplied": true,
+                    "needsConsent": true,
+                    "detail": crate::server_rules::CONSENT,
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+            let h_consent = slot_height(&v.ui);
+            check_slot_height(&v.ui, "consent", h_consent);
+            let consent_hint = v.ui.get_rule_reconcile_hint().to_string();
+            assert_eq!(
+                consent_hint,
+                crate::i18n::tr_str("Editing is paused until you reconnect and Bareed checks whether the rule was created."),
+                "{label}: consent lock hint mismatch"
+            );
+            let consent_expected = format!("{} {}", v.ui.get_rule_reconcile_text(), consent_hint);
+            assert_eq!(live_el(&v.ui).accessible_label().as_deref(), Some(consent_expected.as_str()));
+            let reconnect_lbl = crate::i18n::tr_str("Reconnect");
+            let reconnect_btn = modal_action(&v.ui, &reconnect_lbl);
+            assert_eq!(
+                reconnect_btn.accessible_description().as_deref(),
+                Some(consent_expected.as_str()),
+                "{label}: Reconnect button must carry consent status + reconnect hint description"
+            );
+        }
+    }
+    #[test]
+    fn r15_late_error_and_consent_after_timeout_are_ignored_without_stealing_focus_or_details() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        let base_list = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [existing]
+        });
+        v.w.server_result("a", Ok(base_list.clone()), &v.ui);
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Timeout Rule".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "timeout".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let req_a = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "HTTP 504",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .unwrap();
+        let tok_a = req_a["reconcileToken"].as_u64().unwrap();
+        let gen = req_a["reconcileGen"].as_u64().unwrap();
+        let op_a = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: Some(tok_a),
+            reconcile_gen: Some(gen),
+            ..Default::default()
+        };
+
+        // 30s timeout fires -> clears active reconcile_token while keeping reconcile_floor.
+        assert!(v.w.timeout_pending_create_reconcile("a", tok_a, &v.ui));
+        let tick_after_timeout = v.ui.get_form_focus_tick();
+        v.ui.set_status_details("Sentinel details".into());
+
+        // 1. Late error for timed-out tok_a MUST be ignored (no focus jump, no Details overwrite).
+        v.w.finish_server_rule("a", Some(&op_a), true, Err("late socket reset".into()), &v.ui);
+        assert_eq!(
+            v.ui.get_form_focus_tick(),
+            tick_after_timeout,
+            "late error after timeout must not steal focus"
+        );
+        assert_eq!(
+            v.ui.get_status_details().as_str(),
+            "Sentinel details",
+            "late error after timeout must not rewrite Details"
+        );
+
+        // 2. Late consent for timed-out tok_a MUST be ignored (no focus jump, no Reconnect hijack).
+        v.w.finish_server_rule(
+            "a",
+            Some(&op_a),
+            true,
+            Ok(json!({
+                "notApplied": true,
+                "needsConsent": true,
+                "detail": crate::server_rules::CONSENT,
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        assert_eq!(
+            v.ui.get_form_focus_tick(),
+            tick_after_timeout,
+            "late consent after timeout must not steal focus"
+        );
+        assert!(
+            v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"),
+            "late consent after timeout must not switch actions to Reconnect"
+        );
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"));
+
+        // 3. Contrast: late successful list for tok_a (>= floor) WITHOUT the rule counts as 1st missing check,
+        // and a 2nd Refresh missing check resolves missing and restores Save.
+        v.w.finish_server_rule("a", Some(&op_a), true, Ok(base_list.clone()), &v.ui);
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "1st missing list keeps Save locked pending 2nd confirmation"
+        );
+        let req_b = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let op_b = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req_b["reconcileToken"].as_u64(),
+            reconcile_gen: req_b["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&op_b), true, Ok(base_list), &v.ui);
+        assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+        assert!(!v.ui.get_rule_conflict_active());
+    }
+    #[test]
+    fn r16_successful_but_stale_reload_enters_confirmed_pending_appearance_and_selects_without_editor() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let cases = [
+            (
+                "outlook",
+                json!({"graph": true, "reorder": true, "singleActive": false}),
+                json!({"id": "r-old", "displayName": "Old", "isEnabled": true, "sequence": 1, "conditions": {"subjectContains": ["old"]}, "actions": {"markAsRead": true}}),
+                "r-graph-stale",
+                json!({"id": "r-graph-stale", "displayName": "Lag Rule", "isEnabled": true, "sequence": 2, "conditions": {"subjectContains": ["lag"]}, "actions": {"markAsRead": true}}),
+            ),
+            (
+                "proton-native",
+                json!({"sieve": "fileinto", "singleActive": false, "checkScript": true}),
+                json!({"ID": "pf-old", "Name": "Old", "Status": 1, "Sieve": "keep;", "Version": 2, "Priority": 1}),
+                "pf-stale-1",
+                json!({"ID": "pf-stale-1", "Name": "Lag Rule", "Status": 1, "Sieve": "keep;", "Version": 2, "Priority": 2}),
+            ),
+            (
+                "imap",
+                json!({"sieve": "fileinto", "singleActive": true, "checkScript": true}),
+                json!({"id": "old", "enabled": false, "script": "keep;", "structured": true}),
+                "lag-script",
+                json!({"id": "lag-script", "enabled": false, "script": "keep;", "structured": true}),
+            ),
+        ];
+        for (provider, caps, existing, new_id, new_rule) in cases {
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!(provider);
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = provider.into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({"capabilities": caps, "rules": [existing]})),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+            v.w.edit_field(name_idx, if provider == "imap" { new_id } else { "Lag Rule" }.into(), &v.ui);
+            for i in 0..v.w.fields.len() {
+                if i != name_idx && !v.w.fields[i].heading && v.w.fields[i].choices.row_count() == 0 && v.w.fields[i].value.is_empty() {
+                    v.w.edit_field(i, "lag".into(), &v.ui);
+                }
+            }
+            let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(req["change"]["kind"], "create", "{provider}");
+
+            // Immediate reload succeeds with a STALE list lacking `new_id`, while carrying createdId.
+            let follow = v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "created": true,
+                    "createdId": new_id,
+                    "capabilities": caps,
+                    "rules": [existing],
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert!(follow.is_none(), "{provider}: stale reload waits for user Refresh");
+            assert!(!v.ui.get_form().is_empty(), "{provider}: stale reload must NOT close editor");
+            assert!(v.ui.get_rule_conflict_active(), "{provider}: stale reload must lock fields");
+            assert!(
+                !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "{provider}: Save must be locked on stale confirmed create"
+            );
+            assert!(
+                v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"),
+                "{provider}: Refresh must be shown"
+            );
+            assert!(
+                v.ui.get_form_actions().iter().any(|a| a.as_str() == "Cancel"),
+                "{provider}: Cancel must be shown"
+            );
+            assert!(
+                v.w.submit_server("Save", &v.ui).unwrap().is_none(),
+                "{provider}: duplicate Save must be blocked"
+            );
+            assert_eq!(v.ui.get_rule_reconcile_kind().as_str(), "warning", "{provider}");
+            assert!(
+                v.ui.get_rule_reconcile_text().contains("hasn't appeared on the server yet"),
+                "{provider}: unexpected reconcile text: {}",
+                v.ui.get_rule_reconcile_text()
+            );
+
+            // User clicks Refresh and receives list containing `new_id` -> closes and selects it.
+            let refresh_req = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: refresh_req["reconcileToken"].as_u64(),
+                reconcile_gen: refresh_req["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule(
+                "a",
+                Some(&op),
+                true,
+                Ok(json!({"capabilities": caps, "rules": [existing, new_rule]})),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            assert!(v.ui.get_form().is_empty(), "{provider}: appearing id must close editor");
+            assert_eq!(v.w.row_id, format!("@rules/a/{new_id}"), "{provider}");
+
+            // P3-b: Confirmed create reply arriving with NO editor pending selects the created rule.
+            v.w.row_id = "@rules/a".into();
+            v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "created": true,
+                    "createdId": new_id,
+                    "capabilities": caps,
+                    "rules": [existing, new_rule],
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            assert_eq!(
+                v.w.row_id,
+                format!("@rules/a/{new_id}"),
+                "{provider}: confirmed create without pending editor must select created rule"
+            );
+        }
+    }
+    #[test]
+    fn r16_arabic_wrapped_confirmed_error_with_details_fits_slot_without_overlapping_actions() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.ui.window().set_size(slint::PhysicalSize::new(640, 760));
+        v.ui.show().unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        v.w.server_result(
+            "a",
+            Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": [existing]})),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "AR Rule".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "ar".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let req = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "createConfirmed": true,
+                    "createdId": "r-ar-err",
+                    "detail": "HTTP 503 Service Unavailable",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .unwrap();
+        let op = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req["reconcileToken"].as_u64(),
+            reconcile_gen: req["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&op), true, Err("HTTP 503 Service Unavailable".into()), &v.ui);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        assert!(!v.ui.get_status_details().is_empty(), "Details button must be visible");
+        let slot = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-slot")
+            .next()
+            .expect("rule-status-slot must exist");
+        let primary = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-primary")
+            .next()
+            .expect("rule-status-primary must exist");
+        let hint = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-hint")
+            .next()
+            .expect("rule-status-hint must exist");
+        let slot_top = slot.absolute_position().y;
+        let slot_h = slot.size().height;
+        let slot_bottom = slot_top + slot_h;
+        let inner_h = primary.size().height + hint.size().height + 2.0;
+        assert!(
+            inner_h <= slot_h + 0.5,
+            "AR wrapped confirmed-error inner height ({inner_h}) must fit inside slot height ({slot_h})"
+        );
+        assert!(
+            primary.absolute_position().y >= slot_top - 0.5
+                && hint.absolute_position().y + hint.size().height <= slot_bottom + 0.5,
+            "AR labels spill outside slot: slot={slot_top}..{slot_bottom}, primary={}..{}, hint={}..{}",
+            primary.absolute_position().y,
+            primary.absolute_position().y + primary.size().height,
+            hint.absolute_position().y,
+            hint.absolute_position().y + hint.size().height
+        );
+        let actions_top = ElementHandle::find_by_element_id(&v.ui, "Desktop::form-action-btn")
+            .map(|e| e.absolute_position().y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(actions_top.is_finite(), "modal action buttons must be present");
+        assert!(
+            slot_bottom <= actions_top + 0.5,
+            "AR status slot bottom ({slot_bottom}) must not overlap action row ({actions_top})"
+        );
+    }
+    #[test]
+    fn r16_reconnect_shows_sign_in_progress_and_errors_keeps_confirmed_wording_and_skips_countdown_chatter_en_ar() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            for dark in [false, true] {
+                let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
+                let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+                let mut v = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&v.ui);
+                v.ui.set_dark(dark);
+                let mut cfg = v.store.config("a").unwrap();
+                cfg["provider"] = json!("outlook");
+                v.store.save_config("a", &cfg).unwrap();
+                v.w.accounts[0].provider = "outlook".into();
+                let win_size = if lang == crate::i18n::Lang::Ar {
+                    slint::PhysicalSize::new(640, 760)
+                } else {
+                    slint::PhysicalSize::new(1100, 820)
+                };
+                v.ui.window().set_size(win_size);
+                v.ui.show().unwrap();
+                let assert_reconnect_geometry = |ui: &Desktop, phase: &str| {
+                    let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
+                        .next()
+                        .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-slot must exist"));
+                    let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary")
+                        .next()
+                        .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-primary must exist"));
+                    let sign_in = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-sign-in")
+                        .next()
+                        .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-sign-in must exist"));
+                    let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint")
+                        .next()
+                        .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-hint must exist"));
+                    let slot_top = slot.absolute_position().y;
+                    let slot_bottom = slot_top + slot.size().height;
+                    let p_top = primary.absolute_position().y;
+                    let p_bottom = p_top + primary.size().height;
+                    let s_top = sign_in.absolute_position().y;
+                    let s_bottom = s_top + sign_in.size().height;
+                    let h_top = hint.absolute_position().y;
+                    let h_bottom = h_top + hint.size().height;
+                    assert!(
+                        p_top >= slot_top - 0.5
+                            && p_bottom <= s_top + 0.5
+                            && s_bottom <= h_top + 0.5
+                            && h_bottom <= slot_bottom + 0.5,
+                        "{label}/{phase}: reconnect labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
+                    );
+                    let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
+                        .map(|e| e.absolute_position().y)
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(actions_top.is_finite(), "{label}/{phase}: modal action buttons must be present");
+                    assert!(
+                        slot_bottom <= actions_top + 0.5,
+                        "{label}/{phase}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                    );
+                };
+                v.command("Rules").unwrap();
+                v.run(Lane::List);
+                let existing = json!({
+                    "id": "r-old",
+                    "displayName": "Existing",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["old"]},
+                    "actions": {"markAsRead": true}
+                });
+                v.w.server_result(
+                    "a",
+                    Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": [existing]})),
+                    &v.ui,
+                );
+                v.run(Lane::List);
+                let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+                v.w.pick(hdr_idx, &v.ui).unwrap();
+                v.command("New").unwrap();
+                v.w.edit_field(0, "Consent Created".into(), &v.ui);
+                if v.w.fields.len() > 1 {
+                    v.w.edit_field(1, "cc".into(), &v.ui);
+                }
+                let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+                let _ = v.w.finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "createConfirmed": true,
+                        "createdId": "r-conf-consent",
+                        "detail": crate::server_rules::CONSENT,
+                        "needsConsent": true,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                );
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+
+                let confirmed_consent =
+                    crate::i18n::tr_str("Rule created. Reconnect this account to refresh server rules.");
+                assert_eq!(
+                    v.ui.get_rule_reconcile_text().as_str(),
+                    confirmed_consent,
+                    "{label}: confirmed create consent must state that the rule was created"
+                );
+
+                // Begin Reconnect -> browser progress is visibly shown in the slot and announced once.
+                assert!(v.w.begin_sign_in(&v.ui));
+                let form_v = v.w.form_version;
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+                let sign_in_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: sign-in progress must be visible inside rule-status-slot"));
+                assert!(sign_in_el.size().height > 0.0, "{label}: sign-in label must have non-zero height");
+                assert_reconnect_geometry(&v.ui, "reconnect-progress");
+                let waiting = crate::i18n::tr_str("Waiting for sign-in in your browser. Choose Cancel to stop.");
+                assert_eq!(v.ui.get_sign_in_status().as_str(), waiting, "{label}");
+                let live_waiting = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
+                    .next()
+                    .unwrap()
+                    .accessible_label()
+                    .unwrap_or_default();
+                assert!(
+                    live_waiting.contains(&confirmed_consent) && live_waiting.contains(&waiting),
+                    "{label}: live region must include confirmed headline and sign-in instruction, got: {live_waiting:?}"
+                );
+
+                // Countdown ticks update visible status every second but announce ONCE (no per-second chatter).
+                crate::update_sign_in_countdown(&v.ui, 12);
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+                assert_reconnect_geometry(&v.ui, "reconnect-countdown");
+                assert!(v.ui.get_sign_in_status().contains("12"), "{label}");
+                let checking_once =
+                    crate::i18n::tr_str("Browser sign-in received. Checking your mailbox...");
+                let live_tick_12 = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
+                    .next()
+                    .unwrap()
+                    .accessible_label()
+                    .unwrap_or_default();
+                assert!(
+                    live_tick_12.contains(&confirmed_consent) && live_tick_12.contains(&checking_once),
+                    "{label}: live region must announce checking state once, got: {live_tick_12:?}"
+                );
+                assert!(
+                    !live_tick_12.contains("12"),
+                    "{label}: live region must not embed countdown seconds: {live_tick_12:?}"
+                );
+
+                crate::update_sign_in_countdown(&v.ui, 11);
+                crate::update_sign_in_countdown(&v.ui, 10);
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+                assert!(v.ui.get_sign_in_status().contains("10"), "{label}");
+                let live_tick_10 = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
+                    .next()
+                    .unwrap()
+                    .accessible_label()
+                    .unwrap_or_default();
+                assert_eq!(
+                    live_tick_10, live_tick_12,
+                    "{label}: countdown ticks must NOT change live-region announcement"
+                );
+
+                // Auth failure during Reconnect is visibly shown and announced alongside confirmed headline.
+                assert!(v.w.finish_sign_in(form_v, Err("Browser closed".into()), &v.ui).is_none());
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+                let err_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: sign-in error must be visible inside rule-status-slot"));
+                assert!(err_el.size().height > 0.0, "{label}");
+                assert_reconnect_geometry(&v.ui, "reconnect-failure");
+                assert_eq!(v.ui.get_rule_reconcile_text().as_str(), confirmed_consent, "{label}");
+                let live_err = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
+                    .next()
+                    .unwrap()
+                    .accessible_label()
+                    .unwrap_or_default();
+                assert!(
+                    live_err.contains(&confirmed_consent) && live_err.contains("Browser closed"),
+                    "{label}: live region must announce auth failure alongside confirmed headline, got: {live_err:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r16_rebuilding_fields_after_prior_explicit_save_error_does_not_steal_focus_on_passive_error() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edited_field = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+        let edited_field_c = edited_field.clone();
+        v.ui.on_change_field(move |idx, _| edited_field_c.set(idx));
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = r#"require ["vacation","vacation-seconds"]; vacation :seconds 3600 "out";"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "vacation vacation-seconds fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "ooo", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "ooo").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        let name_idx = v.w.fields.iter().position(|f| f.label.trim() == "Rule name").unwrap();
+        let num_idx = v.w.fields.iter().position(|f| f.label.trim() == "Interval").unwrap();
+        let name_label = v.w.fields[name_idx].label.to_string();
+
+        // 1. Trigger an earlier explicit Save error on Rule name (y=0, stays scrolled at top) ->
+        // consumes one-shot focus flag while leaving rule_error_focus > 0.
+        v.w.edit_field(name_idx, "".into(), &v.ui);
+        assert!(v.w.submit_server("Save", &v.ui).is_err());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(v.ui.get_rule_error_focus() > 0);
+        assert!(
+            !v.ui.get_rule_error_focus_pending(),
+            "one-shot focus flag must clear after focusing offending field"
+        );
+
+        // 2. Keep focus on Rule name, enter an invalid number in Interval, and trigger passive check.
+        let name_el = ElementHandle::find_by_accessible_label(&v.ui, &name_label)
+            .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::TextInput))
+            .expect("Rule name LineEdit must remain visible at top of ScrollView");
+        name_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "A".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "A".into() });
+        update_timers_and_animations();
+        assert_eq!(edited_field.get(), name_idx as i32, "Rule name must hold focus before rebuild");
+
+        v.w.edit_field(num_idx, "abc".into(), &v.ui);
+        let rev = v.w.rule_edited(num_idx as i32, &v.ui).unwrap();
+        let _ = v.w.rule_check(rev, &v.ui);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(v.ui.get_rule_error_index(), num_idx as i32);
+        assert!(!v.ui.get_rule_error().is_empty());
+
+        // 3. Add a line and recreate the offending Interval LineEdit in-place while the passive error
+        // is showing (keeping Rule name alive): Interval's `init` must NOT steal focus from Rule name.
+        let fields_model = v.ui.get_fields();
+        let vec_model = fields_model
+            .as_any()
+            .downcast_ref::<slint::VecModel<Field>>()
+            .expect("fields model must be VecModel");
+        vec_model.push(field("Extra line", String::new()));
+        let mut swapped = v.w.fields[num_idx].clone();
+        swapped.choices = strings(&["opt"]);
+        vec_model.set_row_data(num_idx, swapped);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        vec_model.set_row_data(num_idx, v.w.fields[num_idx].clone());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Z".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "Z".into() });
+        update_timers_and_animations();
+        assert_eq!(
+            edited_field.get(),
+            name_idx as i32,
+            "Rule name must still receive the keystroke after adding a line and recreating Interval"
+        );
+    }
+    #[test]
+    fn r16_unconfirmed_create_requires_two_consecutive_missing_lists_before_reenabling_save() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for appears_on_second in [true, false] {
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            let list_without = json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            });
+            v.w.server_result("a", Ok(list_without.clone()), &v.ui);
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            v.w.edit_field(0, "Lag Unconfirmed".into(), &v.ui);
+            if v.w.fields.len() > 1 {
+                v.w.edit_field(1, "lag".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let req1 = v
+                .w
+                .finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "outcomeUnknown": true,
+                        "singleActive": false,
+                        "scriptId": "",
+                        "detail": "Microsoft Graph returned HTTP 504.",
+                        "needsConsent": false,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                )
+                .unwrap();
+            let op1 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req1["reconcileToken"].as_u64(),
+                reconcile_gen: req1["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+
+            // 1st missing list MUST NOT re-enable Save immediately.
+            v.w.finish_server_rule("a", Some(&op1), true, Ok(list_without.clone()), &v.ui);
+            assert!(!v.ui.get_form().is_empty());
+            assert!(v.ui.get_rule_conflict_active(), "1st missing list must keep fields locked");
+            assert!(
+                !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "1st missing list must NOT re-enable Save"
+            );
+            assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"));
+            assert!(
+                v.ui.get_rule_reconcile_text().contains("Refresh once more"),
+                "unexpected 1st-missing status: {}",
+                v.ui.get_rule_reconcile_text()
+            );
+
+            // Replaying the same 1st token cannot satisfy the 2nd check.
+            v.w.finish_server_rule("a", Some(&op1), true, Ok(list_without.clone()), &v.ui);
+            assert!(
+                !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "replayed 1st token must NOT count as 2nd missing list"
+            );
+
+            // 2nd Refresh check settles the state.
+            let req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op2 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req2["reconcileToken"].as_u64(),
+                reconcile_gen: req2["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            if appears_on_second {
+                v.w.finish_server_rule(
+                    "a",
+                    Some(&op2),
+                    true,
+                    Ok(json!({
+                        "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                        "rules": [
+                            existing,
+                            {"id": "r-lagged-2", "displayName": "Lag Unconfirmed", "isEnabled": true, "sequence": 2}
+                        ]
+                    })),
+                    &v.ui,
+                );
+                v.run(Lane::List);
+                assert!(v.ui.get_form().is_empty(), "rule appearing on 2nd list must close editor");
+                assert_eq!(v.w.row_id, "@rules/a/r-lagged-2");
+            } else {
+                v.w.finish_server_rule("a", Some(&op2), true, Ok(list_without), &v.ui);
+                assert!(!v.ui.get_form().is_empty());
+                assert!(!v.ui.get_rule_conflict_active(), "2nd missing list must unlock fields");
+                assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+                assert_eq!(
+                    v.ui.get_status().as_str(),
+                    "The rule wasn't created. You can save again."
+                );
+            }
+        }
+    }
+    #[test]
+    fn r17_late_create_reply_after_cancel_or_nav_keeps_selection_and_updates_cache() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let r_old = json!({
+            "id": "r-old",
+            "displayName": "Old",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        let r_other = json!({
+            "id": "r-other",
+            "displayName": "Other",
+            "isEnabled": true,
+            "sequence": 2,
+            "conditions": {"subjectContains": ["other"]},
+            "actions": {"markAsRead": true}
+        });
+        let caps = json!({"graph": true, "reorder": true, "singleActive": false});
+        v.w.server_result("a", Ok(json!({"capabilities": caps, "rules": [r_old, r_other]})), &v.ui);
+        v.run(Lane::List);
+
+        // Case 1: Save -> Cancel -> pick r-other -> late successful reload arrives.
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Late Rule".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "late".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let (view_before, form_before) = (v.w.view_version, v.w.form_version);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        let other_idx = v.w.entries.iter().position(|e| e.id == "@rules/a/r-other").unwrap();
+        v.w.pick(other_idx, &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a/r-other");
+
+        let r_new = json!({
+            "id": "r-new-1",
+            "displayName": "Late Rule",
+            "isEnabled": true,
+            "sequence": 3,
+            "conditions": {"subjectContains": ["late"]},
+            "actions": {"markAsRead": true}
+        });
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before,
+            form_before,
+            None,
+            Ok(json!({
+                "created": true,
+                "createdId": "r-new-1",
+                "capabilities": caps,
+                "rules": [r_old, r_other, r_new],
+                "conflict": false
+            })),
+        );
+        v.run(Lane::List);
+        assert_eq!(
+            v.w.row_id, "@rules/a/r-other",
+            "late successful create after Cancel must NOT jump selection away from r-other"
+        );
+        assert!(
+            v.w.entries.iter().any(|e| e.id == "@rules/a/r-new-1"),
+            "background cache update must still add r-new-1 to the rules list"
+        );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Rule created.",
+            "late successful create after Cancel on Rules must show translated status cue"
+        );
+
+        // Case 2: Save -> Cancel -> pick r-other -> late confirmed create whose reload failed.
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Late Fail Reload".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "late2".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let (view_before2, form_before2) = (v.w.view_version, v.w.form_version);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        let other_idx = v.w.entries.iter().position(|e| e.id == "@rules/a/r-other").unwrap();
+        v.w.pick(other_idx, &v.ui).unwrap();
+        let follow = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before2,
+            form_before2,
+            None,
+            Ok(json!({
+                "createConfirmed": true,
+                "createdId": "r-new-2",
+                "detail": "HTTP 503",
+                "needsConsent": false,
+                "capabilities": caps,
+                "conflict": false
+            })),
+        );
+        assert_eq!(
+            follow.as_ref().and_then(|r| r["backgroundRefresh"].as_bool()),
+            Some(true),
+            "late confirmed create reload failure must still trigger background refresh"
+        );
+        assert_eq!(
+            v.w.row_id, "@rules/a/r-other",
+            "late confirmed create reload failure after Cancel must NOT overwrite row_id"
+        );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Rule created.",
+            "late confirmed create reload failure after Cancel on Rules must still emit Rule created."
+        );
+
+        // Case 3: Navigate to Mail -> late replies (both reload ok and reload failed) must NOT leak
+        // a server-rule id into Mail's shared selection state.
+        v.command("Mail").unwrap();
+        v.run(Lane::List);
+        let mail_row_id = v.w.row_id.clone();
+        assert!(!mail_row_id.starts_with("@rules/"));
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before,
+            form_before,
+            None,
+            Ok(json!({
+                "created": true,
+                "createdId": "r-new-3",
+                "capabilities": caps,
+                "rules": [r_old, r_other, r_new, {"id": "r-new-3", "displayName": "Nav Rule", "isEnabled": true, "sequence": 4}],
+                "conflict": false
+            })),
+        );
+        assert_eq!(v.w.row_id, mail_row_id, "late successful reload in Mail must not set server-rule row_id");
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before2,
+            form_before2,
+            None,
+            Ok(json!({
+                "createConfirmed": true,
+                "createdId": "r-new-4",
+                "detail": "HTTP 503",
+                "needsConsent": false,
+                "capabilities": caps,
+                "conflict": false
+            })),
+        );
+        assert_eq!(v.w.row_id, mail_row_id, "late confirmed-create reload fail in Mail must not set server-rule row_id");
+    }
+    #[test]
+    fn r17_reconcile_error_or_timeout_resets_consecutive_missing_count() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for interrupt_by_timeout in [false, true] {
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            let list_without = json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            });
+            v.w.server_result("a", Ok(list_without.clone()), &v.ui);
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            v.w.edit_field(0, "Consecutive Rule".into(), &v.ui);
+            if v.w.fields.len() > 1 {
+                v.w.edit_field(1, "cons".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let req1 = v
+                .w
+                .finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "outcomeUnknown": true,
+                        "singleActive": false,
+                        "scriptId": "",
+                        "detail": "HTTP 504",
+                        "needsConsent": false,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                )
+                .unwrap();
+            let op1 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req1["reconcileToken"].as_u64(),
+                reconcile_gen: req1["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+
+            // 1. First missing list (count -> 1, Save stays locked).
+            v.w.finish_server_rule("a", Some(&op1), true, Ok(list_without.clone()), &v.ui);
+            assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+            // 2. Intervening error or timeout MUST reset consecutive missing count to 0.
+            let req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let tok2 = req2["reconcileToken"].as_u64().unwrap();
+            if interrupt_by_timeout {
+                assert!(v.w.timeout_pending_create_reconcile("a", tok2, &v.ui));
+            } else {
+                let op2 = ServerRuleOp {
+                    kind: "list".into(),
+                    background: true,
+                    reconcile_token: Some(tok2),
+                    reconcile_gen: req2["reconcileGen"].as_u64(),
+                    ..Default::default()
+                };
+                v.w.finish_server_rule("a", Some(&op2), true, Err("HTTP 503".into()), &v.ui);
+            }
+
+            // 3. First missing list AFTER the error/timeout must NOT re-enable Save (count is 1, not 2).
+            let req3 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op3 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req3["reconcileToken"].as_u64(),
+                reconcile_gen: req3["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&op3), true, Ok(list_without.clone()), &v.ui);
+            assert!(
+                !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "timeout={interrupt_by_timeout}: missing list after error/timeout must reset streak to 1 and keep Save locked"
+            );
+            assert!(v.ui.get_rule_conflict_active());
+
+            // 4. Second consecutive missing list after the error/timeout unlocks Save.
+            let req4 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op4 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req4["reconcileToken"].as_u64(),
+                reconcile_gen: req4["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&op4), true, Ok(list_without), &v.ui);
+            assert!(
+                v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "timeout={interrupt_by_timeout}: two consecutive missing lists must restore Save"
+            );
+            assert!(!v.ui.get_rule_conflict_active());
+        }
+    }
+    #[test]
+    fn r17_confirmed_create_missing_from_list_without_editor_sets_pending_status_en_and_ar() {
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            let caps = json!({"graph": true, "reorder": true, "singleActive": false});
+            v.w.server_result("a", Ok(json!({"capabilities": caps, "rules": [existing]})), &v.ui);
+            v.run(Lane::List);
+            assert!(v.ui.get_form().is_empty(), "{label}: no editor should be pending");
+
+            v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "created": true,
+                    "createdId": "r-missing-no-editor",
+                    "capabilities": caps,
+                    "rules": [existing],
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                crate::i18n::tr_str("Rule created, but it hasn't appeared on the server yet."),
+                "{label}: confirmed create missing from list without editor must report pending status"
+            );
+            if lang == crate::i18n::Lang::Ar {
+                assert_ne!(
+                    v.ui.get_status().as_str(),
+                    "Rule created, but it hasn't appeared on the server yet.",
+                    "Arabic pending status must be translated, not fallback English"
+                );
+            }
+            // Opus P3-1: created: true WITHOUT createdId and no editor pending must NOT claim pending appearance.
+            v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "created": true,
+                    "capabilities": caps,
+                    "rules": [existing],
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                "",
+                "{label}: created: true without createdId and no editor must not set pending status"
+            );
+            // Opus P3-3: late create cue in EN and AR differs from English in AR.
+            v.w.finish_server_rule(
+                "a",
+                None,
+                false,
+                Ok(json!({
+                    "created": true,
+                    "createdId": "r-late-cue",
+                    "capabilities": caps,
+                    "rules": [existing, {"id": "r-late-cue", "displayName": "Late", "isEnabled": true, "sequence": 2}],
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                crate::i18n::tr_str("Rule created."),
+                "{label}: late create cue must be localized"
+            );
+            if lang == crate::i18n::Lang::Ar {
+                assert_ne!(
+                    v.ui.get_status().as_str(),
+                    "Rule created.",
+                    "Arabic late create status must be translated"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r18_in_flight_save_locks_rule_fields_and_structure_controls_while_cancel_works() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edited_field = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+        let edited_field_c = edited_field.clone();
+        v.ui.on_change_field(move |idx, _| edited_field_c.set(idx));
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = r#"require ["fileinto"]; if allof (header :contains "Subject" "old", header :contains "From" "a@x") { fileinto "Archive"; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "flt", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "flt").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        let name_idx = v.w.fields.iter().position(|f| f.label.trim() == "Rule name").unwrap();
+        let name_label = v.w.fields[name_idx].label.to_string();
+        let orig_name = v.w.fields[name_idx].value.to_string();
+        let orig_field_count = v.w.fields.len();
+        let rem_idx = v.w.fields.iter().position(|f| f.removable).unwrap();
+
+        // Dispatch foreground Save -> sets busy = true while request is in flight.
+        let save_res = v.w.submit_server("Save", &v.ui);
+        let dispatched = crate::dispatch_for_test(&mut v.w, &v.ui, save_res);
+        assert!(dispatched.is_some());
+        assert!(v.ui.get_busy(), "foreground Save must set busy");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        // Rule fields and Add/Save buttons must be disabled while Cancel stays enabled.
+        let name_el = ElementHandle::find_by_accessible_label(&v.ui, &name_label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+            .expect("Rule name LineEdit must exist");
+        assert_eq!(
+            name_el.accessible_enabled(),
+            Some(false),
+            "Rule name field must be locked during in-flight Save"
+        );
+        let modal_btn = |lbl: &str| {
+            ElementHandle::find_by_element_id(&v.ui, "Desktop::form-action-btn")
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button) && e.accessible_label().as_deref() == Some(lbl))
+                .unwrap_or_else(|| panic!("modal button {lbl:?} must exist"))
+        };
+        assert_eq!(modal_btn("Save").accessible_enabled(), Some(false), "Save must be disabled while busy");
+        assert_eq!(modal_btn("Add").accessible_enabled(), Some(false), "Add must be disabled while busy");
+        assert_eq!(modal_btn("Cancel").accessible_enabled(), Some(true), "Cancel must stay enabled while busy");
+
+        // Attempting to type or programmatically edit/add/remove during in-flight Save is rejected.
+        edited_field.set(-1);
+        name_el.mock_single_click(PointerEventButton::Left);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Q".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "Q".into() });
+        update_timers_and_animations();
+        assert_eq!(edited_field.get(), -1, "locked field must not emit edits while Save is in flight");
+
+        v.w.edit_field(name_idx, "Lost Edit".into(), &v.ui);
+        assert_eq!(v.w.fields[name_idx].value.as_str(), orig_name, "edit_field must reject edits while busy");
+        assert!(v.w.rule_edited(name_idx as i32, &v.ui).is_none(), "rule_edited must not advance revision while busy");
+        assert!(v.w.submit_server("Add", &v.ui).unwrap().is_none(), "Add must be blocked while busy");
+        assert!(v.w.submit_server(&format!("Remove {rem_idx}"), &v.ui).unwrap().is_none(), "Remove must be blocked while busy");
+        assert_eq!(v.w.fields.len(), orig_field_count);
+
+        // Cancel remains reachable and closes the editor cleanly.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert!(v.ui.get_form().is_empty(), "Cancel must close editor during in-flight non-destructive Save");
+    }
+    #[test]
+    fn r18_reconnect_rejects_mismatched_microsoft_account_in_worker_and_finish_sign_in_en_ar() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let en_msg = "Sign-in matched a different account. Sign in with the original account.";
+        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            for dark in [false, true] {
+                let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
+                let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+                let mut v = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&v.ui);
+                v.ui.set_dark(dark);
+                let mut cfg = v.store.config("a").unwrap();
+                cfg["provider"] = json!("outlook");
+                cfg["email"] = json!("a@outlook.test");
+                cfg["homeId"] = json!("home-a");
+                v.store.save_config("a", &cfg).unwrap();
+                v.w.accounts[0].provider = "outlook".into();
+                v.w.accounts[0].email = "a@outlook.test".into();
+                let win_size = if lang == crate::i18n::Lang::Ar {
+                    slint::PhysicalSize::new(640, 760)
+                } else {
+                    slint::PhysicalSize::new(1100, 820)
+                };
+                v.ui.window().set_size(win_size);
+                v.ui.show().unwrap();
+                v.command("Rules").unwrap();
+                v.run(Lane::List);
+                let existing = json!({
+                    "id": "r-old",
+                    "displayName": "Existing",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["old"]},
+                    "actions": {"markAsRead": true}
+                });
+                v.w.server_result(
+                    "a",
+                    Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": [existing]})),
+                    &v.ui,
+                );
+                v.run(Lane::List);
+                let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+                v.w.pick(hdr_idx, &v.ui).unwrap();
+                v.command("New").unwrap();
+                v.w.edit_field(0, "Account A Rule".into(), &v.ui);
+                if v.w.fields.len() > 1 {
+                    v.w.edit_field(1, "acct-a".into(), &v.ui);
+                }
+                let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+                let _ = v.w.finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "createConfirmed": true,
+                        "createdId": "r-conf-a",
+                        "detail": crate::server_rules::CONSENT,
+                        "needsConsent": true,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                );
+
+                // Reconnect request carries expectedAccount = "a".
+                let recon_req = v.w.submit_server("Reconnect", &v.ui).unwrap().unwrap();
+                assert_eq!(recon_req["body"]["expectedAccount"], "a", "{label}");
+
+                let expected_err = crate::i18n::tr_str(en_msg);
+                if lang == crate::i18n::Lang::Ar {
+                    assert_ne!(expected_err, en_msg, "Arabic mismatch error must be translated");
+                }
+
+                // 1. Worker/Store layer rejects signing into account B during reconnect for A and does NOT add B.
+                let attempt = crate::jobs::SignIn::default();
+                let err = attempt
+                    .save_for(
+                        &v.store,
+                        json!({"account": {"provider": "outlook", "email": "b@outlook.test", "homeId": "home-b"}}),
+                        Some("a"),
+                    )
+                    .expect_err("worker save_for must reject mismatched Microsoft account B");
+                assert_eq!(err.to_string(), expected_err, "{label}");
+                assert_eq!(
+                    v.store.accounts().unwrap().len(),
+                    1,
+                    "{label}: mismatched account B must NOT be added to profile"
+                );
+
+                // Matching account A succeeds without adding a duplicate account.
+                let attempt_ok = crate::jobs::SignIn::default();
+                let saved = attempt_ok
+                    .save_for(
+                        &v.store,
+                        json!({"account": {"provider": "outlook", "email": "a@outlook.test", "homeId": "home-a"}}),
+                        Some("a"),
+                    )
+                    .expect("matching Microsoft account A must succeed");
+                assert_eq!(saved["account"], "a", "{label}");
+                assert_eq!(v.store.accounts().unwrap().len(), 1, "{label}");
+
+                // 2. Workspace finish_sign_in rejects real {"account":"b"} shape, preserving draft + consent on A.
+                assert!(v.w.begin_sign_in(&v.ui));
+                let form_v = v.w.form_version;
+                let follow = v.w.finish_sign_in(form_v, Ok(json!({"account": "b"})), &v.ui);
+                assert!(follow.is_none(), "{label}: mismatched account must not start reconcile on A");
+                assert!(!v.ui.get_form().is_empty(), "{label}: draft must stay open");
+                assert_eq!(v.w.fields[0].value.as_str(), "Account A Rule", "{label}: draft content must stay intact");
+                assert!(v.w.has_pending_create_consent(), "{label}: consent state on A must stay intact");
+                assert!(
+                    v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"),
+                    "{label}: Reconnect action must remain available"
+                );
+                assert_eq!(v.ui.get_sign_in_status().as_str(), expected_err, "{label}");
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+                let live_lbl = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
+                    .next()
+                    .unwrap()
+                    .accessible_label()
+                    .unwrap_or_default();
+                assert!(
+                    live_lbl.contains(&expected_err),
+                    "{label}: mismatch error must appear in status live region, got: {live_lbl:?}"
+                );
+                // Slot geometry check in EN/AR light/dark (narrow 640x760 for Arabic): primary, sign-in, hint must fit without overlap.
+                let slot = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-slot")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-slot must exist"));
+                let primary = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-primary")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-primary must exist"));
+                let sign_in = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-sign-in must exist"));
+                let hint = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-hint")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-hint must exist"));
+                let slot_top = slot.absolute_position().y;
+                let slot_bottom = slot_top + slot.size().height;
+                let p_top = primary.absolute_position().y;
+                let p_bottom = p_top + primary.size().height;
+                let s_top = sign_in.absolute_position().y;
+                let s_bottom = s_top + sign_in.size().height;
+                let h_top = hint.absolute_position().y;
+                let h_bottom = h_top + hint.size().height;
+                assert!(
+                    p_top >= slot_top - 0.5
+                        && p_bottom <= s_top + 0.5
+                        && s_bottom <= h_top + 0.5
+                        && h_bottom <= slot_bottom + 0.5,
+                    "{label}: mismatch-error labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
+                );
+                let actions_top = ElementHandle::find_by_element_id(&v.ui, "Desktop::form-action-btn")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(actions_top.is_finite(), "{label}: modal action buttons must be present");
+                assert!(
+                    slot_bottom <= actions_top + 0.5,
+                    "{label}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                );
+
+                // 3. Signing into the matching account A resumes reconcile cleanly.
+                assert!(v.w.begin_sign_in(&v.ui));
+                let form_v2 = v.w.form_version;
+                let (acc, req) = v
+                    .w
+                    .finish_sign_in(form_v2, Ok(json!({"account": "a"})), &v.ui)
+                    .expect("matching account A must resume reconcile");
+                assert_eq!(acc, "a", "{label}");
+                assert_eq!(req["change"]["kind"], "list", "{label}");
+            }
+        }
+    }
+    #[test]
+    fn r18_production_add_and_remove_rebuilds_after_save_error_never_steal_focus() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle,
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let edited_field = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+        let edited_field_c = edited_field.clone();
+        v.ui.on_change_field(move |idx, _| edited_field_c.set(idx));
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = r#"require ["vacation","vacation-seconds","fileinto"]; if allof (header :contains "Subject" "one", header :contains "From" "two") { fileinto "Archive"; } vacation :seconds 3600 "out";"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "vacation vacation-seconds fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "combo", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "combo").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        // 1. Trigger an earlier explicit Save error on Rule name.
+        let name_idx = v.w.fields.iter().position(|f| f.label.trim() == "Rule name").unwrap();
+        v.w.edit_field(name_idx, "".into(), &v.ui);
+        assert!(v.w.submit_server("Save", &v.ui).is_err());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(v.ui.get_rule_error_focus() > 0);
+        assert!(!v.ui.get_rule_error_focus_pending());
+
+        // 2. Restore Rule name and trigger actual production Add & Remove rebuilds via show_server_editor.
+        v.w.edit_field(name_idx, "Prod Rebuild".into(), &v.ui);
+        assert!(v.w.submit_server("Add", &v.ui).unwrap().is_none());
+        let before_remove = v.w.fields.len();
+        assert!(
+            v.w.fields
+                .iter()
+                .filter(|f| f.heading && f.label.contains("All of"))
+                .all(|f| !f.removable),
+            "outer allof group must NOT be marked removable"
+        );
+        let rem_idx = v
+            .w
+            .fields
+            .iter()
+            .position(|f| f.heading && f.removable && f.label.contains("Subject contains"))
+            .expect("child condition inside multi-child allof must be removable");
+        assert!(
+            v.w.submit_server(&format!("Remove {rem_idx}"), &v.ui)
+                .unwrap()
+                .is_none(),
+            "production Remove on removable child condition must succeed"
+        );
+        assert!(
+            v.w.fields.len() < before_remove,
+            "production Remove must rebuild editor with fewer fields"
+        );
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(v.ui.get_rule_error_focus(), 0);
+        assert!(!v.ui.get_rule_error_focus_pending());
+
+        // 3. Focus Rule name, invalidate Interval, and verify passive validation does not steal focus.
+        let name_idx = v.w.fields.iter().position(|f| f.label.trim() == "Rule name").unwrap();
+        let num_idx = v.w.fields.iter().position(|f| f.label.trim() == "Interval").unwrap();
+        let name_label = v.w.fields[name_idx].label.to_string();
+        let name_el = ElementHandle::find_by_accessible_label(&v.ui, &name_label)
+            .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::TextInput))
+            .expect("Rule name LineEdit must exist after production Add/Remove rebuild");
+        name_el.mock_single_click(PointerEventButton::Left);
+        update_timers_and_animations();
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "A".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "A".into() });
+        update_timers_and_animations();
+        assert_eq!(edited_field.get(), name_idx as i32);
+
+        v.w.edit_field(num_idx, "abc".into(), &v.ui);
+        let rev = v.w.rule_edited(num_idx as i32, &v.ui).unwrap();
+        let _ = v.w.rule_check(rev, &v.ui);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(v.ui.get_rule_error_index(), num_idx as i32);
+
+        edited_field.set(-1);
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "B".into() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "B".into() });
+        update_timers_and_animations();
+        assert_eq!(
+            edited_field.get(),
+            name_idx as i32,
+            "Rule name must retain focus during passive validation after production Add/Remove rebuild"
+        );
+    }
+    #[test]
+    fn r18_background_consent_resets_consecutive_missing_checks_before_reconnect() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Old",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        let list_without = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [existing]
+        });
+        v.w.server_result("a", Ok(list_without.clone()), &v.ui);
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Consent Reset Rule".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "cr".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let req1 = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "HTTP 504",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .unwrap();
+        let op1 = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req1["reconcileToken"].as_u64(),
+            reconcile_gen: req1["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+
+        // 1. First missing list (count -> 1, Save stays locked).
+        v.w.finish_server_rule("a", Some(&op1), true, Ok(list_without.clone()), &v.ui);
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+        // 2. Next Refresh hits background notApplied + needsConsent -> resets count to 0.
+        let req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let op2 = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req2["reconcileToken"].as_u64(),
+            reconcile_gen: req2["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&op2),
+            true,
+            Ok(json!({
+                "notApplied": true,
+                "needsConsent": true,
+                "detail": crate::server_rules::CONSENT,
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        assert!(v.w.has_pending_create_consent());
+
+        // 3. Reconnect resumes reconcile; 1st missing list after reconnect MUST keep Save locked.
+        assert!(v.w.begin_sign_in(&v.ui));
+        let form_v = v.w.form_version;
+        let (_, req3) = v
+            .w
+            .finish_sign_in(form_v, Ok(json!({"account": "a"})), &v.ui)
+            .expect("matching reconnect must resume reconcile");
+        let op3 = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req3["reconcileToken"].as_u64(),
+            reconcile_gen: req3["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&op3), true, Ok(list_without.clone()), &v.ui);
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "1st missing list after background consent + reconnect must keep Save locked"
+        );
+        assert!(v.ui.get_rule_conflict_active());
+
+        // 4. 2nd consecutive missing list after reconnect unlocks Save.
+        let req4 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let op4 = ServerRuleOp {
+            kind: "list".into(),
+            background: true,
+            reconcile_token: req4["reconcileToken"].as_u64(),
+            reconcile_gen: req4["reconcileGen"].as_u64(),
+            ..Default::default()
+        };
+        v.w.finish_server_rule("a", Some(&op4), true, Ok(list_without), &v.ui);
+        assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+        assert!(!v.ui.get_rule_conflict_active());
+    }
+    #[test]
+    fn r19_escape_cancels_in_flight_save_and_respects_form_lock_dismiss() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = r#"require ["fileinto"]; if allof (header :contains "Subject" "old", header :contains "From" "a@x") { fileinto "Archive"; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "flt", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "flt").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        let save_res = v.w.submit_server("Save", &v.ui);
+        let dispatched = crate::dispatch_for_test(&mut v.w, &v.ui, save_res);
+        assert!(dispatched.is_some());
+        assert!(v.ui.get_busy());
+        assert!(!v.ui.get_form_lock_dismiss());
+        assert!(v.ui.get_sign_in_status().is_empty());
+
+        let _tmp = v._tmp;
+        let ui = v.ui;
+        let w = std::rc::Rc::new(std::cell::RefCell::new(v.w));
+        let shortcut_submits = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let ui_weak = ui.as_weak();
+        let w_sc = w.clone();
+        let submits_sc = shortcut_submits.clone();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let Some(ui) = ui_weak.upgrade() else { return "".into() };
+            crate::handle_shortcut(
+                &ui,
+                &text,
+                ctrl,
+                shift,
+                alt,
+                typing,
+                |cmd| {
+                    submits_sc.borrow_mut().push(cmd.to_owned());
+                    let _ = w_sc.borrow_mut().submit(cmd, &ui);
+                },
+                |cmd| {
+                    let _ = w_sc.borrow_mut().shortcut(cmd, &ui);
+                },
+            )
+        });
+        let ui_weak2 = ui.as_weak();
+        let w_sub = w.clone();
+        ui.on_submit(move |action| {
+            let Some(ui) = ui_weak2.upgrade() else { return };
+            let _ = w_sub.borrow_mut().submit(&action, &ui);
+        });
+
+        // 1. Escape during in-flight non-destructive Save closes the editor via handle_shortcut.
+        update_timers_and_animations();
+        let _ = ui.window().take_snapshot();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert_eq!(shortcut_submits.borrow().as_slice(), ["Cancel"]);
+        assert!(ui.get_form().is_empty(), "Escape must cancel in-flight non-destructive Save");
+        let _ = ui.window().take_snapshot();
+
+        // 2. Escape during in-flight destructive Delete (form_lock_dismiss == true) keeps dialog open.
+        shortcut_submits.borrow_mut().clear();
+        let idx2 = ui.get_rows().iter().position(|r| r.title == "flt").unwrap();
+        w.borrow_mut().pick(idx2, &ui).unwrap();
+        w.borrow_mut().command("Delete", &ui).unwrap();
+        assert!(!ui.get_form().is_empty());
+        let del_res = w.borrow_mut().submit_server("Delete", &ui);
+        let dispatched_del = crate::dispatch_for_test(&mut w.borrow_mut(), &ui, del_res);
+        assert!(dispatched_del.is_some());
+        assert!(ui.get_busy());
+        assert!(ui.get_form_lock_dismiss());
+        update_timers_and_animations();
+        let _ = ui.window().take_snapshot();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert!(
+            shortcut_submits.borrow().is_empty(),
+            "Escape must NOT fire Cancel when form_lock_dismiss is true"
+        );
+        assert!(
+            !ui.get_form().is_empty(),
+            "locked destructive confirmation must stay open on Escape"
+        );
+
+        // 3. Existing busy guard for Send and non-Rules Cancel stays intact.
+        ui.set_mode("Mail".into());
+        ui.set_form("New message".into());
+        ui.set_busy(true);
+        ui.set_form_lock_dismiss(false);
+        ui.set_sign_in_status("".into());
+        let mut fired = Vec::<String>::new();
+        let send_key: slint::SharedString = Key::Return.into();
+        let send_cmd = crate::handle_shortcut(
+            &ui,
+            &send_key,
+            true,
+            false,
+            false,
+            true,
+            |c| fired.push(c.to_owned()),
+            |_| {},
+        );
+        assert_eq!(send_cmd.as_str(), "Send");
+        let esc_key: slint::SharedString = Key::Escape.into();
+        let cancel_cmd = crate::handle_shortcut(
+            &ui,
+            &esc_key,
+            false,
+            false,
+            false,
+            true,
+            |c| fired.push(c.to_owned()),
+            |_| {},
+        );
+        assert_eq!(cancel_cmd.as_str(), "Cancel");
+        assert!(
+            fired.is_empty(),
+            "busy Mail compose must still drop Send and Cancel shortcuts, fired={fired:?}"
+        );
+    }
+    #[test]
+    fn r19_standalone_reconnect_preserves_exact_account_id_with_duplicate_emails() {
+        let en_mismatch = "Sign-in matched a different account. Sign in with the original account.";
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg1 = v.store.config("a").unwrap();
+            cfg1["provider"] = json!("outlook");
+            cfg1["email"] = json!("shared@outlook.test");
+            cfg1["homeId"] = json!("home-a1");
+            v.store.save_config("a", &cfg1).unwrap();
+            let mut cfg2 = cfg1.clone();
+            cfg2["id"] = json!("a2");
+            cfg2["homeId"] = json!("home-a2");
+            v.store.save_config("a2", &cfg2).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.w.accounts[0].email = "shared@outlook.test".into();
+            let mut acct2 = v.w.accounts[0].clone();
+            acct2.id = "a2".into();
+            v.w.accounts.push(acct2);
+
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+
+            // Trigger standalone consent dialog specifically on the SECOND account ("a2"),
+            // which shares the exact same email as the FIRST account ("a").
+            let typed_err: Box<dyn std::error::Error> =
+                crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+            let decoded = crate::jobs::checked_reply(crate::provider::provider_error(
+                typed_err.as_ref(),
+            ))
+            .map_err(|e| e.to_string());
+            let follow = v.w.finish_server_rule("a2", None, true, decoded, &v.ui);
+            assert!(follow.is_none(), "{label}");
+            assert_eq!(v.ui.get_form().as_str(), "Server rules", "{label}");
+
+            // 1. Standalone Reconnect request targets exact account "a2", NOT first matching email "a".
+            let req = v.w.submit("Reconnect", &v.ui).unwrap().unwrap();
+            assert_eq!(req["op"], "account", "{label}");
+            assert_eq!(req["body"]["provider"], "outlook", "{label}");
+            assert_eq!(req["body"]["loginHint"], "shared@outlook.test", "{label}");
+            assert_eq!(
+                req["body"]["expectedAccount"], "a2",
+                "{label}: standalone reconnect must target exact account a2, not first matching email a"
+            );
+
+            // 2. Worker save_for rejects home-a1 (same email!) and accepts home-a2 for expectedAccount "a2".
+            let expected_err = crate::i18n::tr_str(en_mismatch);
+            let err = crate::jobs::SignIn::default()
+                .save_for(
+                    &v.store,
+                    json!({"account": {"provider": "outlook", "email": "shared@outlook.test", "homeId": "home-a1"}}),
+                    Some("a2"),
+                )
+                .expect_err("home-a1 must be rejected when reconnecting a2");
+            assert_eq!(err.to_string(), expected_err, "{label}");
+            let saved = crate::jobs::SignIn::default()
+                .save_for(
+                    &v.store,
+                    json!({"account": {"provider": "outlook", "email": "shared@outlook.test", "homeId": "home-a2"}}),
+                    Some("a2"),
+                )
+                .expect("home-a2 must succeed when reconnecting a2");
+            assert_eq!(saved["account"], "a2", "{label}");
+
+            // 3. finish_sign_in rejects "a" (first matching email) and accepts "a2".
+            assert!(v.w.begin_sign_in(&v.ui));
+            let form_v = v.w.form_version;
+            let _ = v.w.finish_sign_in(form_v, Ok(json!({"account": "a"})), &v.ui);
+            assert_eq!(
+                v.ui.get_form().as_str(),
+                "Server rules",
+                "{label}: mismatched account a must keep standalone reconnect dialog open"
+            );
+            assert_eq!(v.ui.get_sign_in_status().as_str(), expected_err, "{label}");
+
+            assert!(v.w.begin_sign_in(&v.ui));
+            let form_v2 = v.w.form_version;
+            let _ = v.w.finish_sign_in(form_v2, Ok(json!({"account": "a2"})), &v.ui);
+            assert!(
+                v.ui.get_form().is_empty(),
+                "{label}: matching account a2 must complete standalone reconnect and close dialog"
+            );
+
+            // 4. Missing target account is rejected before launching reconnect (never omits expectedAccount).
+            let typed_err2: Box<dyn std::error::Error> =
+                crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+            let decoded2 = crate::jobs::checked_reply(crate::provider::provider_error(
+                typed_err2.as_ref(),
+            ))
+            .map_err(|e| e.to_string());
+            let _ = v.w.finish_server_rule("a2", None, true, decoded2, &v.ui);
+            assert_eq!(v.ui.get_form().as_str(), "Server rules", "{label}");
+            v.w.accounts.retain(|a| a.id != "a2");
+            let missing_err = v
+                .w
+                .submit("Reconnect", &v.ui)
+                .expect_err("missing target account must be rejected before launching reconnect");
+            assert_eq!(
+                missing_err.to_string(),
+                crate::i18n::tr_str("Account not found"),
+                "{label}"
+            );
+        }
+    }
+    #[test]
+    fn r19_sieve_removable_flag_matches_remove_test() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        // 1. Lone condition directly under if: condition is NOT removable, action IS removable.
+        let v_lone = completion_editor(r#"if header :contains "Subject" "one" { keep; }"#);
+        assert!(
+            v_lone
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && f.label.contains("Subject contains"))
+                .all(|f| !f.removable),
+            "lone condition directly under if must not show Remove"
+        );
+        assert!(
+            v_lone
+                .w
+                .fields
+                .iter()
+                .any(|f| f.heading && f.label.contains("Keep") && f.removable),
+            "action heading must remain removable"
+        );
+
+        // 2. Single-child allof: neither allof nor its lone child is removable.
+        let v_single = completion_editor(r#"if allof (header :contains "Subject" "one") { keep; }"#);
+        assert!(
+            v_single
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && (f.label.contains("All of") || f.label.contains("Subject contains")))
+                .all(|f| !f.removable),
+            "outer allof and lone child condition must not show Remove"
+        );
+
+        // 3. Multi-child allof: outer allof is NOT removable; both child conditions ARE removable;
+        //    after removing one child, the remaining lone child is NO LONGER removable.
+        let mut v_multi = completion_editor(
+            r#"require ["fileinto"]; if allof (header :contains "Subject" "one", header :contains "From" "two") { fileinto "Archive"; }"#,
+        );
+        assert!(
+            v_multi
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && f.label.contains("All of"))
+                .all(|f| !f.removable),
+            "outer allof must not show Remove"
+        );
+        let subj_idx = v_multi
+            .w
+            .fields
+            .iter()
+            .position(|f| f.heading && f.label.contains("Subject contains") && f.removable)
+            .expect("first child of 2-child allof must be removable");
+        assert!(
+            v_multi
+                .w
+                .fields
+                .iter()
+                .any(|f| f.heading && f.label.contains("Header") && f.removable),
+            "second child of 2-child allof must be removable"
+        );
+        assert!(
+            v_multi
+                .w
+                .submit_server(&format!("Remove {subj_idx}"), &v_multi.ui)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            v_multi
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && (f.label.contains("All of") || f.label.contains("Header")))
+                .all(|f| !f.removable),
+            "after removing one child, remaining lone child condition must no longer be removable"
+        );
+    }
+    #[test]
+    fn r19_late_create_confirmed_without_rules_emits_status_en_ar() {
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let caps = json!({"graph": true, "reorder": true, "singleActive": false});
+            let r_old = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            v.w.server_result("a", Ok(json!({"capabilities": caps, "rules": [r_old]})), &v.ui);
+            v.run(Lane::List);
+
+            let expected = crate::i18n::tr_str("Rule created.");
+            if lang == crate::i18n::Lang::Ar {
+                assert_ne!(expected, "Rule created.", "Arabic Rule created. must be translated");
+            }
+
+            for needs_consent in [false, true] {
+                let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+                v.w.pick(hdr_idx, &v.ui).unwrap();
+                v.command("New").unwrap();
+                v.w.edit_field(0, "Confirmed Late".into(), &v.ui);
+                if v.w.fields.len() > 1 {
+                    v.w.edit_field(1, "late".into(), &v.ui);
+                }
+                let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+                let (view_before, form_before) = (v.w.view_version, v.w.form_version);
+                v.w.submit("Cancel", &v.ui).unwrap();
+                assert!(v.ui.get_form().is_empty(), "{label}");
+                assert_eq!(v.ui.get_status().as_str(), "", "{label}");
+
+                let follow = crate::complete_server_rules_job(
+                    &mut v.w,
+                    &v.ui,
+                    "a",
+                    view_before,
+                    form_before,
+                    None,
+                    Ok(json!({
+                        "createConfirmed": true,
+                        "createdId": "r-late-conf",
+                        "detail": if needs_consent { crate::server_rules::CONSENT } else { "HTTP 503" },
+                        "needsConsent": needs_consent,
+                        "capabilities": caps,
+                        "conflict": false
+                    })),
+                );
+                assert_eq!(
+                    follow.is_some(),
+                    !needs_consent,
+                    "{label}/consent={needs_consent}"
+                );
+                assert!(
+                    v.ui.get_form().is_empty(),
+                    "{label}/consent={needs_consent}: cancelled late create must not pop a dialog"
+                );
+                assert_eq!(
+                    v.ui.get_status().as_str(),
+                    expected,
+                    "{label}/consent={needs_consent}: late createConfirmed without rules must emit translated Rule created."
+                );
+            }
+
+            // Navigating away to Mail must suppress the Rules status cue.
+            v.command("Mail").unwrap();
+            v.run(Lane::List);
+            v.ui.set_status("".into());
+            let (mail_view, mail_form) = (v.w.view_version.saturating_sub(1), v.w.form_version);
+            let _ = crate::complete_server_rules_job(
+                &mut v.w,
+                &v.ui,
+                "a",
+                mail_view,
+                mail_form,
+                None,
+                Ok(json!({
+                    "createConfirmed": true,
+                    "createdId": "r-late-mail",
+                    "detail": "HTTP 503",
+                    "needsConsent": false,
+                    "capabilities": caps,
+                    "conflict": false
+                })),
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                "",
+                "{label}: late createConfirmed while in Mail must not emit Rules status"
+            );
+        }
+    }
+    #[test]
+    fn r20_message_inspector_keyboard_navigation_while_modal_open() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+        let pages_c = pages.clone();
+        v.ui.on_source_page(move |p| {
+            pages_c.borrow_mut().push(p);
+            format!("Source page {}", p + 1).into()
+        });
+        let copied = std::rc::Rc::new(std::cell::Cell::new(false));
+        let copied_c = copied.clone();
+        v.ui.on_copy_source(move || copied_c.set(true));
+        let saved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saved_c = saved.clone();
+        v.ui.on_save_source(move |_| saved_c.set(true));
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let closed_c = closed.clone();
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                closed_c.set(true);
+            }
+        });
+
+        // Open Message inspector ("View message source") -> sets Modal.open = true.
+        // Use 4 pages so paging 0 -> 1 -> 2 -> 1 never disables Next or Previous while focused.
+        v.ui.set_busy(false);
+        v.ui.set_source_too_large(false);
+        v.ui.set_source_saving(false);
+        v.ui.set_source_pages(4);
+        v.ui.set_form("View message source".into());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        let press = |text: slint::SharedString| {
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+        };
+
+        // 1. Tab from inspect focus into Next and activate via Space twice (pages 0 -> 1 -> 2).
+        let mut reached_next = false;
+        for _ in 0..6 {
+            press(Key::Tab.into());
+            press(" ".into());
+            if pages.borrow().last() == Some(&1) {
+                reached_next = true;
+                break;
+            }
+        }
+        assert!(
+            reached_next,
+            "Tab + Space must reach and activate Next in Message inspector while Modal.open is true; pages={:?}",
+            pages.borrow()
+        );
+        press(" ".into());
+        assert_eq!(pages.borrow().last(), Some(&2), "second Space on Next must advance to page 2");
+
+        // 2. Backtab to Previous (now enabled at page 2) and activate via Enter (page 2 -> 1).
+        press(Key::Backtab.into());
+        press(Key::Return.into());
+        assert_eq!(
+            pages.borrow().last(),
+            Some(&1),
+            "Backtab + Enter must reach and activate Previous in Message inspector; pages={:?}",
+            pages.borrow()
+        );
+
+        // 3. Tab past Next to Copy -> Enter, then Save as .eml -> Space, then Close -> Enter.
+        press(Key::Tab.into()); // Next
+        press(Key::Tab.into()); // Copy
+        press(Key::Return.into());
+        assert!(copied.get(), "Tab + Enter must activate Copy in Message inspector");
+
+        press(Key::Tab.into()); // Save as .eml
+        press(" ".into());
+        assert!(saved.get(), "Tab + Space must activate Save as .eml in Message inspector");
+
+        press(Key::Tab.into()); // Close
+        press(Key::Return.into());
+        assert!(closed.get(), "Tab + Enter must activate Close in Message inspector");
+        v.ui.hide().unwrap();
+    }
+    #[test]
+    fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+
+        let ask_toggled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ask_c = ask_toggled.clone();
+        v.ui.on_toggle_ask_pictures(move |_| ask_c.set(true));
+        let bimi_toggled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let bimi_c = bimi_toggled.clone();
+        v.ui.on_toggle_sender_logos(move |_| bimi_c.set(true));
+        let doh_toggled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let doh_c = doh_toggled.clone();
+        v.ui.on_toggle_bimi_doh(move |_| doh_c.set(true));
+
+        let add_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let add_c = add_hits.clone();
+        v.ui.on_add_alias(move |_| add_c.set(add_c.get() + 1));
+        let cancel_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let cancel_c = cancel_hits.clone();
+        let save_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let save_c = save_hits.clone();
+        v.ui.on_submit(move |a| match a.as_str() {
+            "Cancel" => cancel_c.set(cancel_c.get() + 1),
+            "Save" => save_c.set(save_c.get() + 1),
+            _ => {}
+        });
+
+        let press = |ui: &Desktop, text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // 1. Negative control (Modal.open == false): Backtab from shortcuts reaches and activates
+        //    all three Settings Privacy checkboxes (ask-keys, bimi-keys, bimi-doh-keys).
+        v.command("Settings").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_mode().as_str(), "Settings");
+        assert!(v.ui.get_form().is_empty());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        for _ in 0..25 {
+            press(&v.ui, Key::Backtab.into());
+            press(&v.ui, Key::Return.into());
+            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
+                break;
+            }
+        }
+        assert!(
+            ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
+            "negative control failed: Settings checkboxes must be keyboard-reachable when no modal is open (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+
+        // 2. Open Aliases modal from Settings (Modal.open == true): cycle Tab and Backtab past
+        //    multiple full cycles of the dialog and verify focus stays trapped inside Aliases.
+        ask_toggled.set(false);
+        bimi_toggled.set(false);
+        doh_toggled.set(false);
+        v.command("Aliases").unwrap();
+        assert_eq!(v.ui.get_mode().as_str(), "Settings");
+        assert_eq!(v.ui.get_form().as_str(), "Aliases");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        for _ in 0..15 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+        }
+        assert!(
+            add_hits.get() >= 2 && cancel_hits.get() >= 2 && save_hits.get() >= 2,
+            "Tab must cycle through Aliases modal controls (add={}, cancel={}, save={})",
+            add_hits.get(),
+            cancel_hits.get(),
+            save_hits.get()
+        );
+        assert!(
+            !ask_toggled.get() && !bimi_toggled.get() && !doh_toggled.get(),
+            "Tab escaped Aliases modal into background Settings checkboxes (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+
+        add_hits.set(0);
+        cancel_hits.set(0);
+        save_hits.set(0);
+        for _ in 0..15 {
+            press(&v.ui, Key::Backtab.into());
+            press(&v.ui, Key::Return.into());
+        }
+        assert!(
+            add_hits.get() >= 2 && cancel_hits.get() >= 2 && save_hits.get() >= 2,
+            "Backtab must cycle through Aliases modal controls (add={}, cancel={}, save={})",
+            add_hits.get(),
+            cancel_hits.get(),
+            save_hits.get()
+        );
+        assert!(
+            !ask_toggled.get() && !bimi_toggled.get() && !doh_toggled.get(),
+            "Backtab escaped Aliases modal into background Settings checkboxes (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+
+        // 3. Closing Aliases (Modal.open == false) restores keyboard reachability of BIMI checkboxes.
+        v.w.close_form(&v.ui);
+        assert!(v.ui.get_form().is_empty());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        for _ in 0..25 {
+            press(&v.ui, Key::Backtab.into());
+            press(&v.ui, Key::Return.into());
+            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
+                break;
+            }
+        }
+        assert!(
+            ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
+            "closing Aliases must restore Settings checkbox keyboard focus (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+        v.ui.hide().unwrap();
+    }
+    #[test]
+    fn r22_stale_modal_opener_cleared_and_real_opener_restores_focus() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+
+        let allow_open = std::rc::Rc::new(std::cell::Cell::new(false));
+        let next_period_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let new_event_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let new_rule_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let shortcut_n_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let shortcut_r_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+
+        let allow_open_c = allow_open.clone();
+        let next_c = next_period_hits.clone();
+        let event_c = new_event_hits.clone();
+        let rule_c = new_rule_hits.clone();
+        let weak_cmd = v.ui.as_weak();
+        v.ui.on_cmd(move |name| match name.as_str() {
+            "Next period" => next_c.set(next_c.get() + 1),
+            "New event" => {
+                event_c.set(event_c.get() + 1);
+                if allow_open_c.get() {
+                    if let Some(u) = weak_cmd.upgrade() {
+                        u.set_form("New event".into());
+                        u.set_form_actions(strings(&["Cancel", "Save"]));
+                    }
+                }
+            }
+            "New" => {
+                rule_c.set(rule_c.get() + 1);
+                if allow_open_c.get() {
+                    if let Some(u) = weak_cmd.upgrade() {
+                        u.set_form("New task".into());
+                        u.set_form_actions(strings(&["Cancel", "Save"]));
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        let weak_submit = v.ui.as_weak();
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                if let Some(u) = weak_submit.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+
+        let shortcut_any_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let sc_any = shortcut_any_hits.clone();
+        let sc_n = shortcut_n_hits.clone();
+        let sc_r = shortcut_r_hits.clone();
+        let weak_sc = v.ui.as_weak();
+        v.ui.on_shortcut(move |text, _, _, _, typing| {
+            sc_any.set(sc_any.get() + 1);
+            if !typing && text == "n" {
+                sc_n.set(sc_n.get() + 1);
+                if let Some(u) = weak_sc.upgrade() {
+                    u.set_form("New event".into());
+                    u.set_form_actions(strings(&["Cancel", "Save"]));
+                }
+                return "Handled".into();
+            }
+            if !typing && text == "r" {
+                sc_r.set(sc_r.get() + 1);
+                return "Handled".into();
+            }
+            "".into()
+        });
+
+        let press = |ui: &Desktop, text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // 1. Calendar: activate Next period (has focus-id, does NOT open a dialog), then
+        //    activate New event (focus-id == "", opens dialog), Cancel, and press Return.
+        //    Next period must NOT regain focus or advance the period.
+        v.command("Calendar").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_mode().as_str(), "Calendar");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if next_period_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            next_period_hits.get(),
+            1,
+            "Tab + Return must reach and activate Calendar Next period"
+        );
+
+        next_period_hits.set(0);
+        new_event_hits.set(0);
+        allow_open.set(true);
+        // DOM order: New event -> Today -> Previous period -> Next period (3 Backtabs).
+        for _ in 0..3 {
+            press(&v.ui, Key::Backtab.into());
+        }
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            new_event_hits.get(),
+            1,
+            "3 Backtabs from Next period must reach and activate New event"
+        );
+        assert_eq!(v.ui.get_form().as_str(), "New event");
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel New event dialog");
+
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            next_period_hits.get(),
+            0,
+            "cancelling New event must not restore stale Modal.opener focus to Next period"
+        );
+        press(&v.ui, "r".into());
+        assert_eq!(
+            shortcut_r_hits.get(),
+            1,
+            "focus must stay on main shortcuts after cancelling a dialog without a focus-id opener"
+        );
+
+        // 2. Calendar: activate Next period, then open a dialog via keyboard shortcut (non-Action),
+        //    Cancel, and press Return. Next period must NOT regain focus.
+        allow_open.set(false);
+        next_period_hits.set(0);
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if next_period_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(next_period_hits.get(), 1, "must re-reach Calendar Next period");
+
+        next_period_hits.set(0);
+        press(&v.ui, "n".into());
+        assert_eq!(shortcut_n_hits.get(), 1, "shortcut 'n' must open New event dialog");
+        assert_eq!(v.ui.get_form().as_str(), "New event");
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel shortcut-opened dialog");
+
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            next_period_hits.get(),
+            0,
+            "cancelling a shortcut-opened dialog must not restore stale focus to Next period"
+        );
+
+        // 2b. Calendar: activate Next period, move focus away via pointer click on the
+        //     non-Action search input (never invoking shortcuts.key-pressed) while no modal
+        //     is open, then open a dialog directly via set_form. Only Action.keys' changed
+        //     has-focus can clear Modal.opener here, so Cancel must not jump back.
+        allow_open.set(false);
+        next_period_hits.set(0);
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if next_period_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(next_period_hits.get(), 1, "must re-reach Calendar Next period for blur check");
+        next_period_hits.set(0);
+        shortcut_any_hits.set(0);
+        let search_pos = slint::LogicalPosition::new(600.0, 19.0);
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: search_pos });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: search_pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: search_pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        press(&v.ui, "x".into());
+        assert_eq!(
+            v.ui.get_search().as_str(),
+            "x",
+            "pointer click must focus the non-Action search input"
+        );
+        assert_eq!(
+            shortcut_any_hits.get(),
+            0,
+            "focusing and typing in search-input must not invoke shortcuts.key-pressed"
+        );
+        v.ui.set_search("".into());
+        v.ui.set_form("New event".into());
+        v.ui.set_form_actions(strings(&["Cancel", "Save"]));
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel background-opened dialog");
+
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            next_period_hits.get(),
+            0,
+            "moving focus off Next period while no modal is open must clear Modal.opener"
+        );
+
+        // 3. Positive control: an Action with a focus-id that DOES open a dialog (Tasks "New"
+        //    IconAction) still gets focus restored on Cancel so Return re-opens it.
+        v.command("Tasks").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_mode().as_str(), "Tasks");
+        assert!(
+            v.ui.get_tools().iter().any(|t| t == "New"),
+            "Tasks mode must mount the New IconAction"
+        );
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        allow_open.set(true);
+        new_rule_hits.set(0);
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if new_rule_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(new_rule_hits.get(), 1, "Tab + Return must reach Tasks New IconAction");
+        assert_eq!(v.ui.get_form().as_str(), "New task");
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel New task dialog");
+
+        // Pressing Return immediately without Tab must re-trigger the restored opener ("New").
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            new_rule_hits.get(),
+            2,
+            "cancelling a dialog opened by a focus-id Action must restore focus to that Action"
+        );
+        assert_eq!(v.ui.get_form().as_str(), "New task");
+
+        // 4. Unmounted opener must not leak Modal.opener or leave unclaimed Modal.pending-restore
+        //    blocking shortcuts.focus() after a subsequent non-dialog menu interaction.
+        v.ui.set_tools(strings(&[]));
+        update_timers_and_animations();
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty());
+
+        // 4b. Open and dismiss a flyout menu while Modal.pending-restore was unclaimed:
+        //     open-menu clears pending-restore so changed flyout restores focus to shortcuts.
+        v.ui.set_mode("Mail".into());
+        update_timers_and_animations();
+        v.ui.invoke_open_menu("Compose".into(), 100.0);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(v.ui.get_flyout().row_count() > 0, "open-menu must open Compose flyout");
+        v.ui.invoke_activate_menu_item("Mark read".into());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert_eq!(v.ui.get_flyout().row_count(), 0, "activate-menu-item must close flyout");
+        shortcut_r_hits.set(0);
+        press(&v.ui, "r".into());
+        assert_eq!(
+            shortcut_r_hits.get(),
+            1,
+            "unclaimed Modal.pending-restore must not prevent changed flyout from restoring shortcuts focus"
+        );
+
+        v.ui.set_mode("Tasks".into());
+        v.ui.set_tools(strings(&["New"]));
+        update_timers_and_animations();
+        v.ui.set_form("New event".into());
+        v.ui.set_form_actions(strings(&["Cancel", "Save"]));
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty());
+
+        new_rule_hits.set(0);
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            new_rule_hits.get(),
+            0,
+            "an opener that was unmounted on close must not leak into a later non-Action modal"
+        );
+        v.ui.hide().unwrap();
+    }
+    #[test]
+    fn r23_titlebar_minimize_during_modal_preserves_opener() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": r#"if exists "Subject" { keep; }"#, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let row_idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(row_idx, &v.ui).unwrap();
+
+        let reopened = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let reopened_c = reopened.clone();
+        v.ui.on_cmd(move |c| {
+            if c == "Edit" {
+                reopened_c.set(reopened_c.get() + 1);
+            }
+        });
+        let minimized = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let minimized_c = minimized.clone();
+        v.ui.on_chrome(move |c| {
+            if c == "minimize" {
+                minimized_c.set(minimized_c.get() + 1);
+            }
+        });
+        let weak = v.ui.as_weak();
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                if let Some(u) = weak.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        let click = |ui: &Desktop, pos: slint::LogicalPosition| {
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+        let press = |ui: &Desktop, text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // Click Rules Edit button to open the rule editor (sets Modal.opener = "Edit").
+        click(&v.ui, slint::LogicalPosition::new(487.0, 59.0));
+        assert_eq!(reopened.get(), 1, "clicking Edit toolbar button should trigger Edit");
+        v.command("Edit").unwrap();
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        assert!(!v.ui.get_form().is_empty(), "Edit command must open modal editor");
+
+        // Click title-bar Minimize (y=19px, above modal overlay y=38px) while modal is open.
+        click(&v.ui, slint::LogicalPosition::new(1015.0, 19.0));
+        assert_eq!(minimized.get(), 1, "title-bar Minimize must fire while modal is open");
+        assert!(!v.ui.get_form().is_empty(), "Minimize must leave modal editor open");
+
+        // Cancel editor via Escape and verify Space reactivates the restored Edit button.
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel modal editor");
+        press(&v.ui, " ".into());
+        assert_eq!(
+            reopened.get(),
+            2,
+            "clicking title-bar Minimize while a modal is open must not erase Modal.opener"
+        );
+        v.ui.hide().unwrap();
+    }
+    #[test]
+    fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        let _ = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+        // Deliver typed notApplied for NO "Refused" while the Turn off confirmation dialog is still open.
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "notApplied": true,
+                "error": r#"NO "Refused""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_form().is_empty(), "explicit NO refusal must keep form empty");
+        assert!(
+            v.ui.get_rows().iter().any(|r| r.title == "main"),
+            "explicit NO refusal must keep cached rule intact"
+        );
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+        assert!(
+            !hdr_sub.to_lowercase().contains("filtering is off")
+                && !hdr_sub.to_lowercase().contains("filtering may be off")
+                && !hdr_sub.to_lowercase().contains("unconfirmed"),
+            "explicit NO refusal must not set any filtering warning: {hdr_sub}"
+        );
+        assert!(
+            v.ui.get_status().contains("rejected"),
+            "explicit NO refusal must show friendly rejection status: {}",
+            v.ui.get_status()
+        );
+        assert!(v.ui.get_status_details().contains("Refused"));
+    }
+    #[test]
+    fn r9_non_single_active_failure_warns_only_about_named_rule() {
+        for (provider, rule_json, display_name) in [
+            (
+                "outlook",
+                json!({
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }),
+                "VIP Invoices",
+            ),
+            (
+                "proton-native",
+                json!({
+                    "ID": "p1",
+                    "Name": "Proton VIP",
+                    "Status": 1,
+                    "Sieve": "keep;",
+                    "Version": 2,
+                    "Priority": 1
+                }),
+                "Proton VIP",
+            ),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = View::new(false, &[]);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!(provider);
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = provider.into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "capabilities": {"reorder": true, "singleActive": false},
+                    "rules": [rule_json]
+                })),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            let idx = v
+                .ui
+                .get_rows()
+                .iter()
+                .position(|r| r.title == display_name)
+                .expect("rule row must exist");
+            v.w.pick(idx, &v.ui).unwrap();
+            let _req = v.command("Toggle").unwrap().unwrap();
+            v.w.server_result("a", Err("Connection timed out".into()), &v.ui);
+            assert!(
+                v.ui.get_form().is_empty(),
+                "{provider}: single-rule timeout must NOT open account-wide filtering-off dialog"
+            );
+            let st = v.ui.get_status().to_string();
+            assert!(
+                st.contains(display_name) && !st.to_lowercase().contains("filtering may be off"),
+                "{provider}: status must warn about named rule only, got: {st}"
+            );
+            assert!(
+                v.ui.get_status_details().contains("Connection timed out"),
+                "{provider}: Details must hold raw error"
+            );
+            v.run(Lane::List);
+            assert!(
+                v.ui.get_rows().iter().any(|r| r.title == display_name),
+                "{provider}: per-rule timeout must NOT clear the account rule cache"
+            );
+            let hdr_idx = v
+                .w
+                .entries
+                .iter()
+                .position(|e| e.id == "@rules/a")
+                .unwrap();
+            let hdr = v.ui.get_rows().row_data(hdr_idx).unwrap();
+            assert!(
+                !hdr.subtitle.to_lowercase().contains("filtering"),
+                "{provider}: header must not show account-wide filtering warning: {}",
+                hdr.subtitle
+            );
+        }
+    }
+    #[test]
+    fn r9_preview_job_splits_unsupported_unavailable_and_pluralizes_body_and_evaluated_counts() {
+        let v = View::new(
+            false,
+            &[
+                (
+                    "m1",
+                    json!({
+                        "folder": "Inbox",
+                        "subject": "Invoice #1",
+                        "from": {"emailAddress": {"address": "a@example.test"}},
+                        "receivedDateTime": "2026-04-01T10:00:00Z",
+                        "ruleHeaders": [["Subject", "Invoice #1"], ["From", "a@example.test"], ["Date", "Wed, 01 Apr 2026 10:00:00 +0000"]],
+                        "ruleHeadersPartial": true
+                    }),
+                ),
+                (
+                    "m2",
+                    json!({
+                        "folder": "Inbox",
+                        "subject": "Newsletter",
+                        "from": {"emailAddress": {"address": "b@example.test"}},
+                        "receivedDateTime": "2026-04-02T10:00:00Z",
+                        "ruleHeaders": [["Subject", "Newsletter"], ["From", "b@example.test"], ["Date", "Thu, 02 Apr 2026 10:00:00 +0000"]],
+                        "ruleHeadersPartial": true
+                    }),
+                ),
+            ],
+        );
+
+        // 1. Direct evaluate::outcome must preserve Err("unsupported") vs Err("server").
+        let mime_rule = json!({"script": r#"if header :mime :type "Content-Type" "text" { keep; }"#});
+        let list_rule = json!({"script": r#"require "extlists"; if header :list "From" "tag:example.test,2026:vips" { keep; }"#});
+        let include_rule = json!({"script": r#"require "include"; include :personal "common"; keep;"#});
+        let missing_hdr_rule = json!({"script": r#"if header :is "X-Custom-Tag" "yes" { keep; }"#});
+        let date_no_zone_rule = json!({"script": r#"require "date"; if date :is "Date" "year" "2026" { keep; }"#});
+        let body_rule = json!({"script": r#"require "body"; if body :contains "secret" { keep; }"#});
+
+        let sample_mail = json!({
+            "ruleHeaders": [["Subject", "Invoice #1"], ["Date", "Wed, 01 Apr 2026 10:00:00 +0000"]],
+            "ruleHeadersPartial": true
+        });
+        for rule in [&mime_rule, &list_rule, &include_rule] {
+            assert_eq!(
+                crate::server_rules::outcome(rule, &sample_mail),
+                Err("unsupported"),
+                "outcome helper must return Err(\"unsupported\") unchanged for {rule}"
+            );
+        }
+        for rule in [&missing_hdr_rule, &date_no_zone_rule] {
+            assert_eq!(
+                crate::server_rules::outcome(rule, &sample_mail),
+                Err("server"),
+                "outcome helper must return Err(\"server\") for unavailable data in {rule}"
+            );
+        }
+        assert_eq!(crate::server_rules::outcome(&body_rule, &sample_mail), Err("body"));
+
+        // 2. Drive each case through the real rule-preview job.
+        for (name, rule) in [
+            ("unknown-tag", &mime_rule),
+            (":list", &list_rule),
+            ("include", &include_rule),
+        ] {
+            let res = crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op": "rule-preview", "body": rule}),
+            )
+            .unwrap();
+            assert_eq!(res["total"], 2, "{name}: total");
+            assert_eq!(res["unsupported"], 2, "{name}: must count as unsupported: {res}");
+            assert_eq!(res["serverOnly"], 0, "{name}: must not count as serverOnly: {res}");
+        }
+        for (name, rule) in [
+            ("missing-header", &missing_hdr_rule),
+            ("date-without-zone", &date_no_zone_rule),
+        ] {
+            let res = crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op": "rule-preview", "body": rule}),
+            )
+            .unwrap();
+            assert_eq!(res["total"], 2, "{name}: total");
+            assert_eq!(res["serverOnly"], 2, "{name}: must count as serverOnly: {res}");
+            assert_eq!(res["unsupported"], 0, "{name}: must not count as unsupported: {res}");
+        }
+        let body_res = crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-preview", "body": &body_rule}),
+        )
+        .unwrap();
+        assert_eq!(body_res["needsBody"], 2);
+        assert_eq!(body_res["serverOnly"], 0);
+        assert_eq!(body_res["unsupported"], 0);
+
+        // 3. Evaluated count + body count plurals (EN & all 6 AR forms) + Arabic unavailable phrasing.
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut ev = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, false);
+            ev.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One"], "total": 10, "serverOnly": 2, "unsupported": 1, "needsBody": 1})),
+                &ev.ui,
+            );
+            assert_eq!(
+                ev.ui.get_rule_preview_summary().as_str(),
+                "Matched 1 of 6",
+                "matches must be reported against evaluated count (10 - 2 - 1 - 1 = 6)"
+            );
+            assert!(
+                ev.ui.get_rule_preview_note().contains("1 message needs message body."),
+                "EN singular body count failed: {}",
+                ev.ui.get_rule_preview_note()
+            );
+            ev.w.server_result(
+                "a",
+                Ok(json!({"preview": ["One"], "total": 10, "serverOnly": 0, "unsupported": 0, "needsBody": 3})),
+                &ev.ui,
+            );
+            assert!(
+                ev.ui.get_rule_preview_note().contains("3 messages need message body."),
+                "EN plural body count failed: {}",
+                ev.ui.get_rule_preview_note()
+            );
+        }
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            let mut av = completion_localized_editor(r#"if header :is "Subject" "old" { keep; }"#, true);
+            // All 6 Arabic plural forms for needsBody & serverOnly (0, 1, 2, 3, 15, 100).
+            for (n, expected_body, expected_unavail) in [
+                (0i64, "لا توجد رسائل تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا (البيانات المطلوبة غير متاحة محليًا)."),
+                (1, "رسالة واحدة تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لرسالة واحدة (البيانات المطلوبة غير متاحة محليًا)."),
+                (2, "رسالتان تحتاجان إلى نص الرسالة.", "لا يمكن التحقق هنا لرسالتين (البيانات المطلوبة غير متاحة محليًا)."),
+                (3, "3 رسائل تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لـ 3 رسائل (البيانات المطلوبة غير متاحة محليًا)."),
+                (15, "15 رسالة تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لـ 15 رسالة (البيانات المطلوبة غير متاحة محليًا)."),
+                (100, "100 رسالة تحتاج إلى نص الرسالة.", "لا يمكن التحقق هنا لـ 100 رسالة (البيانات المطلوبة غير متاحة محليًا)."),
+            ] {
+                assert_eq!(
+                    crate::i18n::tr_n("{} message needs message body.", "{} messages need message body.", n),
+                    expected_body,
+                    "AR body plural mismatch for n={n}"
+                );
+                assert_eq!(
+                    crate::i18n::tr_n(
+                        "Can't tell here for {} message (required data unavailable locally).",
+                        "Can't tell here for {} messages (required data unavailable locally).",
+                        n,
+                    ),
+                    expected_unavail,
+                    "AR unavailable wording mismatch for n={n}"
+                );
+            }
+            av.w.server_result(
+                "a",
+                Ok(json!({"preview": ["رسالة 1", "رسالة 2"], "total": 10, "serverOnly": 3, "unsupported": 0, "needsBody": 2})),
+                &av.ui,
+            );
+            // evaluated = 10 - 3 - 2 = 5
+            assert_eq!(av.ui.get_rule_preview_summary().as_str(), "تطابقت رسالتان من أصل 5");
+            let ar_note = av.ui.get_rule_preview_note().to_string();
+            assert!(ar_note.contains("البيانات المطلوبة غير متاحة محليًا"), "AR note missing updated wording: {ar_note}");
+            assert!(ar_note.contains("رسالتان تحتاجان إلى نص الرسالة."), "AR note missing dual body plural: {ar_note}");
+        }
+    }
+    fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
+    fn completion_localized_editor(script:&str,_rtl:bool)->View {
+        let mut v=View::new(false,&[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto copy mailbox vacation vacation-seconds imap4flags variables include regex index body date comparator-i;ascii-numeric enotify editheader duplicate","singleActive":true},
+            "rules":[{"id":"main","enabled":true,"script":script,"structured":true}]})), &v.ui);
+        v.run(Lane::List);
+        let index=v.ui.get_rows().iter().position(|r|r.title=="main").unwrap();
+        v.w.pick(index,&v.ui).unwrap();
+        v.command("Edit").unwrap();
+        v
+    }
+    #[test]
+    fn completion_visual_options(){
+        let v=completion_editor(r#"if address :contains "from" "x" { fileinto :copy :create "Archive"; vacation :days 3 "Away"; }"#);
+        for label in ["Comparator","Copy","Create missing folder","Handle","MIME","Addresses","From","Subject","Interval unit"] {
+            assert!(v.w.fields.iter().any(|f|f.label.trim()==label),"missing visual option {label}");
+        }
+        assert!(v.w.fields.iter().any(|f|f.choices.iter().any(|v|v=="i;octet")));
+    }
+    #[test]
+    fn completion_option_save(){
+        let src=r#"# preserve
+if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3 "Away"; }"#;
+        let mut v=completion_editor(src);
+        let preview=|v:&mut View|v.w.submit_server("Test rule",&v.ui).unwrap().unwrap()["body"]["script"].as_str().unwrap().to_string();
+        assert_eq!(preview(&mut v),src);
+        for (label,value) in [("Create missing folder","On"),("Copy","On"),("Comparator","i;octet"),("Interval unit","Seconds"),("Subject","Out"),("Addresses","a@b.com, c@d.com")] {
+            v.w.fields.iter_mut().find(|f|f.label.trim()==label).unwrap_or_else(||panic!("missing {label}")).value=value.into();
+        }
+        let result=preview(&mut v);
+        for item in ["# preserve","/* destination */",":create",":copy",":seconds 259200",":subject \"Out\"",":addresses [\"a@b.com\", \"c@d.com\"]",":comparator \"i;octet\"","require \"copy\"","require \"mailbox\"","require \"vacation-seconds\""]{assert!(result.contains(item),"missing {item} in {result}")}
+        assert_eq!(preview(&mut completion_editor(&result)),result);
+    }
+    #[test]
+    fn completion_message_menu_prefill(){
+        let mut mail=message("Briefing","Ada","2026-12-09T09:00:00Z","<a@x>","");
+        mail["listIdValue"]=json!("news.example");
+        let mut v=View::new(false,&[("a",mail)]);
+        v.ui.invoke_open_menu("More".into(),0.);
+        assert!(v.ui.get_can_create_rule() && v.ui.get_flyout().row_count()>0);
+        let cmd="Create rule from this message";
+        assert!(v.ui.get_flyout().iter().any(|item| item == cmd), "More menu missing {cmd}");
+        let req=v.command(cmd).unwrap().unwrap();
+        assert_eq!(req["account"],"a");
+        v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),&v.ui);
+        for s in ["ada@x.test","Briefing","news.example"]{assert!(v.w.fields.iter().any(|f|f.value==s),"missing {s}")}
+    }
+    #[test]
+    fn completion_missing_body(){
+        let mut v=View::new(false,&[]);
+        v.w.server_result("a",Ok(json!({"preview":[],"total":1,"needsBody":1})),&v.ui);
+        assert!(v.ui.get_status().contains("needs message body"),"{}",v.ui.get_status());
+    }
+    #[test]
+    fn completion_arabic_editor_snapshot(){
+        use slint::ComponentHandle;
+        let mut shots=vec![];
+        for rtl in [false,true]{
+            let _lang=crate::i18n::test_support::ScopedLang::new(if rtl{crate::i18n::Lang::Ar}else{crate::i18n::Lang::En});
+            let v=completion_localized_editor("if allof (header :contains \"Subject\" \"\u{0627}\u{0644}\u{0628}\u{0631}\u{064a}\u{062f}\",exists \"From\") { fileinto \"Archive\"; stop; }",rtl);
+            let ui=&v.ui;
+            ui.window().set_size(slint::PhysicalSize::new(1100,820));
+            ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let shot=ui.window().take_snapshot().unwrap();
+            if let Some(out)=std::env::var_os("BAREED_RULE_SHOTS"){
+                image::save_buffer(std::path::PathBuf::from(out).join(if rtl{"ar.png"}else{"en.png"}),shot.as_bytes(),shot.width(),shot.height(),image::ColorType::Rgba8).unwrap();
+            }
+            shots.push(shot);
+            ui.hide().unwrap();
+        }
+        // Look inside the dialog. A label-only alignment change leaves the
+        // leading drag affordance and the picker arrow in their old positions.
+        let changes=|x:usize,w:usize| (163..718).map(|y|{
+            let i=y*1100+x;
+            shots[0].as_slice()[i..i+w].iter().zip(&shots[1].as_slice()[i..i+w]).filter(|(l,r)|l!=r).count()
+        }).sum::<usize>();
+        assert!(changes(282,30)>60 && changes(776,30)>60,"leading and trailing controls must mirror");
+        // The two six-dot grips and the two picker arrows move independently
+        // of the translated text. Sample the dark ink inside each control.
+        let ink=|shot:usize,x:usize,y:usize,w:usize,h:usize|{
+            (y..y+h).flat_map(|row|row*1100+x..row*1100+x+w).filter(|&i|{
+                let p=shots[shot].as_slice()[i];p.r<180 && p.g<180 && p.b<180
+            }).count()
+        };
+        for y in [220,640] {
+            assert!(ink(0,286,y,13,16)>18 && ink(1,792,y,13,16)>18,"grip at {y}");
+        }
+        for y in [281,346] {
+            assert!(ink(0,785,y,17,16)>3 && ink(1,289,y,17,16)>3,"picker at {y}");
+        }
+        assert!(ink(0,787,220,19,18)>20 && ink(1,287,220,19,18)>20,"remove");
+
+    }
+
+    #[test]
+    fn server_rules_sections_and_worker_dispatch() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let rows = v.ui.get_rows();
+        assert!(rows.iter().any(|r| r.title == "Bareed rules"));
+        assert!(rows.iter().any(|r| r.subtitle == "Gmail filters: coming soon"));
+        let i = rows.iter().position(|r| r.title.starts_with("Server rules") && r.title.contains("me@x.test")).unwrap();
+        v.w.pick(i, &v.ui).unwrap();
+        let job = v.command("Server rules").unwrap().unwrap();
+        assert_eq!(job["op"], "server-rules");
+        assert_eq!(job["account"], "a");
+    }
+
+    #[test]
+    fn server_rules_edit_nested_sieve_and_preserve_unknown() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let source = "# leave me\nif header :contains \"Subject\" \"old\" { x-future :tag \"body\"; stop; }";
+        v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto","singleActive":true},
+            "rules":[{"id":"main","enabled":true,"script":source,"structured":true}]})), &v.ui);
+        v.run(Lane::List);
+        let index = v.ui.get_rows().iter().position(|r|r.title=="main").unwrap();
+        v.w.pick(index,&v.ui).unwrap();
+        v.command("Edit").unwrap();
+        assert_eq!(v.w.fields.iter().filter(|f|f.advanced).count(),1);
+        let value=v.w.fields.iter_mut().find(|f|f.value=="old").unwrap();
+        value.value="new".into();
+        let req=v.w.submit("Save",&v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"]["script"],source.replace("old","new"));
+        assert_eq!(req["change"]["before"]["script"],source);
+        assert!(v.store.rules("a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn server_rules_graph_form_sends_id_and_only_edited_fields(){
+        let mut v=View::new(false,&[]);
+        v.store.save_config("a",&json!({"id":"a","provider":"outlook","email":"me@x.test",
+            "folders":[{"id":"i","name":"Inbox","role":"inbox"},{"id":"x","name":"Reports","role":"archive"}]})).unwrap();
+        v.command("Rules").unwrap(); v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"capabilities":{"graph":true,"reorder":true},
+            "rules":[{"id":"r","displayName":"Invoices","actions":{"moveToFolder":"i","future":"unknown"},"conditions":{"subjectContains":["Bill"]}}]})),&v.ui);
+        v.run(Lane::List);
+        let i=v.ui.get_rows().iter().position(|r|r.title=="Invoices").unwrap();
+        v.w.pick(i,&v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let folder=v.w.fields.iter_mut().find(|f|f.value=="Inbox").unwrap();
+        assert!(folder.choices.iter().any(|s|s=="Reports"));
+        folder.value="Reports".into();
+        let req=v.w.submit("Save",&v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"],json!({"actions":{"moveToFolder":"x"}}));
+    }
+
+    #[test]
     fn ribbon_ignore_conditions_cannot_be_overwritten_by_rule_editor() {
         let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         v.w.section = "Rules".into();
@@ -15864,7 +24844,8 @@ mod view_tests {
         assert_eq!(inbox, ["Print", "Mark read", "Categorize", "Toggle star", "Pin", "Snooze",
             "Move", "Move to Other", "Always move to Other", "Junk", "Block sender",
             "Never block sender", "Junk email options…", "Ignore conversation", "Empty folder",
-            "Message details", "View message source", "New folder", "Run on folder"]);
+            "Message details", "View message source", "New folder", "Run on folder",
+            "Create rule from this message"]);
         let compact = open(900);
         assert_eq!(&compact[..2], ["Print", "Undo"]);
         assert_eq!(&compact[2..], &inbox[1..]);
@@ -15873,7 +24854,8 @@ mod view_tests {
         v.w.sync_ribbon(ui);
         assert_eq!(open(1500), ["Print", "Mark read", "Categorize", "Toggle star", "Pin", "Move",
             "Junk", "Block sender", "Never block sender", "Junk email options…", "Ignore conversation",
-            "Empty folder", "Message details", "View message source", "New folder", "Run on folder"]);
+            "Empty folder", "Message details", "View message source", "New folder", "Run on folder",
+            "Create rule from this message"]);
         ui.hide().unwrap();
     }
 

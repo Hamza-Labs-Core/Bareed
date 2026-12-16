@@ -493,6 +493,7 @@ impl<'a> From<&'a Cursor> for Start<'a> {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Account {
+    pub gmail: bool,
     pub id: String,
     pub email: String,
     pub provider: String,
@@ -2655,6 +2656,7 @@ impl Store {
                     })
                     .collect();
             out.push(Account {
+                gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
                 signature,
                 auto_replies,
                 junk,
@@ -2891,7 +2893,14 @@ impl Store {
             Ok(true)
         })
     }
-    pub fn connect_account(&self, mut config: Value) -> Result<String> {
+    pub fn connect_account(&self, config: Value) -> Result<String> {
+        self.connect_account_matching(config, None)
+    }
+    pub fn connect_account_matching(
+        &self,
+        mut config: Value,
+        expected_id: Option<&str>,
+    ) -> Result<String> {
         let provider = val(&config, "/provider");
         let identity = if matches!(provider.as_str(), "outlook" | "proton-native") {
             val(&config, "/homeId")
@@ -2921,10 +2930,48 @@ impl Store {
                 .get_for_update(&lookup, true)?
                 .map(String::from_utf8)
                 .transpose()?;
-            let id = existing_id.clone().unwrap_or_else(uid);
+            let id = if let Some(exp) = expected_id.filter(|s| !s.is_empty()) {
+                if let Some(found) = &existing_id {
+                    if found != exp {
+                        return Err(crate::i18n::tr(
+                            "Sign-in matched a different account. Sign in with the original account.",
+                        )
+                        .into());
+                    }
+                    found.clone()
+                } else {
+                    let stored = tx
+                        .get_for_update(&key(&["account", exp]), true)?
+                        .and_then(|bytes| self.unpack(&bytes).ok());
+                    let Some(stored) = stored else {
+                        return Err(crate::i18n::tr(
+                            "Sign-in matched a different account. Sign in with the original account.",
+                        )
+                        .into());
+                    };
+                    let stored_home = val(&stored, "/homeId");
+                    let new_home = val(&config, "/homeId");
+                    let stored_email = val(&stored, "/email");
+                    let new_email = val(&config, "/email");
+                    let matches_expected = if !stored_home.is_empty() {
+                        stored_home == new_home
+                    } else {
+                        !stored_email.is_empty() && stored_email.eq_ignore_ascii_case(&new_email)
+                    };
+                    if !matches_expected {
+                        return Err(crate::i18n::tr(
+                            "Sign-in matched a different account. Sign in with the original account.",
+                        )
+                        .into());
+                    }
+                    exp.to_owned()
+                }
+            } else {
+                existing_id.clone().unwrap_or_else(uid)
+            };
             let ak = key(&["account", &id]);
             let mut next_cfg = config.clone();
-            if existing_id.is_some() {
+            if existing_id.is_some() || expected_id.is_some_and(|s| !s.is_empty()) {
                 if let Some(old_raw) = tx.get_for_update(&ak, true)? {
                     if let Ok(old_cfg) = self.unpack(&old_raw) {
                         // Preserve user-configured manual `aliases` and their version across reconnects.

@@ -268,6 +268,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     }
     if m.header_raw("List-Id").is_some_and(|s| !s.trim().is_empty()) {
         record["listId"] = json!(true);
+        record["listIdValue"] = json!(m.header_raw("List-Id").unwrap_or_default().trim());
     }
     if let Some(p) = m.header_raw("Precedence").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
         record["precedence"] = json!(p);
@@ -286,6 +287,28 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
             Some((h.name.as_str(), val))
         })
         .collect();
+    // Keep the local preview independent of the network, even for custom
+    // fields not otherwise projected into the message summary.
+    record["size"]=json!(raw.len());
+    // Budget complete fields, never a prefix that would change :is results.
+    let mut budget=32768;
+    let mut rule_headers=Vec::new();
+    for &(name,value) in &header_pairs {
+        let lower=name.to_ascii_lowercase();
+        if matches!(lower.as_str(),"received"|"dkim-signature"|"authentication-results")
+            || lower.starts_with("arc-") {continue}
+        if value.len()>8192 || name.len()>256 {
+            record["ruleHeadersPartial"]=json!(true);
+            continue;
+        }
+        let field=json!([name,crate::server_rules::decode_header(value)]);
+        let size=field.to_string().len()+1;
+        if size+2>budget{record["ruleHeadersPartial"]=json!(true);continue}
+        budget-=size;
+        rule_headers.push(field)
+    }
+    record["ruleHeaders"]=Value::Array(rule_headers);
+    record["ruleHeadersDecoded"]=json!(true);
     crate::pictures::apply_policy_headers(&mut record, header_pairs);
     record
 }
@@ -360,6 +383,7 @@ pub fn flags(marks: &[String]) -> Value {
         .iter()
         .any(|m| crate::pictures::is_junk_label(m));
     json!({
+        "ruleFlags": marks.iter().filter(|m| !matches!(m.to_ascii_lowercase().as_str(), "\\seen"|"\\flagged"|"$junk")).collect::<Vec<_>>(),
         "isRead": lower.iter().any(|m| m == "\\seen"),
         "flagged": lower.iter().any(|m| m == "\\flagged"),
         "isJunk": is_junk,

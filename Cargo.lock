@@ -643,6 +643,7 @@ dependencies = [
  "rand 0.10.5",
  "raw-window-handle",
  "rcgen",
+ "regex",
  "resvg",
  "rfd",
  "rocksdb",

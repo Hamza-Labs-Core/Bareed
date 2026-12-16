@@ -1521,7 +1521,7 @@ pub fn sync_with_options(
                     let mut msg = mime::read(raw, received(&row));
                     msg["size"] = json!(raw.len());
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());
-                    for k in ["isRead", "flagged", "isJunk"] {
+                    for k in ["isRead", "flagged", "isJunk", "ruleFlags"] {
                         msg[k] = state[k].clone();
                     }
                     if has_gm_labels {

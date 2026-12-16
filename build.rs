@@ -31,8 +31,16 @@ fn main() {
         .with_bundled_translations(&translations_dir)
         .with_default_translation_context(slint_build::DefaultTranslationContext::None)
         .with_debug_info(true);
-    slint_build::compile_with_config("src/ui/desktop.slint", config)
-        .expect("Unable to compile src/ui/desktop.slint");
+    std::thread::Builder::new()
+        .name("slint-build".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            slint_build::compile_with_config("src/ui/app.slint", config)
+                .expect("Unable to compile src/ui/desktop.slint");
+        })
+        .expect("Unable to spawn slint-build thread")
+        .join()
+        .expect("slint-build thread panicked");
 
     // 2. Generate Rust-side translation catalog from the exact same .po file.
     generate_rust_catalog(&ar_po, &out_dir.join("i18n_catalog.rs"));

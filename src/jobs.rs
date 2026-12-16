@@ -393,8 +393,27 @@ impl<'a> Transport<'a> {
         }
     }
 }
+#[cfg(test)]
+pub(crate) fn checked_reply(v: Value) -> Result<Value> {
+    checked(v)
+}
 fn checked(v: Value) -> Result<Value> {
+    if v["notApplied"] == true
+        || v["outcomeUnknown"] == true
+        || v["createConfirmed"] == true
+        || v["deactivatedButDeleteFailed"] == true
+    {
+        return Ok(v);
+    }
     if let Some(e) = v["error"].as_str() {
+        if v["needsConsent"] == true && e == crate::server_rules::CONSENT {
+            return Ok(json!({
+                "notApplied": true,
+                "needsConsent": true,
+                "detail": e,
+                "conflict": false,
+            }));
+        }
         if e == crate::categories::NEEDS_CONSENT || e == crate::provider::oauth::EXPIRED {
             return Err(crate::store::terminal_err(crate::i18n::tr_str(e)));
         }
@@ -508,13 +527,23 @@ impl SignIn {
         self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::CANCELLED
     }
 
+    #[cfg(test)]
     fn save(&self, store: &Store, connected: Value) -> Result<Value> {
+        self.save_for(store, connected, None)
+    }
+
+    pub(crate) fn save_for(
+        &self,
+        store: &Store,
+        connected: Value,
+        expected_account: Option<&str>,
+    ) -> Result<Value> {
         let account = connected["account"].clone();
         required(&account, "/email")?;
         if !self.transition(Self::SAVING) {
             return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
-        Ok(json!({"account":store.connect_account(account)?}))
+        Ok(json!({"account":store.connect_account_matching(account, expected_account)?}))
     }
 }
 
@@ -522,6 +551,10 @@ impl SignIn {
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
 pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
+    let expected_account = config
+        .as_object_mut()
+        .and_then(|o| o.remove("expectedAccount"))
+        .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
     }
@@ -541,7 +574,7 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     // Allow time after code redemption for a recursive Graph folder walk
     // or a large Gmail label listing.
     let event = sign_in_reply(&transport.lines, attempt, transport.read_timeout, progress)?;
-    attempt.save(s, checked(event)?)
+    attempt.save_for(s, checked(event)?, expected_account.as_deref())
 }
 
 fn sign_in_reply(
@@ -4031,6 +4064,61 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         // and changes may run at once on different workers: a read that a
         // change overtook is not stored, and its answer says so ("stale"),
         // with the version the window uses to keep the newest answer.
+        "rule-check" => return call(s, &s.config(account)?, json!({"op":"server-rules","change":req["change"]})),
+        "server-rules" => {
+            let mut result = call(s, &s.config(account)?, json!({"op":op,"change":req["change"]}))?;
+            if result["rules"].is_array() {
+                let people = s.items(account,"people","",0,&||false)?;
+                result["contacts"] = json!(people.iter().map(|e|&e.subtitle).filter(|v|!v.is_empty()).collect::<Vec<_>>());
+            }
+            if req["token"].is_u64() {
+                result["token"] = req["token"].clone();
+            }
+            if req["change"]["kind"].is_string() {
+                result["opKind"] = req["change"]["kind"].clone();
+            }
+            return Ok(result);
+        }
+        "rule-preview" => {
+            let config=s.config(account)?;
+            let inbox = config["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or(crate::i18n::tr("Inbox missing"))?;
+            let recent = s.mail_from(account,&inbox,"",0.into(),false,false,None,&||false)?;
+            let mut matches = vec![];
+            let mut needs_body = 0;
+            let mut server_only = 0;
+            let mut unsupported = 0;
+            let total = recent.len().min(50);
+            match crate::server_rules::Evaluator::prepare(b) {
+                Ok(mut evaluator) => {
+                    for row in recent.iter().take(50) {
+                        let mut mail = s.record(account,"Mail",&row.id)?;
+                        mail["ruleMailbox"]=config["email"].clone();
+                        mail["ruleFolders"]=config["folders"].clone();
+                        match evaluator.outcome(&mail) {
+                            Ok(true)=>matches.push(row.title.clone()),
+                            Err(reason) if reason == "body" => needs_body += 1,
+                            Err(reason) if reason == "unsupported" => unsupported += 1,
+                            Err(_)=>server_only+=1,
+                            Ok(false)=>{}
+                        }
+                    }
+                }
+                Err(reason) if reason == "unsupported" => unsupported = total,
+                Err(_) => server_only = total,
+            }
+            let mut out = json!({
+                "preview": matches,
+                "needsBody": needs_body,
+                "serverOnly": server_only,
+                "unsupported": unsupported,
+                "total": total,
+                "sampleLimit": 50
+            });
+            if req["revision"].is_u64() {
+                out["revision"] = req["revision"].clone();
+            }
+            return Ok(out);
+        }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {

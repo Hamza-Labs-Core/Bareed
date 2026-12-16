@@ -5,13 +5,31 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+mod filters;
+#[derive(Debug)]
+pub(super) struct FilterConflict;
+impl std::fmt::Display for FilterConflict {
+    fn fmt(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{f.write_str("Changed elsewhere, reloaded")}
+}
+impl std::error::Error for FilterConflict {}
+#[derive(Debug)]
+pub(super) struct HttpStatus(pub(super) u16, pub(super) String);
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for HttpStatus {}
+pub(super) fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    e.downcast_ref::<HttpStatus>().map(|s| s.0)
+}
 mod keys;
 mod mail;
 mod send;
 mod srp;
 #[cfg(test)]
 mod tests;
-const REFUSED: &str = "Proton has not yet approved Bareed as a mail app";
+pub(super) const REFUSED: &str = "Proton has not yet approved Bareed as a mail app";
 fn required(v: &Value, p: &str) -> Result<String> {
     let s = val(v, p);
     if s.is_empty() {
@@ -28,6 +46,7 @@ fn yes(v: &Value) -> bool {
 #[cfg(test)]
 type PromptFn = fn(&str, &str) -> Result<Zeroizing<String>>;
 struct Client {
+    paid_mail: bool,
     agent: ureq::Agent,
     base: String,
     auth: std::cell::RefCell<Value>,
@@ -65,6 +84,7 @@ impl Client {
         #[cfg(test)]
         let base = c["testEnv"]["proton"].as_str().unwrap_or(&base).to_owned();
         Self {
+            paid_mail: false,
             agent: net::http(180, env.https_only),
             base,
             auth: c["oauth"].clone().into(),
@@ -269,7 +289,11 @@ impl Client {
                 "Proton sign-in expired or credentials were rejected.".into(),
             )
             .into()),
-            _ => Err(format!("Proton request failed (HTTP {status}, code {}).", v["Code"]).into()),
+            _ => Err(HttpStatus(
+                status,
+                format!("Proton request failed (HTTP {status}, code {}).", v["Code"]),
+            )
+            .into()),
         }
     }
     fn request(&self, method: &str, path: &str, mut body: Value) -> Result<Value> {
@@ -281,6 +305,14 @@ impl Client {
         let bytes = Zeroizing::new(bytes);
         wipe(&mut body);
         let (status, data) = self.raw(method, path, "application/json", &bytes)?;
+        if path=="/mail/v4/filters/check" && matches!(status,400|422) {
+            if let Ok(json)=serde_json::from_slice::<Value>(&data) {
+                if let Some(reason)=json["Error"].as_str(){return Err(reason.to_owned().into())}
+            }
+        }
+        if path.starts_with("/mail/v4/filters/") && matches!(status,404|409|412){
+            return Err(FilterConflict.into());
+        }
         self.parse(status, &data)
     }
     fn get(&self, path: &str) -> Result<Value> {
@@ -422,6 +454,27 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         _ => {}
     }
     api.channel = Some(io.clone());
+    if op == "server-rules" {
+        let kind = val(&data["change"], "/kind");
+        if kind != "check" {
+            // PRODUCT_BIT.MAIL, as used by Proton's hasPaidMail helper.
+            match api.get("/core/v4/users") {
+                Ok(user) => {
+                    api.paid_mail =
+                        user["User"]["Subscribed"].as_u64().unwrap_or_default() & 1 != 0;
+                }
+                Err(e) if kind != "list" => {
+                    return io.emit(&super::server::not_applied_json(
+                        json!({"reorder": true, "proton": true}),
+                        &e.to_string(),
+                        false,
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        return io.emit(&super::server::execute(&mut api, &data["change"])?);
+    }
     if op == "message-headers" {
         let remote = required(data, "/remote")?;
         let reply = api.get(&format!("/mail/v4/messages/{}", quote(&remote)))?;

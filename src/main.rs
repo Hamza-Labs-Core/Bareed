@@ -24,6 +24,7 @@ mod reader;
 mod reminders;
 mod rich;
 mod rules;
+mod server_rules;
 mod search;
 mod security;
 mod shortcuts;
@@ -239,6 +240,7 @@ fn chrome(ui: &Desktop, action: &str) {
 thread_local! {
     static SYSTEM_DARK: Cell<bool> = const {Cell::new(false)};
     static STATE: RefCell<Option<Workspace>>=const {RefCell::new(None)};
+    static RULE_CHECKER: RefCell<Option<(Rc<Timer>, WorkQueues)>> = const { RefCell::new(None) };
 }
 fn with_state(f: impl FnOnce(&mut Workspace)) {
     STATE.with(|cell| {
@@ -326,7 +328,7 @@ impl WorkQueues {
         let network = match work.request["op"].as_str() {
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
-                | "check-invitation" | "auto-replies-read" | "auto-replies",
+                | "server-rules" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             Some(
                 "categories-create" | "categories-recolor" | "categories-rename"
@@ -359,11 +361,132 @@ impl WorkQueues {
             .is_ok()
     }
 }
+fn schedule_rule_check(
+    timer: Rc<Timer>,
+    weak: slint::Weak<Desktop>,
+    queue: WorkQueues,
+    form: u64,
+    delay: Duration,
+) {
+    let timer_next = timer.clone();
+    timer.start(TimerMode::SingleShot, delay, move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut retry_delay = None;
+            with_state(|w| {
+                if form != w.form_version {
+                    return;
+                }
+                if ui.get_busy() {
+                    w.mark_pending_live_check();
+                    retry_delay = Some(Duration::from_millis(500));
+                    return;
+                }
+                let revision = w.rule_revision();
+                match w.rule_check_step(revision, &ui) {
+                    workspace::LiveCheck::Request(request) => {
+                        let account = store::val(&request, "/account");
+                        queue.submit(
+                            Work {
+                                pending: None,
+                                account,
+                                request,
+                                view: w.view_version,
+                                form,
+                                sign_in: None,
+                                category_toggle: None,
+                                _files: vec![],
+                            },
+                            "imap",
+                        );
+                    }
+                    workspace::LiveCheck::RetryAfter(wait) => {
+                        retry_delay = Some(wait);
+                    }
+                    workspace::LiveCheck::Skip => {}
+                }
+            });
+            if let Some(wait) = retry_delay {
+                schedule_rule_check(timer_next.clone(), weak.clone(), queue.clone(), form, wait);
+            }
+        }
+    });
+}
+thread_local! {
+    static RECONCILE_TIMER: RefCell<Option<Rc<Timer>>> = const { RefCell::new(None) };
+}
+const CREATE_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
+fn schedule_reconcile_timeout(ui: &Desktop, account: String, token: u64) {
+    let weak = ui.as_weak();
+    let timer = RECONCILE_TIMER.with(|cell| {
+        cell.borrow_mut()
+            .get_or_insert_with(|| Rc::new(Timer::default()))
+            .clone()
+    });
+    timer.start(TimerMode::SingleShot, CREATE_RECONCILE_TIMEOUT, move || {
+        if let Some(ui) = weak.upgrade() {
+            with_state(|w| {
+                w.timeout_pending_create_reconcile(&account, token, &ui);
+            });
+        }
+    });
+}
+fn dispatch_server_refresh(
+    ui: &Desktop,
+    account: String,
+    provider: String,
+    view: u64,
+    form: u64,
+    request: Value,
+) {
+    let reconcile_token = request["reconcileToken"].as_u64();
+    let submitted = if let Some((_, queue)) = RULE_CHECKER.with(|c| c.borrow().clone()) {
+        queue.submit(
+            Work {
+                pending: None,
+                sign_in: None,
+                account: account.clone(),
+                view,
+                form,
+                request,
+                category_toggle: None,
+                _files: vec![],
+            },
+            &provider,
+        )
+    } else {
+        false
+    };
+    if !submitted {
+        if let Some(tok) = reconcile_token {
+            with_state(|w| {
+                w.fail_pending_create_reconcile_for_token(&account, tok, "", ui);
+            });
+        }
+    } else if let Some(token) = reconcile_token {
+        schedule_reconcile_timeout(ui, account, token);
+    }
+}
+fn reschedule_rule_check(ui: &Desktop, form: u64, delay: Duration) {
+    let checker = RULE_CHECKER.with(|c| c.borrow().clone());
+    if let Some((timer, queue)) = checker {
+        schedule_rule_check(timer, ui.as_weak(), queue, form, delay);
+    }
+}
+pub(crate) fn update_sign_in_countdown(ui: &Desktop, seconds: u64) {
+    ui.set_sign_in_status(
+        i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
+    );
+    let once = i18n::tr("Browser sign-in received. Checking your mailbox...");
+    if ui.get_sign_in_announcement().as_str() != once {
+        ui.set_sign_in_announcement(once.into());
+    }
+}
 fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
     if ui.get_sign_in_status().is_empty() {
         ui.set_status(i18n::tr(editor).into());
     } else {
         ui.set_sign_in_status(i18n::tr(sign_in).into());
+        ui.set_sign_in_announcement(i18n::tr(sign_in).into());
     }
 }
 
@@ -429,16 +552,35 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
                 .then(|| work.account.clone());
             let (sync_account, syncs) = (work.account.clone(), work.request["op"] == "sync");
-            if !sender.submit(work, &w.current().provider) {
+            let bg_server_refresh = work.request["op"] == "server-rules"
+                && work.request["backgroundRefresh"] == true;
+            let reconcile_token = work.request["reconcileToken"].as_u64();
+            let lock_dismiss = work.request["op"] == "server-rules"
+                && matches!(
+                    work.request["change"]["kind"].as_str(),
+                    Some("deactivate-and-delete" | "delete" | "toggle")
+                );
+            let target_provider = w
+                .accounts
+                .iter()
+                .find(|a| a.id == account)
+                .map(|a| a.provider.clone())
+                .unwrap_or_else(|| w.current().provider.clone());
+            if !sender.submit(work, &target_provider) {
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
                 }
                 if browser {
-                    w.finish_sign_in(
+                    let _ = w.finish_sign_in(
                         form,
                         Err(i18n::tr("Could not start sign-in. Try again shortly.").to_owned()),
                         ui,
                     );
+                } else if bg_server_refresh
+                    && reconcile_token.is_some_and(|tok| {
+                        w.fail_pending_create_reconcile_for_token(&account, tok, "", ui)
+                    })
+                {
                 } else {
                     ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
@@ -461,13 +603,20 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 if let Some(account) = category_account {
                     w.category_ops.push(account);
                 }
-                if !ui.get_form().is_empty()
-                    || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
-                {
-                    ui.set_busy(true);
-                }
-                if !browser {
-                    ui.set_status(i18n::tr("Working...").into());
+                if !bg_server_refresh {
+                    if !ui.get_form().is_empty()
+                        || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
+                    {
+                        ui.set_busy(true);
+                        if lock_dismiss && !ui.get_form().is_empty() {
+                            ui.set_form_lock_dismiss(true);
+                        }
+                    }
+                    if !browser {
+                        ui.set_status(i18n::tr("Working...").into());
+                    }
+                } else if let Some(token) = reconcile_token {
+                    schedule_reconcile_timeout(ui, account, token);
                 }
             }
         }
@@ -685,6 +834,36 @@ fn workers(
             let Some(store) = store.upgrade() else { break };
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
+            let check_revision = work.request["revision"].as_u64();
+            let server_op = (op == "server-rules").then(|| {
+                let kind = store::val(&work.request, "/change/kind");
+                let before = &work.request["change"]["before"];
+                let source = if kind == "create" {
+                    &work.request["change"]["patch"]
+                } else {
+                    before
+                };
+                let label = ["displayName", "Name", "id"]
+                    .iter()
+                    .find_map(|k| source[*k].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                workspace::ServerRuleOp {
+                    kind,
+                    enabled: work.request["change"]["enabled"].as_bool(),
+                    id: before["id"]
+                        .as_str()
+                        .or_else(|| before["ID"].as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    label,
+                    single_active: work.request["singleActive"] == true,
+                    background: work.request["backgroundRefresh"] == true,
+                    token: work.request["token"].as_u64(),
+                    reconcile_token: work.request["reconcileToken"].as_u64(),
+                    reconcile_gen: work.request["reconcileGen"].as_u64(),
+                }
+            });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
@@ -703,9 +882,7 @@ fn workers(
                     return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
                         let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
                             if w.form_version == form && w.sign_in.is_some() {
-                                ui.set_sign_in_status(
-                                    i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
-                                );
+                                update_sign_in_countdown(&ui, seconds);
                             }
                         }));
                     });
@@ -738,9 +915,33 @@ fn workers(
                 if op == "due" {
                     due_finished(&account);
                 }
+                let mut resume_check: Option<(u64, Duration)> = None;
+                let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
+                    if op == "rule-check" {
+                        if w.form_version == form && w.view_version == view {
+                            if w.rule_checked(check_revision, result, &ui) {
+                                resume_check = Some((form, Duration::from_millis(500)));
+                            }
+                        }
+                        return;
+                    }
                     if work.sign_in.is_some() {
-                        w.finish_sign_in(form, result, &ui);
+                        if let Some((acc, req)) = w.finish_sign_in(form, result, &ui) {
+                            let provider = w
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == acc)
+                                .map(|a| a.provider.clone())
+                                .unwrap_or_default();
+                            follow_up_refresh = Some((
+                                acc,
+                                provider,
+                                w.view_version,
+                                w.form_version,
+                                req,
+                            ));
+                        }
                         return;
                     }
                     if op == "sync" {
@@ -850,12 +1051,43 @@ fn workers(
                     if !finish_category_op(w, &ui, &account, &op, result.is_err()) {
                         return;
                     }
+                    if op == "server-rules" {
+                        if let Some(refresh_req) = complete_server_rules_job(
+                            w,
+                            &ui,
+                            &account,
+                            view,
+                            form,
+                            server_op.as_ref(),
+                            result,
+                        ) {
+                            let provider = w
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == account)
+                                .map(|a| a.provider.clone())
+                                .unwrap_or_default();
+                            follow_up_refresh = Some((
+                                account.clone(),
+                                provider,
+                                w.view_version,
+                                w.form_version,
+                                refresh_req,
+                            ));
+                        }
+                        if !ui.get_busy() {
+                            if let Some((_, f)) = w.take_pending_live_check() {
+                                resume_check = Some((f, Duration::from_millis(250)));
+                            }
+                        }
+                        return;
+                    }
                     if matches!(op.as_str(), "message-source" | "message-details") {
                         finish_inspection(w, &ui, &account, view, form, result, source);
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "rule-preview" | "remove-account" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -864,6 +1096,20 @@ fn workers(
                     }
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
+                    }
+                    if op == "rule-preview" {
+                        w.server_result(&account, result, &ui);
+                        if !ui.get_busy() {
+                            if let Some((_, f)) = w.take_pending_live_check() {
+                                resume_check = Some((f, Duration::from_millis(250)));
+                            }
+                        }
+                        return;
+                    }
+                    if !ui.get_busy() {
+                        if let Some((_, f)) = w.take_pending_live_check() {
+                            resume_check = Some((f, Duration::from_millis(250)));
+                        }
                     }
                     if op == "schedule-change" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
@@ -1005,13 +1251,113 @@ fn workers(
                             );
                         }
                     }
-                })
+                });
+                if let Some((f, delay)) = resume_check {
+                    reschedule_rule_check(&ui, f, delay);
+                }
+                if let Some((acc, prov, v, f, req)) = follow_up_refresh {
+                    dispatch_server_refresh(&ui, acc, prov, v, f, req);
+                }
             });
             if let Some(resume_account) = resume_account {
                 let _ = renames.send(resume_account);
             }
         });
     }
+}
+pub(crate) fn complete_server_rules_job(
+    w: &mut Workspace,
+    ui: &Desktop,
+    account: &str,
+    view: u64,
+    form: u64,
+    server_op: Option<&workspace::ServerRuleOp>,
+    result: std::result::Result<Value, String>,
+) -> Option<Value> {
+    let same_context = w.view_version == view && w.form_version == form;
+    let is_bg = server_op.is_some_and(|o| o.background);
+    let clearing_pending_create = is_bg
+        && same_context
+        && match &result {
+            Ok(v) if v["notApplied"] != true && v["outcomeUnknown"] != true => {
+                w.accepts_pending_create_reconcile_missing(account, server_op)
+                    || w.pending_create_list_finds_rule(account, v)
+            }
+            _ => w.accepts_pending_create_reconcile_failure(account, server_op),
+        };
+    if (!is_bg || clearing_pending_create) && same_context && !ui.get_cat_manage_open() {
+        ui.set_busy(false);
+    }
+    w.finish_server_rule(account, server_op, same_context, result, ui)
+}
+#[cfg(test)]
+pub(crate) fn dispatch_for_test(
+    w: &mut Workspace,
+    ui: &Desktop,
+    req: Result<Option<Value>>,
+) -> Option<Value> {
+    let (sign_in_tx, _) = mpsc::sync_channel(4);
+    let (local_tx, _) = mpsc::sync_channel(4);
+    let (provider_tx, provider_rx) = mpsc::sync_channel(4);
+    let (inspect_tx, _) = mpsc::sync_channel(4);
+    let (toggles_tx, _) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        sign_in: sign_in_tx,
+        local: local_tx,
+        provider: provider_tx,
+        inspect: inspect_tx,
+        toggles: toggles_tx,
+    };
+    dispatch(&queues, w, ui, req);
+    provider_rx.try_recv().ok().map(|work| work.request)
+}
+fn shortcut_ignores_busy(ui: &Desktop, command: &str) -> bool {
+    if !ui.get_busy() {
+        return false;
+    }
+    if command != "Cancel" {
+        return true;
+    }
+    if ui.get_mode() == "Rules" {
+        ui.get_form_lock_dismiss()
+    } else {
+        ui.get_sign_in_status().is_empty()
+    }
+}
+pub(crate) fn handle_shortcut(
+    ui: &Desktop,
+    text: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    typing: bool,
+    on_submit: impl FnOnce(&str),
+    on_shortcut: impl FnOnce(&str),
+) -> slint::SharedString {
+    let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+    let context = shortcuts::Context {
+        mode: &mode,
+        form: &form,
+        typing,
+        searching: !search.is_empty(),
+        help: ui.get_help_open(),
+        mac: cfg!(target_os = "macos"),
+    };
+    let Some(command) = shortcuts::command(shortcuts::Press { text, ctrl, shift, alt }, &context) else {
+        return "".into();
+    };
+    match command {
+        "Help" => ui.set_help_open(true),
+        "Close help" => ui.set_help_open(false),
+        // The window moves the focus to the search box.
+        "Search" => {}
+        // A dialog busy with its last action ignores the keys, as its buttons do.
+        // In Rules mode, Cancel remains allowed unless form_lock_dismiss is set.
+        "Cancel" | "Send" if shortcut_ignores_busy(ui, command) => {}
+        "Cancel" | "Send" => on_submit(command),
+        _ => on_shortcut(command),
+    }
+    command.into()
 }
 /// Tells the user about new mail when Bareed is not the window they are using.
 fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
@@ -2153,12 +2499,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     let fields_ui = ui.as_weak();
+    let rule_timer = std::rc::Rc::new(Timer::default());
+    let check_queue = send.clone();
+    RULE_CHECKER.with(|c| *c.borrow_mut() = Some((rule_timer.clone(), check_queue.clone())));
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
             let idx = i.max(0) as usize;
             let mut query_job: Option<(String, String)> = None;
+            let mut next = None;
             with_state(|w| {
                 query_job = w.handle_compose_field_change(idx, v, &ui);
+                if w.rule_edited(i, &ui).is_some() {
+                    next = Some(w.form_version);
+                }
             });
             AUTOCOMPLETE.with(|c| {
                 if let Some(worker) = c.borrow().as_ref() {
@@ -2169,7 +2522,24 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }
                 }
             });
+            if let Some(form) = next {
+                schedule_rule_check(
+                    rule_timer.clone(),
+                    ui.as_weak(),
+                    check_queue.clone(),
+                    form,
+                    Duration::from_millis(3500),
+                );
+            }
         }
+    });
+    ui.on_highlight_sieve(|s|server_rules::highlight(&s));
+    ui.on_rule_suggestions(|values,query| {
+        use slint::Model;
+        let (prefix,tail) = query.rsplit_once(';').map_or((String::new(),query.as_str()),|(prefix,s)|(format!("{prefix}; "),s));
+        let q = tail.trim().to_lowercase();
+        workspace::model(values.iter().filter(|v|v.to_lowercase().contains(&q)).take(4)
+            .map(|v|format!("{prefix}{v}").into()).collect())
     });
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
@@ -2315,6 +2685,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_drag_rule({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |index, delta| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if workspace_available(&ui) {
+                        let result = w.drag_server_rule(index as usize,delta as isize);
+                        dispatch(&send,w,&ui,result);
+                    }
+                });
+            }
+        }
+    });
     ui.on_cmd({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -2336,7 +2720,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
-                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel" || retry) {
+                    if !ui.get_cat_manage_open() && (!ui.get_busy() || (s == "Cancel" && !ui.get_form_lock_dismiss()) || retry) {
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -2676,30 +3060,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let theme_tx = theme_tx.clone();
         move |text, ctrl, shift, alt, typing| {
             let Some(ui) = weak.upgrade() else { return "".into() };
-            let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
-            let context = shortcuts::Context {
-                mode: &mode,
-                form: &form,
+            handle_shortcut(
+                &ui,
+                &text,
+                ctrl,
+                shift,
+                alt,
                 typing,
-                searching: !search.is_empty(),
-                help: ui.get_help_open(),
-                mac: cfg!(target_os = "macos"),
-            };
-            let Some(command) = shortcuts::command(shortcuts::Press { text: &text, ctrl, shift, alt }, &context) else {
-                return "".into();
-            };
-            match command {
-                "Help" => ui.set_help_open(true),
-                "Close help" => ui.set_help_open(false),
-                // The window moves the focus to the search box.
-                "Search" => {}
-                // A dialog busy with its last action ignores the keys, as its buttons do.
-                "Cancel" | "Send" if ui.get_busy() && (command != "Cancel" || ui.get_sign_in_status().is_empty()) => {}
-                "Cancel" | "Send" => with_state(|w| {
-                    let result = w.submit(command, &ui);
-                    dispatch(&send, w, &ui, result);
-                }),
-                _ => {
+                |command| {
+                    with_state(|w| {
+                        let result = w.submit(command, &ui);
+                        dispatch(&send, w, &ui, result);
+                    });
+                },
+                |command| {
                     with_state(|w| {
                         let result = w.shortcut(command, &ui);
                         dispatch(&send, w, &ui, result);
@@ -2710,9 +3084,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     ) {
                         let _ = theme_tx.send(format!("cal-view:{}", ui.get_cal_view()));
                     }
-                }
-            }
-            command.into()
+                },
+            )
         }
     });
     ui.on_search_filter({
