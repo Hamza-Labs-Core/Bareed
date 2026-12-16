@@ -3631,3 +3631,84 @@ msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
 
 msgid "Version {}"
 msgstr "الإصدار {}"
+
+msgid "Update ready"
+msgstr "التحديث جاهز"
+
+msgid "Restart to update Bareed"
+msgstr "أعد التشغيل لتحديث بريد"
+
+msgid "Restarting..."
+msgstr "جارٍ إعادة التشغيل..."
+
+msgid "Update failed"
+msgstr "فشل التحديث"
+
+msgid "Finish saving"
+msgstr "أكمل الحفظ"
+
+msgid "Finish saving before updating."
+msgstr "أكمل الحفظ قبل التحديث."
+
+msgid "Setup failed. Check for updates to retry."
+msgstr "فشل التثبيت. تحقق من وجود تحديثات لإعادة المحاولة."
+
+msgid "Choose profile folder"
+msgstr "اختر مجلد الملف الشخصي"
+
+msgid "Waiting for {} background tasks"
+msgstr "بانتظار اكتمال {} من المهام في الخلفية"
+
+msgid "Cannot access local storage."
+msgstr "تعذّر الوصول إلى التخزين المحلي."
+
+msgid "Missing update directory"
+msgstr "مجلد التحديث غير موجود"
+
+msgid "Unsafe update directory"
+msgstr "مجلد التحديث غير آمن"
+
+msgid "Unsafe installer permissions"
+msgstr "أذونات برنامج التثبيت غير آمنة"
+
+msgid "Unsafe installer path"
+msgstr "مسار برنامج التثبيت غير آمن"
+
+msgid "Mailbox still in use"
+msgstr "صندوق البريد قيد الاستخدام"
+
+msgid "Cannot unlock the mailbox key."
+msgstr "تعذّر فتح مفتاح صندوق البريد."
+
+msgid "Cannot open the mailbox database."
+msgstr "تعذّر فتح قاعدة بيانات صندوق البريد."
+
+msgid "Choose a dedicated empty profile directory."
+msgstr "اختر مجلدًا فارغًا مخصصًا للملف الشخصي."
+
+msgid "Check the profile folder and its permissions."
+msgstr "تحقّق من مجلد الملف الشخصي وأذوناته."
+
+msgid "Timed out waiting for Bareed to close."
+msgstr "انتهت مهلة انتظار إغلاق بريد."
+
+msgid "A newer version is already installed."
+msgstr "هناك إصدار أحدث مثبّت بالفعل."
+
+msgid "Setup stopped unexpectedly."
+msgstr "توقّف برنامج التثبيت بشكل غير متوقع."
+
+msgid "Unexpected installation directory"
+msgstr "مجلد التثبيت غير متوقع"
+
+msgid "Existing folder is not managed by Bareed Setup"
+msgstr "المجلد الحالي لا يديره برنامج تثبيت بريد"
+
+msgid "Installer payload version mismatch"
+msgstr "إصدار ملفات التثبيت غير متطابق"
+
+msgid "Outdated release information"
+msgstr "معلومات الإصدار قديمة"
+
+msgid "Missing release publication time"
+msgstr "وقت نشر الإصدار مفقود"

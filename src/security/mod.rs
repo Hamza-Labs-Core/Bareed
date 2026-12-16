@@ -233,6 +233,7 @@ pub fn profile(root: &Path, custom: bool) -> Result<()> {
             let entry = entry?;
             let name = entry.file_name();
             if name != "vault.lock"
+                && !(name == "theme.txt" && plain(&entry.path(), false)?)
                 && !crate::vault::temporary(&name)
                 && (custom
                     || (name != ".DS_Store"
