@@ -1570,7 +1570,7 @@ export component Desktop inherits Window {
                     action1-hint: @tr("Edit automatic replies");
                     action2-text: @tr("Turn off");
                     action2-hint: @tr("Turn off automatic replies");
-                    action1 => { root.cmd("Automatic replies"); }
+                    action1 => { Modal.opener = ""; root.cmd("Automatic replies"); }
                     action2 => { root.cmd("Turn off automatic replies"); }
                 }
             }
@@ -2136,7 +2136,7 @@ export component Desktop inherits Window {
                                     border-width: 0.5px; border-color: Colors.edge; clip: true;
                                     accessible-role: button; accessible-label: d.date-label;
                                     accessible-action-default => { root.pick-day(i); }
-                                    dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { root.pick-day(i); root.cmd("New event"); } }
+                                    dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { Modal.opener = ""; root.pick-day(i); root.cmd("New event"); } }
                                     VerticalLayout { padding:5px; spacing:2px; alignment:start;
                                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; height:22px; alignment:start; cross-axis-alignment:center; spacing:4px;
                                             Rectangle { width:22px; height:22px; border-radius:11px; background: d.today ? Colors.accent : transparent;
@@ -2173,7 +2173,7 @@ export component Desktop inherits Window {
                                     }
                                     bh := TouchArea { mouse-cursor: pointer;
                                         clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((Dir.rtl ? (parent.width - self.mouse-x + (b.starts ? 4px : 0px)) : (self.mouse-x + (b.starts ? 4px : 0px))) / grid.cw)); }
-                                        double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((Dir.rtl ? (parent.width - self.mouse-x + (b.starts ? 4px : 0px)) : (self.mouse-x + (b.starts ? 4px : 0px))) / grid.cw)); root.cmd("Edit"); } }
+                                        double-clicked => { Modal.opener = ""; root.pick-bar(b.id, b.week * 7 + b.col + floor((Dir.rtl ? (parent.width - self.mouse-x + (b.starts ? 4px : 0px)) : (self.mouse-x + (b.starts ? 4px : 0px))) / grid.cw)); root.cmd("Edit"); } }
                                     if b.starts: Rectangle { x: Dir.rtl ? parent.width - 3px : 0px; width:3px; background: b.tinted ? b.tint : Colors.accent; }
                                     Text { x: Dir.rtl ? 3px : 6px; width:parent.width - 9px; text:b.text; horizontal-alignment: Dir.start; font-size:10.5px; font-weight:500;
                                         color: b.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
@@ -2251,7 +2251,7 @@ export component Desktop inherits Window {
                                                 }
                                                 abh := TouchArea { mouse-cursor:pointer;
                                                     clicked => { root.pick-calendar-event(ab.id, ab.date); }
-                                                    double-clicked => { root.pick-calendar-event(ab.id, ab.date); root.cmd("Edit"); } }
+                                                    double-clicked => { Modal.opener = ""; root.pick-calendar-event(ab.id, ab.date); root.cmd("Edit"); } }
                                                 if ab.starts: Rectangle { x: Dir.rtl ? parent.width - 3px : 0px; width:3px; background: ab.tinted ? ab.tint : Colors.accent; }
                                                 Text { x: Dir.rtl ? 3px : 6px; width:parent.width - 9px; text:ab.text; horizontal-alignment: Dir.start; font-size:11px; font-weight:600;
                                                     color: ab.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
@@ -2287,9 +2287,9 @@ export component Desktop inherits Window {
                                             Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                             accessible-role: button;
                                             accessible-label: @tr("{}, click a time slot to add an event", c.date-label);
-                                            accessible-action-default => { root.create-event-at(ci, 9); }
+                                            accessible-action-default => { Modal.opener = ""; root.create-event-at(ci, 9); }
                                             TouchArea { mouse-cursor: pointer;
-                                                clicked => { root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / 52px)))); }
+                                                clicked => { Modal.opener = ""; root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / 52px)))); }
                                             }
                                         }
                                         // Horizontal hour lines & subtle half-hour lines
@@ -2329,7 +2329,7 @@ export component Desktop inherits Window {
                                             }
                                             tbh := TouchArea { mouse-cursor: pointer;
                                                 clicked => { root.pick-calendar-event(b.id, b.date); }
-                                                double-clicked => { root.pick-calendar-event(b.id, b.date); root.cmd("Edit"); }
+                                                double-clicked => { Modal.opener = ""; root.pick-calendar-event(b.id, b.date); root.cmd("Edit"); }
                                             }
                                             Rectangle { x: Dir.rtl ? parent.width - 3.5px : 0px; y:0px; width:3.5px; height:parent.height; background: b.tinted ? b.tint : Colors.accent; }
                                             VerticalLayout { padding-left: Dir.rtl ? 4px : 7px; padding-right: Dir.rtl ? 7px : 4px; padding-top:3px; padding-bottom:2px; spacing:1px; alignment:start;
@@ -2387,7 +2387,7 @@ export component Desktop inherits Window {
                                         accessible-action-default => { root.pick-calendar-event(row.id, row.date); }
                                         arh := TouchArea { mouse-cursor:pointer;
                                             clicked => { root.pick-calendar-event(row.id, row.date); }
-                                            double-clicked => { root.pick-calendar-event(row.id, row.date); root.cmd("Edit"); }
+                                            double-clicked => { Modal.opener = ""; root.pick-calendar-event(row.id, row.date); root.cmd("Edit"); }
                                         }
                                         Rectangle { x: Dir.rtl ? parent.width - 12px : 8px; y:8px; width:4px; height:parent.height - 16px; border-radius:2px;
                                             background: row.tinted ? row.tint : Colors.accent; }
@@ -2433,7 +2433,7 @@ export component Desktop inherits Window {
                                     }
                                     accessible-role:button; accessible-label:e.title + ", " + e.time;
                                     accessible-action-default => { root.pick-event(i); }
-                                    eh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-event(i); } double-clicked => { root.pick-event(i); root.cmd("Edit"); } }
+                                    eh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-event(i); } double-clicked => { Modal.opener = ""; root.pick-event(i); root.cmd("Edit"); } }
                                 }
                                 // The picked event: organizer, responses, reminder, categories, and RSVP for invitations.
                                 if root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
@@ -3290,7 +3290,7 @@ export component Desktop inherits Window {
         activate(i) => {
             if (i < root.cat-options.length) {
                 root.toggle-category(root.cat-options[i].name, !root.cat-options[i].checked);
-            } else { root.open-category-dialog(i == root.cat-options.length); }
+            } else { Modal.opener = ""; root.open-category-dialog(i == root.cat-options.length); }
         }
         for opt[i] in root.cat-options: MenuRow {
             item-index: i; item-count: cats.count;
@@ -3305,14 +3305,14 @@ export component Desktop inherits Window {
             hover => { cats.current = root.cat-options.length; }
             rtl: root.rtl; text: @tr("New category…"); icon: @image-url("icons/new.svg");
             divider: root.cat-options.length > 0; active: cats.current == root.cat-options.length;
-            trigger => { root.open-category-dialog(true); }
+            trigger => { Modal.opener = ""; root.open-category-dialog(true); }
         }
         MenuRow {
             item-index: root.cat-options.length + 1; item-count: cats.count;
             hover => { cats.current = root.cat-options.length + 1; }
             rtl: root.rtl; text: @tr("Manage categories…"); icon: @image-url("icons/settings.svg");
             active: cats.current == root.cat-options.length + 1;
-            trigger => { root.open-category-dialog(false); }
+            trigger => { Modal.opener = ""; root.open-category-dialog(false); }
         }
     }
     if root.cat-manage-open: FocusScope { y:38px; width:parent.width; height:parent.height - 38px;

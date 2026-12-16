@@ -20373,6 +20373,36 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "cancelling a shortcut-opened dialog must not restore stale focus to Next period"
         );
 
+        // 2b. Calendar: activate Next period, move focus away while no modal is open, then open a
+        //     dialog directly via set_form (simulating a background/non-Action dialog). Focus loss
+        //     while !Modal.open must have cleared Modal.opener so Cancel does not jump back.
+        allow_open.set(false);
+        next_period_hits.set(0);
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if next_period_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(next_period_hits.get(), 1, "must re-reach Calendar Next period for blur check");
+        next_period_hits.set(0);
+        press(&v.ui, Key::Tab.into());
+        v.ui.set_form("New event".into());
+        v.ui.set_form_actions(strings(&["Cancel", "Save"]));
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel background-opened dialog");
+
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            next_period_hits.get(),
+            0,
+            "moving focus off Next period while no modal is open must clear Modal.opener"
+        );
+
         // 3. Positive control: an Action with a focus-id that DOES open a dialog (Tasks "New"
         //    IconAction) still gets focus restored on Cancel so Return re-opens it.
         v.command("Tasks").unwrap();

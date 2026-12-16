@@ -234,11 +234,18 @@ export component Action inherits Rectangle {
         if (focus-self && !root.preserve-focus) { keys.focus(); }
         if (!root.modal) { Modal.opener = root.focus-id; }
         root.trigger();
-        if (!root.modal && !Modal.open) { Modal.opener = ""; }
     }
     keys := FocusScope {
         enabled: root.enabled && (root.modal || !Modal.open);
-        changed has-focus => { if (self.has-focus && !root.hovered) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        changed has-focus => {
+            if (self.has-focus && !root.hovered) { root.schedule(); }
+            else if (!self.has-focus) {
+                root.cancel();
+                if (!Modal.open && !root.modal && root.focus-id != "" && Modal.opener == root.focus-id) {
+                    Modal.opener = "";
+                }
+            }
+        }
         key-pressed(e) => {
             if (!root.enabled) { return reject; }
             if (e.text == Key.Escape) { Tips.dismiss(); }
