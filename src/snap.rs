@@ -17,11 +17,16 @@ use windows_sys::Win32::{
     },
 };
 
-pub fn toggle_maximize(ui: &Desktop) {
-    // Native caption clicks bypass Slint's outside-click popup dismissal.
-    // Slint 1.19 only exposes this through its internal WindowInner.
-    let window = ui.window();
+fn dismiss_popups(window: &slint::Window) {
+    // Native clicks bypass Slint's outside-click dismissal. In pinned Slint 1.19
+    // neither Window nor the standard ComboBox exposes a public close action.
+    // Keep the version-specific call here until a public API is available.
     slint::private_unstable_api::re_exports::WindowInner::from_pub(window).close_all_popups();
+}
+
+pub fn toggle_maximize(ui: &Desktop) {
+    let window = ui.window();
+    dismiss_popups(window);
     window.set_maximized(!window.is_maximized());
 }
 
@@ -300,22 +305,25 @@ mod tests {
     fn maximize_closes_the_search_dropdown_and_removes_the_resize_strip() {
         use crate::i18n;
         use i_slint_backend_testing::ElementHandle;
-        use slint::private_unstable_api::re_exports::WindowInner;
         let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
         i_slint_backend_testing::init_no_event_loop();
         let ui = Desktop::new().unwrap();
         i18n::apply_ui_lang(&ui);
+        ui.set_profile_loaded(true);
         ui.set_has_account(true);
         ui.set_search("example".into());
         ui.show().unwrap();
         ui.window().set_size(slint::LogicalSize::new(1180., 800.));
-        let window = WindowInner::from_pub(ui.window());
-        let combo = ElementHandle::find_by_accessible_label(&ui, "Search in").next().unwrap();
+        let combo = ElementHandle::find_by_accessible_label(&ui, "Search in")
+            .next().expect("loaded mailbox shows the search scope selector");
+        // Only the expanded dropdown shows the unselected scope.
+        let open = || ElementHandle::find_by_accessible_label(&ui, "All folders").next().is_some();
+        assert!(!open());
         combo.invoke_accessible_expand_action();
-        assert!(!window.active_popups().is_empty());
+        assert!(open(), "expanding Search in should show All folders");
         assert_eq!(resize_strip(&ui), 4.);
         toggle_maximize(&ui);
-        assert!(window.active_popups().is_empty());
+        assert!(!open(), "maximizing should dismiss the dropdown");
         assert!(ui.window().is_maximized());
         assert_eq!(resize_strip(&ui), 0.);
         toggle_maximize(&ui);
