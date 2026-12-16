@@ -349,15 +349,39 @@ fn is_email_format_char(c: char) -> bool {
         )
 }
 
-/// Normalizes an email address for deduplication, policy comparisons, and cache/loader keys:
-/// strips bidi controls and invisible format characters, trims whitespace and angle brackets,
-/// and performs full Unicode lowercasing.
+/// Normalizes an email address for deduplication and DENIAL matching (junk, blocked,
+/// compose provenance floor): strips bidi controls and invisible format characters, trims
+/// whitespace and angle brackets, and performs full Unicode lowercasing.
 pub fn normalize_email(address: &str) -> String {
     let stripped: String = crate::bidi::strip_bidi_controls(address)
         .chars()
         .filter(|&c| !is_email_format_char(c))
         .collect();
     stripped.trim().trim_matches(['<', '>']).trim().to_lowercase()
+}
+
+/// Returns `true` only when `raw_address` is safe to use as a positive photo lookup/cache key:
+/// denies addresses containing bidi/invisible format characters or control characters (whose
+/// stripped form would collide with a different clean address such as `a\u{200B}lice@corp` or
+/// `ali\u{00AD}ce@corp`) and denies non-ASCII characters that fold to ASCII or compatibility
+/// singleton letters (`U+212A` Kelvin, `U+212B` Angstrom, `U+2126` Ohm).
+pub fn address_photo_eligible(raw_address: &str) -> bool {
+    let core = raw_address.trim().trim_matches(['<', '>']).trim();
+    if core.is_empty() {
+        return false;
+    }
+    for c in core.chars() {
+        if is_email_format_char(c) || c.is_control() {
+            return false;
+        }
+        if !c.is_ascii()
+            && (matches!(c, '\u{2126}' | '\u{212A}' | '\u{212B}')
+                || c.to_lowercase().any(|lc| lc.is_ascii()))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Deterministic accessible background/foreground colours for initials circles (WCAG AA).
@@ -849,7 +873,7 @@ pub fn resolve_avatar(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<FetchOutcome> {
     let norm = normalize_email(address);
-    if norm.is_empty() {
+    if norm.is_empty() || !address_photo_eligible(address) {
         return Ok(FetchOutcome::Skipped {
             avatar: ResolvedAvatar::initials_only(name, address),
             cacheable: false,
@@ -1662,7 +1686,7 @@ impl AvatarLoader {
         address: &str,
         policy: &AvatarPolicy,
     ) -> Option<ResolvedAvatar> {
-        if !policy.allows_photo() {
+        if !policy.allows_photo() || !address_photo_eligible(address) {
             return None;
         }
         self.get_cached_at(account, name, address, chrono::Utc::now().timestamp())
@@ -1676,7 +1700,7 @@ impl AvatarLoader {
 
     pub fn get_cached_at(&self, account: &str, name: &str, address: &str, now: i64) -> Option<ResolvedAvatar> {
         let norm = normalize_email(address);
-        if norm.is_empty() {
+        if norm.is_empty() || !address_photo_eligible(address) {
             return Some(ResolvedAvatar::initials_only(name, address));
         }
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1750,14 +1774,23 @@ impl AvatarLoader {
                 if norm.is_empty() {
                     continue;
                 }
+                let eff_policy = if address_photo_eligible(&req.address) {
+                    req.policy.clone()
+                } else {
+                    AvatarPolicy {
+                        pictures_allowed: false,
+                        authorship: AuthorshipVerdict::Unknown,
+                        ..req.policy.clone()
+                    }
+                };
                 if let Some(&idx) = index_by_addr.get(&norm) {
                     let cur = &merged[idx].2;
                     let cur_ok = cur.allows_photo();
-                    let new_ok = req.policy.allows_photo();
+                    let new_ok = eff_policy.allows_photo();
                     let chosen = match (cur_ok, new_ok) {
                         (true, false) => cur.clone(),
-                        (false, true) => req.policy.clone(),
-                        (false, false) => cur.merge_conservative(&req.policy),
+                        (false, true) => eff_policy.clone(),
+                        (false, false) => cur.merge_conservative(&eff_policy),
                         (true, true) => {
                             let cur_junk = pictures::is_junk_folder(
                                 &cur.folder,
@@ -1765,23 +1798,23 @@ impl AvatarLoader {
                                 pictures::ReceivingProvider::Generic,
                             );
                             let new_junk = pictures::is_junk_folder(
-                                &req.policy.folder,
-                                &req.policy.folder_role,
+                                &eff_policy.folder,
+                                &eff_policy.folder_role,
                                 pictures::ReceivingProvider::Generic,
                             );
                             if cur_junk && !new_junk {
-                                req.policy.clone()
+                                eff_policy.clone()
                             } else if !cur_junk && new_junk {
                                 cur.clone()
                             } else {
-                                cur.merge_conservative(&req.policy)
+                                cur.merge_conservative(&eff_policy)
                             }
                         }
                     };
                     merged[idx].2 = chosen;
                 } else {
                     index_by_addr.insert(norm.clone(), merged.len());
-                    merged.push((norm, req.name.clone(), req.policy.clone()));
+                    merged.push((norm, req.name.clone(), eff_policy));
                 }
             }
 

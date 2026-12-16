@@ -280,6 +280,31 @@ component Avatar inherits Rectangle {
         accessible-role: none;
     }
 }
+component ChipRemoveButton inherits Rectangle {
+    in property <string> label;
+    callback trigger;
+    width: 18px;
+    height: 18px;
+    border-radius: 9px;
+    border-width: rc-keys.has-focus ? 2px : 0px;
+    border-color: rc-keys.has-focus ? Colors.accent : transparent;
+    background: rc-rm.has-hover || rc-keys.has-focus ? Colors.hover : transparent;
+    forward-focus: rc-keys;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.trigger(); }
+    Text { text: "×"; color: rc-keys.has-focus ? Colors.ink : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+    rc-keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.trigger();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    rc-rm := TouchArea { mouse-cursor: pointer; clicked => { root.trigger(); } }
+}
 component RecipientChipBar inherits FlexboxLayout {
     in property <[RecipientChip]> chips;
     in property <int> field-index;
@@ -290,7 +315,7 @@ component RecipientChipBar inherits FlexboxLayout {
     alignment: start;
     for chip in root.chips: Rectangle {
         height: 26px;
-        width: min(240px, rc-lbl.preferred-width + 58px);
+        width: min(240px, rc-lbl.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
         background: Colors.chip;
@@ -324,16 +349,9 @@ component RecipientChipBar inherits FlexboxLayout {
                 max-width: 182px;
                 horizontal-stretch: 1;
             }
-            Rectangle {
-                width: 16px;
-                height: 16px;
-                border-radius: 8px;
-                background: rc-rm.has-hover ? Colors.hover : transparent;
-                Text { text: "×"; color: Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
-                accessible-role: button;
-                accessible-label: @tr("Remove {}", chip.address);
-                accessible-action-default => { root.remove(root.field-index, chip.address); }
-                rc-rm := TouchArea { mouse-cursor: pointer; clicked => { root.remove(root.field-index, chip.address); } }
+            ChipRemoveButton {
+                label: @tr("Remove {}", chip.address);
+                trigger => { root.remove(root.field-index, chip.address); }
             }
         }
     }
@@ -420,6 +438,7 @@ export component Desktop inherits Window {
     in property <[RecipientChip]> bcc-chips;
     in property <int> autocomplete-field: -1;
     in-out property <int> autocomplete-index: -1;
+    in property <bool> autocomplete-stale: false;
     in-out property <bool> recipient-focused: false;
     in-out property <int> focused-recipient-field: -1;
     in property <[AutocompleteItem]> autocomplete-items;
@@ -2556,27 +2575,29 @@ export component Desktop inherits Window {
     if root.form!="" && !root.inspecting: FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         capture-key-pressed(e) => {
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
-                if (e.text == Key.DownArrow) {
-                    root.autocomplete-index = root.autocomplete-index + 1 >= root.autocomplete-items.length
-                        ? 0
-                        : root.autocomplete-index + 1;
-                    return accept;
-                }
-                if (e.text == Key.UpArrow) {
-                    root.autocomplete-index = root.autocomplete-index <= 0
-                        ? root.autocomplete-items.length - 1
-                        : root.autocomplete-index - 1;
-                    return accept;
-                }
-                if (e.text == Key.Return && !e.modifiers.control) {
-                    if (root.autocomplete-index >= 0 && root.autocomplete-index < root.autocomplete-items.length) {
-                        root.pick-autocomplete(root.autocomplete-field, root.autocomplete-items[root.autocomplete-index].address);
-                        return accept;
-                    }
-                }
                 if (e.text == Key.Escape) {
                     root.dismiss-autocomplete();
                     return accept;
+                }
+                if (!root.autocomplete-stale) {
+                    if (e.text == Key.DownArrow) {
+                        root.autocomplete-index = root.autocomplete-index + 1 >= root.autocomplete-items.length
+                            ? 0
+                            : root.autocomplete-index + 1;
+                        return accept;
+                    }
+                    if (e.text == Key.UpArrow) {
+                        root.autocomplete-index = root.autocomplete-index <= 0
+                            ? root.autocomplete-items.length - 1
+                            : root.autocomplete-index - 1;
+                        return accept;
+                    }
+                    if (e.text == Key.Return && !e.modifiers.control) {
+                        if (root.autocomplete-index >= 0 && root.autocomplete-index < root.autocomplete-items.length) {
+                            root.pick-autocomplete(root.autocomplete-field, root.autocomplete-items[root.autocomplete-index].address);
+                            return accept;
+                        }
+                    }
                 }
             }
             if (e.text == Key.Return && e.modifiers.control) {
@@ -2596,24 +2617,27 @@ export component Desktop inherits Window {
                 Label{text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
-                        for field[i] in root.fields: VerticalLayout{spacing:3px;
+                        for field[i] in root.fields: field-row := VerticalLayout{spacing:3px;
+                            property <int> focus-edit-seq: 0;
                             Label{text:field.label;color:Colors.body;height:20px;}
                             if root.form == "New message" && i == 0 && root.to-chips.length > 0: RecipientChipBar {
                                 chips: root.to-chips;
                                 field-index: 0;
-                                remove(fi, addr) => { root.remove-recipient(fi, addr); }
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); field-row.focus-edit-seq += 1; }
                             }
                             if root.form == "New message" && i == 1 && root.cc-chips.length > 0: RecipientChipBar {
                                 chips: root.cc-chips;
                                 field-index: 1;
-                                remove(fi, addr) => { root.remove-recipient(fi, addr); }
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); field-row.focus-edit-seq += 1; }
                             }
                             if root.form == "New message" && i == 2 && root.bcc-chips.length > 0: RecipientChipBar {
                                 chips: root.bcc-chips;
                                 field-index: 2;
-                                remove(fi, addr) => { root.remove-recipient(fi, addr); }
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); field-row.focus-edit-seq += 1; }
                             }
                             if field.choices.length==0 && !field.multiline: LineEdit{
+                                property <int> focus-seq: field-row.focus-edit-seq;
+                                changed focus-seq => { self.focus(); }
                                 text:field.value;
                                 horizontal-alignment:field.secret ? left : Dir.start;
                                 accessible-label:field.label;
@@ -2637,27 +2661,28 @@ export component Desktop inherits Window {
                                 border-width: 1px;
                                 border-color: Colors.edge;
                                 border-radius: 6px;
+                                opacity: root.autocomplete-stale ? 0.55 : 1.0;
                                 accessible-role: list;
                                 accessible-item-count: root.autocomplete-items.length;
                                 VerticalLayout { padding: 4px; spacing: 2px;
                                     for sug[j] in root.autocomplete-items: Rectangle {
-                                        property <bool> highlighted: j == root.autocomplete-index;
+                                        property <bool> highlighted: !root.autocomplete-stale && j == root.autocomplete-index;
                                         height: 36px;
                                         border-radius: 5px;
                                         border-width: self.highlighted ? 1px : 0px;
                                         border-color: self.highlighted ? Colors.accent : transparent;
-                                        background: self.highlighted || sug-hit.has-hover ? Colors.hover : transparent;
+                                        background: !root.autocomplete-stale && (self.highlighted || sug-hit.has-hover) ? Colors.hover : transparent;
                                         accessible-role: list-item;
                                         accessible-label: sug.name + " " + sug.address;
-                                        accessible-item-selectable: true;
+                                        accessible-item-selectable: !root.autocomplete-stale;
                                         accessible-item-selected: self.highlighted;
                                         accessible-item-index: j;
                                         accessible-item-count: root.autocomplete-items.length;
-                                        accessible-action-default => { root.pick-autocomplete(i, sug.address); }
+                                        accessible-action-default => { if (!root.autocomplete-stale) { root.pick-autocomplete(i, sug.address); } }
                                         sug-hit := TouchArea {
-                                            mouse-cursor: pointer;
-                                            changed has-hover => { if (self.has-hover) { root.autocomplete-index = j; } }
-                                            clicked => { root.pick-autocomplete(i, sug.address); }
+                                            mouse-cursor: root.autocomplete-stale ? default : pointer;
+                                            changed has-hover => { if (self.has-hover && !root.autocomplete-stale) { root.autocomplete-index = j; } }
+                                            clicked => { if (!root.autocomplete-stale) { root.pick-autocomplete(i, sug.address); } }
                                         }
                                         HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 8px;
                                             if !root.rtl: VerticalLayout { alignment: center;

@@ -484,6 +484,7 @@ struct PrefilledRecipient {
     source_account: String,
     source_id: String,
     policy: avatar::AvatarPolicy,
+    own_from: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -492,6 +493,7 @@ struct ComposeSource {
     id: String,
     addresses: Vec<String>,
     policy: avatar::AvatarPolicy,
+    own_from: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -504,7 +506,7 @@ struct RestoredProvenance {
 
 enum ComposePrefilledInit {
     None,
-    FromSource(String, String, avatar::AvatarPolicy, String),
+    FromSource(String, String, avatar::AvatarPolicy, String, bool),
     Restored(RestoredProvenance),
 }
 
@@ -671,9 +673,10 @@ pub struct Workspace {
     pub show_contact_photos: bool,
     /// Bounded LRU UI-thread cache of resolved avatars (max 512 entries, 7-day TTL).
     avatar_cache: avatar::WorkspaceAvatarCache,
-    /// Account + normalized email + policy currently shown in the reading-pane / People detail avatar.
+    /// Account + normalized email + raw email + policy currently shown in the reading-pane / People detail avatar.
     reading_avatar_account: String,
     reading_avatar_addr: String,
+    reading_avatar_raw_addr: String,
     reading_avatar_name: String,
     reading_avatar_policy: avatar::AvatarPolicy,
     /// Whether the reading pane's picture policy verdict has arrived for the open message.
@@ -688,6 +691,8 @@ pub struct Workspace {
     autocomplete_field: i32,
     /// Trailing query token that produced the currently shown autocomplete suggestions.
     autocomplete_query: String,
+    /// True while visible autocomplete rows belong to an older query awaiting debounced results.
+    autocomplete_stale: bool,
     autocomplete_candidates: Vec<(String, String, bool)>,
     /// Per-(field, normalized address) policies inherited from the source message when
     /// Reply / Reply all / Forward prefills recipient fields; unchanged addresses retain
@@ -850,6 +855,7 @@ impl Workspace {
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
+            reading_avatar_raw_addr: String::new(),
             reading_avatar_name: String::new(),
             reading_avatar_policy: Default::default(),
             reading_verdict_known: false,
@@ -857,6 +863,7 @@ impl Workspace {
             contact_photo_png: None,
             autocomplete_field: -1,
             autocomplete_query: String::new(),
+            autocomplete_stale: false,
             autocomplete_candidates: Vec::new(),
             compose_prefilled_policies: std::collections::HashMap::new(),
             compose_source: None,
@@ -882,6 +889,7 @@ impl Workspace {
         if self.reading_avatar_account == account {
             self.reading_avatar_account.clear();
             self.reading_avatar_addr.clear();
+            self.reading_avatar_raw_addr.clear();
             self.reading_avatar_name.clear();
             self.reading_avatar_policy = Default::default();
         }
@@ -933,7 +941,9 @@ impl Workspace {
         let provider = self.receiving_provider();
         let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
             || crate::pictures::record_is_hard_junk(&self.selected, &role, provider);
-        let is_own = crate::pictures::is_own_mail_folder(&folder, &role);
+        let detail_addr = val(&self.selected, "/from/emailAddress/address");
+        let is_own =
+            self.is_own_account_address(&acct, &detail_addr) && crate::pictures::is_own_mail_role(&role);
         let has_current_evidence = self.selected["policyEvidenceVersion"].as_u64()
             == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
         let needs_enrichment = !is_junk
@@ -953,7 +963,6 @@ impl Workspace {
         let Some(store) = self.avatars.as_ref().map(|a| a.store().clone()) else {
             return false;
         };
-        let detail_addr = val(&self.selected, "/from/emailAddress/address");
         crate::pictures::spawn_policy_headers_enrichment_for_detail(
             store,
             ui.as_weak(),
@@ -983,7 +992,11 @@ impl Workspace {
         policy: &avatar::AvatarPolicy,
     ) -> ResolvedAvatar {
         let norm = avatar::normalize_email(address);
-        if !self.show_contact_photos || norm.is_empty() || !policy.allows_photo() {
+        if !self.show_contact_photos
+            || norm.is_empty()
+            || !avatar::address_photo_eligible(address)
+            || !policy.allows_photo()
+        {
             return ResolvedAvatar::initials_only(name, address);
         }
         let now = chrono::Utc::now().timestamp();
@@ -1084,17 +1097,46 @@ impl Workspace {
             authorship,
         }
     }
-    fn policy_is_clean_own_mail(p: &avatar::AvatarPolicy) -> bool {
-        !p.suspicious
+    /// True only when `raw_addr` is a clean, photo-eligible address that matches `acct`'s
+    /// configured account address or one of its explicit aliases (`own_domain` is NOT enough).
+    fn is_own_account_address(&self, acct: &str, raw_addr: &str) -> bool {
+        if acct.is_empty() || !avatar::address_photo_eligible(raw_addr) {
+            return false;
+        }
+        let norm = avatar::normalize_email(raw_addr);
+        if norm.is_empty() {
+            return false;
+        }
+        if let Some(loader) = &self.avatars {
+            if let Ok(is_own) = loader.store().is_own_address(acct, &norm) {
+                return is_own;
+            }
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.id == acct)
+            .is_some_and(|a| avatar::normalize_email(&a.email) == norm)
+    }
+    /// Own-mail exemption for compose source floors: applies ONLY when the source message's
+    /// normalized From is one of the account's own addresses/aliases AND it lives in a
+    /// server-assigned own-mail role (`sent`/`sentitems`/`drafts`/`outbox`), never on
+    /// arbitrary user-named folders or foreign senders dragged into Sent/Drafts.
+    fn policy_is_clean_own_mail(p: &avatar::AvatarPolicy, own_from: bool) -> bool {
+        own_from
+            && !p.suspicious
             && p.pictures_allowed
-            && crate::pictures::is_own_mail_folder(&p.folder, &p.folder_role)
+            && crate::pictures::is_own_mail_role(&p.folder_role)
     }
     fn autocomplete_avatar_policy(&self, addr: &str, avatar_eligible: bool) -> avatar::AvatarPolicy {
         let norm = avatar::normalize_email(addr);
         let blocked = norm.is_empty()
             || self.current().junk.is_blocked(&norm)
             || self.compose_junk_addresses.contains(&norm);
-        if !avatar_eligible || blocked || self.compose_ineligible_addresses.contains(&norm) {
+        if !avatar_eligible
+            || blocked
+            || !avatar::address_photo_eligible(addr)
+            || self.compose_ineligible_addresses.contains(&norm)
+        {
             return avatar::AvatarPolicy {
                 suspicious: blocked,
                 pictures_allowed: false,
@@ -1105,7 +1147,7 @@ impl Workspace {
         let mut policy = avatar::AvatarPolicy::trusted_surface();
         if let Some(ref src) = self.compose_source {
             if !src.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&src.policy)
+                && !Self::policy_is_clean_own_mail(&src.policy, src.own_from)
                 && src.addresses.iter().any(|a| a == &norm)
             {
                 policy = policy.merge_conservative(&src.policy);
@@ -1114,7 +1156,7 @@ impl Workspace {
         for ((_, a), pref) in &self.compose_prefilled_policies {
             if a == &norm
                 && !pref.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&pref.policy)
+                && !Self::policy_is_clean_own_mail(&pref.policy, pref.own_from)
             {
                 policy = policy.merge_conservative(&pref.policy);
             }
@@ -1132,10 +1174,12 @@ impl Workspace {
         let provider = self.receiving_provider();
         let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
             || crate::pictures::record_is_hard_junk(v, &role, provider);
-        let is_own = crate::pictures::is_own_mail_folder(&folder, &role);
+        let raw_from = val(v, "/from/emailAddress/address");
+        let is_own =
+            self.is_own_account_address(acct, &raw_from) && crate::pictures::is_own_mail_role(&role);
         let record_susp = self.record_is_suspicious(v) || v["suspicious"] == true;
         let record_auth = self.record_authorship(v);
-        let sender_addr = avatar::normalize_email(&val(v, "/from/emailAddress/address"));
+        let sender_addr = avatar::normalize_email(&raw_from);
         let sender_picture_blocked = !sender_addr.is_empty()
             && self
                 .avatars
@@ -1312,7 +1356,7 @@ impl Workspace {
                 ..Default::default()
             };
         }
-        if self.compose_ineligible_addresses.contains(&norm) {
+        if !avatar::address_photo_eligible(addr) || self.compose_ineligible_addresses.contains(&norm) {
             return avatar::AvatarPolicy {
                 suspicious: false,
                 pictures_allowed: false,
@@ -1324,7 +1368,7 @@ impl Workspace {
             .compose_prefilled_policies
             .get(&(field_idx, norm.clone()))
             .map(|pref| {
-                if Self::policy_is_clean_own_mail(&pref.policy) {
+                if Self::policy_is_clean_own_mail(&pref.policy, pref.own_from) {
                     avatar::AvatarPolicy::trusted_surface()
                 } else {
                     pref.policy.clone()
@@ -1333,7 +1377,7 @@ impl Workspace {
             .unwrap_or_else(avatar::AvatarPolicy::trusted_surface);
         if let Some(ref src) = self.compose_source {
             if !src.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&src.policy)
+                && !Self::policy_is_clean_own_mail(&src.policy, src.own_from)
                 && src.addresses.iter().any(|a| a == &norm)
             {
                 policy = policy.merge_conservative(&src.policy);
@@ -1362,6 +1406,7 @@ impl Workspace {
                     "sourceAccount": pref.source_account,
                     "sourceId": pref.source_id,
                     "policy": avatar_policy_to_json(&pref.policy),
+                    "ownFrom": pref.own_from,
                 })
             })
             .collect();
@@ -1380,6 +1425,7 @@ impl Workspace {
                 "id": src.id,
                 "addresses": src.addresses,
                 "policy": avatar_policy_to_json(&src.policy),
+                "ownFrom": src.own_from,
             })
         });
         Some(json!({
@@ -1414,6 +1460,7 @@ impl Workspace {
                             source_account: val(item, "/sourceAccount"),
                             source_id: val(item, "/sourceId"),
                             policy: avatar_policy_from_json(&item["policy"]),
+                            own_from: item["ownFrom"] == true,
                         },
                     ))
                 })
@@ -1453,6 +1500,7 @@ impl Workspace {
                     id: s_id,
                     addresses,
                     policy: avatar_policy_from_json(&s["policy"]),
+                    own_from: s["ownFrom"] == true,
                 })
             });
             // Reconcile restored provenance against BOTH the current source record on disk
@@ -1464,9 +1512,17 @@ impl Workspace {
                         .avatars
                         .as_ref()
                         .and_then(|a| a.store().record(&acct, "Mail", &src.id).ok());
+                    let mut live_own_from = false;
                     let live_policy = if let Some(ref rec) = current_rec {
-                        let norm_from =
-                            avatar::normalize_email(&val(rec, "/from/emailAddress/address"));
+                        let raw_from = val(rec, "/from/emailAddress/address");
+                        live_own_from = self.is_own_account_address(&acct, &raw_from);
+                        src.own_from = live_own_from;
+                        for (_, pref) in &mut prefilled {
+                            if pref.source_account == src.account && pref.source_id == src.id {
+                                pref.own_from = live_own_from;
+                            }
+                        }
+                        let norm_from = avatar::normalize_email(&raw_from);
                         if !norm_from.is_empty() && !src.addresses.contains(&norm_from) {
                             src.addresses.push(norm_from);
                         }
@@ -1499,6 +1555,7 @@ impl Workspace {
                             || live_pol.suspicious
                             || live_pol.authorship == avatar::AuthorshipVerdict::Failed;
                         if merged_susp {
+                            src.own_from = false;
                             src.policy = src.policy.merge_conservative(&live_pol);
                             src.policy.suspicious = true;
                             src.policy.pictures_allowed = false;
@@ -1509,31 +1566,36 @@ impl Workspace {
                             }
                             for ((_, norm), pref) in &mut prefilled {
                                 if pref.source_account == src.account && pref.source_id == src.id {
+                                    pref.own_from = false;
                                     pref.policy = src.policy.clone();
                                     if !junk.contains(norm) {
                                         junk.push(norm.clone());
                                     }
                                 }
                             }
-                        } else if Self::policy_is_clean_own_mail(&live_pol) {
+                        } else if Self::policy_is_clean_own_mail(&live_pol, live_own_from) {
                             if !src.policy.suspicious {
+                                src.own_from = true;
                                 src.policy = live_pol;
                                 for (_, pref) in &mut prefilled {
                                     if pref.source_account == src.account
                                         && pref.source_id == src.id
                                         && !pref.policy.suspicious
                                     {
+                                        pref.own_from = true;
                                         pref.policy = src.policy.clone();
                                     }
                                 }
                             }
                         } else if !live_pol.allows_photo() {
                             // Source is no longer clean Signed (e.g. downgraded to PathOnly,
-                            // ForeignTenant, Unknown, or picture-blocked): tighten saved
-                            // provenance so stale "allowed" permission never survives restore.
+                            // ForeignTenant, Unknown, foreign mail in Sent/Drafts, or picture-blocked):
+                            // tighten saved provenance so stale "allowed" permission never survives restore.
+                            src.own_from = false;
                             src.policy = src.policy.merge_conservative(&live_pol);
                             for (_, pref) in &mut prefilled {
                                 if pref.source_account == src.account && pref.source_id == src.id {
+                                    pref.own_from = false;
                                     pref.policy = pref.policy.merge_conservative(&src.policy);
                                 }
                             }
@@ -1572,11 +1634,13 @@ impl Workspace {
             {
                 let src_pol = self.source_record_avatar_policy(&acct, src_id, &src_rec);
                 let src_sender = val(&src_rec, "/from/emailAddress/address");
+                let src_own_from = self.is_own_account_address(&acct, &src_sender);
                 return ComposePrefilledInit::FromSource(
                     acct,
                     src_id.to_owned(),
                     src_pol,
                     src_sender,
+                    src_own_from,
                 );
             }
         }
@@ -1740,10 +1804,15 @@ impl Workspace {
         let mut targets: Vec<avatar::AvatarRequest> = Vec::new();
         // 1. Reading pane header avatar (carries the active message's picture verdict & authorship).
         if self.reading_avatar_account == acct && !self.reading_avatar_addr.is_empty() {
+            let raw_addr = if self.reading_avatar_raw_addr.is_empty() {
+                self.reading_avatar_addr.clone()
+            } else {
+                self.reading_avatar_raw_addr.clone()
+            };
             targets.push(avatar::AvatarRequest {
                 account: acct.clone(),
                 name: self.reading_avatar_name.clone(),
-                address: self.reading_avatar_addr.clone(),
+                address: raw_addr,
                 policy: self.reading_avatar_policy.clone(),
             });
         }
@@ -1916,7 +1985,8 @@ impl Workspace {
             for (idx, e) in self.entries.iter().enumerate() {
                 if let Some((name, addr)) = self.entry_avatar_target(e) {
                     if avatar::normalize_email(&addr) == norm {
-                        let allowed = self.entry_avatar_policy(account, e).allows_photo();
+                        let allowed = avatar::address_photo_eligible(&addr)
+                            && self.entry_avatar_policy(account, e).allows_photo();
                         if let Some(mut row) = vec_model.row_data(idx) {
                             if allowed {
                                 row.avatar_photo = photo.clone();
@@ -1940,7 +2010,12 @@ impl Workspace {
         }
         // 2. Patch reading-pane / People detail header avatar, gated on reading_avatar_policy.
         if self.reading_avatar_account == account && self.reading_avatar_addr == norm {
-            if self.reading_avatar_policy.allows_photo() {
+            let raw_addr = if self.reading_avatar_raw_addr.is_empty() {
+                self.reading_avatar_addr.as_str()
+            } else {
+                self.reading_avatar_raw_addr.as_str()
+            };
+            if avatar::address_photo_eligible(raw_addr) && self.reading_avatar_policy.allows_photo() {
                 ui.set_reading_avatar_photo(photo.clone());
                 ui.set_reading_has_avatar_photo(has_photo);
                 ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
@@ -1963,8 +2038,10 @@ impl Workspace {
             let at = focus as usize;
             if let Some(before) = ui.get_thread_before().as_any().downcast_ref::<VecModel<ThreadItem>>() {
                 for (i, m) in self.thread.iter().take(at).enumerate() {
-                    if avatar::normalize_email(&val(m, "/address")) == norm {
-                        let allowed = self.thread_item_avatar_policy(account, m).allows_photo();
+                    let raw_m_addr = val(m, "/address");
+                    if avatar::normalize_email(&raw_m_addr) == norm {
+                        let allowed = avatar::address_photo_eligible(&raw_m_addr)
+                            && self.thread_item_avatar_policy(account, m).allows_photo();
                         if let Some(mut card) = before.row_data(i) {
                             if allowed {
                                 card.avatar_photo = photo.clone();
@@ -1986,8 +2063,10 @@ impl Workspace {
             }
             if let Some(after) = ui.get_thread_after().as_any().downcast_ref::<VecModel<ThreadItem>>() {
                 for (i, m) in self.thread.iter().skip(at + 1).enumerate() {
-                    if avatar::normalize_email(&val(m, "/address")) == norm {
-                        let allowed = self.thread_item_avatar_policy(account, m).allows_photo();
+                    let raw_m_addr = val(m, "/address");
+                    if avatar::normalize_email(&raw_m_addr) == norm {
+                        let allowed = avatar::address_photo_eligible(&raw_m_addr)
+                            && self.thread_item_avatar_policy(account, m).allows_photo();
                         if let Some(mut card) = after.row_data(i) {
                             if allowed {
                                 card.avatar_photo = photo.clone();
@@ -2094,10 +2173,15 @@ impl Workspace {
             }
         }
         if self.reading_avatar_account == acct && !self.reading_avatar_addr.is_empty() {
+            let raw_addr = if self.reading_avatar_raw_addr.is_empty() {
+                self.reading_avatar_addr.as_str()
+            } else {
+                self.reading_avatar_raw_addr.as_str()
+            };
             let av = self.resolve_ui_avatar(
                 &acct,
                 &self.reading_avatar_name,
-                &self.reading_avatar_addr,
+                raw_addr,
                 &self.reading_avatar_policy,
             );
             ui.set_reading_avatar_photo(av.slint_image());
@@ -2225,14 +2309,17 @@ impl Workspace {
         if ui.get_form() != "New message" {
             self.autocomplete_field = -1;
             self.autocomplete_query.clear();
+            self.autocomplete_stale = false;
             self.autocomplete_candidates.clear();
             ui.set_autocomplete_field(-1);
             ui.set_autocomplete_index(-1);
+            ui.set_autocomplete_stale(false);
             ui.set_autocomplete_items(model(vec![]));
             return;
         }
         let acct = self.current().id.clone();
         self.autocomplete_field = if items.is_empty() { -1 } else { field };
+        self.autocomplete_stale = false;
         self.autocomplete_query = if self.autocomplete_field >= 0 {
             self.compose_autocomplete_query(self.autocomplete_field as usize, ui)
                 .unwrap_or_default()
@@ -2258,16 +2345,21 @@ impl Workspace {
             .collect();
         ui.set_autocomplete_field(self.autocomplete_field);
         ui.set_autocomplete_index(if self.autocomplete_field >= 0 { 0 } else { -1 });
+        ui.set_autocomplete_stale(false);
         ui.set_autocomplete_items(model(rows));
         self.request_visible_avatars();
     }
-    /// Clears any open autocomplete highlight and rows immediately when the active query
-    /// changes so stale suggestions cannot stay highlighted or be accepted while new results
-    /// are in flight.
+    /// Marks open autocomplete rows as stale and clears the highlight immediately on a query
+    /// change WITHOUT collapsing the inline list (avoiding layout jumps on every keystroke)
+    /// until the debounced results for the new query arrive.
     pub fn clear_stale_autocomplete_for_query(&mut self, field_idx: usize, query: &str, ui: &Desktop) {
-        let same_active = self.autocomplete_field == field_idx as i32
-            && self.autocomplete_query.to_lowercase() == query.to_lowercase();
-        if !same_active && (self.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0) {
+        if self.autocomplete_field == field_idx as i32 && !self.autocomplete_candidates.is_empty() {
+            if self.autocomplete_query.to_lowercase() != query.to_lowercase() {
+                self.autocomplete_stale = true;
+                ui.set_autocomplete_index(-1);
+                ui.set_autocomplete_stale(true);
+            }
+        } else if self.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0 {
             self.set_autocomplete(-1, vec![], ui);
         }
     }
@@ -2340,7 +2432,11 @@ impl Workspace {
     /// Only replaces the trailing token when it matches the active query that produced the
     /// open suggestions, preventing stale autocomplete clicks from overwriting an existing recipient.
     pub fn pick_autocomplete(&mut self, field_idx: usize, address: &str, ui: &Desktop) {
-        if ui.get_form() != "New message" || field_idx >= 3 || field_idx >= self.fields.len() {
+        if ui.get_form() != "New message"
+            || self.autocomplete_stale
+            || field_idx >= 3
+            || field_idx >= self.fields.len()
+        {
             return;
         }
         if self.autocomplete_field != field_idx as i32 {
@@ -4538,6 +4634,11 @@ impl Workspace {
         } else {
             String::new()
         };
+        self.reading_avatar_raw_addr = if show_reading_avatar {
+            detail_addr.clone()
+        } else {
+            String::new()
+        };
         self.reading_avatar_name = if show_reading_avatar { detail_name.clone() } else { String::new() };
         self.reading_avatar_policy = if self.kind() == "Mail" && self.selected.is_object() {
             let folder = val(&self.selected, "/folder");
@@ -4551,7 +4652,8 @@ impl Workspace {
             let provider = self.receiving_provider();
             let is_junk = crate::pictures::is_junk_folder(&folder, &role, provider)
                 || crate::pictures::record_is_hard_junk(&self.selected, &role, provider);
-            let is_own = crate::pictures::is_own_mail_folder(&folder, &role);
+            let is_own =
+                self.is_own_account_address(&acct, &detail_addr) && crate::pictures::is_own_mail_role(&role);
             let has_current_evidence = self.selected["policyEvidenceVersion"].as_u64()
                 == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
             let needs_enrichment = !is_junk
@@ -4812,7 +4914,7 @@ impl Workspace {
         // Reply / Reply all / Forward / reopened Draft recipient chip can ever queue a
         // `trusted_surface()` lookup before its provenance restrictions are in place.
         match prefilled_init {
-            ComposePrefilledInit::FromSource(src_acct, src_id, src_pol, src_sender) => {
+            ComposePrefilledInit::FromSource(src_acct, src_id, src_pol, src_sender, src_own_from) => {
                 let src_junk = src_pol.suspicious
                     || crate::pictures::is_junk_folder(
                         &src_pol.folder,
@@ -4833,6 +4935,7 @@ impl Workspace {
                                 source_account: src_acct.clone(),
                                 source_id: src_id.clone(),
                                 policy: src_pol.clone(),
+                                own_from: src_own_from,
                             },
                         );
                         if !orig_addrs.contains(&norm) {
@@ -4858,6 +4961,7 @@ impl Workspace {
                         id: src_id,
                         addresses: orig_addrs,
                         policy: src_pol,
+                        own_from: src_own_from,
                     });
                 }
             }
@@ -4877,10 +4981,12 @@ impl Workspace {
         }
         self.autocomplete_field = -1;
         self.autocomplete_query.clear();
+        self.autocomplete_stale = false;
         self.autocomplete_candidates.clear();
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
         ui.set_autocomplete_index(-1);
+        ui.set_autocomplete_stale(false);
         ui.set_recipient_focused(false);
         ui.set_focused_recipient_field(-1);
         ui.set_autocomplete_items(model(vec![]));
@@ -4921,10 +5027,12 @@ impl Workspace {
         self.compose_ineligible_addresses.clear();
         self.autocomplete_field = -1;
         self.autocomplete_query.clear();
+        self.autocomplete_stale = false;
         self.autocomplete_candidates.clear();
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
         ui.set_autocomplete_index(-1);
+        ui.set_autocomplete_stale(false);
         ui.set_recipient_focused(false);
         ui.set_focused_recipient_field(-1);
         ui.set_autocomplete_items(model(vec![]));
@@ -5642,7 +5750,8 @@ impl Workspace {
                     let acct = self.current().id.clone();
                     let src_pol = self.source_record_avatar_policy(&acct, &id, &v);
                     let src_sender = val(&v, "/from/emailAddress/address");
-                    ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender)
+                    let src_own_from = self.is_own_account_address(&acct, &src_sender);
+                    ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender, src_own_from)
                 } else if action == "Edit" {
                     self.restore_draft_provenance(&v)
                 } else {

@@ -2133,13 +2133,19 @@ pub fn record_is_hard_junk(
     is_hard_junk(is_junk_flag, folder, folder_role, provider, &labels)
 }
 
+/// True only for server-assigned special-use / well-known own-mail folder roles
+/// (`sent`, `sentitems`, `drafts`, `outbox`). Never falls back to user-editable display names.
+pub fn is_own_mail_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "sent" | "sentitems" | "drafts" | "outbox"
+    )
+}
+
 /// True for Sent, Drafts, or Outbox folders whose messages are authored locally
 /// and never carry receiving-server `Authentication-Results` headers.
 pub fn is_own_mail_folder(folder: &str, role: &str) -> bool {
-    if matches!(
-        role.trim().to_ascii_lowercase().as_str(),
-        "sent" | "drafts" | "outbox"
-    ) {
+    if is_own_mail_role(role) {
         return true;
     }
     matches!(
@@ -4041,6 +4047,29 @@ struct PolicyFetchState {
 
 static POLICY_FETCH_POOL: std::sync::LazyLock<Mutex<PolicyFetchState>> =
     std::sync::LazyLock::new(|| Mutex::new(PolicyFetchState::default()));
+
+#[cfg(test)]
+pub(crate) struct PolicyPoolTestLock(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+/// Serializes tests that saturate or inspect the global `POLICY_FETCH_POOL` and waits until
+/// any prior background enrichment threads have released their slots.
+#[cfg(test)]
+pub(crate) fn lock_policy_fetch_pool_for_test() -> PolicyPoolTestLock {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let idle = {
+            let pool = POLICY_FETCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.active == 0 && pool.pending.is_empty()
+        };
+        if idle {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    PolicyPoolTestLock(guard)
+}
 
 struct PolicySlot {
     key: PolicyInflightKey,

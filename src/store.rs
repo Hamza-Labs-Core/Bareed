@@ -3423,16 +3423,31 @@ impl Store {
         }
         Ok(())
     }
-    /// One-time backfill of `contact/<scope>/<tag>/<id>` for profiles created
-    /// before the contact address index existed. Runs in bounded transactions
-    /// that lock and reread each contact record in encoded-key order so a
-    /// concurrent delete/edit can never be resurrected.
+    fn legacy_contact_emails(v: &Value) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for e in v["emailAddresses"].as_array().into_iter().flatten() {
+            let addr = val(e, "/address").trim().to_lowercase();
+            if !addr.is_empty() && addr.len() <= 320 && !addr.chars().any(char::is_control) {
+                out.insert(addr);
+            }
+        }
+        let direct = val(v, "/email").trim().to_lowercase();
+        if !direct.is_empty() && direct.len() <= 320 && !direct.chars().any(char::is_control) {
+            out.insert(direct);
+        }
+        out
+    }
+    /// One-time backfill / v2 normalization migration of `contact/<scope>/<tag>/<id>` for
+    /// profiles created before the contact address index or before v2 `normalize_email` keys.
+    /// Runs in bounded transactions that lock and reread each contact record in encoded-key
+    /// order so a concurrent delete/edit can never be resurrected.
     fn ensure_contact_index(&self) -> Result<()> {
+        const CONTACT_INDEX_VERSION: &[u8] = b"2";
         if self.contact_index_ready.load(Ordering::Acquire) {
             return Ok(());
         }
         let done = key(&["settings", "contact-index-done"]);
-        if self.db.get(&done)?.is_some() {
+        if self.db.get(&done)?.as_deref() == Some(CONTACT_INDEX_VERSION) {
             self.contact_index_ready.store(true, Ordering::Release);
             return Ok(());
         }
@@ -3452,22 +3467,39 @@ impl Store {
         for chunk in records.chunks(BACKFILL_CHUNK) {
             self.retrying(|| {
                 let tx = self.tx();
-                let mut contact_keys: Vec<Vec<u8>> = Vec::new();
+                let mut ops: Vec<(Vec<u8>, bool)> = Vec::new();
                 for (rk, scope, id) in chunk {
                     // Lock and reread in sorted record-key order (matching store_item/remove).
                     let Some(raw) = tx.get_for_update(rk, true)? else {
                         continue;
                     };
                     if let Ok(v) = self.unpack(&raw) {
-                        for addr in Self::contact_emails(&v) {
-                            contact_keys.push(key(&["contact", scope, &self.contact_tag(&addr), id]));
+                        let new_emails = Self::contact_emails(&v);
+                        let legacy_emails = Self::legacy_contact_emails(&v);
+                        for stale in legacy_emails.difference(&new_emails) {
+                            ops.push((key(&["contact", scope, &self.contact_tag(stale), id]), false));
+                        }
+                        for addr in &new_emails {
+                            ops.push((key(&["contact", scope, &self.contact_tag(addr), id]), true));
                         }
                     }
                 }
-                contact_keys.sort();
-                contact_keys.dedup();
-                for ck in contact_keys {
-                    tx.put(ck, b"1")?;
+                ops.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                ops.dedup_by(|a, b| {
+                    if a.0 == b.0 {
+                        // Put (`true`) wins over delete (`false`) for the same key.
+                        b.1 = b.1 || a.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                for (ck, present) in ops {
+                    if present {
+                        tx.put(ck, b"1")?;
+                    } else {
+                        tx.delete(ck)?;
+                    }
                 }
                 tx.commit()?;
                 Ok(())
@@ -3475,11 +3507,40 @@ impl Store {
         }
         self.retrying(|| {
             let tx = self.tx();
-            tx.put(&done, b"1")?;
+            tx.put(&done, CONTACT_INDEX_VERSION)?;
             tx.commit()?;
             Ok(())
         })?;
         self.contact_index_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn downgrade_contact_index_to_v1_for_test(&self) -> Result<()> {
+        let mut stale: Vec<Vec<u8>> = Vec::new();
+        for row in self.rows(key(&["contact"])) {
+            let (k, _) = row?;
+            stale.push(k.to_vec());
+        }
+        for k in stale {
+            self.db.delete(k)?;
+        }
+        for row in self.rows(key(&["record"])) {
+            let (k, raw) = row?;
+            let parts = split_key(&k);
+            if parts.len() != 4 || parts[2] != b"people" {
+                continue;
+            }
+            let scope = String::from_utf8_lossy(parts[1]).into_owned();
+            let id = String::from_utf8_lossy(parts[3]).into_owned();
+            if let Ok(v) = self.unpack(&raw) {
+                for addr in Self::legacy_contact_emails(&v) {
+                    self.db
+                        .put(key(&["contact", &scope, &self.contact_tag(&addr), &id]), b"1")?;
+                }
+            }
+        }
+        self.db.put(key(&["settings", "contact-index-done"]), b"1")?;
+        self.contact_index_ready.store(false, Ordering::Release);
         Ok(())
     }
     /// Domain-separated HMAC tag for Focused Inbox `override` keys.
@@ -6527,7 +6588,8 @@ impl Store {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|e| crate::avatar::normalize_email(&val(e, "/address")) == target);
+                        .any(|e| crate::avatar::normalize_email(&val(e, "/address")) == target)
+                        || crate::avatar::normalize_email(&val(&v, "/email")) == target;
                     if matched {
                         return Ok(Some((v, own)));
                     }
@@ -6696,9 +6758,8 @@ impl Store {
         self.persist_ask_before_pictures(ask, rev)
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
-    #[allow(dead_code)]
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
+        let addr = crate::avatar::normalize_email(address);
         if account.is_empty() || addr.is_empty() {
             return Ok(false);
         }
@@ -6706,18 +6767,18 @@ impl Store {
             return Ok(false);
         };
         let cfg = self.unpack(&raw)?;
-        if val(&cfg, "/email").trim().eq_ignore_ascii_case(&addr) {
+        if crate::avatar::normalize_email(&val(&cfg, "/email")) == addr {
             return Ok(true);
         }
         let username = val(&cfg, "/username");
-        if username.contains('@') && username.trim().eq_ignore_ascii_case(&addr) {
+        if username.contains('@') && crate::avatar::normalize_email(&username) == addr {
             return Ok(true);
         }
         for field in ["aliases", "addresses", "Addresses"] {
             if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if s.trim().eq_ignore_ascii_case(&addr) {
+                        if crate::avatar::normalize_email(s) == addr {
                             return Ok(true);
                         }
                     } else if item.is_object() {
@@ -6725,7 +6786,7 @@ impl Store {
                             if item
                                 .get(key_name)
                                 .and_then(Value::as_str)
-                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&addr))
+                                .is_some_and(|s| crate::avatar::normalize_email(s) == addr)
                             {
                                 return Ok(true);
                             }
@@ -7142,7 +7203,7 @@ impl Store {
     /// True if `address` appears in the address book (`people`) for `account`
     /// or in the local profile address book, via the O(1) keyed HMAC index.
     pub fn is_contact(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
+        let addr = crate::avatar::normalize_email(address);
         if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
             return Ok(false);
         }
