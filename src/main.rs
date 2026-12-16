@@ -2,6 +2,7 @@
 mod attachments;
 mod message_view;
 mod autoreply;
+mod avatar;
 mod bidi;
 mod calendar;
 mod categories;
@@ -391,6 +392,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let form = w.form_version;
             let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
             let saving_junk = request["op"] == "junk-senders";
+            let saving_aliases = request["op"] == "aliases";
             let account = request["account"]
                 .as_str()
                 .map(str::to_owned)
@@ -399,6 +401,19 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 ui.set_status(i18n::tr("Wait for the previous Junk email settings save to finish.").into());
                 return;
             }
+            if saving_aliases && w.alias_saving.contains_key(&account) {
+                ui.set_status(i18n::tr("Wait for the previous aliases save to finish.").into());
+                return;
+            }
+            let pending_aliases: Option<Vec<String>> = saving_aliases.then(|| {
+                request["body"]["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
             let work = Work {
                 pending: None,
                 sign_in: w.sign_in.clone().filter(|_| browser),
@@ -434,7 +449,10 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     w.writes_pending += 1;
                 }
                 if saving_junk {
-                    w.junk_saving.insert(account);
+                    w.junk_saving.insert(account.clone());
+                }
+                if let Some(aliases) = pending_aliases {
+                    w.begin_alias_save(&account, aliases);
                 }
                 if syncs {
                     w.sync_started(&sync_account, ui);
@@ -585,6 +603,32 @@ fn reconnect_target<'a>(op: &str, result: &'a Value) -> Option<&'a str> {
     if op == "account" { result["account"].as_str() } else { None }
 }
 
+/// Parses a completed `"aliases"` worker reply into `(saved_aliases_and_version, error_message)`
+/// so `workers` and tests share the exact same outcome logic on both normal and stale-form paths.
+pub(crate) fn alias_save_outcome(
+    result: &std::result::Result<Value, String>,
+) -> (Option<(Vec<String>, u64)>, Option<&str>) {
+    let saved = result
+        .as_ref()
+        .ok()
+        .filter(|v| !v["error"].is_string())
+        .and_then(|v| {
+            let arr = v["aliases"].as_array()?;
+            let aliases = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let version = v["version"].as_u64().unwrap_or(0);
+            Some((aliases, version))
+        });
+    let err_msg = match result {
+        Err(e) => Some(e.as_str()),
+        Ok(v) if v["error"].is_string() => v["error"].as_str(),
+        _ => None,
+    };
+    (saved, err_msg)
+}
 // Account-scoped because removal can switch the visible mailbox mid-request.
 fn finish_category_op(w: &mut Workspace, ui: &Desktop, account: &str, op: &str, failed: bool) -> bool {
     if !op.starts_with("categories-") {
@@ -643,6 +687,8 @@ fn workers(
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
+            let people_change = matches!(op.as_str(), "item" | "remove-item" | "refresh-organizer")
+                && work.request["kind"] == "people";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
             let mut source = None;
@@ -711,8 +757,26 @@ fn workers(
                     if op == "junk-senders" {
                         w.junk_saving.remove(&account);
                     }
+                    if op == "aliases" {
+                        let (saved, err_msg) = alias_save_outcome(&result);
+                        let stale_form = w.view_version != view || w.form_version != form;
+                        w.finish_alias_save(
+                            &account,
+                            saved.as_ref().map(|(a, ver)| (a.as_slice(), *ver)),
+                            stale_form,
+                            err_msg,
+                            &ui,
+                        );
+                    }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
+                        if people_change && !v["error"].is_string() {
+                            w.purge_account_avatars(&account);
+                            w.request_visible_avatars();
+                        }
+                        if op == "remove-account" && !v["error"].is_string() {
+                            w.purge_account_avatars(&account);
+                        }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
                     }
@@ -790,7 +854,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -920,6 +984,7 @@ fn workers(
                                     },
                                     "calendar-visibility" => String::new(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
+                                    "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
@@ -1407,6 +1472,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
+            let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
@@ -1417,7 +1483,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures),
             ))
         });
         let reveal = move |ui: &Desktop| {
@@ -1435,7 +1501,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
                 apply_theme(&ui, &theme);
@@ -1443,6 +1509,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_show_contact_photos(show_contact_photos);
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
                 ui.set_ask_before_pictures(ask_pictures);
@@ -1546,7 +1613,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             return;
                         }
                         let Some(db) = indexer.upgrade() else { return };
-                        let result = db.index_focused();
+                        let result = db
+                            .index_focused()
+                            .and_then(|_| db.index_brief_policy(&cancelled));
                         drop(db);
                         match result {
                             Ok(_) => break,
@@ -1588,6 +1657,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
                                     settings_store.set_hijri_dates(on == "1")
+                                } else if let Some(rest) = mode.strip_prefix("contact-photos:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_show_contact_photos(on, rev)
                                 } else if let Some(rest) = mode.strip_prefix("ask-pictures:") {
                                     let mut parts = rest.splitn(2, ':');
                                     let on = parts.next() == Some("1");
@@ -1665,8 +1739,60 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 1);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
+                let avatar_ui = ui.as_weak();
+                let avatars = Arc::new(avatar::AvatarLoader::with_brand_logo_stamped(
+                    store.clone(),
+                    show_contact_photos,
+                    None,
+                    move |acct, addr, resolved, fetched_at, gen, purge_ver, policy_rev, evict_cache| {
+                        let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
+                            with_state(|w| {
+                                w.apply_avatar_stamped(
+                                    &acct,
+                                    &addr,
+                                    resolved,
+                                    fetched_at,
+                                    gen,
+                                    purge_ver,
+                                    policy_rev,
+                                    evict_cache,
+                                    &ui,
+                                )
+                            });
+                        });
+                    },
+                ));
+                let ac_ui = ui.as_weak();
+                let ac_worker = Arc::new(avatar::AutocompleteWorker::new(
+                    store.clone(),
+                    Duration::from_millis(45),
+                    move |gen, acct, field, query, items| {
+                        let _ = ac_ui.upgrade_in_event_loop(move |ui| {
+                            let cur_gen = AUTOCOMPLETE
+                                .with(|c| c.borrow().as_ref().map(|w| w.current_gen()));
+                            if cur_gen != Some(gen) {
+                                return;
+                            }
+                            with_state(|w| {
+                                if w.current().id != acct
+                                    || ui.get_form() != "New message"
+                                    || !ui.get_recipient_focused()
+                                    || ui.get_focused_recipient_field() != field
+                                    || w.compose_autocomplete_query(field.max(0) as usize, &ui)
+                                        .as_deref()
+                                        != Some(query.as_str())
+                                {
+                                    return;
+                                }
+                                w.set_autocomplete_with_eligibility(field, items, &ui);
+                            });
+                        });
+                    },
+                ));
+                AUTOCOMPLETE.with(|c| *c.borrow_mut() = Some(ac_worker));
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
+                        w.set_avatars(avatars, show_contact_photos, &ui);
                         w.set_local_categories(local_categories);
                         w.conversations = conversations;
                         w.focused_enabled = focused;
@@ -1789,6 +1915,136 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_toggle_contact_photos({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) {
+                    return;
+                }
+                let rev = DB.with(|s| {
+                    s.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_show_contact_photos(on))
+                        .unwrap_or(0)
+                });
+                with_state(|w| w.set_show_contact_photos(on, &ui));
+                let _ = theme_tx.send(format!("contact-photos:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_list_viewport({
+        move |top, height| {
+            with_state(|w| w.set_list_viewport(top, height));
+        }
+    });
+    ui.on_remove_recipient({
+        let weak = ui.as_weak();
+        move |field_idx, addr| {
+            if let Some(ui) = weak.upgrade() {
+                AUTOCOMPLETE.with(|c| {
+                    if let Some(worker) = c.borrow().as_ref() {
+                        worker.clear();
+                    }
+                });
+                with_state(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
+            }
+        }
+    });
+    ui.on_add_alias({
+        let weak = ui.as_weak();
+        move |addr| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.get_busy() {
+                    with_state(|w| {
+                        w.add_alias(&addr, &ui);
+                    });
+                }
+            }
+        }
+    });
+    ui.on_remove_alias({
+        let weak = ui.as_weak();
+        move |addr| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.get_busy() {
+                    with_state(|w| w.remove_alias(&addr, &ui));
+                }
+            }
+        }
+    });
+    ui.on_pick_autocomplete({
+        let weak = ui.as_weak();
+        move |field_idx, addr| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.pick_autocomplete(field_idx.max(0) as usize, &addr, &ui));
+            }
+        }
+    });
+    ui.on_dismiss_autocomplete({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                AUTOCOMPLETE.with(|c| {
+                    if let Some(worker) = c.borrow().as_ref() {
+                        worker.clear();
+                    }
+                });
+                with_state(|w| w.set_autocomplete(-1, vec![], &ui));
+            }
+        }
+    });
+    ui.on_pick_contact_photo({
+        let weak = ui.as_weak();
+        move |choose| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
+            if !choose {
+                with_state(|w| w.set_contact_photo(None, &ui));
+                return;
+            }
+            let mut pick_token = None;
+            with_state(|w| {
+                pick_token = w.begin_contact_photo_pick(&ui);
+            });
+            let Some((form_ver, photo_gen)) = pick_token else { return };
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_title(i18n::tr("Choose contact photo"))
+                .add_filter("Images", &["png", "jpg", "jpeg"])
+                .set_parent(&ui.window().window_handle())
+                .pick_file();
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                use base64::Engine;
+                use std::io::Read;
+                let Some(file) = attachments::block_on(dialog) else {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        with_state(|w| w.cancel_contact_photo_pick(form_ver, photo_gen, &ui));
+                    });
+                    return;
+                };
+                let mut bytes = Vec::new();
+                let encoded = std::fs::File::open(file.path())
+                    .ok()
+                    .and_then(|f| {
+                        f.take((avatar::MAX_PHOTO_BYTES + 1) as u64)
+                            .read_to_end(&mut bytes)
+                            .ok()?;
+                        let decoded = avatar::decode_photo(&bytes).ok()?;
+                        let png = avatar::encode_png(&decoded).ok()?;
+                        Some(base64::engine::general_purpose::STANDARD.encode(png))
+                    });
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    with_state(|w| {
+                        w.finish_contact_photo_pick(form_ver, photo_gen, encoded, &ui);
+                    });
+                });
+            });
+        }
+    });
     ui.on_language({
         let weak = ui.as_weak();
         let theme_tx = theme_tx.clone();
@@ -1828,7 +2084,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let fields_ui = ui.as_weak();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
-            with_state(|w| w.edit_field(i as usize, v, &ui));
+            let idx = i.max(0) as usize;
+            let mut query_job: Option<(String, String)> = None;
+            with_state(|w| {
+                query_job = w.handle_compose_field_change(idx, v, &ui);
+            });
+            AUTOCOMPLETE.with(|c| {
+                if let Some(worker) = c.borrow().as_ref() {
+                    if let Some((acct, query)) = query_job {
+                        worker.submit(acct, i, query);
+                    } else {
+                        worker.clear();
+                    }
+                }
+            });
         }
     });
     let link_ui = ui.as_weak();
@@ -2617,6 +2886,7 @@ thread_local! {
     static WARNED: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> = RefCell::new(Default::default());
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
+    static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
 }
 fn install_diagnostics() {
     std::panic::set_hook(Box::new(|_| {

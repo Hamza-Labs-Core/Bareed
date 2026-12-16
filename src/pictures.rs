@@ -1853,6 +1853,7 @@ pub struct PolicyInput {
     pub from_name: String,
     pub folder: String,
     pub folder_role: String,
+    pub folder_role_source: RoleSource,
     pub provider: ReceivingProvider,
     /// For Generic IMAP accounts, the account's configured IMAP server host used to
     /// match `Authentication-Results` `authserv-id` (exact host or registered domain).
@@ -1864,7 +1865,6 @@ pub struct PolicyInput {
     pub own_tenant: Option<OwnTenant>,
     pub path_hints: PathHints,
     pub has_policy_evidence: bool,
-    #[allow(dead_code)]
     pub own_sender: bool,
     pub html: String,
     pub is_junk: bool,
@@ -2024,6 +2024,7 @@ pub fn policy_input_from_map(
         from_name,
         folder,
         folder_role: folder_role.unwrap_or("").to_owned(),
+        folder_role_source: RoleSource::NameInferred,
         provider,
         trusted_auth_host: String::new(),
         own_domain: String::new(),
@@ -2133,27 +2134,68 @@ pub fn record_is_hard_junk(
     is_hard_junk(is_junk_flag, folder, folder_role, provider, &labels)
 }
 
-/// True for Sent, Drafts, or Outbox folders whose messages are authored locally
-/// and never carry receiving-server `Authentication-Results` headers.
-pub fn is_own_mail_folder(folder: &str, role: &str) -> bool {
-    if matches!(
-        role.trim().to_ascii_lowercase().as_str(),
-        "sent" | "drafts" | "outbox"
-    ) {
-        return true;
+/// Provenance of a folder's assigned role. Only `Server` (e.g. IMAP RFC 6154 `\Sent`/`\Drafts`)
+/// and `Provider` (Graph well-known / Proton static system folders) are trusted for own-mail
+/// exemptions; `NameInferred` (display-name fallbacks or unverified IMAP configs) fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RoleSource {
+    #[default]
+    NameInferred,
+    Server,
+    Provider,
+}
+
+impl RoleSource {
+    pub fn parse(raw: &str, provider: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "server" => Self::Server,
+            "provider" => Self::Provider,
+            "name" => Self::NameInferred,
+            "" => {
+                if matches!(provider, "outlook" | "proton-native" | "sample") {
+                    Self::Provider
+                } else {
+                    Self::NameInferred
+                }
+            }
+            _ => Self::NameInferred,
+        }
     }
-    matches!(
-        folder.trim().to_ascii_lowercase().as_str(),
-        "sent"
-            | "sent items"
-            | "sent mail"
-            | "[gmail]/sent mail"
-            | "[google mail]/sent mail"
-            | "drafts"
-            | "[gmail]/drafts"
-            | "[google mail]/drafts"
-            | "outbox"
-    )
+
+    pub fn is_trusted_for_own_mail(self) -> bool {
+        matches!(self, Self::Server | Self::Provider)
+    }
+}
+
+/// Resolves a folder's `(role, RoleSource)` from an account config JSON object.
+pub fn folder_role_and_source_in_config(config: &Value, folder: &str) -> (String, RoleSource) {
+    let provider = crate::store::val(config, "/provider");
+    let Some(entry) = config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| crate::store::val(f, "/id") == folder)
+    else {
+        return (String::new(), RoleSource::NameInferred);
+    };
+    let role = crate::store::val(entry, "/role").to_lowercase();
+    let src = if role.is_empty() {
+        RoleSource::NameInferred
+    } else {
+        RoleSource::parse(&crate::store::val(entry, "/roleSource"), &provider)
+    };
+    (role, src)
+}
+
+/// True only for server-assigned special-use or provider well-known own-mail folder roles
+/// (`sent`, `sentitems`, `drafts`, `outbox`). Rejects `RoleSource::NameInferred` and never
+/// falls back to user-editable display names.
+pub fn is_own_mail_role(role: &str, source: RoleSource) -> bool {
+    source.is_trusted_for_own_mail()
+        && matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "sent" | "sentitems" | "drafts" | "outbox"
+        )
 }
 
 fn strip_rfc822_comments(input: &str) -> String {
@@ -3426,14 +3468,9 @@ fn tenant_warning(input: &PolicyInput, authorship: &Authorship) -> Option<Warnin
     })
 }
 
-fn decide_pictures_with_authorship(
-    input: &PolicyInput,
-    authorship: &Authorship,
-    trusted_sender: impl FnOnce(&str, &str) -> bool,
-) -> (Decision, Option<WarningDetail>) {
-    // Hard blocks cannot be bypassed by one-time consent.
+fn is_hard_junk_input(input: &PolicyInput) -> bool {
     let in_junk_folder = is_junk_folder(&input.folder, &input.folder_role, input.provider);
-    let hard_junk = in_junk_folder
+    in_junk_folder
         || (!input.not_junk_override
             && is_hard_junk(
                 input.is_junk,
@@ -3441,8 +3478,70 @@ fn decide_pictures_with_authorship(
                 &input.folder_role,
                 input.provider,
                 &input.labels,
+            ))
+}
+
+/// Shared ordered suspicion rules used by both `classify_message_policy` (briefs/avatars)
+/// and `decide_pictures_with_authorship` (picture banner). Returns the highest-priority
+/// non-junk suspicion reason (if any) plus its optional warning detail.
+fn suspicion_reason(
+    input: &PolicyInput,
+    authorship: &Authorship,
+) -> Option<(BlockReason, Option<WarningDetail>)> {
+    if *authorship == Authorship::Failed {
+        return Some((BlockReason::AuthFailure, None));
+    }
+    // A path-only pass does not block by itself: legitimate SPF-only senders exist.
+    if let Some(tenant) = tenant_warning(input, authorship) {
+        return Some((BlockReason::ForeignTenant, Some(tenant)));
+    }
+    if display_name_impersonates(&input.from_name, &input.sender) {
+        return Some((BlockReason::DisplayNameImpersonation, None));
+    }
+    // A brand may route its own links through a tracker, but only a message the
+    // brand's domain signed earns that exception. A path-only pass or missing
+    // authentication says nothing about who wrote the link text, and a mailbox
+    // provider's signature covers every one of its users.
+    let own_domain = authorship
+        .signed_domain()
+        .filter(|domain| !is_shared_mailbox_domain(domain));
+    if !input.html.is_empty() {
+        if let Some(link) = first_link_mismatch(&input.html, own_domain) {
+            return Some((
+                BlockReason::LinkDomainMismatch,
+                Some(WarningDetail::Link(link)),
             ));
-    if hard_junk {
+        }
+    }
+    if !input.not_junk_override
+        && has_provider_spam_flag(
+            input.spam_flag.as_deref(),
+            input.exchange_scl,
+            &input.labels,
+        )
+    {
+        return Some((BlockReason::ProviderSpamFlag, None));
+    }
+    None
+}
+
+/// Single source of truth for message suspicion and sender authorship.
+/// Shares `is_hard_junk_input` and `suspicion_reason` verbatim with
+/// `decide_pictures_with_authorship`.
+pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship) {
+    let authorship = authorship(input);
+    let suspicious =
+        is_hard_junk_input(input) || suspicion_reason(input, &authorship).is_some();
+    (suspicious, authorship)
+}
+
+fn decide_pictures_with_authorship(
+    input: &PolicyInput,
+    authorship: &Authorship,
+    trusted_sender: impl FnOnce(&str, &str) -> bool,
+) -> (Decision, Option<WarningDetail>) {
+    // Hard blocks cannot be bypassed by one-time consent.
+    if is_hard_junk_input(input) {
         return (Decision::Block(BlockReason::Junk), None);
     }
     if input.sender_blocked {
@@ -3454,37 +3553,8 @@ fn decide_pictures_with_authorship(
     if input.picture_blocked {
         return (Decision::Block(BlockReason::PictureBlocked), None);
     }
-    if *authorship == Authorship::Failed {
-        return (Decision::Block(BlockReason::AuthFailure), None);
-    }
-    // A path-only pass does not block by itself: legitimate SPF-only senders exist.
-    if let Some(tenant) = tenant_warning(input, authorship) {
-        return (Decision::Block(BlockReason::ForeignTenant), Some(tenant));
-    }
-    if display_name_impersonates(&input.from_name, &input.sender) {
-        return (Decision::Block(BlockReason::DisplayNameImpersonation), None);
-    }
-    // A brand may route its own links through a tracker, but only a message the
-    // brand's domain signed earns that exception. A path-only pass or missing
-    // authentication says nothing about who wrote the link text, and a mailbox
-    // provider's signature covers every one of its users.
-    let own_domain = authorship
-        .signed_domain()
-        .filter(|domain| !is_shared_mailbox_domain(domain));
-    if let Some(link) = first_link_mismatch(&input.html, own_domain) {
-        return (
-            Decision::Block(BlockReason::LinkDomainMismatch),
-            Some(WarningDetail::Link(link)),
-        );
-    }
-    if !input.not_junk_override
-        && has_provider_spam_flag(
-            input.spam_flag.as_deref(),
-            input.exchange_scl,
-            &input.labels,
-        )
-    {
-        return (Decision::Block(BlockReason::ProviderSpamFlag), None);
+    if let Some((reason, detail)) = suspicion_reason(input, authorship) {
+        return (Decision::Block(reason), detail);
     }
     // Global "Ask before downloading pictures" toggle:
     // - Sent, Drafts, and Outbox stay trusted.
@@ -3492,7 +3562,7 @@ fn decide_pictures_with_authorship(
     // - Trusted senders (explicit allow, contacts, sent-to correspondents, safe senders)
     //   are allowed.
     if input.ask_before_downloading {
-        if is_own_mail_folder(&input.folder, &input.folder_role) {
+        if input.own_sender && is_own_mail_role(&input.folder_role, input.folder_role_source) {
             return (Decision::Allow, None);
         }
         if trusted_sender(&input.account, &input.sender) {
@@ -3512,6 +3582,7 @@ pub fn decide_pictures(
     decide_pictures_with_link(input, trusted_sender).0
 }
 
+#[derive(Default)]
 pub(crate) struct BannerState {
     pub blocked: bool,
     pub trusted: bool,
@@ -3523,6 +3594,9 @@ pub(crate) struct BannerState {
     pub is_junk: bool,
     pub failed_pictures: bool,
     pub enriched_policy: Option<Value>,
+    /// True while an asynchronous policy-header enrichment (Graph/Proton) is still
+    /// in flight; remote avatar lookups stay held until enrichment settles.
+    pub enrichment_pending: bool,
 }
 
 fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
@@ -3652,7 +3726,35 @@ pub(crate) fn install_with_banner(
         ui.set_junk_message(true);
         ui.set_ribbon_junk(true);
     }
+    let enrichment_pending = banner.enrichment_pending;
+    let banner_authorship = banner.authorship;
     install(w, ui, version, structured, blocks);
+    w.on_picture_verdict(ui, enrichment_pending, Some(&banner_authorship));
+}
+
+/// Applies a late `Warn` verdict (warning banner, authorship state, and avatar policy)
+/// when the open message has no picture layout to rebuild (e.g. plain-text or image-free
+/// HTML), keeping the existing `body_blocks` untouched.
+pub(crate) fn apply_late_warning_without_layout(
+    w: &mut crate::workspace::Workspace,
+    ui: &Desktop,
+    sender: &str,
+    reason: BlockReason,
+    verdict: Judgement,
+    reconciled: serde_json::Map<String, Value>,
+) {
+    if let Some(selected) = w.selected.as_object_mut() {
+        for (k, v) in reconciled {
+            selected.insert(k, v);
+        }
+    }
+    ui.set_blocked_pictures(true);
+    ui.set_trusted_pictures(false);
+    ui.set_known_sender(!sender.is_empty());
+    ui.set_picture_sender(crate::bidi::safe_address(sender).into());
+    set_picture_reason(ui, Some(reason), verdict.detail);
+    set_authorship_note(ui, &verdict.authorship, sender);
+    w.on_picture_verdict(ui, false, Some(&verdict.authorship));
 }
 
 #[cfg(test)]
@@ -3690,6 +3792,7 @@ pub(crate) fn render_local(w: &mut crate::workspace::Workspace, ui: &Desktop, ht
             is_junk: false,
             failed_pictures: blocks.iter().any(|b| b.failed),
             enriched_policy: None,
+            enrichment_pending: false,
         };
         install_with_banner(w, ui, banner, version(html, &blocks), structured, blocks);
     }
@@ -3869,9 +3972,202 @@ fn show_held_warning(
     });
 }
 
-/// Starts the fetch and reports whether it started. `held` is the warning a
-/// first look found and is holding back for these headers; it is shown if
-/// they do not arrive within [`EVIDENCE_HOLD`] or cannot be fetched.
+/// Spawns bounded background policy-header enrichment for an open Microsoft/Proton
+/// message that has no picture job (plain-text or unlayoutable HTML) and lacks current
+/// `policyEvidenceVersion`, so the reading pane holds avatar lookups until real headers
+/// arrive and then reconciles via `Workspace::on_policy_enrichment_settled`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_policy_headers_enrichment_for_detail(
+    store: Arc<Store>,
+    ui: slint::Weak<Desktop>,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    picture_epoch: Arc<AtomicU64>,
+    picture_generation: u64,
+    provider: ReceivingProvider,
+    account: String,
+    id: String,
+    sender: String,
+    folder_role: String,
+    check_html: String,
+) -> bool {
+    spawn_policy_headers_fetch(
+        store,
+        ui,
+        epoch,
+        generation,
+        picture_epoch,
+        picture_generation,
+        provider,
+        account,
+        id,
+        sender,
+        folder_role,
+        String::new(),
+        check_html,
+        Value::Null,
+        false,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    )
+}
+
+#[cfg(test)]
+type PolicySettlementCb = Box<dyn FnOnce(&mut crate::workspace::Workspace, &Desktop) + Send>;
+
+#[cfg(test)]
+static POLICY_SETTLEMENT_SINKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<usize, mpsc::Sender<PolicySettlementCb>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct PolicySettlementSinkGuard {
+    store_ptr: usize,
+}
+
+#[cfg(test)]
+impl Drop for PolicySettlementSinkGuard {
+    fn drop(&mut self) {
+        POLICY_SETTLEMENT_SINKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.store_ptr);
+    }
+}
+
+/// Captures the exact production UI-thread settlement closures emitted by
+/// `spawn_policy_headers_fetch` for `store` when running under Slint's headless
+/// `init_no_event_loop()` test backend (where `upgrade_in_event_loop` has no loop).
+#[cfg(test)]
+pub(crate) fn install_policy_settlement_sink_for_test(
+    store: &Arc<Store>,
+) -> (mpsc::Receiver<PolicySettlementCb>, PolicySettlementSinkGuard) {
+    let store_ptr = Arc::as_ptr(store) as usize;
+    let (tx, rx) = mpsc::channel();
+    POLICY_SETTLEMENT_SINKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(store_ptr, tx);
+    (rx, PolicySettlementSinkGuard { store_ptr })
+}
+
+struct PolicyFetchJob {
+    store: Arc<Store>,
+    ui: slint::Weak<Desktop>,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    picture_epoch: Arc<AtomicU64>,
+    picture_generation: u64,
+    provider: ReceivingProvider,
+    account: String,
+    id: String,
+    sender: String,
+    folder_role: String,
+    picture_html: String,
+    check_html: String,
+    files: Value,
+    has_one_time_grant: bool,
+    tightened: Arc<std::sync::atomic::AtomicBool>,
+    held: Option<WarningDetail>,
+}
+
+type PolicyInflightKey = (usize, String, String, u64);
+
+#[derive(Default)]
+struct PolicyFetchState {
+    active: usize,
+    inflight: std::collections::HashSet<PolicyInflightKey>,
+    /// Latest queued job per `store_ptr` while all 4 global worker slots are saturated.
+    pending: std::collections::HashMap<usize, PolicyFetchJob>,
+}
+
+static POLICY_FETCH_POOL: std::sync::LazyLock<Mutex<PolicyFetchState>> =
+    std::sync::LazyLock::new(|| Mutex::new(PolicyFetchState::default()));
+
+#[cfg(test)]
+pub(crate) struct PolicyPoolTestLock(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+/// Serializes tests that saturate or inspect the global `POLICY_FETCH_POOL` and waits until
+/// any prior background enrichment threads have released their slots.
+#[cfg(test)]
+pub(crate) fn lock_policy_fetch_pool_for_test() -> PolicyPoolTestLock {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let idle = {
+            let pool = POLICY_FETCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.active == 0 && pool.pending.is_empty()
+        };
+        if idle {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    PolicyPoolTestLock(guard)
+}
+
+struct PolicySlot {
+    key: PolicyInflightKey,
+    started: bool,
+}
+
+impl Drop for PolicySlot {
+    fn drop(&mut self) {
+        let next = {
+            let mut pool = POLICY_FETCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.inflight.remove(&self.key);
+            pool.active = pool.active.saturating_sub(1);
+            if self.started && pool.active < 4 {
+                let stale_or_dup: Vec<usize> = pool
+                    .pending
+                    .iter()
+                    .filter(|(&sp, j)| {
+                        j.epoch.load(Ordering::Acquire) != j.generation
+                            || pool.inflight.contains(&(
+                                sp,
+                                j.account.clone(),
+                                j.id.clone(),
+                                j.generation,
+                            ))
+                    })
+                    .map(|(&sp, _)| sp)
+                    .collect();
+                for sp in stale_or_dup {
+                    pool.pending.remove(&sp);
+                }
+                let next_store = if pool.pending.contains_key(&self.key.0) {
+                    Some(self.key.0)
+                } else {
+                    pool.pending.keys().next().copied()
+                };
+                next_store.and_then(|sp| {
+                    let job = pool.pending.remove(&sp)?;
+                    let key = (sp, job.account.clone(), job.id.clone(), job.generation);
+                    pool.active += 1;
+                    pool.inflight.insert(key.clone());
+                    Some((job, key))
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((job, key)) = next {
+            let _ = launch_policy_fetch_job(
+                job,
+                PolicySlot {
+                    key,
+                    started: false,
+                },
+            );
+        }
+    }
+}
+
+/// Starts the fetch (or queues the latest valid generation if all 4 worker slots are saturated)
+/// and reports whether it started or was queued. `held` is the warning a first look found and
+/// is holding back for these headers; it is shown if they do not arrive within [`EVIDENCE_HOLD`]
+/// or cannot be fetched.
 #[allow(clippy::too_many_arguments)]
 fn spawn_policy_headers_fetch(
     store: Arc<Store>,
@@ -3892,23 +4188,110 @@ fn spawn_policy_headers_fetch(
     tightened: Arc<std::sync::atomic::AtomicBool>,
     held: Option<WarningDetail>,
 ) -> bool {
-    static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            POLICY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    if epoch.load(Ordering::Acquire) != generation
-        || POLICY_ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
-            .is_err()
-    {
+    if epoch.load(Ordering::Acquire) != generation {
         return false;
     }
-    let slot = Slot;
-    std::thread::Builder::new().spawn(move || {
-        let _slot = slot;
+    let store_ptr = Arc::as_ptr(&store) as usize;
+    let inflight_key = (store_ptr, account.clone(), id.clone(), generation);
+    let job = PolicyFetchJob {
+        store,
+        ui,
+        epoch,
+        generation,
+        picture_epoch,
+        picture_generation,
+        provider,
+        account,
+        id,
+        sender,
+        folder_role,
+        picture_html,
+        check_html,
+        files,
+        has_one_time_grant,
+        tightened,
+        held,
+    };
+    {
+        let mut pool = POLICY_FETCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.inflight.contains(&inflight_key) {
+            return false;
+        }
+        if pool.active < 4 {
+            pool.active += 1;
+            pool.inflight.insert(inflight_key.clone());
+            if pool.pending.get(&store_ptr).is_some_and(|p| {
+                p.epoch.load(Ordering::Acquire) != p.generation || p.generation <= generation
+            }) {
+                pool.pending.remove(&store_ptr);
+            }
+        } else {
+            // Saturated: queue the latest valid generation for this store so it starts
+            // automatically when any active slot frees up.
+            pool.pending
+                .retain(|_, j| j.epoch.load(Ordering::Acquire) == j.generation);
+            pool.pending.insert(store_ptr, job);
+            return true;
+        }
+    }
+    launch_policy_fetch_job(
+        job,
+        PolicySlot {
+            key: inflight_key,
+            started: false,
+        },
+    )
+}
+
+fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut slot = slot;
+            slot.started = true;
+            let _slot = slot;
+            let PolicyFetchJob {
+                store,
+                ui,
+                epoch,
+                generation,
+                picture_epoch,
+                picture_generation,
+                provider,
+                account,
+                id,
+                sender,
+                folder_role,
+                picture_html,
+                check_html,
+                files,
+                has_one_time_grant,
+                tightened,
+                held,
+            } = job;
+            if epoch.load(Ordering::Acquire) != generation {
+                return;
+            }
+            #[cfg(test)]
+            let store_ptr = Arc::as_ptr(&store) as usize;
+            let settle_ui = ui.clone();
+        let dispatch_settlement =
+            move |settle: Box<dyn FnOnce(&mut crate::workspace::Workspace, &Desktop) + Send>| {
+                #[cfg(test)]
+                {
+                    let tx = POLICY_SETTLEMENT_SINKS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&store_ptr)
+                        .cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(settle);
+                        return;
+                    }
+                }
+                let _ = settle_ui.upgrade_in_event_loop(move |ui| {
+                    crate::with_state(|w| settle(w, &ui));
+                });
+            };
         let mut held = held;
         let was_held = held.is_some();
         let (answered, answer) = mpsc::channel();
@@ -3965,6 +4348,18 @@ fn spawn_policy_headers_fetch(
                     detail,
                 );
             }
+            dispatch_settlement(Box::new(move |w, ui| {
+                if epoch.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                if w.current().id == account
+                    && w.selected_id() == id
+                    && w.section == "Mail"
+                    && !w.detail_pending()
+                {
+                    w.on_policy_enrichment_settled(ui, false);
+                }
+            }));
             return;
         };
         let mut refreshed = policy_input_from_map(
@@ -3992,13 +4387,20 @@ fn spawn_policy_headers_fetch(
                 LateVerdict::Note(authorship) => note = Some(authorship),
             }
         }
+        let mut tightened_warning: Option<(BlockReason, Judgement)> = None;
         let tightened_render = tightened_reason.and_then(|(reason, verdict)| {
             // Cancel only this message's active picture job, never another message's.
             tightened.store(true, Ordering::Release);
-            let Layout {
+            let Some(Layout {
                 mut blocks,
                 structured,
-            } = layout(&picture_html)?;
+            }) = (!picture_html.is_empty()).then(|| layout(&picture_html)).flatten()
+            else {
+                // Message has no picture layout (e.g. plain-text or image-free HTML):
+                // preserve the warning and authorship verdict independently of layout.
+                tightened_warning = Some((reason, verdict));
+                return None;
+            };
             let mut cache = Cache::default();
             per_message(|| {
                 for b in &mut blocks {
@@ -4010,60 +4412,73 @@ fn spawn_policy_headers_fetch(
             let ver = version(&picture_html, &blocks);
             Some((reason, verdict, ver, structured, blocks))
         });
-        let _ = ui.upgrade_in_event_loop(move |ui| {
+        dispatch_settlement(Box::new(move |w, ui| {
             if epoch.load(Ordering::Acquire) != generation {
                 return;
             }
-            crate::with_state(|w| {
-                if w.current().id != account
-                    || w.selected_id() != id
-                    || w.section != "Mail"
-                    || w.detail_pending()
-                {
+            if w.current().id != account
+                || w.selected_id() != id
+                || w.section != "Mail"
+                || w.detail_pending()
+            {
+                return;
+            }
+            let same_pictures = picture_epoch.load(Ordering::Acquire) == picture_generation;
+            if same_pictures {
+                if let Some((reason, verdict, ver, structured, blocks)) = tightened_render {
+                    install_with_banner(
+                        w,
+                        ui,
+                        BannerState {
+                            blocked: true,
+                            trusted: false,
+                            known_sender: !sender.is_empty(),
+                            sender,
+                            block_reason: Some(reason),
+                            detail: verdict.detail,
+                            authorship: verdict.authorship,
+                            is_junk: false,
+                            failed_pictures: false,
+                            enriched_policy: Some(Value::Object(reconciled)),
+                            enrichment_pending: false,
+                        },
+                        ver,
+                        structured,
+                        blocks,
+                    );
                     return;
                 }
-                let same_pictures = picture_epoch.load(Ordering::Acquire) == picture_generation;
-                if same_pictures {
-                    if let Some((reason, verdict, ver, structured, blocks)) = tightened_render {
-                        install_with_banner(
-                            w,
-                            &ui,
-                            BannerState {
-                                blocked: true,
-                                trusted: false,
-                                known_sender: !sender.is_empty(),
-                                sender,
-                                block_reason: Some(reason),
-                                detail: verdict.detail,
-                                authorship: verdict.authorship,
-                                is_junk: false,
-                                failed_pictures: false,
-                                enriched_policy: Some(Value::Object(reconciled)),
-                            },
-                            ver,
-                            structured,
-                            blocks,
-                        );
-                        return;
-                    }
-                }
-                if let Some(selected) = w.selected.as_object_mut() {
-                    for (k, v) in reconciled {
-                        selected.insert(k, v);
-                    }
-                }
-                if !same_pictures {
+                if let Some((reason, verdict)) = tightened_warning {
+                    apply_late_warning_without_layout(
+                        w,
+                        ui,
+                        &sender,
+                        reason,
+                        verdict,
+                        reconciled,
+                    );
                     return;
                 }
-                if release {
-                    // The headers are cached now, so reading the message again
-                    // judges it in full and loads what it may.
-                    w.rejudge_pictures(&ui);
-                } else if let Some(authorship) = note {
-                    set_authorship_note(&ui, &authorship, &sender);
+            }
+            if let Some(selected) = w.selected.as_object_mut() {
+                for (k, v) in reconciled {
+                    selected.insert(k, v);
                 }
-            });
-        });
+            }
+            if !same_pictures {
+                return;
+            }
+            if release {
+                // The headers are cached now, so reading the message again
+                // judges it in full and loads what it may.
+                w.rejudge_pictures(ui);
+            } else {
+                if let Some(authorship) = note {
+                    set_authorship_note(ui, &authorship, &sender);
+                }
+                w.on_policy_enrichment_settled(ui, true);
+            }
+        }));
     })
     .is_ok()
 }
@@ -4122,6 +4537,16 @@ impl Worker {
             completed,
         )
     }
+    #[cfg(test)]
+    pub(crate) fn start_with_banner_sink(
+        store: Arc<Store>,
+        ui: slint::Weak<Desktop>,
+        epoch: Arc<AtomicU64>,
+        picture_epoch: Arc<AtomicU64>,
+        on_banner: impl Fn(bool, bool, bool) + Send + 'static,
+    ) -> (Self, std::thread::JoinHandle<()>) {
+        Self::start_with_epochs_and_enrichment(store, ui, epoch, picture_epoch, |_| None, on_banner)
+    }
     fn start_with_epochs(
         store: Arc<Store>,
         ui: slint::Weak<Desktop>,
@@ -4129,6 +4554,23 @@ impl Worker {
         picture_epoch: Arc<AtomicU64>,
         download: fn(&str) -> Option<Vec<u8>>,
         completed: impl Fn(bool, bool) + Send + 'static,
+    ) -> (Self, std::thread::JoinHandle<()>) {
+        Self::start_with_epochs_and_enrichment(
+            store,
+            ui,
+            epoch,
+            picture_epoch,
+            download,
+            move |blocked, failed, _| completed(blocked, failed),
+        )
+    }
+    fn start_with_epochs_and_enrichment(
+        store: Arc<Store>,
+        ui: slint::Weak<Desktop>,
+        epoch: Arc<AtomicU64>,
+        picture_epoch: Arc<AtomicU64>,
+        download: fn(&str) -> Option<Vec<u8>>,
+        completed: impl Fn(bool, bool, bool) + Send + 'static,
     ) -> (Self, std::thread::JoinHandle<()>) {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
@@ -4232,7 +4674,15 @@ impl Worker {
                     let mut policy_once = false;
                     let mut explicitly_allowed_sender = false;
                     let mut own_mail_folder = false;
-                    let (allowed, blocked, trusted, block_reason, detail, authorship) = if !has_remote
+                    let (
+                        allowed,
+                        blocked,
+                        trusted,
+                        block_reason,
+                        detail,
+                        authorship,
+                        enrichment_spawned,
+                    ) = if !has_remote
                     {
                         // Short-circuit before any policy or DB lookups when the message has no
                         // remote HTTPS images (only inline cid:/data: images may still decode).
@@ -4257,13 +4707,66 @@ impl Worker {
                                     job.policy.provider,
                                     &job.policy.labels,
                                 ));
+                        let mut policy = job.policy.clone();
+                        policy.account = job.account.clone();
+                        policy.sender = job.sender.clone();
+                        if policy.html.is_empty() {
+                            policy.html = job.html.clone();
+                        }
+                        policy.folder_role_source = store
+                            .folder_role_source(&job.account, &policy.folder)
+                            .unwrap_or(RoleSource::NameInferred);
+                        policy.own_sender = crate::avatar::address_photo_eligible(&policy.sender)
+                            && store
+                                .is_own_address(&job.account, &policy.sender)
+                                .unwrap_or(false);
+                        let own =
+                            policy.own_sender && is_own_mail_role(&policy.folder_role, policy.folder_role_source);
+                        let auth = if junk {
+                            Authorship::Unknown
+                        } else {
+                            authorship(&policy)
+                        };
+                        let fetch_evidence = !junk
+                            && !own
+                            && matches!(
+                                policy.provider,
+                                ReceivingProvider::Microsoft | ReceivingProvider::Proton
+                            )
+                            && !policy.has_policy_evidence
+                            && store.show_contact_photos().unwrap_or(true)
+                            && !stale();
+                        let enrichment_spawned = if fetch_evidence {
+                            spawn_policy_headers_fetch(
+                                store.clone(),
+                                ui.clone(),
+                                epoch.clone(),
+                                generation,
+                                picture_epoch.clone(),
+                                picture_generation,
+                                policy.provider,
+                                job.account.clone(),
+                                job.id.clone(),
+                                job.sender.clone(),
+                                policy.folder_role.clone(),
+                                job.html.clone(),
+                                policy.html.clone(),
+                                job.files.clone(),
+                                false,
+                                tightened.clone(),
+                                None,
+                            )
+                        } else {
+                            false
+                        };
                         (
                             false,
                             false,
                             false,
                             junk.then_some(BlockReason::Junk),
                             None,
-                            Authorship::Unknown,
+                            auth,
+                            enrichment_spawned,
                         )
                     } else {
                         let mut read_error = None::<String>;
@@ -4317,6 +4820,13 @@ impl Worker {
                         policy.sender_blocked = sender_blocked;
                         policy.picture_blocked = picture_blocked;
                         policy.ask_before_downloading = ask_before;
+                        policy.folder_role_source = store
+                            .folder_role_source(&job.account, &policy.folder)
+                            .unwrap_or(RoleSource::NameInferred);
+                        policy.own_sender = crate::avatar::address_photo_eligible(&policy.sender)
+                            && store
+                                .is_own_address(&job.account, &policy.sender)
+                                .unwrap_or(false);
 
                         let hard_junk = is_junk_folder(
                             &policy.folder,
@@ -4330,7 +4840,8 @@ impl Worker {
                                 policy.provider,
                                 &policy.labels,
                             ));
-                        own_mail_folder = is_own_mail_folder(&policy.folder, &policy.folder_role);
+                        own_mail_folder = policy.own_sender
+                            && is_own_mail_role(&policy.folder_role, policy.folder_role_source);
 
                         let Judgement {
                             decision: base_decision,
@@ -4399,8 +4910,9 @@ impl Worker {
                             fetch_evidence && !policy.once && awaits_evidence(&policy, base_decision);
                         let mut detail = detail;
                         let mut held = false;
+                        let mut enrichment_spawned = false;
                         if fetch_evidence {
-                            held = hold & spawn_policy_headers_fetch(
+                            enrichment_spawned = spawn_policy_headers_fetch(
                                 store.clone(),
                                 ui.clone(),
                                 epoch.clone(),
@@ -4419,6 +4931,7 @@ impl Worker {
                                 tightened.clone(),
                                 if hold { detail.clone() } else { None },
                             );
+                            held = hold && enrichment_spawned;
                         }
 
                         let decision = if policy.once && !hard_blocked {
@@ -4439,7 +4952,15 @@ impl Worker {
                             Decision::Allow => None,
                         };
                         let trusted = explicitly_allowed && allowed;
-                        (allowed, blocked, trusted, block_reason, detail, authorship)
+                        (
+                            allowed,
+                            blocked,
+                            trusted,
+                            block_reason,
+                            detail,
+                            authorship,
+                            enrichment_spawned,
+                        )
                     };
                     // Old Outlook attachment caches may predate Content-ID.
                     if blocks.iter().any(|b| {
@@ -4574,7 +5095,9 @@ impl Worker {
                         b.failed |= allowed && b.pixels.is_none() && https(&b.src);
                     }
                     let failed_pictures = blocks.iter().any(|b| b.failed);
-                    completed(blocked, failed_pictures);
+                    let enrichment_pending =
+                        enrichment_spawned && !tightened.load(Ordering::Acquire);
+                    completed(blocked, failed_pictures, enrichment_pending);
                     // A CID can gain pixels without any change to the message HTML.
                     let version = version(&job.html, &blocks);
                     let current = epoch.clone();
@@ -4611,6 +5134,7 @@ impl Worker {
                                     is_junk: block_reason == Some(BlockReason::Junk),
                                     failed_pictures,
                                     enriched_policy: None,
+                                    enrichment_pending,
                                 },
                                 version,
                                 structured,
@@ -4620,7 +5144,7 @@ impl Worker {
                     });
                 }));
                 if outcome.is_err() {
-                    completed(false, true);
+                    completed(false, true, false);
                     let _ = ui.upgrade_in_event_loop(|ui| {
                         ui.set_status(crate::i18n::tr("Could not display picture.").into())
                     });
@@ -6606,18 +7130,73 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert!(!store.is_own_address(&account, "stranger@example.test").unwrap());
 
         for (folder, role) in [("sent", "sent"), ("drafts", "drafts"), ("outbox", "outbox")] {
-            let p = PolicyInput {
+            // Genuine own mail in a provider/server-assigned own-mail role stays trusted.
+            let p_own = PolicyInput {
                 account: account.clone(),
-                sender: "stranger@example.test".into(),
+                sender: "me@outlook.com".into(),
                 folder: folder.into(),
                 folder_role: role.into(),
+                folder_role_source: RoleSource::Provider,
+                own_sender: true,
                 provider: ReceivingProvider::Microsoft,
                 has_policy_evidence: false,
                 ask_before_downloading: true,
                 ..Default::default()
             };
-            assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow, "{role}");
+            assert_eq!(decide_pictures(&p_own, |_, _| false), Decision::Allow, "{role} own");
+            // Foreign sender dragged into Sent/Drafts/Outbox MUST ask before downloading!
+            let p_foreign = PolicyInput {
+                account: account.clone(),
+                sender: "stranger@example.test".into(),
+                folder: folder.into(),
+                folder_role: role.into(),
+                folder_role_source: RoleSource::Provider,
+                own_sender: false,
+                provider: ReceivingProvider::Microsoft,
+                has_policy_evidence: false,
+                ask_before_downloading: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                decide_pictures(&p_foreign, |_, _| false),
+                Decision::Block(BlockReason::AskBeforeDownloading),
+                "{role} foreign"
+            );
         }
+        // A user-created folder named "Sent Mail" with NameInferred role MUST block remote
+        // pictures under ask_before_downloading (even if From claims own address).
+        let user_sent_mail = PolicyInput {
+            account: account.clone(),
+            sender: "stranger@example.test".into(),
+            folder: "Sent Mail".into(),
+            folder_role: String::new(),
+            folder_role_source: RoleSource::NameInferred,
+            own_sender: false,
+            provider: ReceivingProvider::Generic,
+            has_policy_evidence: false,
+            ask_before_downloading: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pictures(&user_sent_mail, |_, _| false),
+            Decision::Block(BlockReason::AskBeforeDownloading)
+        );
+        let user_sent_name_inferred = PolicyInput {
+            account: account.clone(),
+            sender: "me@outlook.com".into(),
+            folder: "Sent".into(),
+            folder_role: "sent".into(),
+            folder_role_source: RoleSource::NameInferred,
+            own_sender: true,
+            provider: ReceivingProvider::Generic,
+            has_policy_evidence: false,
+            ask_before_downloading: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pictures(&user_sent_name_inferred, |_, _| false),
+            Decision::Block(BlockReason::AskBeforeDownloading)
+        );
         // Under ask_before_downloading, an incoming Inbox message that merely claims
         // the user's own address must NOT auto-trust; only Sent, Drafts and Outbox stay trusted.
         let own_inbox = PolicyInput {

@@ -161,6 +161,8 @@ const RECLASSIFY_BATCH: usize = 64;
 const ACCOUNT_FAMILIES: &[&str] = &[
     "alias",
     "auto-replies",
+    "avatar",
+    "avatar-purge-rev",
     "backfill",
     "picture-sync",
     "brief",
@@ -450,6 +452,14 @@ pub struct Entry {
     pub tab: String,
     /// The message's folder, in a search of all folders; empty otherwise.
     pub folder: String,
+    /// Whether the message (or any member in a conversation) carries hard-junk,
+    /// auth-failure, impersonation, or spam-flag evidence.
+    pub suspicious: bool,
+    /// Whether the message's picture-policy evidence is complete (so remote avatar
+    /// lookups are permitted when not suspicious/junk/blocked).
+    pub verdict_known: bool,
+    /// Sender authorship verdict derived from `Authorship::signed_domain()`.
+    pub authorship: crate::avatar::AuthorshipVerdict,
     /// Where the next page starts when this row ends one (ungrouped lists
     /// and searches); None otherwise.
     pub cursor: Option<Cursor>,
@@ -482,9 +492,22 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub provider: String,
+    pub home_id: String,
+    pub trusted_auth_host: String,
+    pub own_domain: String,
+    pub own_tenant: Option<crate::pictures::OwnTenant>,
     pub receiving_provider: crate::pictures::ReceivingProvider,
     /// Provider id, display name, role and virtual mailbox marker.
     pub folders: Vec<(String, String, String, bool)>,
+    /// Verified role provenance (`server`, `provider`, or `name`) per folder ID.
+    pub folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource>,
+    /// User-configured manual email aliases belonging to this account (never overwritten by sync/reconnect).
+    pub aliases: Vec<String>,
+    /// Monotonic version of `aliases`, bumped on every `set_aliases` save so late
+    /// background account snapshots cannot roll back a completed alias save.
+    pub aliases_version: u64,
+    /// Read-only email aliases synced from the provider (replaced on provider sync/reconnect).
+    pub provider_aliases: Vec<String>,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
     /// The automatic replies setting last read from or saved to Microsoft
@@ -497,6 +520,31 @@ pub struct Account {
     pub junk_version: u64,
     /// Per-account Outlook-style master category list.
     pub categories: Vec<crate::categories::Category>,
+    /// Whether Microsoft org-directory photos need interactive `User.ReadBasic.All` consent.
+    pub directory_consent_missing: bool,
+    /// Whether this IMAP account is a Google/Gmail account (`"google": true` in config).
+    pub google: bool,
+}
+impl Account {
+    /// True when an IMAP account has a Sent folder whose role was inferred only from
+    /// its display name (`RoleSource::NameInferred`) instead of server `SPECIAL-USE` flags.
+    pub fn has_unverified_sent_role(&self) -> bool {
+        if matches!(
+            self.provider.as_str(),
+            "outlook" | "proton-native" | "sample" | "local" | ""
+        ) {
+            return false;
+        }
+        self.folders.iter().any(|(fid, _, role, _)| {
+            matches!(role.to_ascii_lowercase().as_str(), "sent" | "sentitems")
+                && !self
+                    .folder_role_sources
+                    .get(fid)
+                    .copied()
+                    .unwrap_or(crate::pictures::RoleSource::NameInferred)
+                    .is_trusted_for_own_mail()
+        })
+    }
 }
 /// How long the queue waits to look again for a message it couldn't place,
 /// after `attempts` lookups that couldn't: the next sync after the first,
@@ -793,6 +841,10 @@ pub struct Store {
     /// Monotonic revision of UI-thread Privacy toggle publications so older
     /// background persistence writes never clobber a newer runtime toggle.
     ask_before_pictures_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/contact-photos`, published
+    /// synchronously from the UI thread before background persistence finishes.
+    show_contact_photos: std::sync::atomic::AtomicBool,
+    show_contact_photos_rev: AtomicU64,
     /// Monotonic epoch bumped whenever sender picture permissions, blocked/safe
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
@@ -1012,7 +1064,14 @@ impl std::error::Error for PolicyTargetGone {}
 pub(crate) struct AccountMeta {
     provider: Option<String>,
     receiving_provider: crate::pictures::ReceivingProvider,
+    trusted_auth_host: Option<String>,
+    own_domain: String,
+    own_tenant: Option<crate::pictures::OwnTenant>,
     sent_folders: BTreeSet<String>,
+    /// Only server-assigned special-use or provider well-known Sent/Drafts/Outbox folder IDs.
+    own_mail_folders: BTreeSet<String>,
+    /// Account's own normalized primary address, `@`-username, and configured/provider aliases.
+    own_addresses: BTreeSet<String>,
     all_mail: BTreeSet<String>,
     junk_folders: BTreeSet<String>,
 }
@@ -1026,6 +1085,13 @@ impl AccountMeta {
             || folder.eq_ignore_ascii_case("sent items")
             || folder.eq_ignore_ascii_case("sent mail")
             || self.sent_folders.contains(folder)
+    }
+    /// True only when `folder` has trusted server/provider own-mail role provenance AND
+    /// `raw_from` is a clean, photo-eligible address belonging to this account (primary or alias).
+    fn is_own_mail(&self, folder: &str, raw_from: &str) -> bool {
+        self.own_mail_folders.contains(folder)
+            && crate::avatar::address_photo_eligible(raw_from)
+            && self.own_addresses.contains(&crate::avatar::normalize_email(raw_from))
     }
     fn is_junk_folder(&self, folder: &str) -> bool {
         self.junk_folders.contains(folder)
@@ -1117,7 +1183,7 @@ fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 fn folders() -> Value {
     json!(["Inbox", "Sent", "Archive", "Trash"]
-        .map(|name| json!({"id":name,"name":name,"role":name.to_lowercase()})))
+        .map(|name| json!({"id":name,"name":name,"role":name.to_lowercase(),"roleSource":"provider"})))
 }
 fn latest_id() -> String {
     format!("{:016x}{}", Utc::now().timestamp_micros(), uid())
@@ -1215,6 +1281,10 @@ impl Store {
             .get(key(&["settings", "ask-before-pictures"]))?
             .as_deref()
             == Some(b"1");
+        let contact_photos = db
+            .get(key(&["settings", "contact-photos"]))?
+            .as_deref()
+            != Some(b"0");
         let mut store = Self {
             kept_at_startup: false,
             db,
@@ -1256,6 +1326,8 @@ impl Store {
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
             ask_before_pictures_rev: AtomicU64::new(0),
+            show_contact_photos: std::sync::atomic::AtomicBool::new(contact_photos),
+            show_contact_photos_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
@@ -1320,6 +1392,8 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_contact_photos,
+                show_contact_photos_rev,
                 picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
@@ -1375,6 +1449,8 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_contact_photos,
+                show_contact_photos_rev,
                 picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
@@ -1401,6 +1477,10 @@ impl Store {
             store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
             store.db.put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
             store.db.put(focused_indexed, b"1")?;
+        }
+        let brief_policy_indexed = key(&["settings", "brief-policy-index-v2"]);
+        if store.db.get(&brief_policy_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+            store.db.put(brief_policy_indexed, b"1")?;
         }
         let purge_briefs = key(&["settings", "pending-purge-briefs-v1"]);
         if store.db.get(&purge_briefs)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
@@ -2147,6 +2227,30 @@ impl Store {
         self.db
             .iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts)
     }
+    /// Keys-only prefix scan over RocksDB using a raw iterator (never copies values).
+    fn row_keys(&self, prefix: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        let mut opts = ReadOptions::default();
+        let mut upper = prefix.clone();
+        while upper.last() == Some(&255) {
+            upper.pop();
+        }
+        if let Some(last) = upper.last_mut() {
+            *last += 1;
+            opts.set_iterate_upper_bound(upper);
+        }
+        opts.set_iterate_lower_bound(prefix.clone());
+        let mut iter = self.db.raw_iterator_opt(opts);
+        iter.seek(&prefix);
+        let mut out = Vec::new();
+        while iter.valid() {
+            if let Some(k) = iter.key() {
+                out.push(k.to_vec());
+            }
+            iter.next();
+        }
+        iter.status()?;
+        Ok(out)
+    }
     /// A transaction that fails at once, rather than waiting out the lock
     /// timeout, when it would deadlock with another.
     fn tx(&self) -> Tx<'_> {
@@ -2297,16 +2401,71 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => vec![],
             };
+            let prov_str = val(&v, "/provider");
+            let email_str = val(&v, "/email");
+            let primary_norm = crate::junk::normalize_address(&email_str)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&email_str));
+            let collect_list = |fields: &[&str]| -> Vec<String> {
+                let mut list: Vec<String> = Vec::new();
+                for field in fields {
+                    for item in v[*field].as_array().into_iter().flatten() {
+                        let raw = if let Some(s) = item.as_str() {
+                            Some(s)
+                        } else if item.is_object() {
+                            ["address", "email", "Email"]
+                                .into_iter()
+                                .find_map(|k| item.get(k).and_then(Value::as_str))
+                        } else {
+                            None
+                        };
+                        if let Some(s) = raw {
+                            if crate::avatar::address_photo_eligible(s) {
+                                if let Some(norm) = crate::junk::normalize_address(s) {
+                                    if norm != primary_norm && !list.contains(&norm) {
+                                        list.push(norm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                list
+            };
+            let aliases = collect_list(&["aliases"]);
+            let aliases_version = v["aliasesVersion"].as_u64().unwrap_or(0);
+            let provider_aliases = collect_list(&["providerAliases", "addresses", "Addresses"]);
+            let folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource> =
+                v["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| {
+                        let fid = val(f, "/id");
+                        let role = val(f, "/role");
+                        if fid.is_empty() || role.is_empty() {
+                            return None;
+                        }
+                        let src = crate::pictures::RoleSource::parse(&val(f, "/roleSource"), &prov_str);
+                        Some((fid, src))
+                    })
+                    .collect();
             out.push(Account {
                 signature,
                 auto_replies,
                 junk,
                 junk_version,
                 categories,
+                directory_consent_missing: v["directoryConsentMissing"] == true,
+                google: v["google"] == true,
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 id,
-                email: val(&v, "/email"),
-                provider: val(&v, "/provider"),
+                email: email_str,
+                provider: prov_str,
+                home_id: val(&v, "/homeId"),
+                trusted_auth_host: crate::pictures::trusted_host_name(&val(&v, "/imapHost"))
+                    .unwrap_or_default(),
+                own_domain: crate::pictures::address_domain(&val(&v, "/email")).unwrap_or_default(),
+                own_tenant: crate::pictures::OwnTenant::from_config(&v),
                 receiving_provider: crate::pictures::ReceivingProvider::from_account_config(&v),
                 folders: v["folders"]
                     .as_array()
@@ -2314,6 +2473,10 @@ impl Store {
                     .flatten()
                     .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
                     .collect(),
+                folder_role_sources,
+                aliases,
+                aliases_version,
+                provider_aliases,
             });
         }
         Ok(out)
@@ -2323,6 +2486,148 @@ impl Store {
     }
     pub(crate) fn try_config(&self, account: &str) -> Result<Option<Value>> {
         self.db.get(key(&["account", account]))?.map(|bytes| self.unpack(&bytes)).transpose()
+    }
+    #[cfg(test)]
+    pub fn put_raw_brief_for_test(&self, account: &str, id: &str, brief: &Value) -> Result<()> {
+        self.db.put(key(&["brief", account, id]), self.pack(brief))?;
+        Ok(())
+    }
+    /// Seeds `count` varied legacy `(Mail, brief)` pairs lacking `policyClassified`/`authorship`
+    /// across Inbox/Junk/Sent folders and Signed/PathOnly/Failed/Unknown headers for
+    /// large-profile backfill benchmarks.
+    #[cfg(test)]
+    pub fn seed_varied_legacy_briefs_for_test(&self, account: &str, count: usize) -> Result<()> {
+        let make_msg = |folder: &str, addr: &str, auth_hdr: Option<&str>| {
+            let mut msg = json!({
+                "folder": folder,
+                "subject": "Legacy Benchmark",
+                "from": {"emailAddress": {"name": "Bench", "address": addr}},
+                "receivedDateTime": "2026-06-01T10:00:00Z",
+                "body": {"content": "Hi"},
+                "internetMessageId": format!("<bench-{folder}@example.test>")
+            });
+            if let Some(h) = auth_hdr {
+                crate::pictures::apply_policy_headers(&mut msg, [("Authentication-Results", h)]);
+            }
+            self.pack(&msg)
+        };
+        let make_brief = |folder: &str, addr: &str| {
+            self.pack(&json!({
+                "id": "bench",
+                "title": "Legacy Benchmark",
+                "sender": "Bench",
+                "address": addr,
+                "date": "2026-06-01T10:00:00Z",
+                "read": true,
+                "flagged": false,
+                "preview": "Hi",
+                "categories": [],
+                "tab": "focused",
+                "folder": folder
+            }))
+        };
+        let variants = [
+            (
+                make_msg(
+                    "inbox",
+                    "signed@example.test",
+                    Some("spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"),
+                ),
+                make_brief("inbox", "signed@example.test"),
+            ),
+            (
+                make_msg(
+                    "inbox",
+                    "pathonly@example.test",
+                    Some("spf=pass smtp.mailfrom=relay.example.test; dkim=none"),
+                ),
+                make_brief("inbox", "pathonly@example.test"),
+            ),
+            (
+                make_msg(
+                    "inbox",
+                    "failed@example.test",
+                    Some("spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test"),
+                ),
+                make_brief("inbox", "failed@example.test"),
+            ),
+            (
+                make_msg(
+                    "junkemail",
+                    "junk@example.test",
+                    Some("spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"),
+                ),
+                make_brief("junkemail", "junk@example.test"),
+            ),
+            (
+                make_msg("sentitems", "me@example.test", None),
+                make_brief("sentitems", "me@example.test"),
+            ),
+        ];
+        for chunk_start in (0..count).step_by(2000) {
+            let tx = self.tx();
+            let end = (chunk_start + 2000).min(count);
+            for i in chunk_start..end {
+                let id = format!("m-bench-{i:06}");
+                let (ref packed_msg, ref packed_brief) = variants[i % variants.len()];
+                tx.put(Self::record_key(account, "Mail", &id), packed_msg)?;
+                tx.put(key(&["brief", account, &id]), packed_brief)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+    /// Returns `(total_classified, clean_signed, clean_path_only, failed_suspicious, junk_suspicious, sent_unknown)`
+    /// across classified briefs for `account`.
+    #[cfg(test)]
+    pub fn count_classified_briefs_breakdown_for_test(
+        &self,
+        account: &str,
+    ) -> Result<(usize, usize, usize, usize, usize, usize)> {
+        let (mut total, mut signed, mut path_only, mut failed, mut junk, mut sent_unknown) =
+            (0, 0, 0, 0, 0, 0);
+        for row in self.rows(key(&["brief", account])) {
+            let (_, raw) = row?;
+            let b = self.unpack(&raw)?;
+            if b["policyClassified"] != true {
+                continue;
+            }
+            total += 1;
+            let folder = b["folder"].as_str().unwrap_or("");
+            let susp = b["suspicious"] == true;
+            let auth = b["authorship"].as_str().unwrap_or("");
+            if folder == "junkemail" && susp {
+                junk += 1;
+            } else if folder == "sentitems" && !susp && auth == "unknown" {
+                sent_unknown += 1;
+            } else if !susp && auth == "signed" {
+                signed += 1;
+            } else if !susp && auth == "path_only" {
+                path_only += 1;
+            } else if susp && auth == "failed" {
+                failed += 1;
+            }
+        }
+        Ok((total, signed, path_only, failed, junk, sent_unknown))
+    }
+    #[cfg(test)]
+    pub fn count_classified_briefs_for_test(&self, account: &str) -> Result<usize> {
+        let mut n = 0usize;
+        for row in self.rows(key(&["brief", account])) {
+            let (_, raw) = row?;
+            let b = self.unpack(&raw)?;
+            if b["policyClassified"] == true && b["authorship"].as_str() == Some("signed") {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+    #[cfg(test)]
+    pub fn reset_brief_policy_index_for_test(&self) -> Result<()> {
+        self.db.delete(key(&["settings", "brief-policy-index-v2"]))?;
+        self.db.delete(key(&["settings", "brief-policy-index-scanned-v2"]))?;
+        self.db.delete(key(&["settings", "brief-policy-index-at-v2"]))?;
+        Ok(())
     }
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
@@ -2356,12 +2661,25 @@ impl Store {
             }
             for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
                 if name != "oauth"
-                    && !(name == "categoryConsentMissing" && value.is_boolean())
+                    && !((name == "categoryConsentMissing" || name == "directoryConsentMissing")
+                        && value.is_boolean())
                     && !(name == "tenant" && value.is_object())
+                    && !((name == "carddavDiscoveredUrl" || name == "carddavDiscoveredFor")
+                        && (value.is_string() || value.is_null()))
+                    && !((name == "googlePeopleWarmedAt"
+                        || name == "carddavRediscoveredAt"
+                        || name == "carddavDiscoverFailedAt")
+                        && (value.is_i64() || value.is_null()))
                 {
                     return Err("Unexpected credential field".into());
                 }
-                config[name] = value.clone();
+                if value.is_null() {
+                    if let Some(obj) = config.as_object_mut() {
+                        obj.remove(name);
+                    }
+                } else {
+                    config[name] = value.clone();
+                }
             }
             tx.put(k, self.pack(&config))?;
             self.commit(tx)?;
@@ -2388,18 +2706,67 @@ impl Store {
             &provider,
             &format!("{:x}", Sha256::digest(identity.as_bytes())),
         ]);
+        let partial_aliases = config
+            .as_object_mut()
+            .and_then(|o| o.remove("providerAliasesPartial"))
+            .is_some_and(|v| v == true);
         self.retrying(|| {
             let tx = self.tx();
-            let id = tx
+            let existing_id = tx
                 .get_for_update(&lookup, true)?
                 .map(String::from_utf8)
-                .transpose()?
-                .unwrap_or_else(uid);
-            config["id"] = json!(id);
-            config.as_object_mut().unwrap().remove("categoryConsentMissing");
-            crate::junk::ensure_folder(&provider, &mut config["folders"]);
+                .transpose()?;
+            let id = existing_id.clone().unwrap_or_else(uid);
+            let ak = key(&["account", &id]);
+            let mut next_cfg = config.clone();
+            if existing_id.is_some() {
+                if let Some(old_raw) = tx.get_for_update(&ak, true)? {
+                    if let Ok(old_cfg) = self.unpack(&old_raw) {
+                        // Preserve user-configured manual `aliases` and their version across reconnects.
+                        if old_cfg["aliases"].is_array() {
+                            next_cfg["aliases"] = old_cfg["aliases"].clone();
+                        }
+                        if old_cfg["aliasesVersion"].is_u64() {
+                            next_cfg["aliasesVersion"] = old_cfg["aliasesVersion"].clone();
+                        }
+                        // Only a complete `/me` response replaces `providerAliases`.
+                        // A transient `/me` error preserves existing aliases; a reduced HTTP 400
+                        // fallback merges into existing aliases so known proxies are never wiped.
+                        if !next_cfg["providerAliases"].is_array() {
+                            if old_cfg["providerAliases"].is_array() {
+                                next_cfg["providerAliases"] = old_cfg["providerAliases"].clone();
+                            }
+                            if old_cfg["providerAliasesFetchedAt"].is_i64() {
+                                next_cfg["providerAliasesFetchedAt"] =
+                                    old_cfg["providerAliasesFetchedAt"].clone();
+                            }
+                        } else if partial_aliases {
+                            let primary_raw = val(&next_cfg, "/email");
+                            let primary = crate::junk::normalize_address(&primary_raw)
+                                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
+                            let mut merged: Vec<String> = Vec::new();
+                            for src in [&old_cfg["providerAliases"], &next_cfg["providerAliases"]] {
+                                for raw_a in src.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                                    if !crate::avatar::address_photo_eligible(raw_a) {
+                                        continue;
+                                    }
+                                    if let Some(norm) = crate::junk::normalize_address(raw_a) {
+                                        if norm != primary && !merged.contains(&norm) {
+                                            merged.push(norm);
+                                        }
+                                    }
+                                }
+                            }
+                            next_cfg["providerAliases"] = json!(merged);
+                        }
+                    }
+                }
+            }
+            next_cfg["id"] = json!(id);
+            next_cfg.as_object_mut().unwrap().remove("categoryConsentMissing");
+            crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
             tx.put(&lookup, id.as_bytes())?;
-            tx.put(key(&["account", &id]), self.pack(&config))?;
+            tx.put(&ak, self.pack(&next_cfg))?;
             self.commit(tx)?;
             Ok(id)
         })
@@ -2666,6 +3033,18 @@ impl Store {
                     if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
                         item["categories"] = json!(crate::categories::names_of(old_val));
                     }
+                    if kind == "people" {
+                        if item["photoPng"].as_str().is_none_or(str::is_empty) {
+                            if let Some(p) = old_val["photoPng"].as_str().filter(|s| !s.is_empty()) {
+                                item["photoPng"] = json!(p);
+                            }
+                        }
+                        if item["vcard"].as_str().is_none_or(str::is_empty) {
+                            if let Some(vc) = old_val["vcard"].as_str().filter(|s| !s.is_empty()) {
+                                item["vcard"] = json!(vc);
+                            }
+                        }
+                    }
                     *old_val == item
                 } else {
                     false
@@ -2677,6 +3056,7 @@ impl Store {
                 tx.put(k, self.pack(&item))?;
                 if kind == "people" {
                     self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), Some(&item))?;
+                    self.invalidate_contact_avatars_tx(&tx, account, old_val.as_ref(), Some(&item))?;
                 }
             } else {
                 let old_val = if kind == "people" {
@@ -2689,6 +3069,7 @@ impl Store {
                 tx.delete(k)?;
                 if kind == "people" {
                     self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), None)?;
+                    self.invalidate_contact_avatars_tx(&tx, account, old_val.as_ref(), None)?;
                 }
             }
             self.commit(tx)?;
@@ -2828,6 +3209,39 @@ impl Store {
             sender = address.clone();
         }
         (val(msg, "/subject"), sender, address)
+    }
+    /// Single source of truth for per-message `(suspicious, verdict_known, authorship)` used by
+    /// `write_mail_with` briefs, `Store::thread()`, and resumable legacy brief backfill.
+    /// Uses `crate::pictures::authorship(&pi).signed_domain()` as the sole positive trust gate.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_mail_policy(
+        account: &str,
+        msg: &Value,
+        folder_is_junk: bool,
+        folder_is_own: bool,
+        provider: crate::pictures::ReceivingProvider,
+        trusted_auth_host: Option<&str>,
+        own_domain: &str,
+        own_tenant: Option<&crate::pictures::OwnTenant>,
+    ) -> (bool, bool, crate::avatar::AuthorshipVerdict) {
+        let Some(map) = msg.as_object() else {
+            return (folder_is_junk, folder_is_own || folder_is_junk, crate::avatar::AuthorshipVerdict::Unknown);
+        };
+        let folder_role = if folder_is_junk { Some("junk") } else { None };
+        let html = val(msg, "/html");
+        let mut pi = crate::pictures::policy_input_from_map(account, map, folder_role, provider, &html);
+        pi.own_domain = own_domain.to_owned();
+        pi.own_tenant = own_tenant.cloned();
+        if let Some(h) = trusted_auth_host {
+            pi.trusted_auth_host = h.to_owned();
+        }
+        let (suspicious, raw_authorship) = crate::pictures::classify_message_policy(&pi);
+        let authorship = crate::avatar::AuthorshipVerdict::from_authorship(&raw_authorship);
+        let verdict_known = msg["policyEvidenceVersion"].as_u64()
+            == Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+            || folder_is_own
+            || folder_is_junk;
+        (suspicious, verdict_known, authorship)
     }
     fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
@@ -3138,14 +3552,21 @@ impl Store {
     fn contact_emails(v: &Value) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for e in v["emailAddresses"].as_array().into_iter().flatten() {
-            let addr = val(e, "/address").trim().to_lowercase();
+            let raw = val(e, "/address");
+            if !crate::avatar::address_photo_eligible(&raw) {
+                continue;
+            }
+            let addr = crate::avatar::normalize_email(&raw);
             if !addr.is_empty() && addr.len() <= 320 && !addr.chars().any(char::is_control) {
                 out.insert(addr);
             }
         }
-        let direct = val(v, "/email").trim().to_lowercase();
-        if !direct.is_empty() && direct.len() <= 320 && !direct.chars().any(char::is_control) {
-            out.insert(direct);
+        let raw_direct = val(v, "/email");
+        if crate::avatar::address_photo_eligible(&raw_direct) {
+            let direct = crate::avatar::normalize_email(&raw_direct);
+            if !direct.is_empty() && direct.len() <= 320 && !direct.chars().any(char::is_control) {
+                out.insert(direct);
+            }
         }
         out
     }
@@ -3178,51 +3599,140 @@ impl Store {
         }
         Ok(())
     }
-    /// One-time backfill of `contact/<scope>/<tag>/<id>` for profiles created
-    /// before the contact address index existed. Runs in bounded transactions
-    /// that lock and reread each contact record in encoded-key order so a
-    /// concurrent delete/edit can never be resurrected.
+    fn legacy_contact_emails(v: &Value) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for e in v["emailAddresses"].as_array().into_iter().flatten() {
+            let addr = val(e, "/address").trim().to_lowercase();
+            if !addr.is_empty() && addr.len() <= 320 && !addr.chars().any(char::is_control) {
+                out.insert(addr);
+            }
+        }
+        let direct = val(v, "/email").trim().to_lowercase();
+        if !direct.is_empty() && direct.len() <= 320 && !direct.chars().any(char::is_control) {
+            out.insert(direct);
+        }
+        out
+    }
+    /// One-time backfill / v3 normalization & eligibility migration of `contact/<scope>/<tag>/<id>`:
+    /// - Scans ONLY `record/<scope>/people/` per known scope via keys-only raw iterator (never
+    ///   scanning Mail/Calendar/Tasks records or copying values).
+    /// - Removes orphan `contact/<scope>/<tag>/<id>` rows whose `(scope, id)` has no live
+    ///   contact record so contacts deleted by an older binary never resurrect.
+    /// - Removes stale legacy/ineligible keys and writes eligible normalized keys in bounded
+    ///   transactions that lock and reread each record in sorted key order.
     fn ensure_contact_index(&self) -> Result<()> {
+        const CONTACT_INDEX_VERSION: &[u8] = b"3";
         if self.contact_index_ready.load(Ordering::Acquire) {
             return Ok(());
         }
         let done = key(&["settings", "contact-index-done"]);
-        if self.db.get(&done)?.is_some() {
+        if self.db.get(&done)?.as_deref() == Some(CONTACT_INDEX_VERSION) {
             self.contact_index_ready.store(true, Ordering::Release);
             return Ok(());
         }
-        let mut records: Vec<(Vec<u8>, String, String)> = Vec::new();
-        for row in self.rows(key(&["record"])) {
-            let (k, _) = row?;
+        let mut scopes: BTreeSet<String> = BTreeSet::new();
+        scopes.insert(crate::calendar::LOCAL.to_owned());
+        for k in self.row_keys(key(&["account"]))? {
             let parts = split_key(&k);
-            if parts.len() != 4 || parts[2] != b"people" {
-                continue;
+            if parts.len() == 2 {
+                scopes.insert(String::from_utf8_lossy(parts[1]).into_owned());
             }
-            let scope = String::from_utf8_lossy(parts[1]).into_owned();
-            let id = String::from_utf8_lossy(parts[3]).into_owned();
-            records.push((k.to_vec(), scope, id));
+        }
+        let mut records: Vec<(Vec<u8>, String, String)> = Vec::new();
+        let mut live_ids: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for scope in &scopes {
+            for k in self.row_keys(key(&["record", scope, "people"]))? {
+                let parts = split_key(&k);
+                if parts.len() != 4 || parts[2] != b"people" {
+                    continue;
+                }
+                let id = String::from_utf8_lossy(parts[3]).into_owned();
+                live_ids.insert((scope.clone(), id.clone()));
+                records.push((k, scope.clone(), id));
+            }
+        }
+        // Remove orphan `contact/<scope>/<tag>/<id>` rows whose contact record no longer exists
+        // (e.g. deleted by an older binary) or whose scope was removed.
+        let mut orphans: Vec<Vec<u8>> = Vec::new();
+        for k in self.row_keys(key(&["contact"]))? {
+            let parts = split_key(&k);
+            if parts.len() == 4 {
+                let scope = String::from_utf8_lossy(parts[1]).into_owned();
+                let id = String::from_utf8_lossy(parts[3]).into_owned();
+                if !live_ids.contains(&(scope, id)) {
+                    orphans.push(k);
+                }
+            }
+        }
+        orphans.sort();
+        const BACKFILL_CHUNK: usize = 64;
+        for chunk in orphans.chunks(BACKFILL_CHUNK) {
+            self.retrying(|| {
+                let tx = self.tx();
+                for ck in chunk {
+                    // Re-verify record is still absent before deleting orphan index key.
+                    let parts = split_key(ck);
+                    if parts.len() == 4 {
+                        let scope = String::from_utf8_lossy(parts[1]);
+                        let id = String::from_utf8_lossy(parts[3]);
+                        let rk = Self::record_key(&scope, "people", &id);
+                        if tx.get_for_update(&rk, true)?.is_none() {
+                            tx.delete(ck)?;
+                        }
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
         }
         records.sort_by(|a, b| a.0.cmp(&b.0));
-        const BACKFILL_CHUNK: usize = 64;
         for chunk in records.chunks(BACKFILL_CHUNK) {
             self.retrying(|| {
                 let tx = self.tx();
-                let mut contact_keys: Vec<Vec<u8>> = Vec::new();
+                let mut ops: Vec<(Vec<u8>, bool)> = Vec::new();
                 for (rk, scope, id) in chunk {
                     // Lock and reread in sorted record-key order (matching store_item/remove).
                     let Some(raw) = tx.get_for_update(rk, true)? else {
                         continue;
                     };
                     if let Ok(v) = self.unpack(&raw) {
-                        for addr in Self::contact_emails(&v) {
-                            contact_keys.push(key(&["contact", scope, &self.contact_tag(&addr), id]));
+                        let new_emails = Self::contact_emails(&v);
+                        let mut old_emails = Self::legacy_contact_emails(&v);
+                        // Also drop any v2-indexed normalized keys for now-ineligible raw addresses.
+                        for e in v["emailAddresses"].as_array().into_iter().flatten() {
+                            let norm = crate::avatar::normalize_email(&val(e, "/address"));
+                            if !norm.is_empty() {
+                                old_emails.insert(norm);
+                            }
+                        }
+                        let norm_direct = crate::avatar::normalize_email(&val(&v, "/email"));
+                        if !norm_direct.is_empty() {
+                            old_emails.insert(norm_direct);
+                        }
+                        for stale in old_emails.difference(&new_emails) {
+                            ops.push((key(&["contact", scope, &self.contact_tag(stale), id]), false));
+                        }
+                        for addr in &new_emails {
+                            ops.push((key(&["contact", scope, &self.contact_tag(addr), id]), true));
                         }
                     }
                 }
-                contact_keys.sort();
-                contact_keys.dedup();
-                for ck in contact_keys {
-                    tx.put(ck, b"1")?;
+                ops.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                ops.dedup_by(|a, b| {
+                    if a.0 == b.0 {
+                        // Put (`true`) wins over delete (`false`) for the same key.
+                        b.1 = b.1 || a.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                for (ck, present) in ops {
+                    if present {
+                        tx.put(ck, b"1")?;
+                    } else {
+                        tx.delete(ck)?;
+                    }
                 }
                 tx.commit()?;
                 Ok(())
@@ -3230,11 +3740,55 @@ impl Store {
         }
         self.retrying(|| {
             let tx = self.tx();
-            tx.put(&done, b"1")?;
+            tx.put(&done, CONTACT_INDEX_VERSION)?;
             tx.commit()?;
             Ok(())
         })?;
         self.contact_index_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn downgrade_contact_index_to_v1_for_test(&self) -> Result<()> {
+        let mut stale: Vec<Vec<u8>> = Vec::new();
+        for row in self.rows(key(&["contact"])) {
+            let (k, _) = row?;
+            stale.push(k.to_vec());
+        }
+        for k in stale {
+            self.db.delete(k)?;
+        }
+        for row in self.rows(key(&["record"])) {
+            let (k, raw) = row?;
+            let parts = split_key(&k);
+            if parts.len() != 4 || parts[2] != b"people" {
+                continue;
+            }
+            let scope = String::from_utf8_lossy(parts[1]).into_owned();
+            let id = String::from_utf8_lossy(parts[3]).into_owned();
+            if let Ok(v) = self.unpack(&raw) {
+                for addr in Self::legacy_contact_emails(&v) {
+                    self.db
+                        .put(key(&["contact", &scope, &self.contact_tag(&addr), &id]), b"1")?;
+                }
+            }
+        }
+        self.db.put(key(&["settings", "contact-index-done"]), b"1")?;
+        self.contact_index_ready.store(false, Ordering::Release);
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn plant_stale_contact_index_v2_for_test(
+        &self,
+        entries: &[(&str, &str, &str)],
+    ) -> Result<()> {
+        for &(scope, norm_addr, id) in entries {
+            self.db.put(
+                key(&["contact", scope, &self.contact_tag(norm_addr), id]),
+                b"1",
+            )?;
+        }
+        self.db.put(key(&["settings", "contact-index-done"]), b"2")?;
+        self.contact_index_ready.store(false, Ordering::Release);
         Ok(())
     }
     /// Domain-separated HMAC tag for Focused Inbox `override` keys.
@@ -4374,6 +4928,9 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
+                        suspicious: v["suspicious"] == true,
+                        verdict_known: v["verdictKnown"] == true,
+                        authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
                         ..Default::default()
                     };
                     match &mut row {
@@ -4382,6 +4939,9 @@ impl Store {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
                             r.pinned |= entry.pinned;
+                            r.suspicious |= entry.suspicious;
+                            r.verdict_known &= entry.verdict_known;
+                            r.authorship = r.authorship.merge_conservative(entry.authorship);
                             for c in &entry.categories {
                                 if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
                                     r.categories.push(c.clone());
@@ -4421,6 +4981,9 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
+                        suspicious: v["suspicious"] == true,
+                        verdict_known: v["verdictKnown"] == true,
+                        authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
                         ..Default::default()
                     };
                     match &mut row {
@@ -4429,6 +4992,9 @@ impl Store {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
                             r.pinned |= entry.pinned;
+                            r.suspicious |= entry.suspicious;
+                            r.verdict_known &= entry.verdict_known;
+                            r.authorship = r.authorship.merge_conservative(entry.authorship);
                             for c in &entry.categories {
                                 if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
                                     r.categories.push(c.clone());
@@ -4479,10 +5045,183 @@ impl Store {
         }
         Ok(out)
     }
+    /// Bounded, resumable backfill that classifies legacy `brief` records
+    /// lacking `policyClassified`/`suspicious`/`verdictKnown`/`authorship` from
+    /// their full `Mail` records using the account's `trusted_auth_host`.
+    /// Honours `cancelled` between batches and preserves its checkpoint on early stop.
+    pub fn index_brief_policy(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        self.index_brief_policy_in(INDEX_BATCH, usize::MAX, cancelled)
+    }
+    pub fn index_brief_policy_in(
+        &self,
+        size: usize,
+        batches: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let done = key(&["settings", "brief-policy-index-v2"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(false);
+        }
+        let scanned = key(&["settings", "brief-policy-index-scanned-v2"]);
+        let checkpoint = key(&["settings", "brief-policy-index-at-v2"]);
+        let mut updated = false;
+        if self.db.get(&scanned)?.is_none() {
+            let resume = self.db.get(&checkpoint)?;
+            let prefix = key(&["brief"]);
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            let mode = match &resume {
+                Some(at) => IteratorMode::From(at, Direction::Forward),
+                None => IteratorMode::Start,
+            };
+            let (mut batch, mut left) = (Vec::<(String, String)>::new(), batches);
+            let mut last: Option<Box<[u8]>> = None;
+            let mut rows = self.db.iterator_opt(mode, bounds);
+            loop {
+                if cancelled() {
+                    break;
+                }
+                let row = rows.next().transpose()?;
+                let end = row.is_none();
+                if let Some((k, _)) = row {
+                    if resume.as_deref() == Some(&*k) {
+                        continue;
+                    }
+                    let parts = split_key(&k);
+                    if parts.len() == 3 {
+                        batch.push((
+                            String::from_utf8_lossy(parts[1]).into_owned(),
+                            String::from_utf8_lossy(parts[2]).into_owned(),
+                        ));
+                    }
+                    last = Some(k);
+                }
+                if batch.len() == size || (end && !batch.is_empty()) {
+                    if left == 0 || cancelled() {
+                        break;
+                    }
+                    if self.backfill_brief_policy_batch(&batch)? {
+                        updated = true;
+                    }
+                    batch.clear();
+                    left -= 1;
+                    if let Some(at) = &last {
+                        self.db.put(&checkpoint, at)?;
+                    }
+                }
+                if end {
+                    self.db.put(&scanned, b"1")?;
+                    self.db.delete(&checkpoint)?;
+                    self.db.put(&done, b"1")?;
+                    break;
+                }
+            }
+        } else {
+            self.db.put(&done, b"1")?;
+        }
+        if updated {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(updated)
+    }
+    fn backfill_brief_policy_batch(&self, batch: &[(String, String)]) -> Result<bool> {
+        let mut items: Vec<(String, String, Vec<u8>, Vec<u8>)> = batch
+            .iter()
+            .map(|(account, id)| {
+                let mkey = Self::record_key(account, "Mail", id);
+                let bkey = key(&["brief", account, id]);
+                (account.clone(), id.clone(), mkey, bkey)
+            })
+            .collect();
+        // Sort by encoded Mail record_key so multi-record locks match `write_mail` / `edit_mail`
+        // lock order (`account -> Mail (record_key order) -> brief (key order)`).
+        items.sort_by(|a, b| a.2.cmp(&b.2));
+        items.dedup_by(|a, b| a.2 == b.2);
+        self.retrying(|| {
+            let tx = self.tx();
+            let mut ctx = WriteBatchCtx::default();
+            // Phase 0: fast-skip already-classified briefs with plain reads (no locks).
+            let mut candidates: Vec<usize> = Vec::new();
+            for (idx, (_, _, _, bkey)) in items.iter().enumerate() {
+                let Some(peek_raw) = tx.get(bkey)? else {
+                    continue;
+                };
+                let peek_brief = self.unpack(&peek_raw)?;
+                if peek_brief["policyClassified"] == true && peek_brief["authorship"].is_string() {
+                    continue;
+                }
+                candidates.push(idx);
+            }
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+            // Phase 1: lock ALL Mail records up front in encoded `record_key` order before
+            // acquiring any `brief` lock, preventing AB-BA deadlocks with concurrent `ingest`
+            // or `edit_mail` transactions.
+            let mut locked_mail: Vec<(usize, Value)> = Vec::with_capacity(candidates.len());
+            for idx in candidates {
+                let (_, _, mkey, _) = &items[idx];
+                let Some(mraw) = tx.get_for_update(mkey, true)? else {
+                    continue;
+                };
+                locked_mail.push((idx, self.unpack(&mraw)?));
+            }
+            if locked_mail.is_empty() {
+                return Ok(false);
+            }
+            // Phase 2: lock and update `brief` records in encoded `brief` key order.
+            locked_mail.sort_by(|a, b| items[a.0].3.cmp(&items[b.0].3));
+            let mut changed = false;
+            for (idx, msg) in locked_mail {
+                let (account, _, _, bkey) = &items[idx];
+                let Some(braw) = tx.get_for_update(bkey, true)? else {
+                    continue;
+                };
+                let mut brief = self.unpack(&braw)?;
+                if brief["policyClassified"] == true && brief["authorship"].is_string() {
+                    continue;
+                }
+                let folder = val(&msg, "/folder");
+                let meta = self.account_meta(&mut ctx, account);
+                let folder_is_junk = meta.is_junk_folder(&folder);
+                let folder_is_own = meta.is_own_mail(&folder, &val(&msg, "/from/emailAddress/address"));
+                let (suspicious, verdict_known, authorship) = Self::classify_mail_policy(
+                    account,
+                    &msg,
+                    folder_is_junk,
+                    folder_is_own,
+                    meta.receiving_provider,
+                    meta.trusted_auth_host.as_deref(),
+                    &meta.own_domain,
+                    meta.own_tenant.as_ref(),
+                );
+                if suspicious {
+                    brief["suspicious"] = json!(true);
+                } else if let Some(obj) = brief.as_object_mut() {
+                    obj.remove("suspicious");
+                }
+                if verdict_known {
+                    brief["verdictKnown"] = json!(true);
+                } else if let Some(obj) = brief.as_object_mut() {
+                    obj.remove("verdictKnown");
+                }
+                brief["authorship"] = json!(authorship.as_str());
+                brief["policyClassified"] = json!(true);
+                tx.put(bkey, self.pack(&brief))?;
+                changed = true;
+            }
+            if changed {
+                tx.commit()?;
+            }
+            Ok(changed)
+        })
+    }
     /// The messages of one conversation in every folder, newest first, as
     /// the reading pane lists them: at most `THREAD_SHOWN`.
     pub fn thread(&self, account: &str, tag: &str) -> Result<Vec<Value>> {
         let tag = &self.root_tag(|k| Ok(self.db.get(k)?), account, tag)?;
+        let mut ctx = WriteBatchCtx::default();
+        let meta = self.account_meta(&mut ctx, account).clone();
         let mut out = vec![];
         for row in self.rows(key(&["members", account, tag])).take(THREAD_SHOWN) {
             let (k, _) = row?;
@@ -4497,11 +5236,26 @@ impl Store {
             if sender.is_empty() {
                 sender = val(&msg, "/from/emailAddress/address");
             }
+            let folder = val(&msg, "/folder");
+            let folder_is_junk = meta.is_junk_folder(&folder);
+            let folder_is_own = meta.is_own_mail(&folder, &val(&msg, "/from/emailAddress/address"));
+            let (suspicious, verdict_known, authorship) = Self::classify_mail_policy(
+                account,
+                &msg,
+                folder_is_junk,
+                folder_is_own,
+                meta.receiving_provider,
+                meta.trusted_auth_host.as_deref(),
+                &meta.own_domain,
+                meta.own_tenant.as_ref(),
+            );
             let text: String = val(&msg, "/body/content").chars().take(4000).collect();
             out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
                 "address":val(&msg, "/from/emailAddress/address"),"date":msg["receivedDateTime"],
                 "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"text":text,
-                "categories":crate::categories::names_of(&msg)}));
+                "categories":crate::categories::names_of(&msg),
+                "suspicious":suspicious,"verdictKnown":verdict_known,
+                "authorship":authorship.as_str()}));
         }
         Ok(out)
     }
@@ -4697,7 +5451,8 @@ impl Store {
             else {
                 return AccountMeta::default();
             };
-            let provider = Some(val(&cfg, "/provider")).filter(|p| !p.is_empty());
+            let prov_str = val(&cfg, "/provider");
+            let provider = Some(prov_str.clone()).filter(|p| !p.is_empty());
             let receiving_provider = crate::pictures::ReceivingProvider::from_account_config(&cfg);
             let folders = |role: &str| cfg["folders"]
                 .as_array()
@@ -4707,6 +5462,45 @@ impl Store {
                 .map(|f| val(f, "/id"))
                 .filter(|id| !id.is_empty())
                 .collect();
+            let own_mail_folders: BTreeSet<String> = cfg["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| {
+                    let role = val(f, "/role");
+                    let src = crate::pictures::RoleSource::parse(&val(f, "/roleSource"), &prov_str);
+                    crate::pictures::is_own_mail_role(&role, src)
+                })
+                .map(|f| val(f, "/id"))
+                .filter(|id| !id.is_empty())
+                .collect();
+            let mut own_addresses: BTreeSet<String> = BTreeSet::new();
+            let mut push_own = |raw: &str| {
+                if crate::avatar::address_photo_eligible(raw) {
+                    let norm = crate::avatar::normalize_email(raw);
+                    if !norm.is_empty() {
+                        own_addresses.insert(norm);
+                    }
+                }
+            };
+            push_own(&val(&cfg, "/email"));
+            let username = val(&cfg, "/username");
+            if username.contains('@') {
+                push_own(&username);
+            }
+            for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
+                for item in cfg[field].as_array().into_iter().flatten() {
+                    if let Some(s) = item.as_str() {
+                        push_own(s);
+                    } else if item.is_object() {
+                        for k in ["address", "email", "Email"] {
+                            if let Some(s) = item.get(k).and_then(Value::as_str) {
+                                push_own(s);
+                            }
+                        }
+                    }
+                }
+            }
             let junk_folders = cfg["folders"]
                 .as_array()
                 .into_iter()
@@ -4717,7 +5511,12 @@ impl Store {
             AccountMeta {
                 provider,
                 receiving_provider,
+                trusted_auth_host: crate::pictures::trusted_host_name(&val(&cfg, "/imapHost")),
+                own_domain: crate::pictures::address_domain(&val(&cfg, "/email")).unwrap_or_default(),
+                own_tenant: crate::pictures::OwnTenant::from_config(&cfg),
                 sent_folders: folders("sent"),
+                own_mail_folders,
+                own_addresses,
                 all_mail: folders("all"),
                 junk_folders,
             }
@@ -4892,7 +5691,29 @@ impl Store {
         let group = self.group(tx, account, id, msg)?;
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
         let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
-        let (keys, brief) = self.listing(account, id, msg, &group);
+        let (keys, mut brief) = self.listing(account, id, msg, &group);
+        let meta = self.account_meta(ctx, account);
+        let folder = val(msg, "/folder");
+        let folder_is_junk = meta.is_junk_folder(&folder);
+        let folder_is_own = meta.is_own_mail(&folder, &val(msg, "/from/emailAddress/address"));
+        let (suspicious, verdict_known, authorship) = Self::classify_mail_policy(
+            account,
+            msg,
+            folder_is_junk,
+            folder_is_own,
+            meta.receiving_provider,
+            meta.trusted_auth_host.as_deref(),
+            &meta.own_domain,
+            meta.own_tenant.as_ref(),
+        );
+        if suspicious {
+            brief["suspicious"] = json!(true);
+        }
+        if verdict_known {
+            brief["verdictKnown"] = json!(true);
+        }
+        brief["authorship"] = json!(authorship.as_str());
+        brief["policyClassified"] = json!(true);
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
@@ -5063,6 +5884,9 @@ impl Store {
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
             tab: crate::focused::normalize(&val(v, "/tab")).unwrap_or(crate::focused::FOCUSED).to_owned(),
+            suspicious: v["suspicious"] == true,
+            verdict_known: v["verdictKnown"] == true,
+            authorship: crate::avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
             ..Default::default()
         }
     }
@@ -5881,6 +6705,305 @@ impl Store {
         self.db.put(key(&["settings", "focused-inbox"]), if on { b"1" } else { b"0" })?;
         Ok(())
     }
+    /// Show contact photos in avatars (on unless turned off).
+    pub fn show_contact_photos(&self) -> Result<bool> {
+        Ok(self.show_contact_photos.load(Ordering::Acquire))
+    }
+    /// Synchronously publishes a UI-thread Contact Photos toggle so workers observe it immediately.
+    pub fn publish_show_contact_photos(&self, on: bool) -> u64 {
+        self.show_contact_photos.store(on, Ordering::Release);
+        self.show_contact_photos_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a published Contact Photos toggle off-thread without clobbering newer toggles.
+    pub fn persist_show_contact_photos(&self, on: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.show_contact_photos_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(key(&["settings", "contact-photos"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_show_contact_photos(&self, on: bool) -> Result<()> {
+        let rev = self.publish_show_contact_photos(on);
+        self.persist_show_contact_photos(on, rev)
+    }
+    /// Domain-separated HMAC tag for `avatar` cache keys so email addresses never
+    /// appear in plaintext in RocksDB keys.
+    fn avatar_tag(&self, addr: &str) -> String {
+        self.keyed_tag(b"avatar", addr)
+    }
+    /// Persisted monotonic per-account avatar purge revision used to serialize
+    /// contact invalidation / account purge against concurrent cache commits.
+    pub fn avatar_purge_rev(&self, account: &str) -> Result<u64> {
+        Ok(self
+            .db
+            .get(key(&["avatar-purge-rev", account]))?
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0))
+    }
+    fn bump_avatar_purge_rev_tx(&self, tx: &Tx, account: &str) -> Result<u64> {
+        let rk = key(&["avatar-purge-rev", account]);
+        let cur = tx
+            .get_for_update(&rk, true)?
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        let next = cur.wrapping_add(1);
+        tx.put(&rk, next.to_be_bytes())?;
+        Ok(next)
+    }
+    pub fn bump_avatar_purge_rev(&self, account: &str) -> Result<u64> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let next = self.bump_avatar_purge_rev_tx(&tx, account)?;
+            self.commit(tx)?;
+            Ok(next)
+        })
+    }
+    /// Invalidates cached avatar entries for every email address in `old` and `new`
+    /// atomically inside the same RocksDB transaction, and bumps the persisted
+    /// `avatar-purge-rev` so concurrent cache commits from older fetches are rejected.
+    fn invalidate_contact_avatars_tx(
+        &self,
+        tx: &Tx,
+        account: &str,
+        old: Option<&Value>,
+        new: Option<&Value>,
+    ) -> Result<()> {
+        let _ = self.bump_avatar_purge_rev_tx(tx, account)?;
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for rec in [old, new].into_iter().flatten() {
+            for addr in Self::contact_emails(rec) {
+                let norm = crate::avatar::normalize_email(&addr);
+                if !norm.is_empty() {
+                    keys.push(key(&["avatar", account, &self.avatar_tag(&norm)]));
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            tx.delete(k)?;
+        }
+        Ok(())
+    }
+    /// Reads an encrypted cached avatar entry for `(account, email)`.
+    pub fn cached_avatar(&self, account: &str, email: &str) -> Result<Option<crate::avatar::AvatarCacheEntry>> {
+        let addr = crate::avatar::normalize_email(email);
+        if addr.is_empty() {
+            return Ok(None);
+        }
+        let k = key(&["avatar", account, &self.avatar_tag(&addr)]);
+        match self.db.get(&k)? {
+            Some(raw) => Ok(Some(serde_json::from_value(self.unpack(&raw)?)?)),
+            None => Ok(None),
+        }
+    }
+    /// Writes an encrypted avatar cache entry (photo or negative "no photo") ONLY if
+    /// the persisted `avatar-purge-rev` for `account` still equals `expected_rev` inside
+    /// the RocksDB transaction (prevents stale writes racing against contact save/delete/purge).
+    pub fn put_cached_avatar_if_rev(
+        &self,
+        account: &str,
+        email: &str,
+        entry: &crate::avatar::AvatarCacheEntry,
+        expected_rev: u64,
+    ) -> Result<bool> {
+        let addr = crate::avatar::normalize_email(email);
+        if addr.is_empty() {
+            return Ok(false);
+        }
+        let k = key(&["avatar", account, &self.avatar_tag(&addr)]);
+        let rk = key(&["avatar-purge-rev", account]);
+        let packed = self.pack(&serde_json::to_value(entry)?);
+        self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL
+                && tx.get_for_update(key(&["account", account]), true)?.is_none()
+            {
+                return Ok(false);
+            }
+            let cur_rev = tx
+                .get_for_update(&rk, true)?
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
+            if cur_rev != expected_rev {
+                return Ok(false);
+            }
+            tx.put(&k, &packed)?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    /// Writes an encrypted avatar cache entry unconditionally (test helper).
+    #[cfg(test)]
+    pub fn put_cached_avatar(&self, account: &str, email: &str, entry: &crate::avatar::AvatarCacheEntry) -> Result<()> {
+        let rev = self.avatar_purge_rev(account)?;
+        let _ = self.put_cached_avatar_if_rev(account, email, entry, rev)?;
+        Ok(())
+    }
+    /// Looks up a stored contact matching `email` (case-insensitive) via the O(1)
+    /// keyed HMAC `contact` index instead of decrypting every contact record.
+    /// Returns `(contact_json, belongs_to_account)` where `belongs_to_account` is true
+    /// when found in `account`'s own contacts (not the fallback `__local__` contacts).
+    pub fn contact_for_email(&self, account: &str, email: &str) -> Result<Option<(Value, bool)>> {
+        if !crate::avatar::address_photo_eligible(email) {
+            return Ok(None);
+        }
+        let target = crate::avatar::normalize_email(email);
+        if target.is_empty() || target.len() > 320 || target.chars().any(char::is_control) {
+            return Ok(None);
+        }
+        self.ensure_contact_index()?;
+        let tag = self.contact_tag(&target);
+        let scopes: Vec<(&str, bool)> = if account == crate::calendar::LOCAL || account.is_empty() {
+            vec![(crate::calendar::LOCAL, true)]
+        } else {
+            vec![(account, true), (crate::calendar::LOCAL, false)]
+        };
+        for (scope, own) in scopes {
+            for hit in self.rows(key(&["contact", scope, &tag])) {
+                let (k, _) = hit?;
+                let parts = split_key(&k);
+                if parts.len() < 4 {
+                    continue;
+                }
+                let id = String::from_utf8_lossy(parts[3]);
+                let rk = Self::record_key(scope, "people", &id);
+                if let Some(raw) = self.db.get(&rk)? {
+                    let v = self.unpack(&raw)?;
+                    let matched = v["emailAddresses"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| {
+                            let raw_addr = val(e, "/address");
+                            crate::avatar::address_photo_eligible(&raw_addr)
+                                && crate::avatar::normalize_email(&raw_addr) == target
+                        })
+                        || {
+                            let raw_direct = val(&v, "/email");
+                            crate::avatar::address_photo_eligible(&raw_direct)
+                                && crate::avatar::normalize_email(&raw_direct) == target
+                        };
+                    if matched {
+                        return Ok(Some((v, own)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Lists matching `(display_name, email)` pairs for compose autocomplete from
+    /// saved contacts and recent non-junk, non-suspicious mail correspondents.
+    #[cfg(test)]
+    pub fn autocomplete_people(&self, account: &str, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .autocomplete_people_with_eligibility(account, query, limit)?
+            .into_iter()
+            .map(|(name, addr, _)| (name, addr))
+            .collect())
+    }
+    /// Lists matching `(display_name, email, avatar_eligible)` tuples for compose autocomplete.
+    /// Non-junk, non-suspicious Outlook/IMAP correspondents remain selectable as candidates
+    /// even before `verdictKnown` is populated; only their remote avatar lookup is gated
+    /// (`avatar_eligible == false`) until classified and `Signed`.
+    pub fn autocomplete_people_with_eligibility(
+        &self,
+        account: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, bool)>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        let mut seen = std::collections::HashSet::<String>::new();
+        let scopes: Vec<&str> = if account == crate::calendar::LOCAL {
+            vec![account]
+        } else {
+            vec![account, crate::calendar::LOCAL]
+        };
+        for scope in scopes {
+            for hit in self.rows(key(&["record", scope, "people"])) {
+                let v = self.unpack(&hit?.1)?;
+                let name = val(&v, "/displayName");
+                for e in v["emailAddresses"].as_array().into_iter().flatten() {
+                    let addr = val(e, "/address").trim().to_owned();
+                    let norm = crate::avatar::normalize_email(&addr);
+                    if norm.is_empty() || seen.contains(&norm) {
+                        continue;
+                    }
+                    if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                        seen.insert(norm);
+                        out.push((
+                            if name.is_empty() { addr.clone() } else { name.clone() },
+                            addr,
+                            true,
+                        ));
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+        // Supplement with recent senders from non-Junk, non-suspicious mail briefs.
+        // Never drop unclassified/unverified Outlook senders from the candidate list;
+        // gate ONLY their avatar eligibility (`avatar_eligible`) on classified + verdictKnown + Signed.
+        if account != crate::calendar::LOCAL {
+            let cfg = self.try_config(account)?.unwrap_or(Value::Null);
+            let recv_provider = crate::pictures::ReceivingProvider::from_account_config(&cfg);
+            let mut junk_folders = std::collections::HashSet::<String>::new();
+            for f in cfg["folders"].as_array().into_iter().flatten() {
+                if val(f, "/role").eq_ignore_ascii_case("junk") {
+                    junk_folders.insert(val(f, "/id"));
+                }
+            }
+            for hit in self.rows(key(&["brief", account])).take(400) {
+                let v = self.unpack(&hit?.1)?;
+                if v["suspicious"] == true {
+                    continue;
+                }
+                let folder = val(&v, "/folder");
+                if junk_folders.contains(&folder)
+                    || crate::pictures::is_junk_folder(&folder, "", recv_provider)
+                {
+                    continue;
+                }
+                let addr = val(&v, "/address").trim().to_owned();
+                let norm = crate::avatar::normalize_email(&addr);
+                if norm.is_empty() || seen.contains(&norm) {
+                    continue;
+                }
+                if self.is_blocked_sender(account, &norm).unwrap_or(false) {
+                    continue;
+                }
+                let name = val(&v, "/sender");
+                if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                    let picture_blocked = self.is_picture_blocked(account, &norm).unwrap_or(false);
+                    let authorship = crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship"));
+                    let avatar_eligible = !picture_blocked
+                        && v["policyClassified"] == true
+                        && v["verdictKnown"] == true
+                        && authorship.allows_verified_photo();
+                    seen.insert(norm);
+                    out.push((
+                        if name.is_empty() { addr.clone() } else { name },
+                        addr,
+                        avatar_eligible,
+                    ));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     /// Remembered Calendar view (Day, Work week, Week, Month, Agenda; defaults to Month).
     pub fn calendar_view(&self) -> Result<crate::calendar::CalendarView> {
         Ok(match self.db.get(key(&["settings", "calendar-view"]))? {
@@ -5933,9 +7056,11 @@ impl Store {
         self.persist_ask_before_pictures(ask, rev)
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
-    #[allow(dead_code)]
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
+        let norm = |s: &str| {
+            crate::junk::normalize_address(s).unwrap_or_else(|| crate::avatar::normalize_email(s))
+        };
+        let addr = norm(address);
         if account.is_empty() || addr.is_empty() {
             return Ok(false);
         }
@@ -5943,18 +7068,18 @@ impl Store {
             return Ok(false);
         };
         let cfg = self.unpack(&raw)?;
-        if val(&cfg, "/email").trim().eq_ignore_ascii_case(&addr) {
+        if norm(&val(&cfg, "/email")) == addr {
             return Ok(true);
         }
         let username = val(&cfg, "/username");
-        if username.contains('@') && username.trim().eq_ignore_ascii_case(&addr) {
+        if username.contains('@') && norm(&username) == addr {
             return Ok(true);
         }
-        for field in ["aliases", "addresses", "Addresses"] {
+        for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
             if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if s.trim().eq_ignore_ascii_case(&addr) {
+                        if norm(s) == addr {
                             return Ok(true);
                         }
                     } else if item.is_object() {
@@ -5962,7 +7087,7 @@ impl Store {
                             if item
                                 .get(key_name)
                                 .and_then(Value::as_str)
-                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&addr))
+                                .is_some_and(|s| norm(s) == addr)
                             {
                                 return Ok(true);
                             }
@@ -5972,6 +7097,187 @@ impl Store {
             }
         }
         Ok(false)
+    }
+    /// Returns the verified role provenance (`Server`, `Provider`, or `NameInferred`) for
+    /// `folder` in `account`'s stored folder list.
+    pub fn folder_role_source(&self, account: &str, folder: &str) -> Result<crate::pictures::RoleSource> {
+        if account.is_empty() || folder.is_empty() {
+            return Ok(crate::pictures::RoleSource::NameInferred);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(crate::pictures::RoleSource::NameInferred);
+        };
+        let cfg = self.unpack(&raw)?;
+        Ok(crate::pictures::folder_role_and_source_in_config(&cfg, folder).1)
+    }
+    /// Saves the user-edited alias list for `account` inside its encrypted account config,
+    /// bumping the monotonic `aliasesVersion` so late account snapshots cannot roll it back.
+    pub fn set_aliases(&self, account: &str, aliases: &[String]) -> Result<Vec<String>> {
+        self.set_aliases_versioned(account, aliases).map(|(a, _)| a)
+    }
+    /// Saves the user-edited alias list and returns `(normalized_aliases, new_version)`.
+    pub fn set_aliases_versioned(&self, account: &str, aliases: &[String]) -> Result<(Vec<String>, u64)> {
+        let mut out = Vec::new();
+        let mut version = 0u64;
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Err(crate::i18n::tr("This mailbox is no longer available.").into());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            let primary_raw = val(&cfg, "/email");
+            let primary = crate::junk::normalize_address(&primary_raw)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
+            let mut clean: Vec<String> = Vec::new();
+            for raw_a in aliases {
+                if !crate::avatar::address_photo_eligible(raw_a) {
+                    continue;
+                }
+                let Some(norm) = crate::junk::normalize_address(raw_a) else {
+                    continue;
+                };
+                if norm != primary && !clean.contains(&norm) {
+                    clean.push(norm);
+                }
+            }
+            let next_ver = cfg["aliasesVersion"].as_u64().unwrap_or(0).saturating_add(1);
+            cfg["aliases"] = json!(clean);
+            cfg["aliasesVersion"] = json!(next_ver);
+            tx.put(&ak, self.pack(&cfg))?;
+            self.commit(tx)?;
+            out = clean;
+            version = next_ver;
+            Ok(())
+        })?;
+        Ok((out, version))
+    }
+    /// Merges partial provider-synced aliases (from a reduced HTTP 400 `/me` fallback) into
+    /// existing `providerAliases` for `account` so known proxy aliases are never wiped.
+    pub fn merge_provider_aliases(
+        &self,
+        account: &str,
+        aliases: &[String],
+        fetched_at: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Ok(());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            let primary_raw = val(&cfg, "/email");
+            let primary = crate::junk::normalize_address(&primary_raw)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
+            let mut merged: Vec<String> = Vec::new();
+            let existing: Vec<String> = cfg["providerAliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for raw_a in existing.iter().chain(aliases.iter()) {
+                if !crate::avatar::address_photo_eligible(raw_a) {
+                    continue;
+                }
+                let Some(norm) = crate::junk::normalize_address(raw_a) else {
+                    continue;
+                };
+                if norm != primary && !merged.contains(&norm) {
+                    merged.push(norm);
+                }
+            }
+            let new_val = json!(merged);
+            let mut changed = cfg["providerAliases"] != new_val;
+            if changed {
+                cfg["providerAliases"] = new_val;
+            }
+            if let Some(ts) = fetched_at {
+                if cfg["providerAliasesFetchedAt"].as_i64() != Some(ts) {
+                    cfg["providerAliasesFetchedAt"] = json!(ts);
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.put(&ak, self.pack(&cfg))?;
+                self.commit(tx)?;
+            }
+            out = merged;
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Replaces provider-synced aliases (`providerAliases`) for `account` without touching
+    /// user-configured manual `aliases`. Passing an empty slice clears `providerAliases`.
+    pub fn set_provider_aliases(
+        &self,
+        account: &str,
+        aliases: &[String],
+        fetched_at: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Ok(());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            let primary_raw = val(&cfg, "/email");
+            let primary = crate::junk::normalize_address(&primary_raw)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
+            let mut clean: Vec<String> = Vec::new();
+            for raw_a in aliases {
+                if !crate::avatar::address_photo_eligible(raw_a) {
+                    continue;
+                }
+                let Some(norm) = crate::junk::normalize_address(raw_a) else {
+                    continue;
+                };
+                if norm != primary && !clean.contains(&norm) {
+                    clean.push(norm);
+                }
+            }
+            let new_val = json!(clean);
+            let mut changed = cfg["providerAliases"] != new_val;
+            if changed {
+                cfg["providerAliases"] = new_val;
+            }
+            if let Some(ts) = fetched_at {
+                if cfg["providerAliasesFetchedAt"].as_i64() != Some(ts) {
+                    cfg["providerAliasesFetchedAt"] = json!(ts);
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.put(&ak, self.pack(&cfg))?;
+                self.commit(tx)?;
+            }
+            out = clean;
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Records the timestamp of a failed provider-alias refresh attempt so subsequent syncs
+    /// back off instead of retrying every minute, without disturbing existing `providerAliases`.
+    pub fn note_provider_aliases_attempt(&self, account: &str, attempted_at: i64) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Ok(());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            if cfg["providerAliasesFetchedAt"].as_i64() != Some(attempted_at) {
+                cfg["providerAliasesFetchedAt"] = json!(attempted_at);
+                tx.put(&ak, self.pack(&cfg))?;
+                self.commit(tx)?;
+            }
+            Ok(())
+        })
     }
     /// Returns `Ok(Some(role))` when `folder` is found in `account`'s folder
     /// metadata (with `role` normalized to lowercase, inheriting `"junk"` for
@@ -6379,7 +7685,10 @@ impl Store {
     /// True if `address` appears in the address book (`people`) for `account`
     /// or in the local profile address book, via the O(1) keyed HMAC index.
     pub fn is_contact(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
+        if !crate::avatar::address_photo_eligible(address) {
+            return Ok(false);
+        }
+        let addr = crate::avatar::normalize_email(address);
         if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
             return Ok(false);
         }
@@ -6486,10 +7795,17 @@ impl Store {
                 skip -= 1;
                 continue;
             }
+            let (address, sender_name) = if kind == "people" {
+                (subtitle.clone(), title.clone())
+            } else {
+                (String::new(), String::new())
+            };
             out.push(Entry {
                 id: val(&v, "/id"),
                 title,
                 subtitle,
+                address,
+                sender_name,
                 ..Default::default()
             });
             if out.len() > PAGE {
@@ -8304,6 +9620,7 @@ impl Store {
             tx.put(k, self.pack(&item))?;
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, &id, old_item.as_ref(), Some(&item))?;
+                self.invalidate_contact_avatars_tx(&tx, account, old_item.as_ref(), Some(&item))?;
             }
             self.commit(tx)?;
             self.changed(kind);
@@ -8331,6 +9648,7 @@ impl Store {
             tx.delete(k)?;
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, id, Some(&stored), None)?;
+                self.invalidate_contact_avatars_tx(&tx, account, Some(&stored), None)?;
             }
             self.commit(tx)?;
             self.changed(kind);

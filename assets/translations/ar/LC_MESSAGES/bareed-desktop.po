@@ -3632,6 +3632,77 @@ msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
 msgid "Version {}"
 msgstr "الإصدار {}"
 
+# --- Contact photos & organisation directory reconnect ---
+
+msgid "Contact photos"
+msgstr "صور جهات الاتصال"
+
+msgid "Show photos from your contacts and organisation directory beside people's names."
+msgstr "عرض الصور من جهات اتصالك ودليل المؤسسة بجانب أسماء الأشخاص."
+
+msgid "Show contact photos"
+msgstr "عرض صور جهات الاتصال"
+
+msgid "Initials only"
+msgstr "الأحرف الأولى فقط"
+
+msgid "Choose photo"
+msgstr "اختيار صورة"
+
+msgid "Remove photo"
+msgstr "إزالة الصورة"
+
+msgid "Choose contact photo"
+msgstr "اختيار صورة جهة الاتصال"
+
+msgid "Choose a JPEG or PNG photo up to 256 KB."
+msgstr "اختر صورة بصيغة JPEG أو PNG بحجم يصل إلى 256 كيلوبايت."
+
+msgid "Enable directory photos"
+msgstr "تفعيل صور الدليل"
+
+msgid "Enable directory photos for {}"
+msgstr "تفعيل صور الدليل لحساب {}"
+
+msgid "Organisation directory photos are only available for Microsoft accounts."
+msgstr "تتوفر صور دليل المؤسسة لحسابات Microsoft فقط."
+
+msgid "Sign in with this Microsoft account in your browser to allow organisation directory photos."
+msgstr "سجّل الدخول بحساب Microsoft هذا في المتصفح للسماح بصور دليل المؤسسة."
+
+msgid "Organisation directory photos need additional Microsoft permission (User.ReadBasic.All). Choose \"Enable directory photos\" to reconnect this account and allow directory photos."
+msgstr "تتطلب صور دليل المؤسسة إذنًا إضافيًا من Microsoft (User.ReadBasic.All). اختر \"تفعيل صور الدليل\" لإعادة ربط هذا الحساب والسماح بصور الدليل."
+
+msgid "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos."
+msgstr "تم تسجيل الدخول بحساب Microsoft مختلف. سجّل الدخول بالحساب المحدّد لتفعيل صور الدليل."
+
+msgid "Microsoft did not grant organisation directory permission (User.ReadBasic.All)."
+msgstr "لم تمنح Microsoft إذن دليل المؤسسة (User.ReadBasic.All)."
+
+msgid "Cannot verify account identity for directory photos. Reconnect this account first."
+msgstr "تعذّر التحقق من هوية الحساب لصور الدليل. أعد ربط هذا الحساب أولًا."
+
+msgid "CardDAV address book URL (optional)"
+msgstr "رابط دفتر عناوين CardDAV (اختياري)"
+
+msgid "Photo of {}"
+msgstr "صورة {}"
+
+msgid "Initials for {}"
+msgstr "أحرف اسم {}"
+
+msgid "Photo of {} (sending domain {} verified)"
+msgstr "صورة {} (تم التحقق من نطاق الإرسال {})"
+
+msgid "Initials for {} (sending domain {} verified)"
+msgstr "أحرف اسم {} (تم التحقق من نطاق الإرسال {})"
+
+msgid "Contact photo"
+msgstr "صورة جهة الاتصال"
+
+msgid "Contact initials"
+msgstr "أحرف اسم جهة الاتصال"
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 
@@ -3712,3 +3783,60 @@ msgstr "معلومات الإصدار قديمة"
 
 msgid "Missing release publication time"
 msgstr "وقت نشر الإصدار مفقود"
+
+msgid "Updating suggestions"
+msgstr "جارٍ تحديث الاقتراحات"
+
+msgid "Aliases"
+msgstr "العناوين البديلة"
+
+msgid "Aliases for {}"
+msgstr "العناوين البديلة لحساب {}"
+
+msgid "Add extra email addresses that belong to this account so Bareed recognizes your own mail."
+msgstr "أضف عناوين بريد إلكتروني إضافية تابعة لهذا الحساب حتى يتعرف بريد على بريدك الخاص."
+
+msgid "No aliases added yet."
+msgstr "لم تتم إضافة عناوين بديلة بعد."
+
+msgid "Alias email address"
+msgstr "عنوان البريد الإلكتروني البديل"
+
+msgid "Add"
+msgstr "إضافة"
+
+msgid "Enter a valid email address."
+msgstr "أدخل عنوان بريد إلكتروني صالحاً."
+
+msgid "That is already the primary address for this account."
+msgstr "هذا هو بالفعل العنوان الأساسي لهذا الحساب."
+
+msgid "That alias is already listed."
+msgstr "هذا العنوان البديل مدرج بالفعل."
+
+msgid "Aliases saved."
+msgstr "تم حفظ العناوين البديلة."
+
+msgid "Wait for the previous aliases save to finish."
+msgstr "انتظر حتى يكتمل حفظ العناوين البديلة السابق."
+
+msgid "Wait for the photo to finish loading."
+msgstr "انتظر حتى يكتمل تحميل الصورة."
+
+msgid "alias@example.com"
+msgstr "alias@example.com"
+
+msgid "From Outlook"
+msgstr "من Outlook"
+
+msgid "From Proton"
+msgstr "من Proton"
+
+msgid "From Google"
+msgstr "من Google"
+
+msgid "From your mail provider"
+msgstr "من مزوّد البريد"
+
+msgid "Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos."
+msgstr "لا يحدّد خادم البريد مجلد الرسائل المرسلة، لذلك تعرض الردود منه الأحرف الأولى بدلاً من الصور."

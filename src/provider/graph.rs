@@ -143,7 +143,109 @@ fn missing_item(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<Status>().is_some_and(|s| s.0 == 404 || s.1 == "ErrorItemNotFound")
 }
 
+/// Binary response from a Graph `/photo/$value` or `/photos/96x96/$value` endpoint.
+#[derive(Debug)]
+pub enum PhotoResponse {
+    Bytes(Vec<u8>),
+    NotFound,
+    Oversized,
+}
+
 impl Graph {
+    /// Downloads raw photo bytes from a Graph photo endpoint, capping reads at `max_bytes`.
+    /// 404 is treated as `NotFound` (definite "no photo").
+    /// 401, 403 (missing consent), and 429/5xx are returned as `Status` errors so callers can
+    /// refresh tokens, request incremental consent, or treat transient failures without caching.
+    pub fn photo_bytes(&self, path: &str, max_bytes: usize) -> Result<PhotoResponse> {
+        use std::io::Read;
+        let url = self.url(path)?;
+        let auth = format!("Bearer {}", self.token);
+        let resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", &auth)
+            .call();
+        let mut r = match resp {
+            Ok(r) => r,
+            Err(ureq::Error::StatusCode(404)) => return Ok(PhotoResponse::NotFound),
+            Err(ureq::Error::StatusCode(code)) => return Err(Box::new(Status(code, String::new()))),
+            Err(e) => return Err(Box::new(e)),
+        };
+        let status = r.status().as_u16();
+        if status == 404 {
+            return Ok(PhotoResponse::NotFound);
+        }
+        if !(200..300).contains(&status) {
+            return Err(Box::new(Status(status, String::new())));
+        }
+        if let Some(len) = r
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if len > max_bytes {
+                return Ok(PhotoResponse::Oversized);
+            }
+        }
+        let mut bytes = Vec::new();
+        r.body_mut()
+            .as_reader()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Ok(PhotoResponse::Oversized);
+        }
+        Ok(PhotoResponse::Bytes(bytes))
+    }
+
+    /// Resolves a same-tenant SMTP email address (which may differ from UPN) to its Graph
+    /// directory user ID via `mail` or `proxyAddresses` using `ConsistencyLevel: eventual`,
+    /// `$top=1`, and a strict 64 KiB JSON response cap.
+    pub fn resolve_directory_user_id(&self, email: &str) -> Result<Option<String>> {
+        use std::io::Read;
+        const DIRECTORY_LOOKUP_LIMIT: u64 = 64 * 1024;
+        let clean = crate::avatar::normalize_email(email);
+        if clean.is_empty() || clean.chars().any(char::is_control) {
+            return Ok(None);
+        }
+        let escaped = clean.replace('\'', "''");
+        let filter = format!(
+            "mail eq '{escaped}' or proxyAddresses/any(p:p eq 'smtp:{escaped}')"
+        );
+        let url = self.url("/users")?;
+        let auth = format!("Bearer {}", self.token);
+        let mut r = self
+            .agent
+            .get(&url)
+            .header("Authorization", &auth)
+            .header("ConsistencyLevel", "eventual")
+            .query("$filter", &filter)
+            .query("$select", "id")
+            .query("$top", "1")
+            .query("$count", "true")
+            .call()?;
+        let status = r.status().as_u16();
+        let mut bytes = Vec::new();
+        r.body_mut()
+            .as_reader()
+            .take(DIRECTORY_LOOKUP_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > DIRECTORY_LOOKUP_LIMIT {
+            if !(200..300).contains(&status) {
+                return Err(Box::new(Status(status, String::new())));
+            }
+            return Err("Microsoft directory lookup exceeded response size limit.".into());
+        }
+        let value = Self::parse(status, bytes)?;
+        let id = value["value"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|u| val(u, "/id"))
+            .filter(|s| !s.is_empty());
+        Ok(id)
+    }
+
     pub fn new(token: &str, env: &Env) -> Self {
         Self::with_timeout(token, env, 60)
     }
@@ -424,7 +526,7 @@ impl Graph {
         if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
             if let Some((id, name)) = junk_folder {
                 let name = if name.is_empty() { "Junk Email".to_owned() } else { name };
-                out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE,"verified":true}));
+                out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE,"roleSource":"provider","verified":true}));
             }
         }
         Ok(out)
@@ -440,7 +542,11 @@ impl Graph {
         self.pages(path, &[], |f| {
             let id = val(&f, "/id");
             let name = format!("{prefix}{}", val(&f, "/displayName"));
-            let mut row = json!({"id":id,"name":name,"role":roles.get(&id).copied().unwrap_or("")});
+            let role = roles.get(&id).copied().unwrap_or("");
+            let mut row = json!({"id":id,"name":name,"role":role});
+            if !role.is_empty() {
+                row["roleSource"] = json!("provider");
+            }
             if matches!(roles.get(&id), Some(&"trash" | &"junk")) {
                 row["verified"] = json!(true);
             }
