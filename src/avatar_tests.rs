@@ -8419,7 +8419,8 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
 
         let idx_target = entries.iter().position(|e| e.id == "m-r6-geom").unwrap();
         let rec = store.record(acct, "Mail", "m-r6-geom").unwrap();
-        w.show_detail(idx_target, rec, &ui).unwrap();
+        w.detail_arrived(u64::MAX, idx_target, rec, &ui).unwrap();
+        assert!(!w.detail_pending());
 
         let find_avatar = |label: &str, expected_size: f32| {
             ElementHandle::find_by_accessible_label(&ui, label)
