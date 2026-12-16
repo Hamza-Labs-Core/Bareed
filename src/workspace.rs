@@ -487,6 +487,54 @@ struct PrefilledRecipient {
 }
 
 #[derive(Clone, Debug)]
+struct ComposeSource {
+    account: String,
+    id: String,
+    addresses: Vec<String>,
+    policy: avatar::AvatarPolicy,
+}
+
+#[derive(Clone, Debug)]
+struct RestoredProvenance {
+    prefilled: Vec<((usize, String), PrefilledRecipient)>,
+    junk: Vec<String>,
+    source: Option<ComposeSource>,
+}
+
+enum ComposePrefilledInit {
+    None,
+    FromSource(String, String, avatar::AvatarPolicy, String),
+    Restored(RestoredProvenance),
+}
+
+fn avatar_policy_is_pending(p: &avatar::AvatarPolicy) -> bool {
+    !p.allows_photo()
+        && !p.suspicious
+        && !p.pictures_allowed
+        && p.authorship == avatar::AuthorshipVerdict::Unknown
+}
+
+fn avatar_policy_to_json(p: &avatar::AvatarPolicy) -> Value {
+    json!({
+        "folder": p.folder,
+        "folderRole": p.folder_role,
+        "suspicious": p.suspicious,
+        "picturesAllowed": p.pictures_allowed,
+        "authorship": p.authorship.as_str(),
+    })
+}
+
+fn avatar_policy_from_json(v: &Value) -> avatar::AvatarPolicy {
+    avatar::AvatarPolicy {
+        folder: val(v, "/folder"),
+        folder_role: val(v, "/folderRole"),
+        suspicious: v["suspicious"] == true,
+        pictures_allowed: v["picturesAllowed"] == true,
+        authorship: avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
+    }
+}
+
+#[derive(Clone, Debug)]
 enum SyncNote {
     Synced(String),
     Failed,
@@ -636,6 +684,9 @@ pub struct Workspace {
     reading_avatar_policy: avatar::AvatarPolicy,
     /// Whether the reading pane's picture policy verdict has arrived for the open message.
     reading_verdict_known: bool,
+    /// Guard preventing duplicate policy-header enrichment spawns for the same open
+    /// `(account, message_id, detail_generation)` when toggling contact photos off/on.
+    enrichment_inflight: Option<(String, String, u64)>,
     /// Cached per-message picture verdicts `(suspicious, pictures_allowed, authorship)` observed via
     /// `install_with_banner`, bounded to 512 entries so list rows stay consistent with the banner.
     message_verdicts: std::collections::HashMap<String, (bool, bool, avatar::AuthorshipVerdict)>,
@@ -644,15 +695,19 @@ pub struct Workspace {
     contact_photo_png: Option<String>,
     /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
     autocomplete_field: i32,
+    /// Trailing query token that produced the currently shown autocomplete suggestions.
+    autocomplete_query: String,
     autocomplete_candidates: Vec<(String, String, bool)>,
     /// Per-(field, normalized address) policies inherited from the source message when
     /// Reply / Reply all / Forward prefills recipient fields; unchanged addresses retain
     /// their inherited policy even when other recipients in the same field are edited,
     /// and late verdicts on the source message reconcile these entries in place.
     compose_prefilled_policies: std::collections::HashMap<(usize, String), PrefilledRecipient>,
-    /// Source `(account, message_id, original normalized addresses)` for the open Reply /
-    /// Reply all / Forward dialog so late Warn/Junk verdicts permanently block those addresses.
-    compose_source_addrs: Option<(String, String, Vec<String>)>,
+    /// Source `(account, message_id, original normalized addresses, source policy)` for the
+    /// open Reply / Reply all / Forward (or reopened draft) dialog. While the source verdict
+    /// is pending/unknown, `policy` acts as a conservative floor for those addresses in ANY
+    /// compose field; a late Warn/Junk verdict permanently adds all of them to `compose_junk_addresses`.
+    compose_source: Option<ComposeSource>,
     /// Addresses prefilled from a Junk or suspicious message; remain denied for remote avatar
     /// lookups even after editing the compose field.
     compose_junk_addresses: std::collections::HashSet<String>,
@@ -804,12 +859,14 @@ impl Workspace {
             reading_avatar_name: String::new(),
             reading_avatar_policy: Default::default(),
             reading_verdict_known: false,
+            enrichment_inflight: None,
             message_verdicts: std::collections::HashMap::new(),
             contact_photo_png: None,
             autocomplete_field: -1,
+            autocomplete_query: String::new(),
             autocomplete_candidates: Vec::new(),
             compose_prefilled_policies: std::collections::HashMap::new(),
-            compose_source_addrs: None,
+            compose_source: None,
             compose_junk_addresses: std::collections::HashSet::new(),
             viewport_top: 0.0,
             viewport_height: 0.0,
@@ -864,12 +921,21 @@ impl Workspace {
     }
     /// Spawns asynchronous policy-header enrichment for the currently open Mail
     /// detail when contact photos are enabled, no picture job is running, and the
-    /// Microsoft/Proton message still lacks current policy evidence.
-    fn maybe_spawn_detail_policy_enrichment(&self, ui: &Desktop) -> bool {
+    /// Microsoft/Proton message still lacks current policy evidence. Deduplicated
+    /// per `(account, message_id, detail_generation)` so rapid off/on toggles never
+    /// start a second concurrent fetch.
+    fn maybe_spawn_detail_policy_enrichment(&mut self, ui: &Desktop) -> bool {
         if !self.show_contact_photos
             || self.kind() != "Mail"
             || !self.selected.is_object()
             || self.selected_id.is_empty()
+        {
+            return false;
+        }
+        let acct = self.current().id.clone();
+        let detail_gen = self.reader.detail_generation();
+        if self.enrichment_inflight.as_ref()
+            == Some(&(acct.clone(), self.selected_id.clone(), detail_gen))
         {
             return false;
         }
@@ -898,22 +964,25 @@ impl Workspace {
         let Some(store) = self.avatars.as_ref().map(|a| a.store().clone()) else {
             return false;
         };
-        let acct = self.current().id.clone();
         let detail_addr = val(&self.selected, "/from/emailAddress/address");
-        crate::pictures::spawn_policy_headers_enrichment_for_detail(
+        let spawned = crate::pictures::spawn_policy_headers_enrichment_for_detail(
             store,
             ui.as_weak(),
             self.reader.detail_epoch(),
-            self.reader.detail_generation(),
+            detail_gen,
             self.reader.picture_epoch(),
             self.reader.picture_generation(),
             provider,
-            acct,
+            acct.clone(),
             self.selected_id.clone(),
             detail_addr,
             role,
             val(&self.selected, "/html"),
-        )
+        );
+        if spawned {
+            self.enrichment_inflight = Some((acct, self.selected_id.clone(), detail_gen));
+        }
+        spawned
     }
     /// Updates the currently visible viewport of the message/people list and queues visible rows.
     pub fn set_list_viewport(&mut self, top: f32, height: f32) {
@@ -1207,6 +1276,9 @@ impl Workspace {
     }
     /// Computes the avatar policy for a Compose recipient chip:
     /// - Blocked senders and addresses inherited from Junk/suspicious mail are always denied.
+    /// - While the source message's verdict is still pending/unknown, the pending source
+    ///   policy acts as a conservative floor for source addresses across ALL fields (even if
+    ///   retyped or moved to Cc/Bcc).
     /// - Prefilled Reply/Forward recipients keep their source message's policy for each
     ///   unchanged normalized address even if other recipients in the same field are edited.
     /// - User-entered recipients use `trusted_surface()`.
@@ -1223,15 +1295,190 @@ impl Workspace {
                 ..Default::default()
             };
         }
-        if let Some(pref) = self.compose_prefilled_policies.get(&(field_idx, norm)) {
-            return pref.policy.clone();
+        let mut policy = self
+            .compose_prefilled_policies
+            .get(&(field_idx, norm.clone()))
+            .map(|pref| pref.policy.clone())
+            .unwrap_or_else(avatar::AvatarPolicy::trusted_surface);
+        if let Some(ref src) = self.compose_source {
+            if avatar_policy_is_pending(&src.policy) && src.addresses.iter().any(|a| a == &norm) {
+                policy = policy.merge_conservative(&src.policy);
+            }
         }
-        avatar::AvatarPolicy::trusted_surface()
+        policy
+    }
+    /// Serializes active compose recipient provenance (`compose_prefilled_policies`,
+    /// `compose_junk_addresses`, `compose_source`) into a draft JSON payload so saving
+    /// and reopening a Reply/Forward draft preserves every inherited restriction.
+    fn export_compose_provenance(&self) -> Option<Value> {
+        if self.compose_prefilled_policies.is_empty()
+            && self.compose_junk_addresses.is_empty()
+            && self.compose_source.is_none()
+        {
+            return None;
+        }
+        let mut prefilled: Vec<Value> = self
+            .compose_prefilled_policies
+            .iter()
+            .map(|((fi, norm), pref)| {
+                json!({
+                    "field": *fi,
+                    "address": norm,
+                    "sourceAccount": pref.source_account,
+                    "sourceId": pref.source_id,
+                    "policy": avatar_policy_to_json(&pref.policy),
+                })
+            })
+            .collect();
+        prefilled.sort_by(|a, b| {
+            (a["field"].as_u64(), a["address"].as_str())
+                .cmp(&(b["field"].as_u64(), b["address"].as_str()))
+        });
+        let mut junk: Vec<String> = self.compose_junk_addresses.iter().cloned().collect();
+        junk.sort();
+        let source = self.compose_source.as_ref().map(|src| {
+            json!({
+                "account": src.account,
+                "id": src.id,
+                "addresses": src.addresses,
+                "policy": avatar_policy_to_json(&src.policy),
+            })
+        });
+        Some(json!({
+            "prefilled": prefilled,
+            "junk": junk,
+            "source": source,
+        }))
+    }
+    /// Restores compose recipient provenance from a saved draft before `dialog_with_prefilled`
+    /// issues its first `request_visible_avatars()` call. Reconciles against any newer
+    /// in-memory verdict observed for the source message while the draft was closed.
+    fn restore_draft_provenance(&self, v: &Value) -> ComposePrefilledInit {
+        let acct = self.current().id.clone();
+        if let Some(prov) = v.get("avatarProvenance").filter(|p| p.is_object()) {
+            let mut prefilled: Vec<((usize, String), PrefilledRecipient)> = prov["prefilled"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let fi = item["field"].as_u64()? as usize;
+                    if fi >= 3 {
+                        return None;
+                    }
+                    let norm = avatar::normalize_email(&val(item, "/address"));
+                    if norm.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        (fi, norm),
+                        PrefilledRecipient {
+                            source_account: val(item, "/sourceAccount"),
+                            source_id: val(item, "/sourceId"),
+                            policy: avatar_policy_from_json(&item["policy"]),
+                        },
+                    ))
+                })
+                .collect();
+            let mut junk: Vec<String> = prov["junk"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str())
+                .map(avatar::normalize_email)
+                .filter(|a| !a.is_empty())
+                .collect();
+            let mut source = prov.get("source").filter(|s| s.is_object()).and_then(|s| {
+                let s_acct = val(s, "/account");
+                let s_id = val(s, "/id");
+                if s_acct.is_empty() || s_id.is_empty() {
+                    return None;
+                }
+                let addresses = s["addresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str())
+                    .map(avatar::normalize_email)
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                Some(ComposeSource {
+                    account: s_acct,
+                    id: s_id,
+                    addresses,
+                    policy: avatar_policy_from_json(&s["policy"]),
+                })
+            });
+            // Reconcile restored provenance if a newer verdict arrived while the draft was closed.
+            if let Some(ref mut src) = source {
+                if src.account == acct {
+                    if let Some(&(vs, va, vauth)) = self.message_verdicts.get(&src.id) {
+                        let merged_susp =
+                            src.policy.suspicious || vs || vauth == avatar::AuthorshipVerdict::Failed;
+                        if merged_susp {
+                            src.policy.suspicious = true;
+                            src.policy.pictures_allowed = false;
+                            src.policy.authorship = vauth;
+                            for a in &src.addresses {
+                                if !junk.contains(a) {
+                                    junk.push(a.clone());
+                                }
+                            }
+                            for ((_, norm), pref) in &mut prefilled {
+                                if pref.source_account == src.account && pref.source_id == src.id {
+                                    pref.policy = src.policy.clone();
+                                    if !junk.contains(norm) {
+                                        junk.push(norm.clone());
+                                    }
+                                }
+                            }
+                        } else if avatar_policy_is_pending(&src.policy)
+                            && va
+                            && vauth == avatar::AuthorshipVerdict::Signed
+                        {
+                            src.policy.pictures_allowed = true;
+                            src.policy.authorship = vauth;
+                            for (_, pref) in &mut prefilled {
+                                if pref.source_account == src.account && pref.source_id == src.id {
+                                    pref.policy = src.policy.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return ComposePrefilledInit::Restored(RestoredProvenance {
+                prefilled,
+                junk,
+                source,
+            });
+        }
+        // Fallback for legacy drafts saved without `avatarProvenance`: derive from `replySource`/`forwardSource`.
+        if let Some(src_id) = v["replySource"]
+            .as_str()
+            .or_else(|| v["forwardSource"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(src_rec) = self
+                .avatars
+                .as_ref()
+                .and_then(|a| a.store().record(&acct, "Mail", src_id).ok())
+            {
+                let src_pol = self.source_record_avatar_policy(&acct, src_id, &src_rec);
+                let src_sender = val(&src_rec, "/from/emailAddress/address");
+                return ComposePrefilledInit::FromSource(
+                    acct,
+                    src_id.to_owned(),
+                    src_pol,
+                    src_sender,
+                );
+            }
+        }
+        ComposePrefilledInit::None
     }
     /// Reconciles prefilled recipient policies for field `field_idx` (`0=To, 1=Cc, 2=Bcc`)
     /// after a user edit: retains the inherited policy for every unchanged normalized address
     /// still present in that field and releases only addresses the user removed or replaced.
-    /// Addresses in `compose_junk_addresses` always stay permanently denied.
+    /// Addresses in `compose_junk_addresses` (and pending `compose_source` addresses) stay denied.
     pub fn note_compose_recipient_edited(&mut self, field_idx: usize) {
         if field_idx >= 3 {
             return;
@@ -1250,9 +1497,9 @@ impl Workspace {
         self.compose_prefilled_policies
             .retain(|(fi, norm), _| *fi != field_idx || present.contains(norm));
     }
-    /// Updates open Reply/Forward prefilled recipient policies when an asynchronous
-    /// verdict settles on their source message: a late `Signed` releases the chip's
-    /// photo lookup, while a late `Warn`/`Failed`/Junk permanently adds those source
+    /// Updates open Reply/Forward prefilled recipient policies and `compose_source` when an
+    /// asynchronous verdict settles on their source message: a late `Signed` releases the
+    /// chip's photo lookup, while a late `Warn`/`Failed`/Junk permanently adds those source
     /// addresses to `compose_junk_addresses`.
     fn reconcile_compose_prefilled_for_source(
         &mut self,
@@ -1278,10 +1525,11 @@ impl Workspace {
                 }
             }
         }
-        if is_junk {
-            if let Some((ref src_acct, ref src_id, ref orig_addrs)) = self.compose_source_addrs {
-                if src_acct == account && src_id == message_id {
-                    for norm in orig_addrs {
+        if let Some(ref mut src) = self.compose_source {
+            if src.account == account && src.id == message_id {
+                src.policy = new_policy.clone();
+                if is_junk {
+                    for norm in &src.addresses {
                         newly_junk.push(norm.clone());
                     }
                 }
@@ -1327,6 +1575,9 @@ impl Workspace {
             || record_susp
             || authorship == avatar::AuthorshipVerdict::Failed;
         self.reading_verdict_known = !enrichment_pending || suspicious;
+        if !enrichment_pending {
+            self.enrichment_inflight = None;
+        }
         let pictures_allowed = self.reading_verdict_known && !ui.get_blocked_pictures() && !suspicious;
         self.reading_avatar_policy = avatar::AvatarPolicy {
             folder,
@@ -1359,6 +1610,7 @@ impl Workspace {
         if self.kind() != "Mail" || !self.selected.is_object() {
             return;
         }
+        self.enrichment_inflight = None;
         if !succeeded {
             // Enrichment failed (network/auth error): keep remote lookup held and show initials.
             self.reading_verdict_known = false;
@@ -1869,6 +2121,7 @@ impl Workspace {
     ) {
         if ui.get_form() != "New message" {
             self.autocomplete_field = -1;
+            self.autocomplete_query.clear();
             self.autocomplete_candidates.clear();
             ui.set_autocomplete_field(-1);
             ui.set_autocomplete_items(model(vec![]));
@@ -1876,6 +2129,12 @@ impl Workspace {
         }
         let acct = self.current().id.clone();
         self.autocomplete_field = if items.is_empty() { -1 } else { field };
+        self.autocomplete_query = if self.autocomplete_field >= 0 {
+            self.compose_autocomplete_query(self.autocomplete_field as usize, ui)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         self.autocomplete_candidates = items.clone();
         let rows: Vec<AutocompleteItem> = items
             .iter()
@@ -1924,22 +2183,51 @@ impl Workspace {
         change_field(&mut self.fields, field_idx, next, ui.get_fields());
         ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
         self.note_compose_recipient_edited(field_idx);
+        // Clear any open autocomplete suggestions so a stale click can never pop
+        // a surviving recipient after a chip is removed.
+        if self.autocomplete_field >= 0 {
+            self.set_autocomplete(-1, vec![], ui);
+        }
         self.refresh_recipient_chips(ui);
     }
     /// Accepts a compose autocomplete suggestion into field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
+    /// Only replaces the trailing token when it matches the active query that produced the
+    /// open suggestions, preventing stale autocomplete clicks from overwriting an existing recipient.
     pub fn pick_autocomplete(&mut self, field_idx: usize, address: &str, ui: &Desktop) {
         if ui.get_form() != "New message" || field_idx >= 3 || field_idx >= self.fields.len() {
             return;
         }
+        if self.autocomplete_field != field_idx as i32 {
+            self.set_autocomplete(-1, vec![], ui);
+            return;
+        }
         let current = self.fields[field_idx].value.to_string();
+        let active_query = self.compose_autocomplete_query(field_idx, ui);
+        if !self.autocomplete_query.is_empty() {
+            let matches = active_query
+                .as_deref()
+                .is_some_and(|q| q.eq_ignore_ascii_case(&self.autocomplete_query));
+            if !matches {
+                self.set_autocomplete(-1, vec![], ui);
+                return;
+            }
+        }
         let mut parts: Vec<String> = current
             .split([',', ';'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-        if !parts.is_empty() {
-            parts.pop();
+        let trailing_sep = current.trim_end().ends_with([',', ';']);
+        if !trailing_sep {
+            if !self.autocomplete_query.is_empty() {
+                parts.pop();
+            } else if parts
+                .last()
+                .is_some_and(|last| parse_recipient_entries(last).is_empty())
+            {
+                parts.pop();
+            }
         }
         let target = avatar::normalize_email(address);
         if !parts.iter().any(|p| avatar::normalize_email(&split_display_and_email(p).1) == target) {
@@ -3623,6 +3911,7 @@ impl Workspace {
         self.reading_avatar_name.clear();
         self.reading_avatar_policy = Default::default();
         self.reading_verdict_known = false;
+        self.enrichment_inflight = None;
         ui.set_show_reading_avatar(false);
         ui.set_reading_has_avatar_photo(false);
         ui.set_reading_avatar_photo(slint::Image::default());
@@ -4129,6 +4418,7 @@ impl Workspace {
                 || (self.selected["pictureJobPending"].is_null()
                     && !val(&self.selected, "/pictureKey").is_empty());
             if !same_body {
+                self.enrichment_inflight = None;
                 self.reading_verdict_known = !(has_picture_job || needs_enrichment);
                 // When photos are the only reason to enrich (no picture job), only fetch
                 // extra Graph/Proton headers when `show_contact_photos` is enabled.
@@ -4320,7 +4610,7 @@ impl Workspace {
         body: Option<String>,
         actions: &[&str],
     ) {
-        self.dialog_with_prefilled(ui, name, fields, body, actions, None);
+        self.dialog_with_prefilled(ui, name, fields, body, actions, ComposePrefilledInit::None);
     }
 
     fn dialog_with_prefilled(
@@ -4330,7 +4620,7 @@ impl Workspace {
         fields: Vec<Field>,
         body: Option<String>,
         actions: &[&str],
-        prefilled_source: Option<(String, String, avatar::AvatarPolicy, String)>,
+        prefilled_init: ComposePrefilledInit,
     ) {
         if !self.cancel_sign_in(ui) {
             return;
@@ -4364,55 +4654,74 @@ impl Workspace {
         ui.set_cc_chips(model(vec![]));
         ui.set_bcc_chips(model(vec![]));
         self.compose_prefilled_policies.clear();
-        self.compose_source_addrs = None;
+        self.compose_source = None;
         self.compose_junk_addresses.clear();
-        // Install source-message policies BEFORE `request_visible_avatars()` so no prefilled
-        // Reply / Reply all / Forward recipient chip can ever queue a `trusted_surface()` lookup.
-        if let Some((src_acct, src_id, src_pol, src_sender)) = prefilled_source {
-            let src_junk = src_pol.suspicious
-                || crate::pictures::is_junk_folder(
-                    &src_pol.folder,
-                    &src_pol.folder_role,
-                    self.receiving_provider(),
-                );
-            let mut orig_addrs: Vec<String> = Vec::new();
-            for fi in 0..3 {
-                let Some(f) = self.fields.get(fi) else { continue };
-                for (_, addr) in parse_recipient_entries(f.value.as_str()) {
-                    let norm = avatar::normalize_email(&addr);
-                    if norm.is_empty() {
-                        continue;
-                    }
-                    self.compose_prefilled_policies.insert(
-                        (fi, norm.clone()),
-                        PrefilledRecipient {
-                            source_account: src_acct.clone(),
-                            source_id: src_id.clone(),
-                            policy: src_pol.clone(),
-                        },
+        // Install or restore source-message policies BEFORE `request_visible_avatars()` so no
+        // Reply / Reply all / Forward / reopened Draft recipient chip can ever queue a
+        // `trusted_surface()` lookup before its provenance restrictions are in place.
+        match prefilled_init {
+            ComposePrefilledInit::FromSource(src_acct, src_id, src_pol, src_sender) => {
+                let src_junk = src_pol.suspicious
+                    || crate::pictures::is_junk_folder(
+                        &src_pol.folder,
+                        &src_pol.folder_role,
+                        self.receiving_provider(),
                     );
-                    if !orig_addrs.contains(&norm) {
-                        orig_addrs.push(norm.clone());
+                let mut orig_addrs: Vec<String> = Vec::new();
+                for fi in 0..3 {
+                    let Some(f) = self.fields.get(fi) else { continue };
+                    for (_, addr) in parse_recipient_entries(f.value.as_str()) {
+                        let norm = avatar::normalize_email(&addr);
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        self.compose_prefilled_policies.insert(
+                            (fi, norm.clone()),
+                            PrefilledRecipient {
+                                source_account: src_acct.clone(),
+                                source_id: src_id.clone(),
+                                policy: src_pol.clone(),
+                            },
+                        );
+                        if !orig_addrs.contains(&norm) {
+                            orig_addrs.push(norm.clone());
+                        }
+                        if src_junk {
+                            self.compose_junk_addresses.insert(norm);
+                        }
+                    }
+                }
+                let norm_sender = avatar::normalize_email(&src_sender);
+                if !norm_sender.is_empty() {
+                    if !orig_addrs.contains(&norm_sender) {
+                        orig_addrs.push(norm_sender.clone());
                     }
                     if src_junk {
-                        self.compose_junk_addresses.insert(norm);
+                        self.compose_junk_addresses.insert(norm_sender);
                     }
                 }
-            }
-            let norm_sender = avatar::normalize_email(&src_sender);
-            if !norm_sender.is_empty() {
-                if !orig_addrs.contains(&norm_sender) {
-                    orig_addrs.push(norm_sender.clone());
+                if !src_acct.is_empty() && !src_id.is_empty() {
+                    self.compose_source = Some(ComposeSource {
+                        account: src_acct,
+                        id: src_id,
+                        addresses: orig_addrs,
+                        policy: src_pol,
+                    });
                 }
-                if src_junk {
-                    self.compose_junk_addresses.insert(norm_sender);
+            }
+            ComposePrefilledInit::Restored(restored) => {
+                for (key, pref) in restored.prefilled {
+                    self.compose_prefilled_policies.insert(key, pref);
                 }
+                for norm in restored.junk {
+                    self.compose_junk_addresses.insert(norm);
+                }
+                self.compose_source = restored.source;
             }
-            if !src_acct.is_empty() && !src_id.is_empty() {
-                self.compose_source_addrs = Some((src_acct, src_id, orig_addrs));
-            }
+            ComposePrefilledInit::None => {}
         }
         self.autocomplete_field = -1;
+        self.autocomplete_query.clear();
         self.autocomplete_candidates.clear();
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
@@ -4449,9 +4758,10 @@ impl Workspace {
         ui.set_cc_chips(model(vec![]));
         ui.set_bcc_chips(model(vec![]));
         self.compose_prefilled_policies.clear();
-        self.compose_source_addrs = None;
+        self.compose_source = None;
         self.compose_junk_addresses.clear();
         self.autocomplete_field = -1;
+        self.autocomplete_query.clear();
         self.autocomplete_candidates.clear();
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
@@ -5166,13 +5476,15 @@ impl Workspace {
                         });
                     }
                 }
-                let prefilled_source = if matches!(action, "Forward" | "Reply" | "Reply all") {
+                let prefilled_init = if matches!(action, "Forward" | "Reply" | "Reply all") {
                     let acct = self.current().id.clone();
                     let src_pol = self.source_record_avatar_policy(&acct, &id, &v);
                     let src_sender = val(&v, "/from/emailAddress/address");
-                    Some((acct, id.clone(), src_pol, src_sender))
+                    ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender)
+                } else if action == "Edit" {
+                    self.restore_draft_provenance(&v)
                 } else {
-                    None
+                    ComposePrefilledInit::None
                 };
                 let body = signed_body(action, &body, self.current());
                 self.editor = crate::compose::Editor::open(&body, &self.draft_base);
@@ -5187,7 +5499,7 @@ impl Workspace {
                     ],
                     Some(body),
                     &["Cancel", "Save draft", "Send later", "Send"],
-                    prefilled_source,
+                    prefilled_init,
                 );
                 // Forwarded files and a draft's own files start out attached.
                 if matches!(action, "Forward" | "Edit") {
@@ -5591,6 +5903,11 @@ impl Workspace {
                 self.editor.edited(ui.get_editor_body().as_str());
                 self.editor.save(&mut d);
                 d["quoted"] = json!(ui.get_has_quote());
+                if let Some(prov) = self.export_compose_provenance() {
+                    d["avatarProvenance"] = prov;
+                } else if let Some(obj) = d.as_object_mut() {
+                    obj.remove("avatarProvenance");
+                }
                 if !self.editing.is_empty() {
                     d["id"] = json!(self.editing);
                 }

@@ -7655,14 +7655,18 @@ fn r5_05_avatar_accessibility_labels_and_single_domain_verification_announcement
     }
 }
 
-/// Round-5 #6 / Round-6 #11 (P3): Compose recipient chips wrap across multiple lines
-/// inside the 580px dialog in BOTH English (LTR) and Arabic (RTL), across ALL THREE
-/// recipient fields (To, Cc, Bcc), without overlapping neighbouring labels or LineEdits,
-/// and every remove button is reachable by scrolling inside the dialog ScrollView.
+/// Round-5 #6 / Round-6 #11 / Round-7 #4 (P3): Compose recipient chips wrap across
+/// multiple lines inside the 580px dialog in BOTH English (LTR) and Arabic (RTL), across
+/// ALL THREE recipient fields (To, Cc, Bcc), without overlapping neighbouring labels or
+/// LineEdits, and every remove button can be scrolled into the REAL `Desktop::form-scroll`
+/// viewport and activated via pointer click.
 #[test]
 fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
     use i_slint_backend_testing::ElementHandle;
-    use slint::{platform::WindowEvent, ComponentHandle, LogicalPosition};
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition,
+    };
     ensure_headless_slint();
 
     let to_addrs = [
@@ -7693,6 +7697,11 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
         let ui = crate::Desktop::new().unwrap();
         crate::i18n::apply_ui_lang(&ui);
         ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+        let removed: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rem = removed.clone();
+        ui.on_remove_recipient(move |fi, addr| {
+            rem.lock().unwrap().push((fi, addr.to_string()));
+        });
         let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
         let _ = w.command("Compose", &ui).unwrap();
 
@@ -7701,18 +7710,28 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
         w.edit_field(2, bcc_addrs.join(", ").into(), &ui);
         w.refresh_recipient_chips(&ui);
 
-        // Dialog is centered in 1200px window with width 580px -> x in [310, 890].
-        let dialog_left = (1200.0 - 580.0) / 2.0;
-        let dialog_right = dialog_left + 580.0;
+        // Measure the REAL `Desktop::form-scroll` ScrollView viewport (no approximate bounds).
+        let sv = ElementHandle::find_by_element_id(&ui, "Desktop::form-scroll")
+            .next()
+            .unwrap_or_else(|| panic!("R7-4 ({lang:?}): missing Desktop::form-scroll element"));
+        let sv_pos = sv.absolute_position();
+        let sv_sz = sv.size();
+        assert!(
+            sv_sz.width > 300.0 && sv_sz.height > 100.0,
+            "R7-4 ({lang:?}): unexpected Desktop::form-scroll size: {sv_sz:?}"
+        );
+        let scroll_left = sv_pos.x;
+        let scroll_right = sv_pos.x + sv_sz.width;
+        let scroll_top = sv_pos.y;
+        let scroll_bottom = sv_pos.y + sv_sz.height;
 
-        // 1. Check horizontal fit, wrapping, and ZERO overlap with field Labels and LineEdits
-        // across ALL THREE recipient fields (To, Cc, Bcc).
+        // 1. Check horizontal fit inside real ScrollView, wrapping, and ZERO overlap with
+        // field Labels and LineEdits across ALL THREE recipient fields (To, Cc, Bcc).
         let field_specs: [(&str, &[&str]); 3] = [
             ("To", &to_addrs),
             ("Cc", &cc_addrs),
             ("Bcc", &bcc_addrs),
         ];
-        let mut first_label_y = f32::INFINITY;
         for (field_key, addrs) in field_specs {
             let localized = crate::i18n::tr_str(field_key);
             let mut controls: Vec<_> = ElementHandle::find_by_accessible_label(&ui, &localized)
@@ -7721,11 +7740,10 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
             controls.sort_by(|a, b| a.0.total_cmp(&b.0));
             assert!(
                 controls.len() >= 2,
-                "R6-11 ({lang:?}): expected Label + LineEdit for field {field_key} ({localized:?}); got {controls:?}"
+                "R7-4 ({lang:?}): expected Label + LineEdit for field {field_key} ({localized:?}); got {controls:?}"
             );
             let (label_y, label_h) = controls[0];
             let (input_y, _input_h) = controls[controls.len() - 1];
-            first_label_y = first_label_y.min(label_y);
 
             let mut ys: Vec<f32> = Vec::new();
             for addr in addrs {
@@ -7733,13 +7751,13 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
                 let btn = ElementHandle::find_by_accessible_label(&ui, &rm_label)
                     .next()
                     .unwrap_or_else(|| {
-                        panic!("R6-11 ({lang:?}): missing remove button {rm_label:?} in {field_key}")
+                        panic!("R7-4 ({lang:?}): missing remove button {rm_label:?} in {field_key}")
                     });
                 let pos = btn.absolute_position();
                 let sz = btn.size();
                 assert!(
-                    pos.x >= dialog_left && pos.x + sz.width <= dialog_right,
-                    "R6-11 ({lang:?}): {field_key} remove button for {addr} overflowed dialog [{dialog_left}, {dialog_right}]: x={}, w={}",
+                    pos.x >= scroll_left && pos.x + sz.width <= scroll_right,
+                    "R7-4 ({lang:?}): {field_key} remove button for {addr} overflowed form-scroll [{scroll_left}, {scroll_right}]: x={}, w={}",
                     pos.x,
                     sz.width
                 );
@@ -7748,12 +7766,12 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
                 let chip_bottom = pos.y + sz.height + 5.0;
                 assert!(
                     chip_top >= label_y + label_h - 0.5,
-                    "R6-11 ({lang:?}): {field_key} chip ({chip_top}) overlaps field label above (bottom={})",
+                    "R7-4 ({lang:?}): {field_key} chip ({chip_top}) overlaps field label above (bottom={})",
                     label_y + label_h
                 );
                 assert!(
                     chip_bottom <= input_y + 0.5,
-                    "R6-11 ({lang:?}): {field_key} chip ({chip_bottom}) overlaps LineEdit below (top={input_y})"
+                    "R7-4 ({lang:?}): {field_key} chip ({chip_bottom}) overlaps LineEdit below (top={input_y})"
                 );
                 ys.push(pos.y);
             }
@@ -7761,32 +7779,25 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
             let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             assert!(
                 max_y > min_y + 10.0,
-                "R6-11 ({lang:?}): {field_key} chips must wrap across multiple rows; ys={ys:?}"
+                "R7-4 ({lang:?}): {field_key} chips must wrap across multiple rows; ys={ys:?}"
             );
         }
 
-        // 2. Scroll reachability: every remove button across To/Cc/Bcc can be brought into
-        // the visible viewport of the dialog ScrollView (between first_label_y and Cancel).
-        let cancel_label = crate::i18n::tr_str("Cancel");
-        let cancel_btn = ElementHandle::find_by_accessible_label(&ui, &cancel_label)
-            .next()
-            .expect("R6-11: Cancel button must exist in compose dialog");
-        let scroll_top = first_label_y - 4.0;
-        let scroll_bottom = cancel_btn.absolute_position().y - 4.0;
-        let scroll_pos = LogicalPosition::new(600.0, (scroll_top + scroll_bottom) / 2.0);
-
-        for addr in to_addrs.iter().chain(cc_addrs.iter()).chain(bcc_addrs.iter()) {
-            let rm_label = crate::i18n::tr1("Remove {}", addr);
-            let mut reachable = false;
-            for _ in 0..25 {
-                let btn = ElementHandle::find_by_accessible_label(&ui, &rm_label)
+        // 2. Scroll reachability & real pointer activation inside the real `Desktop::form-scroll`
+        // viewport for every remove button across To, Cc, and Bcc.
+        let scroll_pos = LogicalPosition::new(
+            sv_pos.x + sv_sz.width / 2.0,
+            sv_pos.y + sv_sz.height / 2.0,
+        );
+        let scroll_into_view = |rm_label: &str| -> (LogicalPosition, slint::LogicalSize) {
+            for _ in 0..30 {
+                let btn = ElementHandle::find_by_accessible_label(&ui, rm_label)
                     .next()
-                    .unwrap();
+                    .unwrap_or_else(|| panic!("R7-4 ({lang:?}): missing remove button {rm_label:?}"));
                 let pos = btn.absolute_position();
                 let sz = btn.size();
                 if pos.y >= scroll_top && pos.y + sz.height <= scroll_bottom {
-                    reachable = true;
-                    break;
+                    return (pos, sz);
                 }
                 let delta_y = if pos.y + sz.height > scroll_bottom { -60.0 } else { 60.0 };
                 ui.window().dispatch_event(WindowEvent::PointerScrolled {
@@ -7795,9 +7806,38 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
                     delta_y,
                 });
             }
+            panic!(
+                "R7-4 ({lang:?}): remove button {rm_label:?} was not reachable inside real Desktop::form-scroll [{scroll_top}, {scroll_bottom}]"
+            );
+        };
+
+        for addr in to_addrs.iter().chain(cc_addrs.iter()).chain(bcc_addrs.iter()) {
+            let rm_label = crate::i18n::tr1("Remove {}", addr);
+            let (pos, sz) = scroll_into_view(&rm_label);
             assert!(
-                reachable,
-                "R6-11 ({lang:?}): remove button for {addr} must be reachable inside dialog ScrollView [{scroll_top}, {scroll_bottom}] by scrolling"
+                pos.x >= scroll_left && pos.x + sz.width <= scroll_right,
+                "R7-4 ({lang:?}): scrolled remove button for {addr} outside horizontal viewport"
+            );
+        }
+
+        // Verify real pointer-click activation on scrolled Bcc (bottom) and To (top) remove buttons.
+        for (expected_fi, addr) in [(2i32, bcc_addrs[2]), (0i32, to_addrs[0])] {
+            let rm_label = crate::i18n::tr1("Remove {}", addr);
+            let (pos, sz) = scroll_into_view(&rm_label);
+            let click_pt = LogicalPosition::new(pos.x + sz.width / 2.0, pos.y + sz.height / 2.0);
+            removed.lock().unwrap().clear();
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: click_pt,
+                button: PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: click_pt,
+                button: PointerEventButton::Left,
+            });
+            assert_eq!(
+                *removed.lock().unwrap(),
+                vec![(expected_fi, addr.to_owned())],
+                "R7-4 ({lang:?}): clicking scrolled remove button for field {expected_fi} ({addr}) must activate remove-recipient"
             );
         }
     }
@@ -8197,11 +8237,9 @@ fn r5_13_backfill_large_profile_bounded_batch_and_latency() {
     assert!(store.index_brief_policy_in(200, 5, &|| false).unwrap());
     let slice2 = t1.elapsed();
 
-    let per_brief_us_1 = slice1.as_micros() / 1000;
-    let per_brief_us_2 = slice2.as_micros() / 1000;
     assert!(
-        per_brief_us_1 < 15_000 && per_brief_us_2 < 15_000,
-        "R6-9: per-brief backfill latency exceeded 15ms budget (slice1={per_brief_us_1}us/brief, slice2={per_brief_us_2}us/brief)"
+        slice1 < Duration::from_secs(2) && slice2 < Duration::from_secs(2),
+        "R7-7: whole 1,000-brief backfill slice on 50k profile exceeded 2s budget (slice1={slice1:?}, slice2={slice2:?})"
     );
     let (total, signed, path_only, failed, junk, sent_unknown) =
         store.count_classified_briefs_breakdown_for_test(acct).unwrap();
@@ -8217,15 +8255,21 @@ fn r5_13_backfill_large_profile_bounded_batch_and_latency() {
     );
 }
 
-/// Round-5 #13b / Round-6 #7 (P2): Production-callback geometry & no-flicker verification
-/// in BOTH English (LTR) and Arabic (RTL), driving the real stamped `AvatarLoader` and
-/// async policy-header enrichment through controlled mock fixtures. Captures intermediate
-/// photo state (`false -> true -> false`), list-row AND reading-pane avatar geometry,
-/// list viewport position, and directory-reconnect dialog error geometry.
+/// Round-5 #13b / Round-6 #7 / Round-7 #3 (P2): Production-callback geometry & no-flicker
+/// verification in BOTH English (LTR) and Arabic (RTL).
+/// - Scrolls the real `Desktop::list-scroll` viewport to a verified non-zero offset BEFORE
+///   opening the target message so any viewport reset is caught immediately.
+/// - Drives the exact production settlement closure emitted by `spawn_policy_headers_fetch`
+///   via `install_policy_settlement_sink_for_test` (necessary because unit tests run under
+///   Slint's `init_no_event_loop()` backend where `upgrade_in_event_loop` has no event loop)
+///   and drains the real stamped `AvatarLoader` callbacks.
+/// - Asserts intermediate photo state (`false -> false -> true -> false`), list-row (36x36)
+///   AND reading-pane (40x40) avatar geometry, and non-zero list viewport position after EACH
+///   delivery.
 #[test]
 fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
     use i_slint_backend_testing::ElementHandle;
-    use slint::{ComponentHandle, Model};
+    use slint::{platform::WindowEvent, ComponentHandle, LogicalPosition, Model};
     ensure_headless_slint();
 
     let dir_png = solid_png(64, 64, [45, 135, 225]);
@@ -8242,7 +8286,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
                     "internetMessageHeaders": [
                         {
                             "name": "Authentication-Results",
-                            "value": "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                            "value": "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
                         }
                     ]
                 }));
@@ -8259,12 +8303,32 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
 
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (settle_rx, _sink_guard) =
+            crate::pictures::install_policy_settlement_sink_for_test(&store);
         let acct = "r5-13-geom";
         let mut cfg = r4_work_outlook_cfg(acct, &server.url);
         store.save_config(acct, &cfg).unwrap();
 
-        // Ingest an un-enriched Outlook message (held until async policy headers settle)
-        // plus 18 filler inbox messages so the list has a real scrollable viewport.
+        // Seed 4 newer filler messages above our target `m-r6-geom` (row index 4) and 19
+        // older filler messages below it so scrolling to a non-zero offset keeps `m-r6-geom`
+        // visibly centered inside `Desktop::list-scroll` in both LTR and RTL.
+        for idx in 1..=4 {
+            store
+                .ingest(
+                    acct,
+                    &format!("m-r6-top-{idx:02}"),
+                    json!({
+                        "folder": "inbox",
+                        "subject": format!("Top {idx}"),
+                        "from": {"emailAddress": {"name": format!("Top {idx}"), "address": format!("top{idx}@other.example.test")}},
+                        "receivedDateTime": format!("2026-06-12T12:{:02}:00Z", 10 + idx),
+                        "body": {"content": "Top filler"},
+                        "internetMessageId": format!("<m-r6-top-{idx:02}@other.example.test>")
+                    }),
+                    &[],
+                )
+                .unwrap();
+        }
         store
             .ingest(
                 acct,
@@ -8281,7 +8345,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
                 &[],
             )
             .unwrap();
-        for idx in 1..=18 {
+        for idx in 1..=19 {
             store
                 .ingest(
                     acct,
@@ -8330,6 +8394,29 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         w.set_avatars(loader.clone(), true, &ui);
         let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
         w.present(entries.clone(), accounts.clone(), vec![], (0, 0), &ui).unwrap();
+
+        // Scroll `Desktop::list-scroll` FIRST to a verified non-zero offset (> 0.0)!
+        let list_sv = ElementHandle::find_by_element_id(&ui, "Desktop::list-scroll")
+            .next()
+            .unwrap_or_else(|| panic!("R7-3 ({lang:?}): missing Desktop::list-scroll"));
+        let list_sv_pos = list_sv.absolute_position();
+        let list_sv_sz = list_sv.size();
+        let list_center = LogicalPosition::new(
+            list_sv_pos.x + list_sv_sz.width / 2.0,
+            list_sv_pos.y + list_sv_sz.height / 2.0,
+        );
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: list_center,
+            delta_x: 0.0,
+            delta_y: -150.0,
+        });
+        let vp_0 = *viewport_log.lock().unwrap();
+        assert!(
+            vp_0.0 > 0.0 && vp_0.1 > 0.0,
+            "R7-3 ({lang:?}): list-viewport must report a strictly non-zero scroll offset before opening detail; got {vp_0:?}"
+        );
+        w.set_list_viewport(vp_0.0, vp_0.1);
+
         let idx_target = entries.iter().position(|e| e.id == "m-r6-geom").unwrap();
         let rec = store.record(acct, "Mail", "m-r6-geom").unwrap();
         w.show_detail(idx_target, rec, &ui).unwrap();
@@ -8341,12 +8428,12 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
                         && (e.size().height - expected_size).abs() < 1.0
                 })
                 .unwrap_or_else(|| {
-                    panic!("R6-7 ({lang:?}): {expected_size}px avatar not found for {label:?}")
+                    panic!("R7-3 ({lang:?}): {expected_size}px avatar not found for {label:?}")
                 })
         };
 
         // 1. BEFORE enrichment settles: photo state is FALSE on both row and reading pane;
-        // record exact row (36x36), pane (40x40), and list viewport positions.
+        // record exact row (36x36), pane (40x40), and non-zero list viewport positions.
         assert!(!ui.get_reading_has_avatar_photo());
         assert!(!ui.get_rows().row_data(idx_target).unwrap().has_avatar_photo);
         let pane_label_0 = ui.get_reading_avatar_label().to_string();
@@ -8360,44 +8447,43 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         let pane_size_0 = pane_av_0.size();
         let row_pos_0 = row_av_0.absolute_position();
         let row_size_0 = row_av_0.size();
-        let vp_0 = *viewport_log.lock().unwrap();
-        assert_eq!(dir_hits.load(Ordering::SeqCst), 0, "R6-7 ({lang:?}): held message must not fetch directory photo before enrichment");
+        assert!(
+            row_pos_0.y >= list_sv_pos.y && row_pos_0.y + row_size_0.height <= list_sv_pos.y + list_sv_sz.height,
+            "R7-3 ({lang:?}): target row avatar must sit visibly inside scrolled list-scroll viewport; row_y={}, sv=[{}, {}]",
+            row_pos_0.y,
+            list_sv_pos.y,
+            list_sv_pos.y + list_sv_sz.height
+        );
+        assert_eq!(dir_hits.load(Ordering::SeqCst), 0, "R7-3 ({lang:?}): held message must not fetch directory photo before enrichment");
 
-        // 2. Async policy-header enrichment completes in background -> persist verified headers,
-        // settle via production `on_policy_enrichment_settled`, and drain real stamped loader delivery!
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let enriched = loop {
-            let cur = store.record(acct, "Mail", "m-r6-geom").unwrap();
-            if cur["policyEvidenceVersion"].as_u64()
-                == Some(crate::pictures::POLICY_EVIDENCE_VERSION)
-            {
-                break cur;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "R6-7 ({lang:?}): async policy-header enrichment did not persist evidence"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        if let (Some(sel), Some(src)) = (w.selected.as_object_mut(), enriched.as_object()) {
-            for k in ["authHeaders", "policyEvidenceVersion"] {
-                if let Some(v) = src.get(k) {
-                    sel.insert(k.to_owned(), v.clone());
-                }
-            }
-        }
-        w.on_policy_enrichment_settled(&ui, true);
+        // 2. Drive the EXACT production settlement closure emitted by `spawn_policy_headers_fetch`
+        // (captured via `install_policy_settlement_sink_for_test` under `init_no_event_loop()`).
+        let settle = settle_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("R7-3 ({lang:?}): production enrichment settlement callback never fired: {e}"));
+        settle(&mut w, &ui);
+        // Intermediate state right after enrichment settles (before photo delivery): still initials, zero shift!
+        assert!(!ui.get_reading_has_avatar_photo());
+        assert!(!ui.get_rows().row_data(idx_target).unwrap().has_avatar_photo);
+        assert_eq!(*viewport_log.lock().unwrap(), vp_0, "R7-3 ({lang:?}): list viewport shifted on enrichment settlement");
+
+        // 3. Drain real stamped AvatarLoader deliveries one by one and verify geometry & photo state after EACH!
         assert!(loader.wait_idle(Duration::from_secs(5)));
         let batch: Vec<_> = std::mem::take(&mut *delivered.lock().unwrap());
         assert!(
             batch.iter().any(|(_, a, av, ..)| a == "samira@example.test" && av.photo.is_some()),
-            "R6-7 ({lang:?}): real stamped AvatarLoader must deliver fetched DirectoryPhoto after Signed enrichment"
+            "R7-3 ({lang:?}): real stamped AvatarLoader must deliver fetched DirectoryPhoto after Signed enrichment"
         );
         for (a, addr, av, ts, g, pv, pr, evict) in batch {
             w.apply_avatar_stamped(&a, &addr, av, ts, g, pv, pr, evict, &ui);
+            assert_eq!(
+                *viewport_log.lock().unwrap(),
+                vp_0,
+                "R7-3 ({lang:?}): list viewport shifted after delivery for {addr}"
+            );
         }
 
-        // Photo state transitioned false -> true on BOTH pane AND row; ZERO geometry or viewport shift!
+        // Photo state transitioned false -> true on BOTH pane AND row; ZERO geometry or non-zero viewport shift!
         assert!(ui.get_reading_has_avatar_photo());
         assert!(ui.get_rows().row_data(idx_target).unwrap().has_avatar_photo);
         let pane_label_1 = ui.get_reading_avatar_label().to_string();
@@ -8407,13 +8493,13 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         );
         let pane_av_1 = find_avatar(&pane_label_1, 40.0);
         let row_av_1 = find_avatar(&row_label_1, 36.0);
-        assert_eq!(pane_av_1.absolute_position(), pane_pos_0, "R6-7 ({lang:?}): pane avatar shifted on photo arrival");
+        assert_eq!(pane_av_1.absolute_position(), pane_pos_0, "R7-3 ({lang:?}): pane avatar shifted on photo arrival");
         assert_eq!(pane_av_1.size(), pane_size_0);
-        assert_eq!(row_av_1.absolute_position(), row_pos_0, "R6-7 ({lang:?}): row avatar shifted on photo arrival");
+        assert_eq!(row_av_1.absolute_position(), row_pos_0, "R7-3 ({lang:?}): row avatar shifted on photo arrival");
         assert_eq!(row_av_1.size(), row_size_0);
-        assert_eq!(*viewport_log.lock().unwrap(), vp_0, "R6-7 ({lang:?}): list viewport shifted on photo arrival");
+        assert_eq!(*viewport_log.lock().unwrap(), vp_0, "R7-3 ({lang:?}): list viewport shifted on photo arrival");
 
-        // 3. Withdrawal via late Warn without picture layout: drains stamped denial callback,
+        // 4. Withdrawal via late Warn without picture layout: drains stamped denial callback,
         // reverts photo state true -> false on BOTH pane AND row, with ZERO geometry/viewport shift!
         delivered.lock().unwrap().clear();
         crate::pictures::apply_late_warning_without_layout(
@@ -8431,6 +8517,11 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         assert!(loader.wait_idle(Duration::from_secs(5)));
         for (a, addr, av, ts, g, pv, pr, evict) in std::mem::take(&mut *delivered.lock().unwrap()) {
             w.apply_avatar_stamped(&a, &addr, av, ts, g, pv, pr, evict, &ui);
+            assert_eq!(
+                *viewport_log.lock().unwrap(),
+                vp_0,
+                "R7-3 ({lang:?}): list viewport shifted on withdrawal delivery for {addr}"
+            );
         }
         assert!(!ui.get_reading_has_avatar_photo());
         assert!(!ui.get_rows().row_data(idx_target).unwrap().has_avatar_photo);
@@ -8441,13 +8532,13 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         );
         let pane_av_2 = find_avatar(&pane_label_2, 40.0);
         let row_av_2 = find_avatar(&row_label_2, 36.0);
-        assert_eq!(pane_av_2.absolute_position(), pane_pos_0, "R6-7 ({lang:?}): pane avatar shifted on withdrawal");
+        assert_eq!(pane_av_2.absolute_position(), pane_pos_0, "R7-3 ({lang:?}): pane avatar shifted on withdrawal");
         assert_eq!(pane_av_2.size(), pane_size_0);
-        assert_eq!(row_av_2.absolute_position(), row_pos_0, "R6-7 ({lang:?}): row avatar shifted on withdrawal");
+        assert_eq!(row_av_2.absolute_position(), row_pos_0, "R7-3 ({lang:?}): row avatar shifted on withdrawal");
         assert_eq!(row_av_2.size(), row_size_0);
-        assert_eq!(*viewport_log.lock().unwrap(), vp_0, "R6-7 ({lang:?}): list viewport shifted on withdrawal");
+        assert_eq!(*viewport_log.lock().unwrap(), vp_0, "R7-3 ({lang:?}): list viewport shifted on withdrawal");
 
-        // 4. Directory reconnect dialog & OAuth error in both English and Arabic: Cancel button stays inside dialog!
+        // 5. Directory reconnect dialog & OAuth error in both English and Arabic: Cancel button stays inside dialog!
         cfg["directoryConsentMissing"] = json!(true);
         store.save_config(acct, &cfg).unwrap();
         let accounts_missing = store.accounts().unwrap();
@@ -9399,5 +9490,521 @@ fn r6_10_row_avatar_accessible_name_uses_entry_avatar_target_not_subtitle() {
     assert!(
         ElementHandle::find_by_accessible_label(&ui, &p1_label).next().is_some(),
         "R6-10: unnamed People row avatar label must fall back to address"
+    );
+}
+
+/// Round-7 #1 (P1): Saving a Reply draft to an unsigned or Junk message persists each
+/// recipient's provenance (source policy, junk set, source account and message id) with
+/// the draft, restores it BEFORE the first avatar request on `Edit`, and keeps all
+/// restrictions active across reopen (zero hits on the gated mock server).
+#[test]
+fn r7_01_saved_reply_draft_preserves_inherited_restrictions_on_reopen() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [40, 145, 205]);
+    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let qs = queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            qs.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r7-01"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r7-01/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r7-01";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // 1. Unsigned PathOnly Inbox message
+    let mut m_unsigned = json!({
+        "folder": "inbox",
+        "subject": "Unsigned draft test",
+        "from": {"emailAddress": {"name": "Unsigned", "address": "unsigned@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-r7-01-unsigned@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_unsigned,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r7-01-unsigned", m_unsigned, &[]).unwrap();
+
+    // 2. Junk message
+    store
+        .ingest(
+            acct,
+            "m-r7-01-junk",
+            json!({
+                "folder": "junkemail",
+                "subject": "Junk draft test",
+                "from": {"emailAddress": {"name": "Spam", "address": "spam@example.test"}},
+                "receivedDateTime": "2026-06-12T10:05:00Z",
+                "body": {"content": "Spam body"},
+                "internetMessageId": "<m-r7-01-junk@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+
+    // (a) Reply to unsigned PathOnly message -> Save draft -> Close -> Reopen via Drafts Edit
+    let inbox_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(inbox_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
+    let rec_u = store.record(acct, "Mail", "m-r7-01-unsigned").unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_u, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    let draft_job_u = w.submit("Save draft", &ui).unwrap().expect("draft job");
+    let saved_u = crate::jobs::execute(&store, acct, draft_job_u).unwrap();
+    let draft_id_u = saved_u["id"].as_str().unwrap().to_owned();
+    w.close_form(&ui);
+
+    // Switch to Drafts and reopen saved draft via `command("Edit", &ui)`!
+    w.section = "Drafts".into();
+    let draft_rec_u = store.record(acct, "drafts", &draft_id_u).unwrap();
+    assert!(
+        draft_rec_u["avatarProvenance"].is_object(),
+        "R7-1: saved reply draft must persist avatarProvenance in encrypted store"
+    );
+    w.present(
+        vec![crate::store::Entry {
+            id: draft_id_u.clone(),
+            title: "Re: Unsigned draft test".into(),
+            subtitle: "unsigned@example.test".into(),
+            ..Default::default()
+        }],
+        accounts.clone(),
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.detail_arrived(u64::MAX, 0, draft_rec_u, &ui).unwrap();
+    let _ = loader.take_observed_submissions();
+
+    let _ = w.command("Edit", &ui).unwrap();
+    let subs_u = loader.take_observed_submissions();
+    assert!(
+        subs_u
+            .iter()
+            .filter(|(_, addr, _)| addr == "unsigned@example.test")
+            .all(|(_, _, pol)| !pol.allows_photo()),
+        "R7-1 (P1): reopening saved reply to unsigned message MUST restore source policy before first avatar request; saw {subs_u:?}"
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R7-1 (P1): reopening saved reply to unsigned message must make ZERO remote lookups; got {:?}",
+        *queries.lock().unwrap()
+    );
+    // Unchanged prefilled address stays denied even if another recipient is appended.
+    let cur_to = w.fields[0].value.to_string();
+    w.edit_field(0, format!("{cur_to}, colleague@example.test").into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().iter().all(|q| !q.contains("unsigned")),
+        "R7-1: unchanged unsigned recipient in reopened draft must remain denied"
+    );
+    w.close_form(&ui);
+    queries.lock().unwrap().clear();
+
+    // (b) Reply to Junk message -> Save draft -> Close -> Reopen via Drafts Edit -> 0 hits even after delete+retype!
+    w.section = "Mail".into();
+    let junk_entries = store.mail(acct, "junkemail", "", 0, false, false, &|| false).unwrap();
+    w.present(junk_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
+    let rec_j = store.record(acct, "Mail", "m-r7-01-junk").unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_j, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    let draft_job_j = w.submit("Save draft", &ui).unwrap().expect("junk draft job");
+    let saved_j = crate::jobs::execute(&store, acct, draft_job_j).unwrap();
+    let draft_id_j = saved_j["id"].as_str().unwrap().to_owned();
+    w.close_form(&ui);
+
+    w.section = "Drafts".into();
+    let draft_rec_j = store.record(acct, "drafts", &draft_id_j).unwrap();
+    w.present(
+        vec![crate::store::Entry {
+            id: draft_id_j,
+            title: "Re: Junk draft test".into(),
+            subtitle: "spam@example.test".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.detail_arrived(u64::MAX, 0, draft_rec_j, &ui).unwrap();
+    let _ = loader.take_observed_submissions();
+
+    let _ = w.command("Edit", &ui).unwrap();
+    let subs_j = loader.take_observed_submissions();
+    assert!(
+        subs_j
+            .iter()
+            .filter(|(_, addr, _)| addr == "spam@example.test")
+            .all(|(_, _, pol)| !pol.allows_photo()),
+        "R7-1 (P1): reopening saved reply to Junk message must restore junk denial before first request; saw {subs_j:?}"
+    );
+    // Even deleting and retyping spam@example.test in the reopened draft must stay denied!
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(0, "spam@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R7-1 (P1): junk provenance in reopened draft must survive delete+retype with ZERO remote hits; got {:?}",
+        *queries.lock().unwrap()
+    );
+}
+
+/// Round-7 #2 (P2): Removing a recipient chip clears open autocomplete suggestions, and
+/// `pick_autocomplete` checks the active query token so a stale selection can never pop
+/// or overwrite an existing recipient.
+#[test]
+fn r7_02_remove_recipient_clears_autocomplete_and_stale_pick_preserves_recipients() {
+    use slint::Model;
+    ensure_headless_slint();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r7-02";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    let _ = w.command("Compose", &ui).unwrap();
+
+    // 1. Open autocomplete while typing `ca` after two recipients, then remove `bob@example.test`.
+    w.edit_field(0, "alice@example.test, bob@example.test, ca".into(), &ui);
+    w.refresh_recipient_chips(&ui);
+    w.set_autocomplete(0, vec![("Carol".into(), "carol@example.test".into())], &ui);
+    assert_eq!(ui.get_autocomplete_field(), 0);
+    assert_eq!(ui.get_autocomplete_items().row_count(), 1);
+
+    w.remove_recipient(0, "bob@example.test", &ui);
+    assert_eq!(
+        ui.get_autocomplete_field(),
+        -1,
+        "R7-2: removing a recipient chip must clear open autocomplete suggestions"
+    );
+    assert_eq!(ui.get_autocomplete_items().row_count(), 0);
+    assert_eq!(w.fields[0].value.as_str(), "alice@example.test, ca");
+
+    // A stale `pick_autocomplete` arriving after chip removal must be a no-op (never pops Alice!).
+    w.pick_autocomplete(0, "carol@example.test", &ui);
+    assert_eq!(
+        w.fields[0].value.as_str(),
+        "alice@example.test, ca",
+        "R7-2: stale pick_autocomplete after chip removal must not mutate recipients"
+    );
+
+    // 2. If the field text changes out from under open suggestions (e.g. trailing token is now
+    // a completed recipient `bob@example.test` instead of query `ca`), `pick_autocomplete` must
+    // close stale suggestions without popping `bob@example.test`!
+    w.edit_field(0, "alice@example.test, ca".into(), &ui);
+    w.set_autocomplete(0, vec![("Carol".into(), "carol@example.test".into())], &ui);
+    w.edit_field(0, "alice@example.test, bob@example.test".into(), &ui);
+    w.pick_autocomplete(0, "carol@example.test", &ui);
+    assert_eq!(
+        w.fields[0].value.as_str(),
+        "alice@example.test, bob@example.test",
+        "R7-2: pick_autocomplete with mismatched active query must NOT pop an existing recipient"
+    );
+    assert_eq!(ui.get_autocomplete_field(), -1);
+
+    // 3. Normal pick with matching active query `ca` replaces ONLY `ca` with `carol@example.test`.
+    w.edit_field(0, "alice@example.test, ca".into(), &ui);
+    w.set_autocomplete(0, vec![("Carol".into(), "carol@example.test".into())], &ui);
+    w.pick_autocomplete(0, "carol@example.test", &ui);
+    assert_eq!(
+        w.fields[0].value.as_str(),
+        "alice@example.test, carol@example.test",
+        "R7-2: matching active query must replace only the query token"
+    );
+}
+
+/// Round-7 #5 (P3): While a Reply/Forward source message's verdict is still pending/unknown,
+/// the pending source policy acts as the floor for its addresses in ANY compose field —
+/// even if removed, retyped, or moved to Cc/Bcc — until a verdict settles.
+#[test]
+fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [15, 160, 140]);
+    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let qs = queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            qs.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r7-05"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r7-05/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r7-05";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Two un-enriched Outlook messages (held/pending verdict until enrichment settles).
+    store
+        .ingest(
+            acct,
+            "m-r7-pend-warn",
+            json!({
+                "folder": "inbox",
+                "remote": "r-r7-pend-warn",
+                "subject": "Pending warn",
+                "from": {"emailAddress": {"name": "Pending Warn", "address": "pending-warn@example.test"}},
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "Pending"},
+                "internetMessageId": "<m-r7-pend-warn@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r7-pend-ok",
+            json!({
+                "folder": "inbox",
+                "remote": "r-r7-pend-ok",
+                "subject": "Pending ok",
+                "from": {"emailAddress": {"name": "Pending Ok", "address": "pending-ok@example.test"}},
+                "receivedDateTime": "2026-06-12T10:05:00Z",
+                "body": {"content": "Pending"},
+                "internetMessageId": "<m-r7-pend-ok@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    // (a) Reply to pending `m-r7-pend-warn`, delete+retype in To, AND move to Cc/Bcc -> ZERO /users hits!
+    let idx_w = entries.iter().position(|e| e.id == "m-r7-pend-warn").unwrap();
+    let rec_w = store.record(acct, "Mail", "m-r7-pend-warn").unwrap();
+    w.detail_arrived(u64::MAX, idx_w, rec_w, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    let _ = loader.take_observed_submissions();
+
+    // Retype in To (field 0)
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(0, "pending-warn@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    // Move to Cc (field 1) and Bcc (field 2)
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(1, "pending-warn@example.test".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.edit_field(2, "pending-warn@example.test".into(), &ui);
+    w.note_compose_recipient_edited(2);
+    w.refresh_recipient_chips(&ui);
+
+    let subs = loader.take_observed_submissions();
+    assert!(
+        subs.iter()
+            .filter(|(_, a, _)| a == "pending-warn@example.test")
+            .all(|(_, _, p)| !p.allows_photo()),
+        "R7-5: retyping or moving a pending-source address must keep it held in every field; saw {subs:?}"
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R7-5: mock server must see ZERO /users hits while source is pending; got {:?}",
+        *queries.lock().unwrap()
+    );
+
+    // Late Warn arrives -> address in Cc/Bcc stays permanently denied even after further edits!
+    crate::pictures::apply_late_warning_without_layout(
+        &mut w,
+        &ui,
+        "pending-warn@example.test",
+        crate::pictures::BlockReason::AuthFailure,
+        crate::pictures::Judgement {
+            decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
+            detail: None,
+            authorship: crate::pictures::Authorship::Failed,
+        },
+        serde_json::Map::new(),
+    );
+    w.edit_field(1, "pending-warn@example.test".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R7-5: after late Warn, moved pending-source address must stay permanently denied"
+    );
+    w.close_form(&ui);
+
+    // (b) Reply to pending `m-r7-pend-ok`, move to Cc -> 0 hits while pending -> late Signed releases it!
+    let idx_ok = entries.iter().position(|e| e.id == "m-r7-pend-ok").unwrap();
+    let rec_ok = store.record(acct, "Mail", "m-r7-pend-ok").unwrap();
+    w.detail_arrived(u64::MAX, idx_ok, rec_ok, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(1, "pending-ok@example.test".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(queries.lock().unwrap().is_empty());
+
+    crate::pictures::apply_policy_headers(
+        &mut w.selected,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    w.on_policy_enrichment_settled(&ui, true);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().iter().any(|q| q.contains("pending-ok")),
+        "R7-5: once source settles as Signed, moved address in Cc is released to fetch; got {:?}",
+        *queries.lock().unwrap()
+    );
+}
+
+/// Round-7 #6 (P3): Toggling "Show contact photos" off and on repeatedly while an
+/// enrichment fetch is already in flight for the open message must NOT spawn a second
+/// duplicate enrichment request.
+#[test]
+fn r7_06_toggling_photos_off_and_on_does_not_spawn_duplicate_enrichment() {
+    ensure_headless_slint();
+    let header_hits = Arc::new(AtomicUsize::new(0));
+    let hh = header_hits.clone();
+    let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+    let arr = arrived.clone();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let rel = release.clone();
+    let server = MockServer::start(move |_method, path, _| {
+        if path == "/v1.0/me/messages/r-r7-06" {
+            hh.fetch_add(1, Ordering::SeqCst);
+            {
+                let (lk, cv) = &*arr;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (lk, cv) = &*rel;
+                let guard = lk.lock().unwrap();
+                let _ = cv.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+            }
+            return BinaryReply::json_ok(json!({
+                "id": "r-r7-06",
+                "internetMessageHeaders": [
+                    {
+                        "name": "Authentication-Results",
+                        "value": "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                    }
+                ]
+            }));
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r7-06";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r7-06",
+            json!({
+                "folder": "inbox",
+                "remote": "r-r7-06",
+                "subject": "Inflight dedup",
+                "from": {"emailAddress": {"name": "Nadia", "address": "nadia@example.test"}},
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "No images"},
+                "internetMessageId": "<m-r7-06@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader, true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec = store.record(acct, "Mail", "m-r7-06").unwrap();
+    w.show_detail(0, rec, &ui).unwrap();
+
+    // Wait until the first enrichment request reaches the mock Graph server.
+    {
+        let (lk, cv) = &*arrived;
+        let guard = lk.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |seen| !*seen)
+            .unwrap();
+        assert!(*guard, "R7-6: first enrichment request did not start");
+    }
+
+    // Toggle contact photos OFF -> ON -> OFF -> ON while enrichment #1 is still in flight!
+    w.set_show_contact_photos(false, &ui);
+    w.set_show_contact_photos(true, &ui);
+    w.set_show_contact_photos(false, &ui);
+    w.set_show_contact_photos(true, &ui);
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Release the mock server and wait for evidence to persist.
+    {
+        let (lk, cv) = &*release;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store.record(acct, "Mail", "m-r7-06").unwrap()["policyEvidenceVersion"].as_u64()
+        != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "R7-6: first enrichment did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        header_hits.load(Ordering::SeqCst),
+        1,
+        "R7-6: toggling photos off/on while enrichment is in flight must NOT start a second fetch"
     );
 }

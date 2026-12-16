@@ -1239,7 +1239,7 @@ export component Desktop inherits Window {
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
-                    ScrollView { content-width:self.width;vertical-stretch:1;
+                    list-scroll := ScrollView { content-width:self.width;vertical-stretch:1;
                         changed content-y => { root.list-viewport(-self.content-y, self.visible-height); }
                         changed visible-height => { root.list-viewport(-self.content-y, self.visible-height); }
                         // Keeps a row moved to with the keyboard in view.
@@ -2545,7 +2545,7 @@ export component Desktop inherits Window {
         Rectangle { width:min(580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
                 Label{text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
-                ScrollView {content-width:self.width;vertical-stretch:1;
+                form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}

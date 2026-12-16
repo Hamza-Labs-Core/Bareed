@@ -4313,7 +4313,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let revision = draft["revision"].clone();
             if op == "draft" {
                 if config["provider"] == "proton-native" {
-                    let saved = match call(s, &config, json!({"op":"draft","body":draft})) {
+                    let mut outbound = draft.clone();
+                    if let Some(obj) = outbound.as_object_mut() {
+                        obj.remove("avatarProvenance");
+                    }
+                    let saved = match call(s, &config, json!({"op":"draft","body":outbound})) {
                         Ok(v) => v,
                         Err(e) => {
                             return Ok(
@@ -4332,10 +4336,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let result = if local {
                 json!({"ok":true})
             } else {
+                let mut outbound = draft.clone();
+                if let Some(obj) = outbound.as_object_mut() {
+                    obj.remove("avatarProvenance");
+                }
                 match Transport::open(
                     s,
                     &config,
-                    json!({"op":"send","body":draft,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
+                    json!({"op":"send","body":outbound,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
                 ) {
                     Ok(mut t) => t
                         .read()

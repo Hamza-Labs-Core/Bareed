@@ -1632,6 +1632,11 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |field_idx, addr| {
             if let Some(ui) = weak.upgrade() {
+                AUTOCOMPLETE.with(|c| {
+                    if let Some(worker) = c.borrow().as_ref() {
+                        worker.clear();
+                    }
+                });
                 with_state(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
             }
         }

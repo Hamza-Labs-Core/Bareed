@@ -3970,6 +3970,45 @@ pub(crate) fn spawn_policy_headers_enrichment_for_detail(
     )
 }
 
+#[cfg(test)]
+type PolicySettlementCb = Box<dyn FnOnce(&mut crate::workspace::Workspace, &Desktop) + Send>;
+
+#[cfg(test)]
+static POLICY_SETTLEMENT_SINKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<usize, mpsc::Sender<PolicySettlementCb>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct PolicySettlementSinkGuard {
+    store_ptr: usize,
+}
+
+#[cfg(test)]
+impl Drop for PolicySettlementSinkGuard {
+    fn drop(&mut self) {
+        POLICY_SETTLEMENT_SINKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.store_ptr);
+    }
+}
+
+/// Captures the exact production UI-thread settlement closures emitted by
+/// `spawn_policy_headers_fetch` for `store` when running under Slint's headless
+/// `init_no_event_loop()` test backend (where `upgrade_in_event_loop` has no loop).
+#[cfg(test)]
+pub(crate) fn install_policy_settlement_sink_for_test(
+    store: &Arc<Store>,
+) -> (mpsc::Receiver<PolicySettlementCb>, PolicySettlementSinkGuard) {
+    let store_ptr = Arc::as_ptr(store) as usize;
+    let (tx, rx) = mpsc::channel();
+    POLICY_SETTLEMENT_SINKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(store_ptr, tx);
+    (rx, PolicySettlementSinkGuard { store_ptr })
+}
+
 /// Starts the fetch and reports whether it started. `held` is the warning a
 /// first look found and is holding back for these headers; it is shown if
 /// they do not arrive within [`EVIDENCE_HOLD`] or cannot be fetched.
@@ -3994,22 +4033,61 @@ fn spawn_policy_headers_fetch(
     held: Option<WarningDetail>,
 ) -> bool {
     static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    struct Slot;
+    static POLICY_INFLIGHT: std::sync::LazyLock<
+        Mutex<std::collections::HashSet<(usize, String, String)>>,
+    > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+    struct Slot {
+        key: (usize, String, String),
+    }
     impl Drop for Slot {
         fn drop(&mut self) {
+            POLICY_INFLIGHT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
             POLICY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    if epoch.load(Ordering::Acquire) != generation
-        || POLICY_ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
-            .is_err()
-    {
+    if epoch.load(Ordering::Acquire) != generation {
         return false;
     }
-    let slot = Slot;
+    let store_ptr = Arc::as_ptr(&store) as usize;
+    let inflight_key = (store_ptr, account.clone(), id.clone());
+    {
+        let mut inflight = POLICY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if inflight.contains(&inflight_key) {
+            return false;
+        }
+        if POLICY_ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
+            .is_err()
+        {
+            return false;
+        }
+        inflight.insert(inflight_key.clone());
+    }
+    let slot = Slot { key: inflight_key };
     std::thread::Builder::new().spawn(move || {
         let _slot = slot;
+        let settle_ui = ui.clone();
+        let dispatch_settlement =
+            move |settle: Box<dyn FnOnce(&mut crate::workspace::Workspace, &Desktop) + Send>| {
+                #[cfg(test)]
+                {
+                    let tx = POLICY_SETTLEMENT_SINKS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&store_ptr)
+                        .cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(settle);
+                        return;
+                    }
+                }
+                let _ = settle_ui.upgrade_in_event_loop(move |ui| {
+                    crate::with_state(|w| settle(w, &ui));
+                });
+            };
         let mut held = held;
         let was_held = held.is_some();
         let (answered, answer) = mpsc::channel();
@@ -4066,20 +4144,18 @@ fn spawn_policy_headers_fetch(
                     detail,
                 );
             }
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            dispatch_settlement(Box::new(move |w, ui| {
                 if epoch.load(Ordering::Acquire) != generation {
                     return;
                 }
-                crate::with_state(|w| {
-                    if w.current().id == account
-                        && w.selected_id() == id
-                        && w.section == "Mail"
-                        && !w.detail_pending()
-                    {
-                        w.on_policy_enrichment_settled(&ui, false);
-                    }
-                });
-            });
+                if w.current().id == account
+                    && w.selected_id() == id
+                    && w.section == "Mail"
+                    && !w.detail_pending()
+                {
+                    w.on_policy_enrichment_settled(ui, false);
+                }
+            }));
             return;
         };
         let mut refreshed = policy_input_from_map(
@@ -4132,75 +4208,73 @@ fn spawn_policy_headers_fetch(
             let ver = version(&picture_html, &blocks);
             Some((reason, verdict, ver, structured, blocks))
         });
-        let _ = ui.upgrade_in_event_loop(move |ui| {
+        dispatch_settlement(Box::new(move |w, ui| {
             if epoch.load(Ordering::Acquire) != generation {
                 return;
             }
-            crate::with_state(|w| {
-                if w.current().id != account
-                    || w.selected_id() != id
-                    || w.section != "Mail"
-                    || w.detail_pending()
-                {
+            if w.current().id != account
+                || w.selected_id() != id
+                || w.section != "Mail"
+                || w.detail_pending()
+            {
+                return;
+            }
+            let same_pictures = picture_epoch.load(Ordering::Acquire) == picture_generation;
+            if same_pictures {
+                if let Some((reason, verdict, ver, structured, blocks)) = tightened_render {
+                    install_with_banner(
+                        w,
+                        ui,
+                        BannerState {
+                            blocked: true,
+                            trusted: false,
+                            known_sender: !sender.is_empty(),
+                            sender,
+                            block_reason: Some(reason),
+                            detail: verdict.detail,
+                            authorship: verdict.authorship,
+                            is_junk: false,
+                            failed_pictures: false,
+                            enriched_policy: Some(Value::Object(reconciled)),
+                            enrichment_pending: false,
+                        },
+                        ver,
+                        structured,
+                        blocks,
+                    );
                     return;
                 }
-                let same_pictures = picture_epoch.load(Ordering::Acquire) == picture_generation;
-                if same_pictures {
-                    if let Some((reason, verdict, ver, structured, blocks)) = tightened_render {
-                        install_with_banner(
-                            w,
-                            &ui,
-                            BannerState {
-                                blocked: true,
-                                trusted: false,
-                                known_sender: !sender.is_empty(),
-                                sender,
-                                block_reason: Some(reason),
-                                detail: verdict.detail,
-                                authorship: verdict.authorship,
-                                is_junk: false,
-                                failed_pictures: false,
-                                enriched_policy: Some(Value::Object(reconciled)),
-                                enrichment_pending: false,
-                            },
-                            ver,
-                            structured,
-                            blocks,
-                        );
-                        return;
-                    }
-                    if let Some((reason, verdict)) = tightened_warning {
-                        apply_late_warning_without_layout(
-                            w,
-                            &ui,
-                            &sender,
-                            reason,
-                            verdict,
-                            reconciled,
-                        );
-                        return;
-                    }
-                }
-                if let Some(selected) = w.selected.as_object_mut() {
-                    for (k, v) in reconciled {
-                        selected.insert(k, v);
-                    }
-                }
-                if !same_pictures {
+                if let Some((reason, verdict)) = tightened_warning {
+                    apply_late_warning_without_layout(
+                        w,
+                        ui,
+                        &sender,
+                        reason,
+                        verdict,
+                        reconciled,
+                    );
                     return;
                 }
-                if release {
-                    // The headers are cached now, so reading the message again
-                    // judges it in full and loads what it may.
-                    w.rejudge_pictures(&ui);
-                } else {
-                    if let Some(authorship) = note {
-                        set_authorship_note(&ui, &authorship, &sender);
-                    }
-                    w.on_policy_enrichment_settled(&ui, true);
+            }
+            if let Some(selected) = w.selected.as_object_mut() {
+                for (k, v) in reconciled {
+                    selected.insert(k, v);
                 }
-            });
-        });
+            }
+            if !same_pictures {
+                return;
+            }
+            if release {
+                // The headers are cached now, so reading the message again
+                // judges it in full and loads what it may.
+                w.rejudge_pictures(ui);
+            } else {
+                if let Some(authorship) = note {
+                    set_authorship_note(ui, &authorship, &sender);
+                }
+                w.on_policy_enrichment_settled(ui, true);
+            }
+        }));
     })
     .is_ok()
 }
