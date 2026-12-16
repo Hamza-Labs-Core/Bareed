@@ -590,9 +590,29 @@ impl Map {
     /// box holds words that are not of a link.
     pub(crate) fn linked_marks(item: &Item, leaf: &Leaf, shaped: &mut Shaped) -> Vec<[f32; 4]> {
         let run = Run::new(item, leaf, shaped, &mut Links::default());
+        // The space a line is broken at hangs past the end of the line,
+        // and so past the box of the run: it is no word of the link.
+        let mut hangs = vec![false; run.chars.len()];
+        let mut next: Option<u32> = None;
+        for (k, c) in run.chars.iter().enumerate().rev() {
+            if c.c.is_whitespace() {
+                hangs[k] = next != Some(c.line);
+            } else {
+                next = Some(c.line);
+            }
+        }
         let mut out = Vec::new();
         for (_, from, to) in run.linked() {
-            run.marks(from, to, f32::NEG_INFINITY, f32::INFINITY, &mut out);
+            let mut k = from;
+            while k < to {
+                if hangs[k] {
+                    k += 1;
+                    continue;
+                }
+                let end = (k..to).find(|&e| hangs[e]).unwrap_or(to);
+                run.marks(k, end, f32::NEG_INFINITY, f32::INFINITY, &mut out);
+                k = end;
+            }
         }
         out
     }

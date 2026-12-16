@@ -43,6 +43,14 @@ Run 49811000215 built the tests and ran them on Ubuntu: 1390 passed and one fail
 |---|---|---|---|
 | `fourteenth_08_a_message_too_long_to_read_is_held_only_for_links_and_only_from_a_stranger`, `src/pictures.rs:7522` | `(Block(LinkDomainMismatch), Some(Unchecked))` where `(Allow, None)` was expected | **Wrong test expectation.** The test called a message the reader's own because its folder has the role `sent`. `main` at v0.6.38 made that rule stricter, and the merge keeps it: mail is the reader's own only when the reader wrote it (`own_sender`) and the server or the provider, not the folder's name, says the folder is Sent, Drafts or Outbox. The fixture said neither, so the policy held its unread links, as it should for a stranger's message in a folder merely called Sent. | No code changed. The fixture now says `own_sender: true` and `RoleSource::Provider` and is allowed; two cases are added, one with the role taken from the name and one from another sender, and both must be held. |
 
+### The run of `d918f63`
+
+Run 49813955941 was green on Ubuntu and macOS and failed one test on Windows, of 1409. It was a test of this branch, not the lock on a folder that the update test sometimes meets there.
+
+| Test | Measured | Cause | Change |
+|---|---|---|---|
+| `twenty_fifth_3_the_surface_behind_a_dimmed_link_follows_its_lines`, `src/pictures/mail.rs:5295` | `a surface 226.3125x24 at 128.32031,28 is out of its run 324x72 at 28,28`: the surface of the first line ends at 354.6, the run at 352 | **A fault of the code.** A link that goes over the end of a line has, as its last character on that line, the space the line is broken at. That space hangs past the end of the line and is given its width all the same, and the surface took it in. With the font of Windows the line is nearly full, so the surface went 2.6 out of the run; with those of the other two it stayed inside by chance. | `Map::linked_marks` in `select.rs` leaves out white space that has no word after it on its line. The test is as it was. |
+
 ### Limits that are known and stay
 
 - A link that has words in a run painted plain is never cleared by that run: only what lies over it is known, not which of its words are the link's.
