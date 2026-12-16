@@ -2858,15 +2858,23 @@ mod shown {
         // pixel high, letters one pixel wide or drawn over each other, a picture with only a
         // height, and a box no wider than its `max-width`.
         let cover_of = |pull: &str| format!(r##"<div style="{pull};width:300px;height:26px;background:#ffffff"></div>"##);
+        let inline = r##"<span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##;
         let cells = |n: usize| format!(r#"<table cellpadding="0" cellspacing="0"><tr>{}</tr></table>"#, r#"<td width="150" height="300" style="width:150px;height:300px">&nbsp;</td>"#.repeat(n));
         let shapes = [
-            // The paragraph ends 290 under the line of the link, give or take a line: the cover is pulled up that far.
-            ("a long paragraph", format!("{} {}", "word ".repeat(200), cover_of("margin-top:-290px"))),
+            // The paragraph ends 240 to 300 under the line of the link, by the font of the
+            // machine: a cover as high as 400, pulled up by its own height, reaches from its
+            // end to past its first line on every one of them.
+            ("a long paragraph", format!(r##"{} <div style="margin-top:-400px;width:300px;height:400px;background:#ffffff"></div>"##, "word ".repeat(200))),
             ("two cells side by side", format!("{}{}", cells(2), cover_of("margin-top:-330px"))),
             ("four cells side by side", format!("{}{}", cells(4), cover_of("margin-top:-330px"))),
-            ("lines one pixel high", format!(r#"<span style="font-size:1px;line-height:1px">{}</span>{}"#, "<br>".repeat(20), cover_of("margin-top:-40px"))),
-            ("letters one pixel wide", format!(r##"<span style="font-size:1px">{}</span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##, "w".repeat(100))),
-            ("letters over each other", format!(r##"<span style="letter-spacing:-6px">{}</span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##, "w".repeat(60))),
+            // Twenty lines of one pixel are boxes of that height. A line break in a cell
+            // whose lines are 20 high is a line of 20, whatever the span around it says.
+            ("lines one pixel high", format!("{}{}", r#"<div style="height:1px;font-size:1px;line-height:1px"></div>"#.repeat(20), cover_of("margin-top:-40px"))),
+            // Forty letters at one pixel are some 30 wide, and the cover is pulled back 60.
+            ("letters one pixel wide", format!(r#"<span style="font-size:1px">{}</span>{inline}"#, "w".repeat(40))),
+            // Six letters, each drawn 6 nearer the one before it, are some 40 wide. They are
+            // a box of their own: the space between letters is that of the run they are in.
+            ("letters over each other", format!(r#"<span style="display:inline-block;letter-spacing:-6px">{}</span>{inline}"#, "w".repeat(6))),
             ("a picture with only a height", r##"<img height="20" src="cid:none"><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##.to_owned()),
             ("a box no wider than its max-width", r##"<span style="display:inline-block;width:400px;max-width:4px;height:20px"></span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##.to_owned()),
         ];
@@ -2878,7 +2886,7 @@ mod shown {
             let link = all.iter().find(|i| i.kind == 6 && i.label == "www.bank-example.com.x.io").unwrap_or_else(|| panic!("{what}: the link is on the page"));
             // The painted boxes that are no link, as the pane draws them at this width.
             let over = all.iter().any(|i| {
-                i.kind == 0 && i.link.is_empty() && i.w >= 20. && i.w <= 300.5 && (i.h - 20.).abs() < 6.5 && i.x < link.x + link.w && link.x < i.x + i.w && i.y < link.y + link.h && link.y < i.y + i.h
+                i.kind == 0 && i.link.is_empty() && i.w >= 20. && i.w <= 300.5 && i.h >= 13.5 && i.h <= 400.5 && i.x < link.x + link.w && link.x < i.x + i.w && i.y < link.y + link.h && link.y < i.y + i.h
             });
             let known = anchors(&html).unwrap()[0].overlapped;
             // The fixture has to do what it is there for: a shape whose cover is drawn

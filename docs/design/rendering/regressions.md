@@ -61,6 +61,22 @@ The run of `cfa996d`, 49733156923, failed with two tests on every system and a t
 | `mail::twentieth::twentieth_03_*` | **Wrong test expectation.** By the standard the paragraph is centred, and the test asked that the run be told as centred text (`align == 1`). A run that fits on one line is a word on a centred line: it has `align` 0 and stands in the middle. Measured: `align` 0 | The test asks where the words are: in the middle of a column from 182 to 718 |
 | `mail::tests::the_largest_newsletter_*` (Windows only, since round 19) | **A fault of the code.** A copy over the limit is refused only after it was read for crowded tags, and reading 1.5 MB took 57 ms on Windows where the test allows 50. Round 19 brought it and nobody had looked at the Windows log | What each byte does to each state of a tag is worked out once and looked up (`crowded_starts`): the same reckoning, without a branch for every state of every byte. Not measured here |
 
+The run of `7f7955a`, 49739380761, failed with one test on every system: `fifteenth_08` again, now naming six shapes at once. The other two failures of the run before were gone, the Windows one among them: reading a long copy for crowded tags is under its 50 ms there.
+
+The six shapes had one cause in the code and three wrong fixtures. None of them was a covered link passed over: in each the pane drew the cover where the layout said, away from the link.
+
+| Shape | Measured (Ubuntu / Windows / macOS) | Cause | What was done |
+|-------|--------------------------------------|-------|---------------|
+| a long paragraph | cover at y 311 / 271 / 251, link at y 11 | **A fault of the code.** A block's margin below nothing was dropped: margins that meet were joined by taking the larger, so a pull upwards counted as none. | Margins are joined as CSS says: the larger of two that push, the deeper of two that pull, the sum of one of each. The fixture's cover is now 400 high and pulled up 400, since the paragraph ends a line or three higher or lower by the machine's font. |
+| two cells side by side | cover at y 331 on all three | The same fault. | The code fix alone: the cover pulled up 330 is drawn at y 1 to 27, over the link at 11 to 31. |
+| four cells side by side | cover at y 331 on all three | The same fault. | The same. |
+| lines one pixel high | cover at y 411 on all three | The same fault, and a **wrong test expectation**: twenty `<br>` in a span of `line-height:1px` are twenty lines of 20, since a line is never lower than the strut of the cell it is in. The layout was right, and 400 is what a browser gives. | The twenty lines are now twenty boxes one pixel high, and the cover is pulled up 40 over them. |
+| letters one pixel wide | cover from x 302 / 257 / 240, link ends at 280 / 245 / 225 | **Wrong test expectation.** A hundred letters at one pixel are 82 / 72 / 76 wide, more than the 60 the cover is pulled back. | Forty letters, some 30 wide. |
+| letters over each other | page scaled to 0.72 / 0.82 / 0.86, cover on the second line | **Wrong test expectation, and a limit of the layout it showed.** The sixty letters were drawn 10 to 12 apart and not 6 nearer: the space between letters is that of the run, and a span in the middle of a run does not change it. Unbroken, they were wider than the page. | Six letters in a box of their own, which is a run of its own. The limit stays and is written here: `letter-spacing` on a span inside a run of other text is not drawn. Parting a run there is not safe to do unseen, since a run that does not fit its line is set as lines of its own. |
+
+"a picture with only a height" and "a box no wider than its max-width" covered their links as written.
+
+
 ## Twentieth review — Outlook parity
 
 The reader put two newsletters beside new Outlook, one from a social network and one from a games shop, and said Bareed was still bad beside it. Their screenshots were looked at and are not in the repository; the two fixtures, `mail::SOCIAL` and `mail::GAMES`, are written for this round and carry made-up names only. The build the reader compared was the released one, with the renderer of `main`; some of what they saw was already different on this branch, and is said so below.

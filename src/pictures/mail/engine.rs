@@ -223,6 +223,18 @@ fn px(len: Len) -> f32 {
     }
 }
 
+/// Two margins that meet are one: the larger of two that push apart, the
+/// deeper of two that pull together, and the sum of one of each.
+fn joined(a: f32, b: f32) -> f32 {
+    if a >= 0. && b >= 0. {
+        a.max(b)
+    } else if a < 0. && b < 0. {
+        a.min(b)
+    } else {
+        a + b
+    }
+}
+
 fn floated(node: &Node, leaves: &[Leaf]) -> bool {
     match node {
         Node::Box(el) => el.style.float != 0,
@@ -616,8 +628,8 @@ impl<'a> Engine<'a> {
         let placed = Placed {
             w: content + extra,
             h: height + vertical,
-            mt: px(s.margin[0]).max(flowed.top),
-            mb: px(s.margin[2]).max(flowed.bottom),
+            mt: joined(px(s.margin[0]), flowed.top),
+            mb: joined(px(s.margin[2]), flowed.bottom),
             baseline: flowed.baseline.map(|y| y + b[0] + s.padding[0]),
             empty: flowed.empty && vertical == 0. && height == 0.,
         };
@@ -660,10 +672,11 @@ impl<'a> Engine<'a> {
         // Advance past a child and fold its margins into the flow.
         let mut place = |engine: &mut Self, from: usize, x: f32, p: Placed, y: &mut f32, out: &mut Flowed| {
             if p.empty {
-                pending = pending.max(p.mt).max(p.mb);
+                pending = joined(joined(pending, p.mt), p.mb);
                 return;
             }
-            let gap = pending.max(p.mt);
+            // A margin below nothing pulls the box up over what is before it.
+            let gap = joined(pending, p.mt);
             if !started && top {
                 out.top = gap;
             } else {
@@ -788,7 +801,8 @@ impl<'a> Engine<'a> {
         } else {
             y += pending;
         }
-        out.h = y;
+        // What is pulled up past the top of its box leaves the box no height below nothing.
+        out.h = y.max(0.);
         out
     }
 
