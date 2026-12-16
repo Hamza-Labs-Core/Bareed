@@ -8974,7 +8974,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r6_main_rules_view_shows_expandable_details_on_connection_error() {
         let slint = include_str!("ui/desktop.slint");
         let bar_start = slint.find(r#"if root.profile-loaded && root.status!="" && root.form=="" && !root.cat-manage-open:"#).unwrap();
-        let bar_end = slint[bar_start..].find("if root.flyout.length").unwrap() + bar_start;
+        let bar_end = slint[bar_start..].find("menu := RibbonMenu").unwrap() + bar_start;
         let main_bar = &slint[bar_start..bar_end];
         assert!(
             main_bar.contains("status-details"),
