@@ -86,7 +86,6 @@ component VerifiedBadge inherits Rectangle {
     in property <length> badge-size: 14px;
     in property <color> ring-color: Colors.paper;
     callback clicked;
-    callback tip-shown;
     property <int> tip-req: -1;
     property <bool> tip-active: badge-hit.has-hover || root.focused;
     property <string> tip-text: root.org != "" ? @tr("Verified brand: {}", root.org) : @tr("Verified sender");
@@ -125,6 +124,7 @@ component VerifiedBadge inherits Rectangle {
     changed reanchor => {
         if (root.focused && root.shown && !badge-hit.has-hover) {
             root.schedule-tip();
+            tip-delay.restart();
         }
     }
     changed tip-text => {
@@ -145,7 +145,6 @@ component VerifiedBadge inherits Rectangle {
                 Tips.center = root.absolute-position.x + root.width / 2;
                 Tips.top = root.absolute-position.y;
                 Tips.bottom = root.absolute-position.y + root.height;
-                root.tip-shown();
             }
         }
     }
@@ -2071,7 +2070,6 @@ export component Desktop inherits Window {
                                             badge-size: 16px;
                                             ring-color: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : Colors.paper;
                                             clicked => { root.kb-nav = false; Tips.dismiss-badge(1); if (root.thread-focus >= 0) { root.thread-pick(root.thread-focus); } }
-                                            tip-shown => { readerscroll.focus-scrolling = false; }
                                         }
                                     }
                                     VerticalLayout { spacing:6px; horizontal-stretch: 1;
@@ -2125,7 +2123,6 @@ export component Desktop inherits Window {
                                             badge-size: 16px;
                                             ring-color: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : Colors.paper;
                                             clicked => { root.kb-nav = false; Tips.dismiss-badge(1); if (root.thread-focus >= 0) { root.thread-pick(root.thread-focus); } }
-                                            tip-shown => { readerscroll.focus-scrolling = false; }
                                         }
                                     }
                                 }
