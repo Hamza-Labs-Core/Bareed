@@ -4034,10 +4034,10 @@ fn spawn_policy_headers_fetch(
 ) -> bool {
     static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static POLICY_INFLIGHT: std::sync::LazyLock<
-        Mutex<std::collections::HashSet<(usize, String, String)>>,
+        Mutex<std::collections::HashSet<(usize, String, String, u64)>>,
     > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
     struct Slot {
-        key: (usize, String, String),
+        key: (usize, String, String, u64),
     }
     impl Drop for Slot {
         fn drop(&mut self) {
@@ -4052,7 +4052,7 @@ fn spawn_policy_headers_fetch(
         return false;
     }
     let store_ptr = Arc::as_ptr(&store) as usize;
-    let inflight_key = (store_ptr, account.clone(), id.clone());
+    let inflight_key = (store_ptr, account.clone(), id.clone(), generation);
     {
         let mut inflight = POLICY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         if inflight.contains(&inflight_key) {

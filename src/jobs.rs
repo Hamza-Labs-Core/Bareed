@@ -130,8 +130,26 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     }
 }
 
-/// A running provider job: `bareed-desktop --provider` speaking
-/// newline-delimited JSON. Unit tests run the same code on a thread.
+#[test]
+fn provider_wait_preserves_cancel_and_refresh_polling() {
+    let ms = Duration::from_millis;
+    assert_eq!(provider_wait(ms(500), true, true), ms(100));
+    assert_eq!(provider_wait(ms(500), true, false), ms(100));
+    assert_eq!(provider_wait(ms(500), false, true), ms(200));
+    assert_eq!(provider_wait(ms(500), false, false), ms(500));
+    assert_eq!(provider_wait(ms(30), true, true), ms(30));
+}
+
+fn provider_wait(remaining: Duration, cancelable: bool, interruptible: bool) -> Duration {
+    if cancelable { remaining.min(Duration::from_millis(100)) }
+    else if interruptible { remaining.min(Duration::from_millis(200)) }
+    else { remaining }
+}
+
+thread_local! { static REFRESH_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) fn set_refresh_worker(refresh:bool) { REFRESH_WORKER.set(refresh); }
+
+/// A running provider job speaking newline-delimited JSON.
 struct Transport<'a> {
     store: &'a Store,
     account: String,
@@ -308,11 +326,14 @@ impl<'a> Transport<'a> {
             if remaining.is_zero() {
                 return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
             }
-            // Dropping Transport kills the child even when blocked on network I/O.
-            let wait = if let Some(token) = cancel {
-                token.check()?;
-                remaining.min(Duration::from_millis(100))
-            } else { remaining };
+            // Poll cancellation even while refreshing credentials. An update
+            // alone must not interrupt an in-flight token exchange and commit.
+            let interruptible = REFRESH_WORKER.get() && refresh_guard.is_none();
+            if let Some(token) = cancel { token.check()?; }
+            if interruptible && crate::updating() {
+                return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
+            }
+            let wait = provider_wait(remaining, cancel.is_some(), interruptible);
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -322,7 +343,7 @@ impl<'a> Transport<'a> {
                     return Err(crate::i18n::tr("The mail provider sent an oversized IPC response.").into());
                 }
                 Ok(IpcLine::Err(e)) => return Err(e.into()),
-                Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_some() => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
                 }

@@ -7930,14 +7930,14 @@ fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_block
         *seen_queries.lock().unwrap()
     );
 
-    // Editing without changing the address keeps its inherited policy; removing & re-typing
-    // a non-junk address releases only that replaced/typed address (Round-6 #3).
+    // Round-8 #1 (P1): unsigned source addresses remain denied even if retyped or moved,
+    // while a genuinely new non-source recipient typed into To fetches cleanly!
     w.note_compose_recipient_edited(0);
     w.refresh_recipient_chips(&ui);
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
         seen_queries.lock().unwrap().is_empty(),
-        "R5-7a / R6-3: unchanged prefilled address must keep inherited policy on field edit"
+        "R5-7a / R8-1: unchanged prefilled address must keep inherited policy on field edit"
     );
     w.edit_field(0, "".into(), &ui);
     w.note_compose_recipient_edited(0);
@@ -7946,12 +7946,25 @@ fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_block
     w.refresh_recipient_chips(&ui);
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
+        seen_queries.lock().unwrap().is_empty(),
+        "R5-7a / R8-1: retyping an unsigned source address must STILL make zero remote lookups"
+    );
+    w.edit_field(0, "unsigned@example.test, colleague@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
         seen_queries
             .lock()
             .unwrap()
             .iter()
-            .any(|q| q.contains("unsigned")),
-        "R5-7a: replacing/re-typing non-junk recipient releases its prefilled policy"
+            .any(|q| q.contains("colleague"))
+            && seen_queries
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|q| !q.contains("unsigned")),
+        "R5-7a / R8-1: newly typed non-source recipient fetches while unsigned source address stays denied"
     );
     w.close_form(&ui);
     seen_queries.lock().unwrap().clear();
@@ -8237,9 +8250,22 @@ fn r5_13_backfill_large_profile_bounded_batch_and_latency() {
     assert!(store.index_brief_policy_in(200, 5, &|| false).unwrap());
     let slice2 = t1.elapsed();
 
+    // Whole-slice budget: 2s locally by default, with an optional env override
+    // (`BAREED_BACKFILL_SLICE_BUDGET_MS`) and a 5s CI margin against runner jitter.
+    let budget_ms: u64 = std::env::var("BAREED_BACKFILL_SLICE_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            if std::env::var_os("CI").is_some() {
+                5_000
+            } else {
+                2_000
+            }
+        });
+    let budget = Duration::from_millis(budget_ms);
     assert!(
-        slice1 < Duration::from_secs(2) && slice2 < Duration::from_secs(2),
-        "R7-7: whole 1,000-brief backfill slice on 50k profile exceeded 2s budget (slice1={slice1:?}, slice2={slice2:?})"
+        slice1 < budget && slice2 < budget,
+        "R7-7 / R8-7: whole 1,000-brief backfill slice on 50k profile exceeded {budget:?} budget (slice1={slice1:?}, slice2={slice2:?})"
     );
     let (total, signed, path_only, failed, junk, sent_unknown) =
         store.count_classified_briefs_breakdown_for_test(acct).unwrap();
@@ -8810,23 +8836,23 @@ fn r6_03_editing_one_recipient_keeps_other_unchanged_prefilled_policies() {
         "R6-3: unchanged prefilled recipients alice & bob MUST NOT fetch when carol is added; got {seen:?}"
     );
 
-    // User removes alice (leaving bob & carol) and then manually re-types alice:
-    // alice was removed & re-typed so alice fetches, while unchanged bob STILL stays denied!
+    // Round-8 #1 (P1): removing & re-typing an unsigned source address (`alice`) OR moving
+    // it to Cc MUST still keep it denied, while typing a new non-source address (`dave`) fetches!
     queries.lock().unwrap().clear();
     w.remove_recipient(0, "alice@example.test", &ui);
     let after_rm = w.fields[0].value.to_string();
-    w.edit_field(0, format!("{after_rm}, alice@example.test").into(), &ui);
+    w.edit_field(0, format!("{after_rm}, alice@example.test, dave@example.test").into(), &ui);
     w.note_compose_recipient_edited(0);
     w.refresh_recipient_chips(&ui);
     assert!(loader.wait_idle(Duration::from_secs(5)));
     let seen2 = queries.lock().unwrap().clone();
     assert!(
-        seen2.iter().any(|q| q.contains("alice")),
-        "R6-3: removed and re-typed non-junk recipient alice must fetch; got {seen2:?}"
+        seen2.iter().any(|q| q.contains("dave")),
+        "R6-3 / R8-1: new non-source recipient dave must fetch; got {seen2:?}"
     );
     assert!(
-        seen2.iter().all(|q| !q.contains("bob")),
-        "R6-3: unchanged prefilled recipient bob must remain denied; got {seen2:?}"
+        seen2.iter().all(|q| !q.contains("alice") && !q.contains("bob")),
+        "R6-3 / R8-1: unsigned source addresses alice (retyped) and bob (unchanged) must BOTH remain denied; got {seen2:?}"
     );
 }
 
@@ -9561,13 +9587,58 @@ fn r7_01_saved_reply_draft_preserves_inherited_restrictions_on_reopen() {
         crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
     let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
     w.set_avatars(loader.clone(), true, &ui);
+    // Pre-seed cached photos in Workspace's UI cache so every P1 assertion proves BOTH:
+    // zero remote lookups AND zero cached photos shown!
+    let cached_av = |name: &str, addr: &str| {
+        ResolvedAvatar::with_photo(
+            AvatarSource::DirectoryPhoto,
+            decode_photo(&dir_png).unwrap(),
+            name,
+            addr,
+        )
+    };
+    w.apply_avatar(acct, "unsigned@example.test", cached_av("Unsigned", "unsigned@example.test"), &ui);
+    w.apply_avatar(acct, "spam@example.test", cached_av("Spam", "spam@example.test"), &ui);
 
-    // (a) Reply to unsigned PathOnly message -> Save draft -> Close -> Reopen via Drafts Edit
+    // (a) Reply to unsigned PathOnly message -> test delete+retype AND move-to-Cc BEFORE save,
+    // then Save draft -> Close -> Reopen via Drafts Edit -> test delete+retype AND move-to-Cc AFTER reopen!
+    use slint::Model;
     let inbox_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     w.present(inbox_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
     let rec_u = store.record(acct, "Mail", "m-r7-01-unsigned").unwrap();
     w.detail_arrived(u64::MAX, 0, rec_u, &ui).unwrap();
     let _ = w.command("Reply", &ui).unwrap();
+    // Before save: delete+retype in To AND separately move to Cc -> 0 hits & 0 cached photos!
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(0, "unsigned@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R8-1 (P1): retyping unsigned source address in To must NOT show cached photo"
+    );
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(1, "unsigned@example.test".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.refresh_recipient_chips(&ui);
+    assert!(
+        ui.get_cc_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R8-1 (P1): moving unsigned source address to Cc must NOT show cached photo"
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R8-1 (P1): retyping or moving unsigned source address before save must make ZERO remote lookups; got {:?}",
+        *queries.lock().unwrap()
+    );
+    // Restore To and save draft.
+    w.edit_field(1, "".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.edit_field(0, "unsigned@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
     let draft_job_u = w.submit("Save draft", &ui).unwrap().expect("draft job");
     let saved_u = crate::jobs::execute(&store, acct, draft_job_u).unwrap();
     let draft_id_u = saved_u["id"].as_str().unwrap().to_owned();
@@ -9605,21 +9676,43 @@ fn r7_01_saved_reply_draft_preserves_inherited_restrictions_on_reopen() {
             .all(|(_, _, pol)| !pol.allows_photo()),
         "R7-1 (P1): reopening saved reply to unsigned message MUST restore source policy before first avatar request; saw {subs_u:?}"
     );
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R7-1 / R8-1 (P1): reopened unsigned reply chip must NOT show cached photo"
+    );
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
         queries.lock().unwrap().is_empty(),
         "R7-1 (P1): reopening saved reply to unsigned message must make ZERO remote lookups; got {:?}",
         *queries.lock().unwrap()
     );
-    // Unchanged prefilled address stays denied even if another recipient is appended.
-    let cur_to = w.fields[0].value.to_string();
-    w.edit_field(0, format!("{cur_to}, colleague@example.test").into(), &ui);
+    // After reopen: delete+retype in To AND separately move to Cc -> still 0 hits & 0 cached photos!
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(0, "unsigned@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo));
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(1, "unsigned@example.test".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.refresh_recipient_chips(&ui);
+    assert!(ui.get_cc_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R8-1 (P1): retyping or moving unsigned address after reopening saved draft must make ZERO remote lookups; got {:?}",
+        *queries.lock().unwrap()
+    );
+    // Appending a genuinely new non-source recipient fetches ONLY the new recipient.
+    w.edit_field(0, "colleague@example.test".into(), &ui);
     w.note_compose_recipient_edited(0);
     w.refresh_recipient_chips(&ui);
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
         queries.lock().unwrap().iter().all(|q| !q.contains("unsigned")),
-        "R7-1: unchanged unsigned recipient in reopened draft must remain denied"
+        "R7-1 / R8-1: unsigned source recipient in reopened draft must remain denied"
     );
     w.close_form(&ui);
     queries.lock().unwrap().clear();
@@ -9663,12 +9756,17 @@ fn r7_01_saved_reply_draft_preserves_inherited_restrictions_on_reopen() {
             .all(|(_, _, pol)| !pol.allows_photo()),
         "R7-1 (P1): reopening saved reply to Junk message must restore junk denial before first request; saw {subs_j:?}"
     );
-    // Even deleting and retyping spam@example.test in the reopened draft must stay denied!
+    // Even deleting and retyping spam@example.test in the reopened draft must stay denied (0 hits & 0 cached photos)!
+    assert!(ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo));
     w.edit_field(0, "".into(), &ui);
     w.note_compose_recipient_edited(0);
     w.edit_field(0, "spam@example.test".into(), &ui);
     w.note_compose_recipient_edited(0);
     w.refresh_recipient_chips(&ui);
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R7-1 / R8-1 (P1): junk recipient in reopened draft must NOT show cached photo after delete+retype"
+    );
     assert!(loader.wait_idle(Duration::from_secs(5)));
     assert!(
         queries.lock().unwrap().is_empty(),
@@ -9768,7 +9866,8 @@ fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict()
     let acct = "r7-05";
     store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
 
-    // Two un-enriched Outlook messages (held/pending verdict until enrichment settles).
+    // Three un-enriched Outlook messages (held/pending verdict until enrichment settles):
+    // 1. settles Warn, 2. settles PathOnly (must STAY held!), 3. settles Signed (releases hold!).
     store
         .ingest(
             acct,
@@ -9781,6 +9880,22 @@ fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict()
                 "receivedDateTime": "2026-06-12T10:00:00Z",
                 "body": {"content": "Pending"},
                 "internetMessageId": "<m-r7-pend-warn@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r7-pend-path",
+            json!({
+                "folder": "inbox",
+                "remote": "r-r7-pend-path",
+                "subject": "Pending pathonly",
+                "from": {"emailAddress": {"name": "Pending Path", "address": "pending-path@example.test"}},
+                "receivedDateTime": "2026-06-12T10:03:00Z",
+                "body": {"content": "Pending"},
+                "internetMessageId": "<m-r7-pend-path@example.test>"
             }),
             &[],
         )
@@ -9802,12 +9917,24 @@ fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict()
         )
         .unwrap();
 
+    use slint::Model;
     let accounts = store.accounts().unwrap();
     let ui = crate::Desktop::new().unwrap();
     let mut w =
         crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
     let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
     w.set_avatars(loader.clone(), true, &ui);
+    // Pre-cache photos in Workspace UI cache so we assert BOTH 0 remote lookups AND 0 cached photos shown.
+    let cached_av = |name: &str, addr: &str| {
+        ResolvedAvatar::with_photo(
+            AvatarSource::DirectoryPhoto,
+            decode_photo(&dir_png).unwrap(),
+            name,
+            addr,
+        )
+    };
+    w.apply_avatar(acct, "pending-warn@example.test", cached_av("Pending Warn", "pending-warn@example.test"), &ui);
+    w.apply_avatar(acct, "pending-path@example.test", cached_av("Pending Path", "pending-path@example.test"), &ui);
     let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
 
@@ -9868,9 +9995,48 @@ fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict()
         queries.lock().unwrap().is_empty(),
         "R7-5: after late Warn, moved pending-source address must stay permanently denied"
     );
+    assert!(
+        ui.get_cc_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R8-1 (P1): moved pending-warn address must NOT show cached photo"
+    );
     w.close_form(&ui);
 
-    // (b) Reply to pending `m-r7-pend-ok`, move to Cc -> 0 hits while pending -> late Signed releases it!
+    // (b) Round-8 #1 (P1): Reply to pending `m-r7-pend-path`, move to Cc while pending,
+    // then late PathOnly verdict arrives -> MUST STAY HELD (0 remote hits & 0 cached photos)!
+    let idx_p = entries.iter().position(|e| e.id == "m-r7-pend-path").unwrap();
+    let rec_p = store.record(acct, "Mail", "m-r7-pend-path").unwrap();
+    w.detail_arrived(u64::MAX, idx_p, rec_p, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(1, "pending-path@example.test".into(), &ui);
+    w.note_compose_recipient_edited(1);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(ui.get_cc_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo));
+
+    crate::pictures::apply_policy_headers(
+        &mut w.selected,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    w.on_policy_enrichment_settled(&ui, true);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R8-1 (P1): late PathOnly verdict after moving address to Cc MUST NOT release hold; got {:?}",
+        *queries.lock().unwrap()
+    );
+    assert!(
+        ui.get_cc_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R8-1 (P1): late PathOnly verdict after moving address to Cc must NOT show cached photo"
+    );
+    w.close_form(&ui);
+
+    // (c) Reply to pending `m-r7-pend-ok`, move to Cc -> 0 hits while pending -> late Signed releases it!
     let idx_ok = entries.iter().position(|e| e.id == "m-r7-pend-ok").unwrap();
     let rec_ok = store.record(acct, "Mail", "m-r7-pend-ok").unwrap();
     w.detail_arrived(u64::MAX, idx_ok, rec_ok, &ui).unwrap();
@@ -10008,4 +10174,616 @@ fn r7_06_toggling_photos_off_and_on_does_not_spawn_duplicate_enrichment() {
         1,
         "R7-6: toggling photos off/on while enrichment is in flight must NOT start a second fetch"
     );
+}
+
+/// Round-8 #2 (P1): Compose autocomplete enforces `compose_junk_addresses` and unsigned
+/// `compose_source` restrictions EVEN when the address is also a saved contact with a
+/// local/cached photo (asserts BOTH zero remote lookups AND zero cached/contact photos shown).
+#[test]
+fn r8_02_autocomplete_enforces_source_and_junk_restrictions_even_for_saved_contacts() {
+    use slint::Model;
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [210, 80, 50]);
+    let local_b64 = base64::engine::general_purpose::STANDARD.encode(&dir_png);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let server = MockServer::start(move |method, path, _| {
+        if path == "/v1.0/users" || path.contains("/photo") {
+            h.fetch_add(1, Ordering::SeqCst);
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r8-02"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r8-02/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r8-02";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Save two Contacts WITH local photos so autocomplete marks them `avatar_eligible = true`!
+    store
+        .save_item(
+            acct,
+            "people",
+            json!({
+                "id": "c-junk-contact",
+                "displayName": "Junk Contact",
+                "emailAddresses": [{"address": "junkcontact@example.test"}],
+                "photoPng": local_b64
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            acct,
+            "people",
+            json!({
+                "id": "c-unsigned-contact",
+                "displayName": "Unsigned Contact",
+                "emailAddresses": [{"address": "unsignedcontact@example.test"}],
+                "photoPng": local_b64
+            }),
+        )
+        .unwrap();
+
+    // 1. Junk message from `junkcontact@example.test`
+    store
+        .ingest(
+            acct,
+            "m-r8-02-junk",
+            json!({
+                "folder": "junkemail",
+                "subject": "Junk from contact",
+                "from": {"emailAddress": {"name": "Junk Contact", "address": "junkcontact@example.test"}},
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "Spam"},
+                "internetMessageId": "<m-r8-02-junk@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // 2. Unsigned PathOnly Inbox message from `unsignedcontact@example.test`
+    let mut m_unsigned = json!({
+        "folder": "inbox",
+        "subject": "Unsigned from contact",
+        "from": {"emailAddress": {"name": "Unsigned Contact", "address": "unsignedcontact@example.test"}},
+        "receivedDateTime": "2026-06-12T10:05:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-r8-02-unsigned@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_unsigned,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r8-02-unsigned", m_unsigned, &[]).unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+    // Also pre-populate Workspace's in-memory UI cache with photos for both contacts!
+    let cached_av = |name: &str, addr: &str| {
+        ResolvedAvatar::with_photo(
+            AvatarSource::ContactPhoto,
+            decode_photo(&dir_png).unwrap(),
+            name,
+            addr,
+        )
+    };
+    w.apply_avatar(acct, "junkcontact@example.test", cached_av("Junk Contact", "junkcontact@example.test"), &ui);
+    w.apply_avatar(acct, "unsignedcontact@example.test", cached_av("Unsigned Contact", "unsignedcontact@example.test"), &ui);
+
+    // (a) Reply to Junk -> type prefix in Cc -> autocomplete MUST show NO photo & make ZERO remote requests!
+    let junk_entries = store.mail(acct, "junkemail", "", 0, false, false, &|| false).unwrap();
+    w.present(junk_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
+    let rec_j = store.record(acct, "Mail", "m-r8-02-junk").unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_j, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    let _ = loader.take_observed_submissions();
+
+    w.edit_field(1, "junkcon".into(), &ui);
+    let items_j = store
+        .autocomplete_people_with_eligibility(acct, "junkcon", 6)
+        .unwrap();
+    assert_eq!(items_j.len(), 1);
+    assert!(items_j[0].2, "sanity: saved contact is normally avatar_eligible=true");
+    w.set_autocomplete_with_eligibility(1, items_j, &ui);
+    assert!(
+        ui.get_autocomplete_items()
+            .row_data(0)
+            .is_some_and(|s| !s.has_avatar_photo),
+        "R8-2 (P1): Cc autocomplete suggestion for junk-source saved contact must NOT show cached/contact photo"
+    );
+    let subs_j = loader.take_observed_submissions();
+    assert!(
+        subs_j
+            .iter()
+            .filter(|(_, a, _)| a == "junkcontact@example.test")
+            .all(|(_, _, p)| !p.allows_photo()),
+        "R8-2 (P1): Cc autocomplete must submit denied policy for junk-source contact; saw {subs_j:?}"
+    );
+    w.close_form(&ui);
+
+    // (b) Reply to unsigned PathOnly -> type prefix in Cc -> autocomplete MUST show NO photo & make ZERO remote requests!
+    let inbox_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(inbox_entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec_u = store.record(acct, "Mail", "m-r8-02-unsigned").unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_u, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    let _ = loader.take_observed_submissions();
+
+    w.edit_field(1, "unsignedcon".into(), &ui);
+    let items_u = store
+        .autocomplete_people_with_eligibility(acct, "unsignedcon", 6)
+        .unwrap();
+    assert_eq!(items_u.len(), 1);
+    assert!(items_u[0].2);
+    w.set_autocomplete_with_eligibility(1, items_u, &ui);
+    assert!(
+        ui.get_autocomplete_items()
+            .row_data(0)
+            .is_some_and(|s| !s.has_avatar_photo),
+        "R8-2 (P1): Cc autocomplete suggestion for unsigned-source saved contact must NOT show cached/contact photo"
+    );
+    let subs_u = loader.take_observed_submissions();
+    assert!(
+        subs_u
+            .iter()
+            .filter(|(_, a, _)| a == "unsignedcontact@example.test")
+            .all(|(_, _, p)| !p.allows_photo()),
+        "R8-2 (P1): Cc autocomplete must submit denied policy for unsigned-source contact; saw {subs_u:?}"
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "R8-2 (P1): gated mock server must see ZERO remote lookups"
+    );
+}
+
+/// Round-8 #3 (P1): Picking an avatar-ineligible autocomplete suggestion (`avatar_eligible=false`,
+/// e.g. unsigned recent sender) preserves its restriction across chip rendering, field moves,
+/// and saving/reopening the draft (`avatarProvenance["ineligible"]`). Asserts BOTH zero remote
+/// lookups AND zero cached photos shown.
+#[test]
+fn r8_03_picking_ineligible_autocomplete_suggestion_preserves_restriction_across_draft_reopen() {
+    use slint::Model;
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [180, 90, 220]);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let server = MockServer::start(move |method, path, _| {
+        if path == "/v1.0/users" || path.contains("/photo") {
+            h.fetch_add(1, Ordering::SeqCst);
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r8-03"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r8-03/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r8-03";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Recent unsigned PathOnly sender (NOT in Contacts -> `avatar_eligible = false`).
+    let mut m_recent = json!({
+        "folder": "inbox",
+        "subject": "Recent unsigned",
+        "from": {"emailAddress": {"name": "Recent Unsigned", "address": "recent-unsigned@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-r8-03@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_recent,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r8-03", m_recent, &[]).unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+    // Pre-cache a photo in Workspace UI cache to verify zero cached photos leak!
+    w.apply_avatar(
+        acct,
+        "recent-unsigned@example.test",
+        ResolvedAvatar::with_photo(
+            AvatarSource::DirectoryPhoto,
+            decode_photo(&dir_png).unwrap(),
+            "Recent Unsigned",
+            "recent-unsigned@example.test",
+        ),
+        &ui,
+    );
+
+    let _ = w.command("Compose", &ui).unwrap();
+    w.edit_field(0, "recent-un".into(), &ui);
+    let items = store
+        .autocomplete_people_with_eligibility(acct, "recent-un", 6)
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].2, "sanity: unsigned recent sender must be avatar_eligible=false");
+    w.set_autocomplete_with_eligibility(0, items, &ui);
+    assert!(
+        ui.get_autocomplete_items()
+            .row_data(0)
+            .is_some_and(|s| !s.has_avatar_photo),
+        "R8-3 (P1): ineligible suggestion must not show cached photo"
+    );
+    let _ = loader.take_observed_submissions();
+
+    // Pick the ineligible suggestion -> chip MUST stay denied (0 hits & 0 cached photos)!
+    w.pick_autocomplete(0, "recent-unsigned@example.test", &ui);
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R8-3 (P1): picked ineligible suggestion must NOT become a trusted chip showing cached photo"
+    );
+    let subs_pick = loader.take_observed_submissions();
+    assert!(
+        subs_pick
+            .iter()
+            .filter(|(_, a, _)| a == "recent-unsigned@example.test")
+            .all(|(_, _, p)| !p.allows_photo()),
+        "R8-3 (P1): picking ineligible suggestion must NOT submit allowing policy; saw {subs_pick:?}"
+    );
+
+    // Save draft -> close -> reopen via Drafts Edit -> restriction MUST survive!
+    let draft_job = w.submit("Save draft", &ui).unwrap().expect("draft job");
+    let saved = crate::jobs::execute(&store, acct, draft_job).unwrap();
+    let draft_id = saved["id"].as_str().unwrap().to_owned();
+    w.close_form(&ui);
+
+    w.section = "Drafts".into();
+    let draft_rec = store.record(acct, "drafts", &draft_id).unwrap();
+    assert!(
+        draft_rec["avatarProvenance"]["ineligible"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "recent-unsigned@example.test")),
+        "R8-3 (P1): saved draft must persist ineligible autocomplete address in avatarProvenance"
+    );
+    w.present(
+        vec![crate::store::Entry {
+            id: draft_id,
+            title: "".into(),
+            subtitle: "recent-unsigned@example.test".into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    w.detail_arrived(u64::MAX, 0, draft_rec, &ui).unwrap();
+    let _ = loader.take_observed_submissions();
+
+    let _ = w.command("Edit", &ui).unwrap();
+    let subs_reopen = loader.take_observed_submissions();
+    assert!(
+        subs_reopen
+            .iter()
+            .filter(|(_, a, _)| a == "recent-unsigned@example.test")
+            .all(|(_, _, p)| !p.allows_photo()),
+        "R8-3 (P1): reopened draft must restore ineligible restriction before first avatar request; saw {subs_reopen:?}"
+    );
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R8-3 (P1): reopened draft chip must NOT show cached photo"
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "R8-3 (P1): gated mock server must see ZERO remote lookups across pick, save, and reopen"
+    );
+}
+
+/// Round-8 #4 (P2): `POLICY_INFLIGHT` includes `generation`, so opening M (slow Graph),
+/// switching to N, and reopening M starts a fresh enrichment for M's new generation and
+/// settles M cleanly instead of getting stuck forever.
+#[test]
+fn r8_04_reopening_message_while_prior_enrichment_slow_still_settles() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [30, 175, 95]);
+    let m_hits = Arc::new(AtomicUsize::new(0));
+    let mh = m_hits.clone();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let g = gate.clone();
+    let arrived = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let arr = arrived.clone();
+    let png_clone = dir_png.clone();
+    let server = MockServer::start(move |method, path, _| {
+        if path == "/v1.0/me/messages/r-r8-m" {
+            let n = mh.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let (lk, cv) = &*arr;
+                *lk.lock().unwrap() = n;
+                cv.notify_all();
+            }
+            {
+                let (lk, cv) = &*g;
+                let guard = lk.lock().unwrap();
+                let _ = cv.wait_timeout_while(guard, Duration::from_secs(5), |open| !*open);
+            }
+            return BinaryReply::json_ok(json!({
+                "id": "r-r8-m",
+                "internetMessageHeaders": [
+                    {
+                        "name": "Authentication-Results",
+                        "value": "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                    }
+                ]
+            }));
+        }
+        if path == "/v1.0/users" {
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r8-m"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r8-m/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", png_clone.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let (settle_rx, _sink_guard) =
+        crate::pictures::install_policy_settlement_sink_for_test(&store);
+    let acct = "r8-04";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Message M (un-enriched -> triggers slow Graph header fetch) and message N (already enriched).
+    store
+        .ingest(
+            acct,
+            "m-r8-m",
+            json!({
+                "folder": "inbox",
+                "remote": "r-r8-m",
+                "subject": "Message M",
+                "from": {"emailAddress": {"name": "Mona", "address": "mona@example.test"}},
+                "receivedDateTime": "2026-06-12T10:05:00Z",
+                "body": {"content": "Slow headers"},
+                "internetMessageId": "<m-r8-m@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    let mut m_n = json!({
+        "folder": "inbox",
+        "remote": "r-r8-n",
+        "subject": "Message N",
+        "from": {"emailAddress": {"name": "Omar", "address": "omar@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Already enriched"},
+        "internetMessageId": "<m-r8-n@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_n,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-r8-n", m_n, &[]).unwrap();
+
+    let delivered: Arc<Mutex<Vec<(String, String, ResolvedAvatar, i64, u64, u64, u64, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let del = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new_stamped(
+        store.clone(),
+        true,
+        move |a, addr, av, ts, g, pv, pr, evict| {
+            del.lock().unwrap().push((a, addr, av, ts, g, pv, pr, evict));
+        },
+    ));
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    let idx_m = entries.iter().position(|e| e.id == "m-r8-m").unwrap();
+    let idx_n = entries.iter().position(|e| e.id == "m-r8-n").unwrap();
+    let rec_m = store.record(acct, "Mail", "m-r8-m").unwrap();
+    let rec_n = store.record(acct, "Mail", "m-r8-n").unwrap();
+
+    // 1. Open M (generation G1) -> first enrichment hits mock barrier.
+    w.pick(idx_m, &ui).unwrap();
+    let gen1 = w.reader.detail_generation();
+    w.detail_arrived(u64::MAX, idx_m, rec_m.clone(), &ui).unwrap();
+    {
+        let (lk, cv) = &*arrived;
+        let guard = lk.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n < 1)
+            .unwrap();
+        assert!(*guard >= 1, "R8-4: first enrichment for M did not reach mock");
+    }
+
+    // 2. Switch to N (generation G2), then immediately reopen M (generation G3) while G1 is STILL slow!
+    w.pick(idx_n, &ui).unwrap();
+    w.detail_arrived(u64::MAX, idx_n, rec_n, &ui).unwrap();
+    w.pick(idx_m, &ui).unwrap();
+    let gen3 = w.reader.detail_generation();
+    assert!(gen3 > gen1);
+    w.detail_arrived(u64::MAX, idx_m, rec_m, &ui).unwrap();
+
+    // Reopened M MUST spawn a second enrichment for G3 (NOT refused by G1 in POLICY_INFLIGHT)!
+    {
+        let (lk, cv) = &*arrived;
+        let guard = lk.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n < 2)
+            .unwrap();
+        assert!(
+            *guard >= 2,
+            "R8-4: reopening M at new generation G3 must spawn a fresh enrichment while G1 is in flight"
+        );
+    }
+
+    // 3. Release the mock barrier and run both settlement closures on (&mut w, &ui):
+    // G1 drops on epoch mismatch, G3 settles M cleanly and fetches Mona's photo!
+    {
+        let (lk, cv) = &*gate;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for _ in 0..2 {
+        let settle = settle_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R8-4: expected settlement closures for G1 and G3");
+        settle(&mut w, &ui);
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    for (a, addr, av, ts, g, pv, pr, evict) in std::mem::take(&mut *delivered.lock().unwrap()) {
+        w.apply_avatar_stamped(&a, &addr, av, ts, g, pv, pr, evict, &ui);
+    }
+    assert!(
+        ui.get_reading_has_avatar_photo(),
+        "R8-4: reopened M must settle and display Mona's DirectoryPhoto once mock releases"
+    );
+}
+
+/// Round-8 #5 (P2): Compose autocomplete supports keyboard navigation in BOTH LTR (En)
+/// and RTL (Ar): Down/Up move the highlighted row (with visible selected accessible state),
+/// Enter accepts the highlighted suggestion, and Escape dismisses suggestions without
+/// closing the Compose dialog.
+#[test]
+fn r8_05_compose_autocomplete_keyboard_navigation_ltr_and_rtl() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{Key, PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition,
+    };
+    ensure_headless_slint();
+
+    let sugs = vec![
+        ("Alice One".to_owned(), "alice@example.test".to_owned()),
+        ("Bob Two".to_owned(), "bob@example.test".to_owned()),
+        ("Carol Three".to_owned(), "carol@example.test".to_owned()),
+    ];
+
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let acct = "r8-05";
+        store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+        let accounts = store.accounts().unwrap();
+
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+        let picked: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let pk = picked.clone();
+        ui.on_pick_autocomplete(move |fi, addr| {
+            pk.lock().unwrap().push((fi, addr.to_string()));
+        });
+        let dismissed = Arc::new(AtomicUsize::new(0));
+        let dm = dismissed.clone();
+        let weak_dismiss = ui.as_weak();
+        ui.on_dismiss_autocomplete(move || {
+            dm.fetch_add(1, Ordering::SeqCst);
+            if let Some(ui) = weak_dismiss.upgrade() {
+                ui.set_autocomplete_field(-1);
+                ui.set_autocomplete_index(-1);
+            }
+        });
+
+        let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+        let _ = w.command("Compose", &ui).unwrap();
+        w.edit_field(0, "col".into(), &ui);
+        w.set_autocomplete(0, sugs.clone(), &ui);
+
+        // Click the To LineEdit so keyboard focus sits inside the dialog FocusScope.
+        let to_label = crate::i18n::tr_str("To");
+        let mut to_controls: Vec<_> = ElementHandle::find_by_accessible_label(&ui, &to_label)
+            .map(|e| (e.absolute_position(), e.size()))
+            .collect();
+        to_controls.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let (input_pos, input_sz) = to_controls.last().copied().expect("To LineEdit");
+        let pt = LogicalPosition::new(
+            input_pos.x + input_sz.width / 2.0,
+            input_pos.y + input_sz.height / 2.0,
+        );
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pt,
+            button: PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pt,
+            button: PointerEventButton::Left,
+        });
+
+        let assert_selected = |expected: usize| {
+            assert_eq!(ui.get_autocomplete_index(), expected as i32);
+            for (idx, (name, addr)) in sugs.iter().enumerate() {
+                let lbl = format!("{name} {addr}");
+                let row = ElementHandle::find_by_accessible_label(&ui, &lbl)
+                    .next()
+                    .unwrap_or_else(|| panic!("R8-5 ({lang:?}): missing suggestion row {lbl:?}"));
+                assert_eq!(row.accessible_item_selectable(), Some(true));
+                assert_eq!(row.accessible_item_index(), Some(idx));
+                assert_eq!(row.accessible_item_count(), Some(sugs.len()));
+                assert_eq!(
+                    row.accessible_item_selected(),
+                    Some(idx == expected),
+                    "R8-5 ({lang:?}): expected row {expected} selected, checking row {idx}"
+                );
+            }
+        };
+
+        // Initial highlight is row 0; Down -> 1 -> 2, Up -> 1, Enter accepts Bob.
+        assert_selected(0);
+        let send_key = |k: Key| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        };
+        send_key(Key::DownArrow);
+        assert_selected(1);
+        send_key(Key::DownArrow);
+        assert_selected(2);
+        send_key(Key::UpArrow);
+        assert_selected(1);
+        send_key(Key::Return);
+        assert_eq!(
+            *picked.lock().unwrap(),
+            vec![(0, "bob@example.test".to_owned())],
+            "R8-5 ({lang:?}): Enter must accept highlighted suggestion (row 1 = Bob)"
+        );
+
+        // Escape dismisses suggestions WITHOUT closing the Compose dialog.
+        send_key(Key::Escape);
+        assert_eq!(
+            dismissed.load(Ordering::SeqCst),
+            1,
+            "R8-5 ({lang:?}): Escape must invoke dismiss-autocomplete"
+        );
+        assert_eq!(ui.get_autocomplete_field(), -1);
+        assert_eq!(
+            ui.get_form().as_str(),
+            "New message",
+            "R8-5 ({lang:?}): Escape while autocomplete is open must NOT close Compose dialog"
+        );
+    }
 }

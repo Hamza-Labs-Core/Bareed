@@ -3350,7 +3350,7 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (local, _rx) = mpsc::sync_channel(1);
     let (provider, rx) = mpsc::sync_channel(2);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, provider };
-    let submit = |account: &str, op: &str| queues.submit(Work {
+    let submit = |account: &str, op: &str| queues.submit(Work { pending: None,
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
         request: json!({"op":op}), category_toggle: None, _files: vec![],
@@ -8805,7 +8805,7 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
     let (local_tx, local_rx) = std::sync::mpsc::sync_channel(4);
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
     let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
-    let mk = || crate::Work {
+    let mk = || crate::Work { pending: None,
         sign_in: None,
         account: "a".into(),
         view: 1,
@@ -16680,7 +16680,7 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let (toggles, rx) = mpsc::sync_channel(8);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
-        assert!(queues.submit(Work { sign_in: None, account:"sample".into(), view:0, form:0,
+        assert!(queues.submit(Work { pending: None, sign_in: None, account:"sample".into(), view:0, form:0,
             request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
         assert_eq!(rx.try_recv().unwrap().request["op"], op);
     }
@@ -18208,7 +18208,7 @@ fn inspection_source_does_not_block_send() {
     let (provider,_p) = std::sync::mpsc::sync_channel(1);
     let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,provider };
     for op in ["message-source","send"] {
-        assert!(q.submit(Work {sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
+        assert!(q.submit(Work {pending:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
     }
 }
 
@@ -18221,6 +18221,7 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     let ui = Desktop::new().unwrap();
     i18n::apply_ui_lang(&ui);
     wire_notices(&ui);
+    ui.set_profile_loaded(true);
     ui.set_mode("Settings".into());
     ui.set_release_version(env!("CARGO_PKG_VERSION").into());
     ui.show().unwrap();
@@ -18321,6 +18322,7 @@ fn capture_about_screenshots() {
     wire_notices(&ui);
     let (w, h) = (1180u32, 1500u32);
     win.set_size(slint::PhysicalSize::new(w, h));
+    ui.set_profile_loaded(true);
     ui.set_mode("Settings".into());
     ui.set_release_version(env!("CARGO_PKG_VERSION").into());
     ui.set_account_names(workspace::strings(&["alex@contoso.com"]));
@@ -18357,4 +18359,181 @@ fn capture_about_screenshots() {
     capture("about-ar-dark", true, i18n::Lang::Ar, false, about);
     capture("licences-light", false, i18n::Lang::En, true, (0, 900));
     capture("licences-ar-dark", true, i18n::Lang::Ar, true, (0, 900));
+}
+
+#[test]
+fn update_mutations_exclude_refreshes() {
+    for op in [
+        "sync",
+        "refresh-organizer",
+        "categories-sync",
+        "auto-replies-read",
+        "check-invitation",
+        "print-message",
+        "message-source",
+        "message-details",
+    ] {
+        assert!(!mutates(op), "{op}");
+    }
+    for op in [
+        "draft",
+        "send",
+        "schedule-change",
+        "due",
+        "flush-moves",
+        "wake",
+        "archive-inbox",
+        "snooze",
+        "mail",
+        "categories-create",
+        "continue-rename",
+        "item",
+        "remove-item",
+        "rule",
+        "theme",
+    ] {
+        assert!(mutates(op), "{op}");
+    }
+}
+
+#[test]
+fn hint_only_profile_and_redirected_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let victim = tmp.path().join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    let link = tmp.path().join("link");
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&victim)
+        .status()
+        .unwrap()
+        .success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    let _ = save_theme_hint(&link, "Dark");
+    assert!(!victim.join("theme.txt").exists());
+    save_theme_hint(&victim, "Light").unwrap();
+    security::profile(&victim, true).unwrap();
+    assert_eq!(theme_hint(&victim).as_deref(), Some("Light"));
+}
+
+#[test]
+fn startup_layout_and_portable_updates() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    assert!(!ui.get_show_folders());
+    assert!(!ui.get_profile_loaded());
+    update::bind(
+        &ui,
+        false,
+        tempfile::tempdir().unwrap().path().to_owned(),
+        false,
+    );
+    ui.invoke_update(false);
+    assert!(!ui.get_update_busy());
+    assert!(!ui.get_updates_enabled());
+}
+
+#[test]
+fn capture_startup_states() {
+    let Some(out) = std::env::var_os("REVIEW_CAPTURE") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        Platform, WindowAdapter,
+    };
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    struct Headless(std::rc::Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> std::result::Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless(win.clone())));
+    let (wd, ht) = (1180u32, 740u32);
+    win.set_size(slint::PhysicalSize::new(wd, ht));
+    let shot = |ui: &Desktop, name: &str| {
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        win.request_redraw();
+        let mut buf = vec![PremultipliedRgbaColor::default(); (wd * ht) as usize];
+        win.draw_if_needed(|r| {
+            r.render(&mut buf, wd as usize);
+        });
+        let rgba: Vec<u8> = buf
+            .iter()
+            .flat_map(|p| [p.red, p.green, p.blue, p.alpha])
+            .collect();
+        image::save_buffer(
+            out.join(format!("{name}.png")),
+            &rgba,
+            wd,
+            ht,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        ui.hide().unwrap();
+    };
+    i18n::register_bundled_fonts();
+    for lang in ["en", "ar"] {
+        i18n::set_lang(i18n::resolve_lang(Some(lang)));
+        for dark in [false, true] {
+            let ui = Desktop::new().unwrap();
+            i18n::apply_ui_lang(&ui);
+            ui.set_dark(dark);
+            let prefix = format!("{lang}-{}", if dark { "dark" } else { "light" });
+            shot(&ui, &format!("{prefix}-loading"));
+            let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            ui.set_profile_error(profile_message(&error).into());
+            shot(&ui, &format!("{prefix}-error"));
+            ui.set_profile_error("".into());
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(tmp.path()).unwrap());
+            let reader = reader::Reader::new(store, ui.as_weak());
+            let mut w = Workspace::new(reader, vec![]).unwrap();
+            w.refresh(&ui).unwrap();
+            // The headless platform does not run the asynchronous reader's event
+            // loop. Deliver the empty mailbox result through the real presenter.
+            w.present(vec![], vec![], vec![], (0, 0), &ui).unwrap();
+            assert!(!ui.get_body().is_empty());
+            assert!(ui.get_profile_loaded());
+            ui.set_updates_enabled(true);
+            ui.set_available("0.6.31".into());
+            shot(&ui, &format!("{prefix}-ready"));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn seed_legacy_profile_for_frame_capture() {
+    let Some(root) = std::env::var_os("BAREED_FRAME_PROFILE") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    assert!(root.starts_with(std::env::temp_dir()) && !root.exists());
+    std::fs::create_dir_all(&root).unwrap();
+    Store::open_profile(&root, true)
+        .unwrap()
+        .set_theme("Dark")
+        .unwrap();
+    assert!(!root.join("theme.txt").exists());
+}
+
+/// Run in its own test process so winit owns a fresh event loop. Host color
+/// preference is test-only, never written to the user's Windows settings.
+#[cfg(windows)]
+#[test]
+fn native_legacy_profile_frames() {
+    let Some(root) = std::env::var_os("BAREED_FRAME_PROFILE") else { return };
+    let path = std::path::Path::new(&root);
+    assert!(path.starts_with(std::env::temp_dir()) && !path.join("theme.txt").exists());
+    let lang = std::env::var_os("BAREED_FRAME_LANG").unwrap();
+    crate::start_with_args(["--data-dir".into(), root, "--lang".into(), lang].into_iter()).unwrap();
 }
