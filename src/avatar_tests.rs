@@ -9528,6 +9528,7 @@ fn r6_10_row_avatar_accessible_name_uses_entry_avatar_target_not_subtitle() {
 fn r7_01_saved_reply_draft_preserves_inherited_restrictions_on_reopen() {
     ensure_headless_slint();
     let dir_png = solid_png(64, 64, [40, 145, 205]);
+    let server_png = dir_png.clone();
     let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let qs = queries.clone();
     let server = MockServer::start(move |method, path, query| {
@@ -9536,7 +9537,7 @@ fn r7_01_saved_reply_draft_preserves_inherited_restrictions_on_reopen() {
             return BinaryReply::json_ok(json!({"value": [{"id": "u-r7-01"}]}));
         }
         if method == "GET" && path == "/v1.0/users/u-r7-01/photos/96x96/$value" {
-            return BinaryReply::ok("image/png", dir_png.clone());
+            return BinaryReply::ok("image/png", server_png.clone());
         }
         BinaryReply::not_found()
     });
@@ -9848,6 +9849,7 @@ fn r7_02_remove_recipient_clears_autocomplete_and_stale_pick_preserves_recipient
 fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict() {
     ensure_headless_slint();
     let dir_png = solid_png(64, 64, [15, 160, 140]);
+    let server_png = dir_png.clone();
     let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let qs = queries.clone();
     let server = MockServer::start(move |method, path, query| {
@@ -9856,7 +9858,7 @@ fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict()
             return BinaryReply::json_ok(json!({"value": [{"id": "u-r7-05"}]}));
         }
         if method == "GET" && path == "/v1.0/users/u-r7-05/photos/96x96/$value" {
-            return BinaryReply::ok("image/png", dir_png.clone());
+            return BinaryReply::ok("image/png", server_png.clone());
         }
         BinaryReply::not_found()
     });
@@ -10184,6 +10186,7 @@ fn r8_02_autocomplete_enforces_source_and_junk_restrictions_even_for_saved_conta
     use slint::Model;
     ensure_headless_slint();
     let dir_png = solid_png(64, 64, [210, 80, 50]);
+    let server_png = dir_png.clone();
     let local_b64 = base64::engine::general_purpose::STANDARD.encode(&dir_png);
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
@@ -10193,7 +10196,7 @@ fn r8_02_autocomplete_enforces_source_and_junk_restrictions_even_for_saved_conta
             return BinaryReply::json_ok(json!({"value": [{"id": "u-r8-02"}]}));
         }
         if method == "GET" && path == "/v1.0/users/u-r8-02/photos/96x96/$value" {
-            return BinaryReply::ok("image/png", dir_png.clone());
+            return BinaryReply::ok("image/png", server_png.clone());
         }
         BinaryReply::not_found()
     });
@@ -10359,6 +10362,7 @@ fn r8_03_picking_ineligible_autocomplete_suggestion_preserves_restriction_across
     use slint::Model;
     ensure_headless_slint();
     let dir_png = solid_png(64, 64, [180, 90, 220]);
+    let server_png = dir_png.clone();
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
     let server = MockServer::start(move |method, path, _| {
@@ -10367,7 +10371,7 @@ fn r8_03_picking_ineligible_autocomplete_suggestion_preserves_restriction_across
             return BinaryReply::json_ok(json!({"value": [{"id": "u-r8-03"}]}));
         }
         if method == "GET" && path == "/v1.0/users/u-r8-03/photos/96x96/$value" {
-            return BinaryReply::ok("image/png", dir_png.clone());
+            return BinaryReply::ok("image/png", server_png.clone());
         }
         BinaryReply::not_found()
     });
