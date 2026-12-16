@@ -3614,7 +3614,7 @@ mod twenty_first {
         ready();
         expect_pictures(true);
         // The link is at the right edge of the pane, wherever that is; the cover is 712 from the left.
-        let html = r##"<div style="text-align:right;font-size:8px;line-height:10px"><a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a></div><div style="margin-top:-10px;margin-left:712px;width:20px;height:10px;background:#ffffff"></div>"##;
+        let html = r##"<html><body style="margin:0"><div style="text-align:right;font-size:8px;line-height:10px"><a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a></div><div style="margin-top:-10px;margin-left:712px;width:20px;height:10px;background:#ffffff"></div></body></html>"##;
         let links = anchors(html).unwrap();
         assert!(links[0].pulled, "the parser marks the link");
         assert!(!links[0].overlapped, "at the widths tried nothing is near the link, and the test tests nothing otherwise");
