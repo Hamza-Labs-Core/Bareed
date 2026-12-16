@@ -1178,13 +1178,6 @@ impl<'a> Tx<'a> {
             .borrow_mut()
             .insert((account.to_owned(), id.to_owned()));
     }
-    #[allow(dead_code)]
-    fn rollback(self) -> std::result::Result<(), rocksdb::Error> {
-        // Consume `self` and discard queued stamps so a rolled-back transaction
-        // can never publish BIMI stamps (and cannot subsequently call `commit`).
-        self.pending_bimi_stamps.borrow_mut().clear();
-        self.inner.rollback()
-    }
     fn commit(self) -> std::result::Result<(), rocksdb::Error> {
         let stamps = self.pending_bimi_stamps.into_inner();
         #[cfg(test)]
@@ -6222,10 +6215,17 @@ impl Store {
         AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.set(Some((entered, release)));
     }
     #[cfg(test)]
-    pub fn test_tx_queue_and_rollback(&self, account: &str, id: &str) {
+    pub fn test_write_mail_then_drop_uncommitted(
+        &self,
+        account: &str,
+        id: &str,
+        updated: &Value,
+    ) -> Result<()> {
+        let old = self.record(account, "Mail", id).ok();
         let tx = self.tx();
-        tx.queue_bimi_stamp(account, id);
-        tx.rollback().unwrap();
+        self.write_mail(&tx, account, id, old.as_ref(), updated)?;
+        drop(tx);
+        Ok(())
     }
     pub(crate) fn bump_bimi_sender_stamp(&self, account: &str, sender_or_domain: &str) {
         let norm = sender_or_domain
