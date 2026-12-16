@@ -8968,6 +8968,8 @@ mod view_tests {
             let cmd = last.clone();
             ui.on_cmd(move |name| *cmd.borrow_mut() = name.to_string());
             ui.set_trusted_pictures(true);
+            // The words of the window follow the language, as in the app.
+            crate::i18n::apply_ui_lang(ui);
             ui.show().unwrap();
             ui.window().set_size(slint::PhysicalSize::new(1200, 810));
             ui.invoke_open_menu("More".into(), 10.);
