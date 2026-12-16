@@ -20391,6 +20391,12 @@ mod tests {
                 row_top >= vp_top - 1.5 && row_bottom <= vp_bottom + 1.5,
                 "{step}: picked Arabic row {idx} [{row_top}..{row_bottom}] must stay inside viewport [{vp_top}..{vp_bottom}]"
             );
+            if step == "End" {
+                assert!(
+                    (row_bottom - vp_bottom).abs() <= 2.0,
+                    "End: last Arabic row {idx} bottom ({row_bottom}) must align with viewport bottom ({vp_bottom})"
+                );
+            }
         };
 
         press(Key::PageDown);
@@ -20562,7 +20568,30 @@ mod tests {
             "clicking standalone reader pane must clear kb-nav and dismiss list badge tooltip"
         );
 
-        // 3. Re-enter kb-nav via arrow -> click second account -> NO tooltip on new account's selected row.
+        // 3. Re-enter kb-nav via arrow -> invoke row accessible-action-default -> clears kb-nav & tooltip.
+        press(Key::DownArrow);
+        mock_elapsed_time(Duration::from_millis(1));
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(ui.global::<Tips>().get_message().as_str(), "Verified brand: Projects Corp");
+
+        let proj_row = ElementHandle::find_by_accessible_label(
+            &ui,
+            "Projects Corp, verified brand Projects Corp, Proj 0",
+        )
+        .next()
+        .expect("Projects row accessible button must exist");
+        proj_row.invoke_accessible_default_action();
+        mock_elapsed_time(Duration::from_millis(1));
+        mock_elapsed_time(Duration::from_millis(350));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "row accessible-action-default must clear kb-nav and dismiss list badge tooltip"
+        );
+
+        // 4. Re-enter kb-nav via arrow -> click second account -> NO tooltip on new account's selected row.
         press(Key::DownArrow);
         mock_elapsed_time(Duration::from_millis(1));
         mock_elapsed_time(Duration::from_millis(300));
@@ -20639,6 +20668,61 @@ mod tests {
             ui.set_heading("Inbox".into());
             ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
             ui.set_show_sender_logos(true);
+            let rows = vec![
+                crate::Row {
+                    title: "Thread 0".into(),
+                    subtitle: sender.into(),
+                    meta: "10:00".into(),
+                    unread: false,
+                    preview: "Preview".into(),
+                    count: 2,
+                    child: false,
+                    expanded: false,
+                    chips: crate::workspace::model(vec![]),
+                    initials: "AC".into(),
+                    avatar_hue: 0,
+                    logo: img.clone(),
+                    has_logo: true,
+                    verified: true,
+                    verified_org: org.into(),
+                },
+                crate::Row {
+                    title: "Standalone 1".into(),
+                    subtitle: "Plain 1".into(),
+                    meta: "09:00".into(),
+                    unread: false,
+                    preview: "Preview".into(),
+                    count: 1,
+                    child: false,
+                    expanded: false,
+                    chips: crate::workspace::model(vec![]),
+                    initials: "P1".into(),
+                    avatar_hue: 1,
+                    logo: slint::Image::default(),
+                    has_logo: false,
+                    verified: false,
+                    verified_org: "".into(),
+                },
+                crate::Row {
+                    title: "Standalone 2".into(),
+                    subtitle: "Plain 2".into(),
+                    meta: "08:00".into(),
+                    unread: false,
+                    preview: "Preview".into(),
+                    count: 1,
+                    child: false,
+                    expanded: false,
+                    chips: crate::workspace::model(vec![]),
+                    initials: "P2".into(),
+                    avatar_hue: 2,
+                    logo: slint::Image::default(),
+                    has_logo: false,
+                    verified: false,
+                    verified_org: "".into(),
+                },
+            ];
+            ui.set_rows(slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(rows))));
+            ui.set_picked(0);
             ui.set_thread_focus(-1);
             ui.set_focus_open(true);
             ui.set_subject("Standalone".into());
@@ -20653,6 +20737,39 @@ mod tests {
             let picks = std::rc::Rc::new(std::cell::Cell::new(0usize));
             let picks_cb = picks.clone();
             ui.on_thread_pick(move |_| picks_cb.set(picks_cb.get() + 1));
+
+            let weak_s = ui.as_weak();
+            ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+                let ui = weak_s.unwrap();
+                let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+                let ctx = crate::shortcuts::Context {
+                    mode: &mode,
+                    form: &form,
+                    typing,
+                    searching: !search.is_empty(),
+                    help: ui.get_help_open(),
+                    mac: false,
+                };
+                let Some(cmd) = crate::shortcuts::command(
+                    crate::shortcuts::Press {
+                        text: &text,
+                        ctrl,
+                        shift,
+                        alt,
+                    },
+                    &ctx,
+                ) else {
+                    return "".into();
+                };
+                if cmd == "Next item" {
+                    let next = (ui.get_picked() + 1).min(2);
+                    ui.set_picked(next);
+                    if next >= 1 {
+                        ui.set_thread_focus(-1);
+                    }
+                }
+                cmd.into()
+            });
 
             ui.show().unwrap();
             ui.window().set_size(slint::LogicalSize::new(1180., 740.));
@@ -20743,7 +20860,482 @@ mod tests {
             }
             assert!(reached, "{lang:?}: Tab must reach conversation reader header button");
 
+            // 3. Round 18 P2 (Opus): pressing Down while conversation header has focus
+            //    moves onto a standalone row (`thread_focus` -> -1, destroying `reader-hdr-keys`);
+            //    focus MUST return to `shortcuts` so subsequent Down still advances `picked`
+            //    and no orphan reader tip lingers.
+            press(Key::DownArrow);
+            update_timers_and_animations();
+            assert_eq!(ui.get_picked(), 1, "{lang:?}: first Down from conversation header must advance to row 1");
+            assert_eq!(ui.get_thread_focus(), -1);
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: destroying focused conversation header must dismiss reader tip"
+            );
+            press(Key::DownArrow);
+            update_timers_and_animations();
+            assert_eq!(
+                ui.get_picked(),
+                2,
+                "{lang:?}: second Down after focused conversation header disappeared must still advance picked"
+            );
+
             ui.hide().unwrap();
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 18 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r18_2_focusing_offscreen_reader_header_shows_tooltip_after_autoscroll() {
+        use crate::{Desktop, Tips};
+        use i_slint_backend_testing::{mock_elapsed_time, ElementHandle};
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle, LogicalPosition,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("Inbox".into());
+        ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+        ui.set_show_sender_logos(true);
+        ui.set_thread_focus(0);
+        ui.set_focus_open(true);
+        ui.set_subject("Long verified conversation".into());
+        ui.set_sender("Offscreen Corp".into());
+        ui.set_info("o@offscreen.example".into());
+        ui.set_sender_initials("OC".into());
+        ui.set_sender_logo(img);
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ui.set_sender_verified_org("Offscreen Corp".into());
+        let long_body = (0..90)
+            .map(|i| format!("Long conversation body line {i}: scroll header completely offscreen."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.set_body(long_body.into());
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let press = |key: Key| {
+            let text: slint::SharedString = key.into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+
+        let sender_lbl = "Offscreen Corp, verified brand Offscreen Corp";
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, sender_lbl)
+                .next()
+                .is_some(),
+            "reader sender label must start visible"
+        );
+
+        // Scroll reader down far enough that the verified sender header is completely offscreen.
+        let reader_scroll = ElementHandle::find_by_element_id(&ui, "Desktop::readerscroll")
+            .next()
+            .expect("readerscroll must exist");
+        let rpos = reader_scroll.absolute_position();
+        let rsz = reader_scroll.size();
+        let reader_center = LogicalPosition::new(rpos.x + rsz.width / 2.0, rpos.y + rsz.height / 2.0);
+        for _ in 0..8 {
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: reader_center,
+                delta_x: 0.0,
+                delta_y: -120.0,
+            });
+        }
+        update_timers_and_animations();
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, sender_lbl)
+                .next()
+                .is_none(),
+            "verified reader sender header must be scrolled offscreen before Tab"
+        );
+
+        // Tab until focus reaches `reader-hdr-keys` (which starts Slint's smooth scroll-into-view).
+        let mut focused_hdr = false;
+        for _ in 0..80 {
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            update_timers_and_animations();
+            if ui.global::<Tips>().get_badge_kind() == 2 {
+                focused_hdr = true;
+                break;
+            }
+        }
+        assert!(focused_hdr, "Tab must reach offscreen reader-hdr-keys");
+
+        // Advance frame-by-frame past Slint's smooth scroll animation (~350ms) + 250ms badge delay.
+        for _ in 0..14 {
+            mock_elapsed_time(Duration::from_millis(50));
+            update_timers_and_animations();
+        }
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, sender_lbl)
+                .next()
+                .is_some(),
+            "focus-driven auto-scroll must bring verified reader header back into view"
+        );
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Offscreen Corp",
+            "reader verified badge tooltip must appear after focus-driven auto-scroll finishes"
+        );
+
+        // Subsequent user wheel scroll must still dismiss the tooltip immediately.
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: reader_center,
+            delta_x: 0.0,
+            delta_y: -40.0,
+        });
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "subsequent user wheel scroll must dismiss reader badge tooltip immediately"
+        );
+
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn tdd_r18_3_switching_verified_conversations_reanchors_or_dismisses_reader_tip() {
+        use crate::{Desktop, ThreadItem, Tips};
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("Inbox".into());
+        ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+        ui.set_show_sender_logos(true);
+
+        // Conversation A: 2 folded messages above focused message -> lower header y.
+        ui.set_thread_before(crate::workspace::model(vec![
+            ThreadItem {
+                sender: "Prev 1".into(),
+                info: "09:00".into(),
+                preview: "Earlier message 1".into(),
+                text: "Earlier 1".into(),
+                open: false,
+                unread: false,
+            },
+            ThreadItem {
+                sender: "Prev 2".into(),
+                info: "09:30".into(),
+                preview: "Earlier message 2".into(),
+                text: "Earlier 2".into(),
+                open: false,
+                unread: false,
+            },
+        ]));
+        ui.set_thread_focus(2);
+        ui.set_focus_open(true);
+        ui.set_subject("Conversation A".into());
+        ui.set_sender("Alpha".into());
+        ui.set_info("a@alpha.example".into());
+        ui.set_sender_initials("AL".into());
+        ui.set_sender_logo(img.clone());
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ui.set_sender_verified_org("Alpha Corp".into());
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let press = |key: Key| {
+            let text: slint::SharedString = key.into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+
+        let mut reached = false;
+        for _ in 0..80 {
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            if ui.global::<Tips>().get_message().as_str() == "Verified brand: Alpha Corp" {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must reveal Conversation A reader tooltip");
+        let tip_top_a = ui.global::<Tips>().get_top();
+
+        // Switch directly to Conversation B (0 messages above -> much higher header y).
+        ui.set_thread_before(crate::workspace::model(vec![]));
+        ui.set_thread_focus(0);
+        ui.set_subject("Conversation B".into());
+        ui.set_sender("Beta".into());
+        ui.set_sender_verified_org("Beta Corp".into());
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "switching verified conversations must immediately dismiss old reader tooltip at old coordinates"
+        );
+
+        // After 300ms while still focused on reader-hdr-keys, tooltip re-appears at Conversation B's NEW y.
+        mock_elapsed_time(Duration::from_millis(1));
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Beta Corp"
+        );
+        let tip_top_b = ui.global::<Tips>().get_top();
+        assert!(
+            tip_top_b < tip_top_a - 40.0,
+            "re-anchored Conversation B tooltip (top={tip_top_b}) must move up from Conversation A (top={tip_top_a})"
+        );
+
+        // Toolbar refresh during message switch must also dismiss reader badge kind 2 (only list badge 1 survives).
+        ui.set_tools(crate::workspace::model(vec![]));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "toolbar refresh on message change must dismiss reader badge kind 2"
+        );
+
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn tdd_r18_5_keyboard_reveal_preserves_offscreen_verified_row_tooltip() {
+        use crate::{Desktop, Tips};
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r18-5";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "ar@gmail.com",
+                    "provider": "imap",
+                    "folders": [{ "id": "INBOX", "name": "Inbox", "role": "inbox" }]
+                }),
+            )
+            .unwrap();
+        for (id, name, addr) in [
+            ("m-rev-8", "مرسل 8", "p8@page.example"),
+            ("m-rev-23", "مرسل 23", "end@end.example"),
+        ] {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id,
+                        "remote": format!("rem-{id}"),
+                        "folder": "INBOX",
+                        "subject": id,
+                        "from": { "emailAddress": { "name": name, "address": addr } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z"
+                    }),
+                    &[],
+                )
+                .unwrap();
+        }
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let exp = now_unix_secs() + 3600;
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            for (id, addr, org) in [
+                ("m-rev-8", "p8@page.example", "شركة الصفحة"),
+                ("m-rev-23", "end@end.example", "شركة النهاية"),
+            ] {
+                mc.insert(
+                    (acct.into(), id.into()),
+                    CachedUiLogo {
+                        png_digest: png_digest(&png),
+                        rgba_png: Some(png.clone()),
+                        verified: true,
+                        verified_org: org.into(),
+                        sender_address: addr.into(),
+                        folder_junk: false,
+                        expires_at: exp,
+                        invalidation_gen: worker.invalidation_generation(),
+                        policy_epoch: store.bimi_policy_epoch(),
+                        message_stamp: store.bimi_effective_stamp(acct, id, addr),
+                    },
+                );
+            }
+        }
+
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_rtl(true);
+        ui.global::<crate::Dir>().set_rtl(true);
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_show_sender_logos(true);
+
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "ar@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let ws = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+                .unwrap(),
+        ));
+        ws.borrow_mut().set_bimi(worker.clone());
+
+        let entries: Vec<crate::store::Entry> = (0..24usize)
+            .map(|i| {
+                let addr = match i {
+                    8 => "p8@page.example".to_owned(),
+                    23 => "end@end.example".to_owned(),
+                    _ => format!("s{i}@plain.example"),
+                };
+                crate::store::Entry {
+                    id: format!("m-rev-{i}"),
+                    title: format!("رسالة {i}"),
+                    subtitle: format!("مرسل {i}"),
+                    address: addr,
+                    folder: "INBOX".into(),
+                    conversation: format!("conv-{}", i / 3),
+                    count: if i % 3 == 0 { 3 } else { 1 },
+                    child: i % 3 != 0,
+                    categories: if i % 2 == 0 { vec!["عمل".into()] } else { vec![] },
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let cats = vec![crate::categories::Category {
+            id: "cat-1".into(),
+            name: "عمل".into(),
+            color: "preset7".into(),
+        }];
+        ws.borrow_mut()
+            .present(entries, vec![mk_acct()], cats, (0, 0), &ui)
+            .unwrap();
+
+        let weak = ui.as_weak();
+        let ws_cb = ws.clone();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let ui = weak.unwrap();
+            let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+            let ctx = crate::shortcuts::Context {
+                mode: &mode,
+                form: &form,
+                typing,
+                searching: !search.is_empty(),
+                help: ui.get_help_open(),
+                mac: false,
+            };
+            let Some(cmd) = crate::shortcuts::command(
+                crate::shortcuts::Press {
+                    text: &text,
+                    ctrl,
+                    shift,
+                    alt,
+                },
+                &ctx,
+            ) else {
+                return "".into();
+            };
+            let _ = ws_cb.borrow_mut().shortcut(cmd, &ui);
+            cmd.into()
+        });
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let press = |key: Key| {
+            let text: slint::SharedString = key.into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+
+        // 1. PageDown triggers production `Workspace::reveal` to offscreen verified row 8;
+        //    the reveal scroll MUST NOT cancel the newly focused row's pending badge tooltip.
+        press(Key::PageDown);
+        mock_elapsed_time(Duration::from_millis(1));
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(ui.get_picked(), 8);
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "علامة تجارية موثّقة: شركة الصفحة",
+            "PageDown reveal() must preserve its own newly picked offscreen row's pending badge tooltip"
+        );
+
+        // 2. End triggers production `Workspace::reveal` to offscreen verified last row 23;
+        //    the reveal scroll MUST preserve row 23's pending badge tooltip.
+        press(Key::End);
+        mock_elapsed_time(Duration::from_millis(1));
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(ui.get_picked(), 23);
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "علامة تجارية موثّقة: شركة النهاية",
+            "End reveal() must preserve its own newly picked offscreen last row's pending badge tooltip"
+        );
+
+        ui.hide().unwrap();
     }
 }
