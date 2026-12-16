@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.38"
+version = "0.6.39"
 dependencies = [
  "ammonia",
  "arboard",
@@ -642,11 +642,13 @@ dependencies = [
  "raw-window-handle",
  "rcgen",
  "regex",
+ "resvg",
  "rfd",
  "rocksdb",
  "roxmltree",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "semver",
  "serde",
  "serde_json",
@@ -665,6 +667,7 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.61.2",
  "wry",
+ "x509-parser",
  "zeroize",
 ]
 

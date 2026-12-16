@@ -78,7 +78,13 @@ switch ($Case) {
         $old.Refresh()
       } while (!$old.HasExited -and $old.MainWindowHandle -eq [IntPtr]::Zero -and $timer.Elapsed.TotalSeconds -lt 25)
       if (!$old.CloseMainWindow() -or !$old.WaitForExit(10000)) { throw "could not close fixture" }
-      [IO.Directory]::Move($App, $previous)
+      for ($try = 0; $try -lt 40; $try++) {
+        try { [IO.Directory]::Move($App, $previous); break }
+        catch [UnauthorizedAccessException],[IO.IOException] {
+          if ($try -eq 39) { throw }
+          Start-Sleep -Milliseconds 150
+        }
+      }
       $arguments = "--update en Dark invalid"
     } elseif ($failure -and !$modern) {
       # An unmanaged backup makes the real bare update fail after closing Bareed.

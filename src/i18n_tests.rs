@@ -1894,7 +1894,9 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     );
 
     // Settings Privacy, Language, and Hijri sections render cleanly in Arabic.
-    ui.window().set_size(slint::LogicalSize::new(1280., 1200.));
+    // Size the window tall enough for the full un-scrolled Settings ScrollView
+    // (Accounts + Appearance + Contact photos + Sync + Privacy/BIMI + Updates + Language + Hijri).
+    ui.window().set_size(slint::LogicalSize::new(1280., 2000.));
     ui.set_mode("Settings".into());
     ui.set_language_mode("ar".into());
     ui.set_hijri_dates(true);

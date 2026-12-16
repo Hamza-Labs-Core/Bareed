@@ -452,6 +452,10 @@ pub struct Entry {
     pub tab: String,
     /// The message's folder, in a search of all folders; empty otherwise.
     pub folder: String,
+    /// True on a conversation summary row whose messages come from more than one
+    /// distinct sender (so a single verified checkmark never implies every
+    /// participant in the thread is verified).
+    pub mixed_senders: bool,
     /// Whether the message (or any member in a conversation) carries hard-junk,
     /// auth-failure, impersonation, or spam-flag evidence.
     pub suspicious: bool,
@@ -672,6 +676,14 @@ thread_local! {
     static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static ON_STORE_RETRY: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static BEFORE_TX_COMMIT_HOOK: std::cell::Cell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static AFTER_TX_COMMIT_BEFORE_BUMP_HOOK: std::cell::Cell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::Cell::new(None) };
     /// The store (by address) whose calendar signals this thread is holding
     /// back, and whether any were held. See `Store::calendar_batch`.
     static BATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
@@ -842,6 +854,14 @@ pub struct Store {
     /// Monotonic revision of UI-thread Privacy toggle publications so older
     /// background persistence writes never clobber a newer runtime toggle.
     ask_before_pictures_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/show-sender-logos` (default true).
+    show_sender_logos: std::sync::atomic::AtomicBool,
+    /// Monotonic revision of UI-thread BIMI toggle publications.
+    show_sender_logos_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/bimi-use-doh` (opt-in Cloudflare/Google DoH, default false).
+    bimi_use_doh: std::sync::atomic::AtomicBool,
+    /// Monotonic revision of UI-thread BIMI DoH toggle publications.
+    bimi_use_doh_rev: AtomicU64,
     /// Live in-memory mirror of `settings/contact-photos`, published
     /// synchronously from the UI thread before background persistence finishes.
     show_contact_photos: std::sync::atomic::AtomicBool,
@@ -850,6 +870,31 @@ pub struct Store {
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
     picture_policy_epoch: AtomicU64,
+    /// Monotonic epoch bumped ONLY for global BIMI policy changes (such as the
+    /// show-sender-logos toggle), never for unrelated message or single-sender updates.
+    bimi_policy_epoch: AtomicU64,
+    /// Per-message BIMI metadata stamps bumped only for the specific `(account, id)`
+    /// whose BIMI-relevant fields changed, so updating one message never invalidates
+    /// another row's cached logo.
+    bimi_message_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
+    /// Bounded set of `(account, id)` messages whose BIMI stamp has actually been
+    /// observed (cached, probed, or queried). Bulk prunes skip stamping unobserved
+    /// deleted messages so pruning >16k old messages never overflows `bimi_message_stamps`
+    /// and wipes unrelated cached logos.
+    bimi_observed_messages: std::sync::RwLock<std::collections::HashSet<(String, String)>>,
+    /// Per-message refcount of transactions currently mid-commit (marked right
+    /// before `inner.commit()` and cleared right after `bump_bimi_message_stamp`).
+    /// While > 0, BIMI cache reads miss so the old positive logo is never served
+    /// during the window between RocksDB commit and stamp publication.
+    bimi_pending_commits: std::sync::RwLock<std::collections::HashMap<(String, String), usize>>,
+    /// Lock-free count of in-flight transactions holding `PendingBimiGuard` entries,
+    /// allowing `is_bimi_message_pending` to skip the RwLock + map lookup when 0.
+    bimi_pending_count: std::sync::atomic::AtomicUsize,
+    /// Per-sender/domain BIMI stamps bumped when a single sender or domain is blocked,
+    /// unblocked, or has picture permission changed — keeping unrelated senders cached.
+    bimi_sender_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
+    /// Monotonic sequence source for `bimi_message_stamps` and `bimi_sender_stamps`.
+    bimi_stamp_seq: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
     /// Holds this store's share of the process-wide RocksDB open-file budget
@@ -1159,7 +1204,121 @@ struct ArchiveEdits {
     // Source edits that must receive fresh sequences after a folder job.
     deferred: Vec<Value>,
 }
-type Tx<'a> = Transaction<'a, TransactionDB>;
+struct PendingBimiGuard<'a> {
+    store: &'a Store,
+    stamps: &'a BTreeSet<(String, String)>,
+    active: bool,
+}
+impl<'a> PendingBimiGuard<'a> {
+    fn enter(store: &'a Store, stamps: &'a BTreeSet<(String, String)>) -> Self {
+        let active = !stamps.is_empty();
+        if active {
+            // Increment atomic counter BEFORE inserting keys so readers observing
+            // count == 0 are guaranteed no commit has entered the pending window.
+            store.bimi_pending_count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut m) = store.bimi_pending_commits.write() {
+                for key in stamps {
+                    *m.entry(key.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        Self {
+            store,
+            stamps,
+            active,
+        }
+    }
+}
+impl Drop for PendingBimiGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut m) = self.store.bimi_pending_commits.write() {
+                for key in self.stamps {
+                    if let Some(count) = m.get_mut(key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            m.remove(key);
+                        }
+                    }
+                }
+            }
+            // Decrement atomic counter AFTER removing keys so readers see the map
+            // entries for the entire pending window.
+            self.store.bimi_pending_count.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+struct Tx<'a> {
+    inner: Transaction<'a, TransactionDB>,
+    store: &'a Store,
+    pending_bimi_stamps: std::cell::RefCell<BTreeSet<(String, String)>>,
+    pending_bimi_deletes: std::cell::RefCell<BTreeSet<(String, String)>>,
+}
+impl<'a> std::ops::Deref for Tx<'a> {
+    type Target = Transaction<'a, TransactionDB>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl<'a> Tx<'a> {
+    fn queue_bimi_stamp(&self, account: &str, id: &str) {
+        self.pending_bimi_stamps
+            .borrow_mut()
+            .insert((account.to_owned(), id.to_owned()));
+    }
+    /// Queues a bulk-deletion BIMI stamp that only writes to `bimi_message_stamps`
+    /// if `(account, id)` was actually observed by BIMI, preventing large prunes
+    /// from overflowing the 16,384 stamp cap and wiping unrelated cached logos.
+    fn queue_bimi_delete_stamp(&self, account: &str, id: &str) {
+        self.pending_bimi_deletes
+            .borrow_mut()
+            .insert((account.to_owned(), id.to_owned()));
+    }
+    fn commit(self) -> std::result::Result<(), rocksdb::Error> {
+        let mut stamps = self.pending_bimi_stamps.into_inner();
+        let deletes = self.pending_bimi_deletes.into_inner();
+        let mut pending_keys = stamps.clone();
+        for (account, id) in &deletes {
+            let key = (account.clone(), id.clone());
+            pending_keys.insert(key.clone());
+            if self.store.is_bimi_message_observed(account, id) {
+                stamps.insert(key);
+            }
+        }
+        #[cfg(test)]
+        if !pending_keys.is_empty() {
+            if let Some((entered, release)) = BEFORE_TX_COMMIT_HOOK.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        // Mark ALL modified and deleted message keys pending BEFORE `inner.commit()`
+        // and hold until AFTER `bump_bimi_message_stamps_batch` completes, so even
+        // a delete that becomes observed concurrently during `inner.commit()` can
+        // never briefly return a stale cached positive before its stamp bumps.
+        let _pending = PendingBimiGuard::enter(self.store, &pending_keys);
+        self.inner.commit()?;
+        #[cfg(test)]
+        if !pending_keys.is_empty() {
+            if let Some((entered, release)) = AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        // Re-check bulk deletes in case another thread observed `(account, id)`
+        // concurrently during `inner.commit()`.
+        for (account, id) in &deletes {
+            let key = (account.clone(), id.clone());
+            if !stamps.contains(&key) && self.store.is_bimi_message_observed(account, id) {
+                stamps.insert(key);
+            }
+        }
+        if !stamps.is_empty() {
+            self.store.bump_bimi_message_stamps_batch(&stamps);
+        }
+        Ok(())
+    }
+}
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
 fn key(parts: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1282,6 +1441,14 @@ impl Store {
             .get(key(&["settings", "ask-before-pictures"]))?
             .as_deref()
             == Some(b"1");
+        let show_logos = db
+            .get(key(&["settings", "show-sender-logos"]))?
+            .as_deref()
+            != Some(b"0");
+        let bimi_use_doh = db
+            .get(key(&["settings", "bimi-use-doh"]))?
+            .as_deref()
+            == Some(b"1");
         let contact_photos = db
             .get(key(&["settings", "contact-photos"]))?
             .as_deref()
@@ -1327,9 +1494,20 @@ impl Store {
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
             ask_before_pictures_rev: AtomicU64::new(0),
+            show_sender_logos: std::sync::atomic::AtomicBool::new(show_logos),
+            show_sender_logos_rev: AtomicU64::new(0),
+            bimi_use_doh: std::sync::atomic::AtomicBool::new(bimi_use_doh),
+            bimi_use_doh_rev: AtomicU64::new(0),
             show_contact_photos: std::sync::atomic::AtomicBool::new(contact_photos),
             show_contact_photos_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
+            bimi_policy_epoch: AtomicU64::new(0),
+            bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_observed_messages: std::sync::RwLock::new(std::collections::HashSet::new()),
+            bimi_pending_commits: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_pending_count: std::sync::atomic::AtomicUsize::new(0),
+            bimi_sender_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_stamp_seq: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
         };
@@ -1393,9 +1571,20 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_sender_logos,
+                show_sender_logos_rev,
+                bimi_use_doh,
+                bimi_use_doh_rev,
                 show_contact_photos,
                 show_contact_photos_rev,
                 picture_policy_epoch,
+                bimi_policy_epoch,
+                bimi_message_stamps,
+                bimi_observed_messages,
+                bimi_pending_commits,
+                bimi_pending_count,
+                bimi_sender_stamps,
+                bimi_stamp_seq,
                 contact_index_ready,
                 _fd_lease,
             } = store;
@@ -1450,9 +1639,20 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_sender_logos,
+                show_sender_logos_rev,
+                bimi_use_doh,
+                bimi_use_doh_rev,
                 show_contact_photos,
                 show_contact_photos_rev,
                 picture_policy_epoch,
+                bimi_policy_epoch,
+                bimi_message_stamps,
+                bimi_observed_messages,
+                bimi_pending_commits,
+                bimi_pending_count,
+                bimi_sender_stamps,
+                bimi_stamp_seq,
                 contact_index_ready,
                 _fd_lease,
             };
@@ -2257,7 +2457,12 @@ impl Store {
     fn tx(&self) -> Tx<'_> {
         let mut options = rocksdb::TransactionOptions::default();
         options.set_deadlock_detect(true);
-        self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options)
+        Tx {
+            inner: self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options),
+            store: self,
+            pending_bimi_stamps: std::cell::RefCell::new(BTreeSet::new()),
+            pending_bimi_deletes: std::cell::RefCell::new(BTreeSet::new()),
+        }
     }
     /// Runs a write again, after a growing pause, while it fails on a lock
     /// held by another writer or a busy store; other errors return at once.
@@ -2859,6 +3064,16 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .forget(account);
+        if let Ok(mut stamps) = self.bimi_message_stamps.write() {
+            stamps.retain(|(acc, _), _| acc != account);
+        }
+        if let Ok(mut obs) = self.bimi_observed_messages.write() {
+            obs.retain(|(acc, _)| acc != account);
+        }
+        if let Ok(mut stamps) = self.bimi_sender_stamps.write() {
+            stamps.retain(|(acc, _), _| acc != account);
+        }
+        self.bump_bimi_policy_epoch();
         // Purge generated print files when a mailbox is removed so deleted mail never lingers on disk.
         crate::print::sweep_root(&self.root, Duration::ZERO);
         let kept = crate::security::handoff::remove_account(&self.root, account);
@@ -4908,6 +5123,8 @@ impl Store {
             let mut bounds = ReadOptions::default();
             bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
             let (mut row, mut children, mut senders, mut ids) = (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
+            let mut sender_addrs = std::collections::HashSet::<String>::new();
+            let mut incomplete_sender_set = false;
             let mut tab_unread = false;
             // Every member's ID, so the row's actions cover all it counts.
             for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
@@ -4925,6 +5142,7 @@ impl Store {
                         let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
                         if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
                             ids.push(id_str);
+                            incomplete_sender_set = true;
                             // If this conversation still has unread mail we haven't seen in this tab yet,
                             // check this member's summary too so conversations >100 members stay exact.
                             if !tab_unread && (total == 0 || unread > 0) {
@@ -4942,6 +5160,7 @@ impl Store {
                         }
                     }
                     let Some(bytes) = snapshot.get(summary)? else {
+                        incomplete_sender_set = true;
                         continue;
                     };
                     let v = self.unpack(&bytes)?;
@@ -4952,11 +5171,18 @@ impl Store {
                     ids.push(id_str);
                     tab_unread |= v["read"] != true;
                     if ids.len() > MEMBERS_READ {
+                        incomplete_sender_set = true;
                         continue;
                     }
                     let sender = val(&v, "/sender");
                     if !sender.is_empty() && !senders.contains(&sender) {
                         senders.push(sender.clone());
+                    }
+                    let raw_addr = val(&v, "/address");
+                    if let Some(norm) = crate::junk::normalize_address(&raw_addr) {
+                        sender_addrs.insert(norm);
+                    } else {
+                        incomplete_sender_set = true;
                     }
                     let entry = Entry {
                         id: val(&v, "/id"),
@@ -4971,7 +5197,7 @@ impl Store {
                         count: 1,
                         child: true,
                         members: vec![],
-                        address: val(&v, "/address"),
+                        address: raw_addr,
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
@@ -5000,15 +5226,23 @@ impl Store {
                 } else {
                     ids.push(id_str);
                     if ids.len() > MEMBERS_READ {
+                        incomplete_sender_set = true;
                         continue;
                     }
                     let Some(bytes) = snapshot.get(summary)? else {
+                        incomplete_sender_set = true;
                         continue;
                     };
                     let v = self.unpack(&bytes)?;
                     let sender = val(&v, "/sender");
                     if !sender.is_empty() && !senders.contains(&sender) {
                         senders.push(sender.clone());
+                    }
+                    let raw_addr = val(&v, "/address");
+                    if let Some(norm) = crate::junk::normalize_address(&raw_addr) {
+                        sender_addrs.insert(norm);
+                    } else {
+                        incomplete_sender_set = true;
                     }
                     let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
                     let entry = Entry {
@@ -5024,7 +5258,7 @@ impl Store {
                         count: 1,
                         child: true,
                         members: vec![],
-                        address: val(&v, "/address"),
+                        address: raw_addr,
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
@@ -5074,6 +5308,13 @@ impl Store {
                 row.pinned |= split_key(&k)[tag_index - 1].first().is_some_and(|b| *b < b'c');
             }
             row.members = ids;
+            if row.count > MEMBERS_READ {
+                incomplete_sender_set = true;
+            }
+            // Compare normalized email addresses (not display names) and suppress
+            // the verified checkmark whenever the full sender set cannot be established.
+            row.mixed_senders =
+                sender_addrs.len() > 1 || (row.count > 1 && incomplete_sender_set);
             if senders.len() > 1 {
                 let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
                 if senders.len() > 3 {
@@ -5727,6 +5968,47 @@ impl Store {
             None => msg,
         };
         if let Some(old) = old {
+            let meta_changed = [
+                "folder",
+                "isJunk",
+                "junk",
+                "notJunkOverride",
+                "spamFlag",
+                "exchangeScl",
+                "authHeaders",
+                "pathHints",
+                "policyEvidenceVersion",
+                "bimiSelector",
+                "bimiSelectorDkimDomains",
+                "bimiSelectorDkimSignatures",
+                "labels",
+                "gmailLabels",
+                "from",
+            ]
+            .iter()
+            .any(|f| old.get(*f) != msg.get(*f));
+            let junk_flag_changed = crate::pictures::is_junk_flag_list(old.get("flags"))
+                != crate::pictures::is_junk_flag_list(msg.get("flags"));
+            let html_link_changed = {
+                let old_html = old
+                    .get("pictureHtml")
+                    .or_else(|| old.get("html"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let new_html = msg
+                    .get("pictureHtml")
+                    .or_else(|| msg.get("html"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let sender = msg
+                    .pointer("/from/emailAddress/address")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                crate::pictures::link_mismatch_changed(old_html, new_html, sender)
+            };
+            if meta_changed || junk_flag_changed || html_link_changed {
+                tx.queue_bimi_stamp(account, id);
+            }
             if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
                 entry.0 -= 1;
@@ -7076,6 +7358,215 @@ impl Store {
     pub(crate) fn bump_picture_policy_epoch(&self) {
         self.picture_policy_epoch.fetch_add(1, Ordering::AcqRel);
     }
+    pub(crate) fn bimi_policy_epoch(&self) -> u64 {
+        self.bimi_policy_epoch.load(Ordering::Acquire)
+    }
+    pub(crate) fn bump_bimi_policy_epoch(&self) {
+        self.bimi_policy_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn bimi_message_stamp(&self, account: &str, id: &str) -> u64 {
+        self.bimi_message_stamps
+            .read()
+            .ok()
+            .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
+            .unwrap_or(0)
+    }
+    /// True while a transaction modifying `(account, id)`'s BIMI-relevant fields
+    /// is mid-commit (between entering `inner.commit()` and finishing the
+    /// post-commit stamp bump), forcing cache lookups to miss cleanly.
+    pub(crate) fn is_bimi_message_pending(&self, account: &str, id: &str) -> bool {
+        if self.bimi_pending_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.bimi_pending_commits
+            .read()
+            .ok()
+            .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
+            .is_some_and(|c| c > 0)
+    }
+    fn note_bimi_message_observed(&self, account: &str, id: &str) {
+        const OBSERVED_CAP: usize = 16_384;
+        if account.is_empty() || id.is_empty() {
+            return;
+        }
+        let key = (account.to_owned(), id.to_owned());
+        if let Ok(obs) = self.bimi_observed_messages.read() {
+            if obs.contains(&key) {
+                return;
+            }
+        }
+        if let Ok(mut obs) = self.bimi_observed_messages.write() {
+            if obs.len() >= OBSERVED_CAP && !obs.contains(&key) {
+                obs.clear();
+                self.bump_bimi_policy_epoch();
+            }
+            obs.insert(key);
+        }
+    }
+    fn is_bimi_message_observed(&self, account: &str, id: &str) -> bool {
+        let key = (account.to_owned(), id.to_owned());
+        if self
+            .bimi_observed_messages
+            .read()
+            .ok()
+            .is_some_and(|obs| obs.contains(&key))
+        {
+            return true;
+        }
+        self.bimi_message_stamps
+            .read()
+            .ok()
+            .is_some_and(|m| m.contains_key(&key))
+    }
+    pub(crate) fn bimi_effective_stamp(&self, account: &str, id: &str, sender: &str) -> u64 {
+        self.note_bimi_message_observed(account, id);
+        let msg = self.bimi_message_stamp(account, id);
+        let norm = sender.trim().to_ascii_lowercase();
+        let mut h = msg.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut any_nonzero = msg != 0;
+        if !norm.is_empty() {
+            if let Ok(m) = self.bimi_sender_stamps.read() {
+                if let Some(&a) = m.get(&(account.to_owned(), norm.clone())) {
+                    if a != 0 {
+                        any_nonzero = true;
+                        h ^= a.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    }
+                }
+                // Fold stamps for the exact domain AND every parent domain suffix
+                // (e.g. `news.example.com` and `example.com`) so blocking `@example.com`
+                // or removing a safe override invalidates every covered subdomain immediately.
+                if let Some((_, raw_dom)) = norm.rsplit_once('@') {
+                    let mut cur = raw_dom.trim_start_matches('@').trim_end_matches('.');
+                    let mut depth: u64 = 1;
+                    while !cur.is_empty() {
+                        if let Some(&d) = m.get(&(account.to_owned(), cur.to_owned())) {
+                            if d != 0 {
+                                any_nonzero = true;
+                                h = h.rotate_left(7)
+                                    ^ d.wrapping_mul(0x94D0_49BB_1331_11EB ^ depth.wrapping_mul(0x517C_C1B7_2722_0A95));
+                            }
+                        }
+                        depth += 1;
+                        match cur.split_once('.') {
+                            Some((_, parent)) => cur = parent,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        if !any_nonzero {
+            return 0;
+        }
+        let mixed = h ^ (h >> 30);
+        if mixed == 0 { 1 } else { mixed }
+    }
+    #[cfg(test)]
+    pub(crate) fn bump_bimi_message_stamp(&self, account: &str, id: &str) {
+        let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut m) = self.bimi_message_stamps.write() {
+            let key = (account.to_owned(), id.to_owned());
+            if m.len() >= 16_384 && !m.contains_key(&key) {
+                m.clear();
+                self.bump_bimi_policy_epoch();
+            }
+            m.insert(key, next);
+        }
+    }
+    pub(crate) fn bump_bimi_message_stamps_batch(&self, stamps: &BTreeSet<(String, String)>) {
+        if stamps.is_empty() {
+            return;
+        }
+        const CAP: usize = 16_384;
+        if let Ok(mut m) = self.bimi_message_stamps.write() {
+            let new_keys = stamps.iter().filter(|k| !m.contains_key(*k)).count();
+            if m.len() + new_keys > CAP {
+                m.clear();
+                self.bump_bimi_policy_epoch();
+                return;
+            }
+            let base = self
+                .bimi_stamp_seq
+                .fetch_add(stamps.len() as u64, Ordering::AcqRel);
+            for (idx, key) in stamps.iter().enumerate() {
+                m.insert(key.clone(), base + idx as u64 + 1);
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn bimi_message_stamp_count(&self) -> usize {
+        self.bimi_message_stamps
+            .read()
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub fn set_before_bimi_commit_hook(
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        BEFORE_TX_COMMIT_HOOK.set(Some((entered, release)));
+    }
+    #[cfg(test)]
+    pub fn set_after_bimi_commit_before_bump_hook(
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.set(Some((entered, release)));
+    }
+    #[cfg(test)]
+    pub fn test_write_mail_then_drop_uncommitted(
+        &self,
+        account: &str,
+        id: &str,
+        updated: &Value,
+    ) -> Result<()> {
+        let old = self.record(account, "Mail", id).ok();
+        let tx = self.tx();
+        self.write_mail(&tx, account, id, old.as_ref(), updated)?;
+        drop(tx);
+        Ok(())
+    }
+    pub(crate) fn bump_bimi_sender_stamp(&self, account: &str, sender_or_domain: &str) {
+        let norm = sender_or_domain
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut m) = self.bimi_sender_stamps.write() {
+            let key = (account.to_owned(), norm);
+            if m.len() >= 4_096 && !m.contains_key(&key) {
+                m.clear();
+                self.bump_bimi_policy_epoch();
+            }
+            m.insert(key, next);
+        }
+    }
+    fn bump_bimi_senders_diff(
+        &self,
+        account: &str,
+        old_senders: &crate::junk::Senders,
+        new_senders: &crate::junk::Senders,
+    ) {
+        for (old_list, new_list) in [
+            (&old_senders.blocked, &new_senders.blocked),
+            (&old_senders.safe, &new_senders.safe),
+        ] {
+            for entry in old_list {
+                if !new_list.iter().any(|n| n.eq_ignore_ascii_case(entry)) {
+                    self.bump_bimi_sender_stamp(account, entry);
+                }
+            }
+            for entry in new_list {
+                if !old_list.iter().any(|o| o.eq_ignore_ascii_case(entry)) {
+                    self.bump_bimi_sender_stamp(account, entry);
+                }
+            }
+        }
+    }
     /// Publishes the Privacy toggle synchronously to shared state on the UI
     /// thread (no disk I/O) and returns the monotonic publication revision so
     /// the background persistence worker rejects superseded writes and never
@@ -7101,6 +7592,108 @@ impl Store {
     pub fn set_ask_before_pictures(&self, ask: bool) -> Result<()> {
         let rev = self.publish_ask_before_pictures(ask);
         self.persist_ask_before_pictures(ask, rev)
+    }
+    /// Whether BIMI sender brand logos are enabled (default `true`).
+    pub fn show_sender_logos(&self) -> Result<bool> {
+        Ok(self.show_sender_logos.load(Ordering::Acquire))
+    }
+    /// Publishes the BIMI toggle synchronously on the UI thread (no disk I/O).
+    pub fn publish_show_sender_logos(&self, show: bool) -> u64 {
+        self.show_sender_logos.store(show, Ordering::Release);
+        self.bump_bimi_policy_epoch();
+        self.show_sender_logos_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a previously published BIMI toggle to disk, skipping superseded writes.
+    pub fn persist_show_sender_logos(&self, show: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.show_sender_logos_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(
+            key(&["settings", "show-sender-logos"]),
+            if show { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_show_sender_logos(&self, show: bool) -> Result<()> {
+        let rev = self.publish_show_sender_logos(show);
+        self.persist_show_sender_logos(show, rev)
+    }
+    /// Whether opt-in Cloudflare/Google DoH is enabled for BIMI DNS lookups
+    /// (default `false`: system DNS resolver is used by default).
+    pub fn bimi_use_doh(&self) -> Result<bool> {
+        Ok(self.bimi_use_doh.load(Ordering::Acquire))
+    }
+    /// Publishes the opt-in BIMI DoH toggle synchronously on the UI thread (no disk I/O).
+    pub fn publish_bimi_use_doh(&self, on: bool) -> u64 {
+        self.bimi_use_doh.store(on, Ordering::Release);
+        self.bimi_use_doh_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a previously published BIMI DoH toggle to disk, skipping superseded writes.
+    pub fn persist_bimi_use_doh(&self, on: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.bimi_use_doh_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(
+            key(&["settings", "bimi-use-doh"]),
+            if on { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_bimi_use_doh(&self, on: bool) -> Result<()> {
+        let rev = self.publish_bimi_use_doh(on);
+        self.persist_bimi_use_doh(on, rev)
+    }
+    /// Keyed HMAC digest for BIMI cache entries so sender domains, selectors,
+    /// and CRL URLs never appear in plaintext in RocksDB keys.
+    fn bimi_cache_key(&self, namespace: &str, raw_key: &str) -> Vec<u8> {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.search_key).unwrap();
+        mac.update(b"bimi-cache-v1\0");
+        mac.update(namespace.as_bytes());
+        mac.update(b"\0");
+        mac.update(raw_key.as_bytes());
+        let tag = format!("v1:{:x}", mac.finalize().into_bytes());
+        key(&["bimi", &tag])
+    }
+    /// Reads an encrypted per-domain BIMI cache entry without touching `revision`.
+    pub fn get_bimi_cache(&self, cache_key: &str) -> Result<Option<Value>> {
+        let Some(raw) = self.db.get(self.bimi_cache_key("domain", cache_key))? else {
+            return Ok(None);
+        };
+        Ok(Some(self.unpack(&raw)?))
+    }
+    /// Writes an encrypted per-domain BIMI cache entry without touching `revision`.
+    pub fn put_bimi_cache(&self, cache_key: &str, value: &Value) -> Result<()> {
+        self.db
+            .put(self.bimi_cache_key("domain", cache_key), self.pack(value))?;
+        Ok(())
+    }
+    /// Deletes an encrypted per-domain BIMI cache entry (e.g. when its cached
+    /// PNG payload fails decoding).
+    pub fn delete_bimi_cache(&self, cache_key: &str) -> Result<()> {
+        self.db.delete(self.bimi_cache_key("domain", cache_key))?;
+        Ok(())
+    }
+    /// Reads an encrypted CRL cache entry (keyed by HMAC of CRL URL).
+    pub fn get_bimi_crl_cache(&self, crl_url: &str) -> Result<Option<Value>> {
+        let Some(raw) = self.db.get(self.bimi_cache_key("crl", crl_url))? else {
+            return Ok(None);
+        };
+        Ok(Some(self.unpack(&raw)?))
+    }
+    /// Writes an encrypted CRL cache entry (keyed by HMAC of CRL URL).
+    pub fn put_bimi_crl_cache(&self, crl_url: &str, value: &Value) -> Result<()> {
+        self.db
+            .put(self.bimi_cache_key("crl", crl_url), self.pack(value))?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn debug_bimi_raw_keys(&self) -> Vec<Vec<u8>> {
+        self.rows(key(&["bimi"]))
+            .filter_map(|r| r.ok().map(|(k, _)| k.to_vec()))
+            .collect()
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
@@ -7932,6 +8525,7 @@ impl Store {
             Ok(blocked)
         })?;
         self.bump_picture_policy_epoch();
+        self.bump_bimi_sender_stamp(account, &sender);
         Ok(out)
     }
     /// True if the user explicitly chose "Block pictures" for `sender`.
@@ -8046,6 +8640,7 @@ impl Store {
             tx.put(&k_block, self.pack(&json!(blocked)))?;
             self.commit(tx)?;
             self.bump_picture_policy_epoch();
+            self.bump_bimi_sender_stamp(account, &sender);
             Ok(allow)
         })
     }
@@ -8144,7 +8739,7 @@ impl Store {
         expected: Option<u64>,
     ) -> Result<u64> {
         let encoded = serde_json::to_value(senders)?;
-        let next = self.retrying(|| {
+        let (next, old_senders) = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
@@ -8152,7 +8747,10 @@ impl Store {
             let pk = key(&["pictures", account]);
             let pictures_raw = tx.get_for_update(&pk, true)?;
             let k = key(&["junk-senders", account]);
-            let _ = tx.get_for_update(&k, true)?;
+            let old_senders: crate::junk::Senders = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Default::default(),
+            };
             let vk = key(&["junk-version", account]);
             let current = tx
                 .get_for_update(&vk, true)?
@@ -8175,9 +8773,10 @@ impl Store {
             tx.put(&k, self.pack(&encoded))?;
             tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok(next)
+            Ok((next, old_senders))
         })?;
         self.bump_picture_policy_epoch();
+        self.bump_bimi_senders_diff(account, &old_senders, senders);
         Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
@@ -8190,7 +8789,7 @@ impl Store {
         account: &str,
         change: impl Fn(&mut crate::junk::Senders) -> std::result::Result<(), &'static str>,
     ) -> Result<(crate::junk::Senders, u64)> {
-        let out = self.retrying(|| {
+        let (out, old_senders) = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
@@ -8202,6 +8801,7 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
             };
+            let old_senders = senders.clone();
             let vk = key(&["junk-version", account]);
             let current = tx
                 .get_for_update(&vk, true)?
@@ -8227,9 +8827,10 @@ impl Store {
             tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
             tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok((senders, next))
+            Ok(((senders, next), old_senders))
         })?;
         self.bump_picture_policy_epoch();
+        self.bump_bimi_senders_diff(account, &old_senders, &out.0);
         Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
@@ -9538,6 +10139,9 @@ impl Store {
                 "exchangeScl",
                 "pathHints",
                 "policyEvidenceVersion",
+                "bimiSelector",
+                "bimiSelectorDkimDomains",
+                "bimiSelectorDkimSignatures",
             ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
@@ -9693,6 +10297,9 @@ impl Store {
                 return Err(crate::i18n::tr("Submission is in progress").into());
             }
             tx.delete(k)?;
+            if kind == "Mail" {
+                tx.queue_bimi_delete_stamp(account, id);
+            }
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, id, Some(&stored), None)?;
                 self.invalidate_contact_avatars_tx(&tx, account, Some(&stored), None)?;
@@ -10432,6 +11039,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.queue_bimi_delete_stamp(account, &id);
         tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(key(&["focused-reindex", account, &id]))?;
@@ -11607,6 +12215,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(Self::record_key(account, "Mail", id))?;
+        tx.queue_bimi_delete_stamp(account, id);
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["recheck", account, id]))?;
@@ -12350,6 +12959,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.queue_bimi_delete_stamp(account, id);
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
@@ -14810,6 +15420,7 @@ impl Store {
         for kind in ["Mail", "wake"] {
             tx.delete(Self::record_key(a, kind, id))?
         }
+        tx.queue_bimi_delete_stamp(a, id);
         tx.delete(key(&["brief", a, id]))?;
         tx.delete(key(&["recheck", a, id]))?;
         tx.delete(key(&["focused-reindex", a, id]))?;

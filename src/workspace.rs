@@ -538,6 +538,34 @@ enum SyncNote {
     Failed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayedDetailBimi {
+    account: String,
+    message_id: String,
+    sender_address: String,
+    folder: String,
+    png_digest: [u8; 32],
+    verified: bool,
+    verified_org: String,
+    expires_at: i64,
+}
+impl DisplayedDetailBimi {
+    fn same_visual(
+        &self,
+        account: &str,
+        message_id: &str,
+        png_digest: [u8; 32],
+        verified: bool,
+        verified_org: &str,
+    ) -> bool {
+        self.account == account
+            && self.message_id == message_id
+            && self.png_digest == png_digest
+            && self.verified == verified
+            && self.verified_org == verified_org
+    }
+}
+
 pub struct Workspace {
     server: server::State,
     pub reader: crate::reader::Reader,
@@ -551,6 +579,28 @@ pub struct Workspace {
     page: usize,
     entries: Vec<Entry>,
     row_style: (String, Vec<Category>),
+    row_model: Option<std::rc::Rc<slint::VecModel<Row>>>,
+    bimi: Option<std::sync::Arc<crate::bimi::Worker>>,
+    bimi_invalidation_gen: u64,
+    /// Tracks `expires_at` ONLY for currently visible list rows and the
+    /// currently displayed reading-pane badge so expired badges are cleared
+    /// and revalidated promptly without accumulating offscreen history.
+    bimi_shown: std::cell::RefCell<std::collections::HashMap<(String, String), i64>>,
+    /// Tracks the rendered PNG digest per list-row surface `(account, message_id, child)`
+    /// independently of the reading pane (`bimi_detail_shown`), so one surface's
+    /// update can never mask stale artwork on another surface or duplicate row.
+    bimi_row_digests: std::cell::RefCell<std::collections::HashMap<(String, String, bool), [u8; 32]>>,
+    /// Tracks the currently displayed reading-pane logo state (account, message,
+    /// sender address, folder, PNG digest, verified flag/org, and its own expiry)
+    /// independently of `selected_id`, so conversation toggles never orphan the
+    /// displayed badge from sender-block invalidations, deliveries, or expiry.
+    bimi_detail_shown: std::cell::RefCell<Option<DisplayedDetailBimi>>,
+    #[cfg(test)]
+    bimi_detail_writes: std::cell::Cell<usize>,
+    #[cfg(test)]
+    bimi_detail_fast_path_hits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    bimi_delivery_hook: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
     /// Monotonic selection lifetime incremented on every navigation away from
@@ -795,6 +845,18 @@ impl Workspace {
             page: 0,
             entries: vec![],
             row_style: Default::default(),
+            row_model: None,
+            bimi: None,
+            bimi_invalidation_gen: 0,
+            bimi_shown: std::cell::RefCell::new(std::collections::HashMap::new()),
+            bimi_row_digests: std::cell::RefCell::new(std::collections::HashMap::new()),
+            bimi_detail_shown: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            bimi_detail_writes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            bimi_detail_fast_path_hits: std::cell::Cell::new(0),
+            #[cfg(test)]
+            bimi_delivery_hook: std::cell::RefCell::new(None),
             detail_account: String::new(),
             picture_version: None,
             selection_id: 1,
@@ -2977,9 +3039,12 @@ impl Workspace {
         self.loading.shown.clear();
         self.entries.clear();
         self.clear_detail(ui);
+        self.bimi_shown.borrow_mut().clear();
+        self.bimi_row_digests.borrow_mut().clear();
         self.expanded.clear();
         self.row_id.clear();
         self.row_child = false;
+        self.row_model = None;
         ui.set_rows(model(vec![]));
         ui.set_picked(-1);
     }
@@ -3430,8 +3495,11 @@ impl Workspace {
             ui.set_account_provider(provider_label(&acc.provider).into());
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
+            self.prune_bimi_shown();
+            self.revalidate_detail_bimi(ui);
             return true;
         }
+        self.revalidate_detail_bimi(ui);
         false
     }
     pub fn present_month(
@@ -4189,57 +4257,236 @@ impl Workspace {
         }
         let master = self.current().categories.clone();
         let section = self.section.as_str();
+        // Before publishing a rebuilt or refreshed list, reconcile any displayed
+        // reader badge (including during a conversation toggle when `selected_id`
+        // is empty) against the live `entries` metadata and worker cache so the
+        // reader immediately clears on Junk/sender-change/removal and converges
+        // on updated artwork in the same pass as the rows.
+        if section == "Mail" {
+            self.reconcile_detail_bimi_with_entries(&entries, ui);
+        }
         // Keep the ListView delegates (and their scroll position) across sync ticks.
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
             || ui.get_rows().row_count() != entries.len()
         {
-            let acct = self.current().id.clone();
-            ui.set_rows(model(
-                entries
-                    .iter()
-                    .map(|e| {
-                        let (show_avatar, av) = match self.entry_avatar_target(e) {
-                            Some((name, addr)) => {
-                                let pol = self.entry_avatar_policy(&acct, e);
-                                (true, self.resolve_ui_avatar(&acct, &name, &addr, &pol))
-                            }
-                            None => (false, ResolvedAvatar::initials_only("", "")),
-                        };
-                        let row_title = match section {
-                            "People" => crate::bidi::safe_identity(&e.title),
-                            "Accounts" => crate::bidi::safe_address(&e.title),
-                            _ => crate::bidi::strip_bidi_controls(&e.title),
-                        };
-                        let row_subtitle = match section {
-                            "Mail" => crate::bidi::safe_sender_list(&e.subtitle),
-                            "Drafts" => crate::bidi::safe_recipient_list(&e.subtitle),
-                            "People" => crate::bidi::safe_address(&e.subtitle),
-                            _ => crate::bidi::strip_bidi_controls(&e.subtitle),
-                        };
-                        Row {
-                            title: row_title.into(),
-                            subtitle: row_subtitle.into(),
-                            meta: e.meta.clone().into(),
-                            unread: e.unread,
-                            preview: crate::bidi::strip_bidi_controls(&e.preview).into(),
-                            count: e.count.min(i32::MAX as usize) as i32,
-                            child: e.child,
-                            expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
-                            chips: row_chips(&e.categories, &master),
-                            show_avatar,
-                            avatar_photo: av.slint_image(),
-                            has_avatar_photo: av.photo.is_some(),
-                            avatar_initials: av.initials.as_str().into(),
-                            avatar_name: self.entry_avatar_label_name(e).into(),
-                            avatar_bg: av.slint_bg(),
-                            avatar_fg: av.slint_fg(),
+            let acct_id = self.current().id.clone();
+            let is_mail = section == "Mail";
+            let show_logos = ui.get_show_sender_logos();
+            self.bimi_row_digests.borrow_mut().clear();
+            let built: Vec<Row> = entries
+                .iter()
+                .map(|e| {
+                    let (show_avatar, av) = match self.entry_avatar_target(e) {
+                        Some((name, addr)) => {
+                            let pol = self.entry_avatar_policy(&acct_id, e);
+                            (true, self.resolve_ui_avatar(&acct_id, &name, &addr, &pol))
                         }
-                    })
-                    .collect(),
-            ));
+                        None => (false, ResolvedAvatar::initials_only("", "")),
+                    };
+                    let row_title = match section {
+                        "People" => crate::bidi::safe_identity(&e.title),
+                        "Accounts" => crate::bidi::safe_address(&e.title),
+                        _ => crate::bidi::strip_bidi_controls(&e.title),
+                    };
+                    let row_subtitle = match section {
+                        "Mail" => crate::bidi::safe_sender_list(&e.subtitle),
+                        "Drafts" => crate::bidi::safe_recipient_list(&e.subtitle),
+                        "People" => crate::bidi::safe_address(&e.subtitle),
+                        _ => crate::bidi::strip_bidi_controls(&e.subtitle),
+                    };
+                    let initials = if is_mail {
+                        crate::bimi::sender_initials(&e.sender_name, &e.address)
+                    } else {
+                        String::new()
+                    };
+                    let hue_key = if !e.address.is_empty() {
+                        e.address.as_str()
+                    } else {
+                        e.subtitle.as_str()
+                    };
+                    let row_folder = if e.folder.is_empty() {
+                        self.folder.as_str()
+                    } else {
+                        e.folder.as_str()
+                    };
+                    let cached = if is_mail
+                        && show_logos
+                        && self.bimi_ui_allows_message(&acct_id, row_folder, &e.address)
+                    {
+                        self.bimi
+                            .as_ref()
+                            .and_then(|b| b.cached_for_message_with_sender(&acct_id, &e.id, &e.address))
+                    } else {
+                        None
+                    };
+                    let (logo, has_logo, verified, verified_org) = match cached {
+                        Some(c) => match c.rgba_png.as_deref().and_then(crate::bimi::decode_png_to_slint_image) {
+                            Some(img) => {
+                                self.bimi_shown
+                                    .borrow_mut()
+                                    .insert((acct_id.clone(), e.id.clone()), c.expires_at);
+                                self.bimi_row_digests
+                                    .borrow_mut()
+                                    .insert((acct_id.clone(), e.id.clone(), e.child), c.png_digest);
+                                // Suppress the verified checkmark on mixed-sender conversation
+                                // summary rows so a single checkmark never implies every
+                                // participant in the thread is verified.
+                                let show_verified = c.verified && (e.child || !e.mixed_senders);
+                                let org = if show_verified { c.verified_org } else { String::new() };
+                                (img, true, show_verified, org)
+                            }
+                            None => {
+                                self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
+                                if let Some(worker) = &self.bimi {
+                                    worker.evict_corrupt(&acct_id, &e.id, c.png_digest);
+                                }
+                                (slint::Image::default(), false, false, String::new())
+                            }
+                        },
+                        None => (slint::Image::default(), false, false, String::new()),
+                    };
+                    Row {
+                        title: row_title.into(),
+                        subtitle: row_subtitle.into(),
+                        meta: e.meta.clone().into(),
+                        unread: e.unread,
+                        preview: crate::bidi::strip_bidi_controls(&e.preview).into(),
+                        count: e.count.min(i32::MAX as usize) as i32,
+                        child: e.child,
+                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                        chips: row_chips(&e.categories, &master),
+                        initials: initials.into(),
+                        avatar_hue: crate::bimi::avatar_hue(hue_key),
+                        logo,
+                        has_logo,
+                        verified,
+                        verified_org: verified_org.into(),
+                        show_avatar,
+                        avatar_photo: av.slint_image(),
+                        has_avatar_photo: av.photo.is_some(),
+                        avatar_initials: av.initials.as_str().into(),
+                        avatar_name: self.entry_avatar_label_name(e).into(),
+                        avatar_bg: av.slint_bg(),
+                        avatar_fg: av.slint_fg(),
+                    }
+                })
+                .collect();
+            let rm = std::rc::Rc::new(slint::VecModel::from(built));
+            ui.set_rows(ModelRc::from(rm.clone()));
+            self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
+        } else if section == "Mail" {
+            // Even when `entries` didn't change (e.g. a folder's role or display name
+            // changed to/from Junk, a sender became blocked/unblocked, or a message's
+            // cached logo was invalidated/expired), enforce the shared UI eligibility
+            // helper, clear stale rows, and restore eligible fresh cached positives on
+            // unbadged rows using precomputed `png_digest` metadata (zero PNG clone,
+            // decode, or SHA-256 when a row is already up to date).
+            let acct_id = self.current().id.clone();
+            let show_logos = ui.get_show_sender_logos();
+            if let Some(rm) = &self.row_model {
+                // Snapshot rendered row digests before iterating so updating one
+                // row (or a duplicate summary/child row) can never mask another.
+                let prev_row_digests = self.bimi_row_digests.borrow().clone();
+                for (i, e) in entries.iter().enumerate() {
+                    let row_folder = if e.folder.is_empty() {
+                        self.folder.as_str()
+                    } else {
+                        e.folder.as_str()
+                    };
+                    let key = (acct_id.clone(), e.id.clone());
+                    let row_key = (acct_id.clone(), e.id.clone(), e.child);
+                    let row_snapshot = rm.row_data(i);
+                    let row_has_badge = row_snapshot
+                        .as_ref()
+                        .is_some_and(|r| r.has_logo || r.verified || !r.verified_org.is_empty());
+                    let allowed = show_logos
+                        && self.bimi_ui_allows_message(&acct_id, row_folder, &e.address);
+                    if !allowed {
+                        // Avoid O(N^2) clearing scans when logos are off and this row
+                        // has no badge or active tracking on either surface.
+                        let tracked = self.bimi_shown.borrow().contains_key(&key)
+                            || self.bimi_row_digests.borrow().contains_key(&row_key)
+                            || self.detail_matches_bimi(&acct_id, &e.id);
+                        if row_has_badge || tracked {
+                            self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
+                        }
+                        continue;
+                    }
+                    let Some(worker) = &self.bimi else { continue };
+                    let meta = worker.cached_meta_for_message_with_sender(&acct_id, &e.id, &e.address);
+                    match meta {
+                        Some(m) => {
+                            let show_verified = m.verified && (e.child || !e.mixed_senders);
+                            let verified_org = if show_verified {
+                                m.verified_org.as_str()
+                            } else {
+                                ""
+                            };
+                            let prev_digest = prev_row_digests.get(&row_key).copied();
+                            let needs_write = row_snapshot.as_ref().is_some_and(|row| {
+                                !row.has_logo
+                                    || row.verified != show_verified
+                                    || row.verified_org.as_str() != verified_org
+                                    || prev_digest != Some(m.png_digest)
+                            });
+                            if !needs_write {
+                                self.bimi_shown.borrow_mut().insert(key, m.expires_at);
+                                continue;
+                            }
+                            let Some(c) =
+                                worker.cached_for_message_with_sender(&acct_id, &e.id, &e.address)
+                            else {
+                                self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
+                                continue;
+                            };
+                            if let Some(img) = c
+                                .rgba_png
+                                .as_deref()
+                                .and_then(crate::bimi::decode_png_to_slint_image)
+                            {
+                                let show_verified = c.verified && (e.child || !e.mixed_senders);
+                                let verified_org = if show_verified {
+                                    c.verified_org.as_str()
+                                } else {
+                                    ""
+                                };
+                                self.bimi_shown.borrow_mut().insert(key, c.expires_at);
+                                self.bimi_row_digests
+                                    .borrow_mut()
+                                    .insert(row_key, c.png_digest);
+                                if let Some(mut row) = rm.row_data(i) {
+                                    row.logo = img;
+                                    row.has_logo = true;
+                                    row.verified = show_verified;
+                                    row.verified_org = verified_org.into();
+                                    rm.set_row_data(i, row);
+                                }
+                            } else {
+                                // Corrupt cached PNG bytes: clear stale badges and evict the
+                                // bad payload across message/domain/stored caches so subsequent
+                                // refreshes neither decode nor re-enqueue it.
+                                self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
+                                worker.evict_corrupt(&acct_id, &e.id, c.png_digest);
+                            }
+                        }
+                        None => {
+                            if row_has_badge
+                                || self.bimi_shown.borrow().contains_key(&key)
+                                || self.bimi_row_digests.borrow().contains_key(&row_key)
+                            {
+                                self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.entries = entries;
+        self.prune_bimi_shown();
+        if self.section == "Mail" {
+            self.enqueue_visible_bimi(ui);
+        }
         self.request_visible_avatars();
         let idx = self
             .entries
@@ -4393,6 +4640,7 @@ impl Workspace {
             return;
         }
         self.entries.clear();
+        self.row_model = None;
         ui.set_rows(model(vec![]));
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
@@ -4428,6 +4676,14 @@ impl Workspace {
         self.clear_thread(ui);
         ui.set_subject("".into());
         ui.set_sender("".into());
+        ui.set_sender_initials("".into());
+        ui.set_sender_avatar_hue(0);
+        ui.set_sender_logo(slint::Image::default());
+        ui.set_sender_has_logo(false);
+        ui.set_sender_verified(false);
+        ui.set_sender_verified_org("".into());
+        *self.bimi_detail_shown.borrow_mut() = None;
+        self.prune_bimi_shown();
         ui.set_info("".into());
         ui.set_body("".into());
         self.reading_avatar_account.clear();
@@ -4609,6 +4865,10 @@ impl Workspace {
                 } else if ui.get_focus_open() != self.focus_open {
                     ui.set_focus_open(self.focus_open);
                 }
+                #[cfg(test)]
+                self.bimi_detail_fast_path_hits
+                    .set(self.bimi_detail_fast_path_hits.get() + 1);
+                self.revalidate_detail_bimi(ui);
                 return Ok(());
             }
         }
@@ -4887,6 +5147,7 @@ impl Workspace {
         ui.set_body_rtl(rich_rtl.unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&body, ui_rtl)));
         ui.set_subject(title.into());
         ui.set_sender(sender.clone().into());
+        self.apply_detail_sender_avatar(&sender, ui);
         ui.set_info(info.into());
         ui.set_body(body.clone().into());
         // Update reading-pane / People detail header avatar.
@@ -7276,11 +7537,13 @@ impl Workspace {
                 if !newest_junk_senders(&mut self.junk_versions, account, v) {
                     return;
                 }
-                if let Ok(junk) = serde_json::from_value(v["junk"].clone()) {
-                    acc.junk = junk;
+                if let Ok(junk) = serde_json::from_value::<crate::junk::Senders>(v["junk"].clone()) {
+                    let prev_junk = acc.junk.clone();
+                    acc.junk = junk.clone();
                     if let Some(version) = v["version"].as_u64() {
                         acc.junk_version = version;
                     }
+                    self.invalidate_bimi_for_sender_change(account, &prev_junk, &junk, ui);
                 }
                 return;
             }
@@ -7577,6 +7840,1525 @@ impl Workspace {
     pub fn cancel_pending_pictures(&self) {
         self.reader.cancel_pictures();
     }
+    pub fn set_bimi(&mut self, worker: std::sync::Arc<crate::bimi::Worker>) {
+        self.bimi = Some(worker);
+    }
+    #[cfg(test)]
+    pub fn seed_test_bimi_rows(
+        &mut self,
+        entries: Vec<Entry>,
+        rm: std::rc::Rc<slint::VecModel<Row>>,
+        ui: &Desktop,
+    ) {
+        self.section = "Mail".into();
+        self.entries = entries;
+        ui.set_rows(ModelRc::from(rm.clone()));
+        self.row_model = Some(rm);
+        self.prune_bimi_shown();
+    }
+    #[cfg(test)]
+    pub fn seed_test_bimi_detail(
+        &mut self,
+        account: &str,
+        message_id: &str,
+        sender_address: &str,
+    ) {
+        self.seed_test_bimi_detail_in_folder(account, message_id, "INBOX", sender_address);
+    }
+    #[cfg(test)]
+    pub fn seed_test_bimi_detail_in_folder(
+        &mut self,
+        account: &str,
+        message_id: &str,
+        folder: &str,
+        sender_address: &str,
+    ) {
+        self.detail_account = account.to_owned();
+        self.selected_id = message_id.to_owned();
+        self.selected = serde_json::json!({
+            "id": message_id,
+            "folder": folder,
+            "from": { "emailAddress": { "name": "", "address": sender_address } }
+        });
+        *self.bimi_detail_shown.borrow_mut() = None;
+        self.prune_bimi_shown();
+    }
+    #[cfg(test)]
+    pub fn set_test_folder_role(&mut self, account: &str, folder_id: &str, role: &str) {
+        if let Some(acct) = self.accounts.iter_mut().find(|a| a.id == account) {
+            for (fid, _, r, _) in &mut acct.folders {
+                if fid == folder_id {
+                    *r = role.to_owned();
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn test_show_rows(&mut self, entries: Vec<Entry>, ui: &Desktop) -> Result<()> {
+        let accounts = self.accounts.clone();
+        let local = self.local.categories.clone();
+        self.present(entries, accounts, local, (0, 0), ui)
+    }
+    #[cfg(test)]
+    pub fn test_apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
+        self.apply_detail_sender_avatar(sender_display, ui);
+    }
+    #[cfg(test)]
+    pub fn set_test_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+    }
+    #[cfg(test)]
+    pub fn set_test_folder(&mut self, folder: &str) {
+        self.folder = folder.to_owned();
+    }
+    pub fn set_show_sender_logos(&mut self, on: bool, ui: &Desktop) {
+        self.bimi_invalidation_gen = self.bimi_invalidation_gen.saturating_add(1);
+        if let Some(worker) = &self.bimi {
+            worker.set_enabled(on);
+            self.bimi_invalidation_gen = worker.invalidation_generation();
+        }
+        if !on {
+            self.clear_visible_bimi_badges(ui);
+        } else if self.section == "Mail" {
+            self.enqueue_visible_bimi(ui);
+        }
+    }
+    pub fn on_ask_before_pictures_changed(&mut self, ask: bool, ui: &Desktop) {
+        if ask {
+            if let Some(worker) = &self.bimi {
+                worker.cancel_inflight_fetches();
+            }
+        } else if self.section == "Mail" && ui.get_show_sender_logos() {
+            self.enqueue_visible_bimi(ui);
+        }
+    }
+    /// Shared UI junk/blocked-sender eligibility check used identically across
+    /// BOTH cached (`show_rows`, `apply_detail_sender_avatar`) and async
+    /// (`apply_bimi_updates_at`) logo paths, evaluated against the message's own
+    /// account, folder, folder role, and sender address.
+    fn bimi_ui_allows_message(&self, account_id: &str, folder: &str, address: &str) -> bool {
+        let norm_addr = address.trim();
+        if norm_addr.is_empty() {
+            return false;
+        }
+        let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) else {
+            return false;
+        };
+        let eff_folder = if folder.is_empty() {
+            if account_id == self.current().id {
+                self.folder.as_str()
+            } else {
+                ""
+            }
+        } else {
+            folder
+        };
+        let (folder_name, folder_role) = acct
+            .folders
+            .iter()
+            .find(|(fid, _, _, _)| fid == eff_folder)
+            .map(|(_, name, role, _)| (name.as_str(), role.as_str()))
+            .unwrap_or(("", ""));
+        let provider = if acct.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            acct.receiving_provider
+        } else {
+            crate::pictures::ReceivingProvider::from_account_config(&json!({
+                "provider": acct.provider
+            }))
+        };
+        if crate::bimi::is_bimi_junk_folder(eff_folder, folder_name, folder_role, provider) {
+            return false;
+        }
+        if acct.junk.is_blocked(norm_addr) {
+            return false;
+        }
+        true
+    }
+    /// True if the reading pane currently displays `(account, message_id)` —
+    /// checked primarily via `bimi_detail_shown` so an already-displayed reader
+    /// badge remains tracked even when `selected_id` is temporarily cleared
+    /// during a conversation toggle.
+    fn detail_matches_bimi(&self, account: &str, message_id: &str) -> bool {
+        if self
+            .bimi_detail_shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.account == account && d.message_id == message_id)
+        {
+            return true;
+        }
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.as_str()
+        } else {
+            self.current().id.as_str()
+        };
+        !self.selected_id.is_empty() && account == detail_acct && message_id == self.selected_id
+    }
+    /// Clears both any matching visible list rows AND the reading pane (when
+    /// showing `(account, message_id)`) before removing the shared `bimi_shown`
+    /// expiry-tracking key, ensuring neither surface can ever remain badged
+    /// without expiry tracking.
+    fn clear_bimi_surfaces_and_tracking(&self, account: &str, message_id: &str, ui: &Desktop) {
+        if account == self.current().id {
+            if let Some(rm) = &self.row_model {
+                for (i, entry) in self.entries.iter().enumerate() {
+                    if entry.id == message_id {
+                        if let Some(mut row) = rm.row_data(i) {
+                            if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                                row.logo = slint::Image::default();
+                                row.has_logo = false;
+                                row.verified = false;
+                                row.verified_org = "".into();
+                                rm.set_row_data(i, row);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut row_digests = self.bimi_row_digests.borrow_mut();
+            row_digests.remove(&(account.to_owned(), message_id.to_owned(), false));
+            row_digests.remove(&(account.to_owned(), message_id.to_owned(), true));
+        }
+        if self.detail_matches_bimi(account, message_id) {
+            if self.bimi_detail_shown.borrow_mut().take().is_some()
+                || ui.get_sender_has_logo()
+                || ui.get_sender_verified()
+                || !ui.get_sender_verified_org().is_empty()
+            {
+                ui.set_sender_logo(slint::Image::default());
+                ui.set_sender_has_logo(false);
+                ui.set_sender_verified(false);
+                ui.set_sender_verified_org("".into());
+                #[cfg(test)]
+                self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+            }
+        }
+        self.bimi_shown
+            .borrow_mut()
+            .remove(&(account.to_owned(), message_id.to_owned()));
+    }
+    /// Synchronizes the reading-pane avatar/badge for `(acct, msg_id)` with the
+    /// worker cache using precomputed `png_digest` metadata (zero PNG
+    /// clone/decode/SHA-256 when unchanged): restores missing eligible cached
+    /// positives AND clears BOTH reading pane and matching list rows together
+    /// with `bimi_shown` on miss, decode error, or policy rejection.
+    fn sync_detail_bimi_from_cache_for(
+        &self,
+        acct: &str,
+        msg_id: &str,
+        sel_folder: &str,
+        sel_addr: &str,
+        clear_when_no_worker: bool,
+        ui: &Desktop,
+    ) {
+        let allowed = ui.get_show_sender_logos()
+            && self.bimi_ui_allows_message(acct, sel_folder, sel_addr);
+        if !allowed {
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
+            return;
+        }
+        let Some(worker) = &self.bimi else {
+            if clear_when_no_worker {
+                self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
+            }
+            return;
+        };
+        let Some(meta) = worker.cached_meta_for_message_with_sender(acct, msg_id, sel_addr) else {
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
+            return;
+        };
+        let visual_matches = self.bimi_detail_shown.borrow().as_ref().is_some_and(|d| {
+            d.same_visual(
+                acct,
+                msg_id,
+                meta.png_digest,
+                meta.verified,
+                &meta.verified_org,
+            )
+        });
+        let needs_write = !visual_matches
+            || !ui.get_sender_has_logo()
+            || ui.get_sender_verified() != meta.verified
+            || ui.get_sender_verified_org().as_str() != meta.verified_org.as_str();
+        if !needs_write {
+            if let Some(d) = self.bimi_detail_shown.borrow_mut().as_mut() {
+                d.sender_address = sel_addr.to_owned();
+                d.folder = sel_folder.to_owned();
+                d.expires_at = meta.expires_at;
+            }
+            self.bimi_shown
+                .borrow_mut()
+                .insert((acct.to_owned(), msg_id.to_owned()), meta.expires_at);
+            return;
+        }
+        let Some(c) = worker.cached_for_message_with_sender(acct, msg_id, sel_addr) else {
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
+            return;
+        };
+        if let Some(img) = c
+            .rgba_png
+            .as_deref()
+            .and_then(crate::bimi::decode_png_to_slint_image)
+        {
+            let next_detail = DisplayedDetailBimi {
+                account: acct.to_owned(),
+                message_id: msg_id.to_owned(),
+                sender_address: sel_addr.to_owned(),
+                folder: sel_folder.to_owned(),
+                png_digest: c.png_digest,
+                verified: c.verified,
+                verified_org: c.verified_org.clone(),
+                expires_at: c.expires_at,
+            };
+            self.bimi_shown
+                .borrow_mut()
+                .insert((acct.to_owned(), msg_id.to_owned()), c.expires_at);
+            ui.set_sender_logo(img);
+            ui.set_sender_has_logo(true);
+            ui.set_sender_verified(c.verified);
+            ui.set_sender_verified_org(c.verified_org.into());
+            *self.bimi_detail_shown.borrow_mut() = Some(next_detail);
+            #[cfg(test)]
+            self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+        } else {
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
+            worker.evict_corrupt(acct, msg_id, c.png_digest);
+        }
+    }
+    fn sync_detail_bimi_from_cache(
+        &self,
+        acct: &str,
+        sel_folder: &str,
+        sel_addr: &str,
+        clear_when_no_worker: bool,
+        ui: &Desktop,
+    ) {
+        self.sync_detail_bimi_from_cache_for(
+            acct,
+            &self.selected_id,
+            sel_folder,
+            sel_addr,
+            clear_when_no_worker,
+            ui,
+        );
+    }
+    /// Resolves `(live_sender, live_folder)` when `(account, message_id)` has a
+    /// matching row in `entries`. Shared by `present()` (`reconcile_detail_bimi_with_entries`)
+    /// and async delivery (`apply_bimi_updates_at`) so virtual views (e.g. Starred
+    /// where `entry.folder` is empty and falls back to `self.folder`) apply the
+    /// exact same live-folder / sender rules on both paths without blinking.
+    fn live_detail_entry_context(
+        &self,
+        entries: &[Entry],
+        account: &str,
+        message_id: &str,
+        expected_sender: &str,
+    ) -> Option<std::result::Result<(String, String), ()>> {
+        if account != self.current().id {
+            return None;
+        }
+        let entry = entries.iter().find(|e| e.id == message_id)?;
+        let live_sender = entry.address.trim().to_ascii_lowercase();
+        let expected = expected_sender.trim().to_ascii_lowercase();
+        if live_sender.is_empty() || live_sender != expected {
+            return Some(Err(()));
+        }
+        let live_folder = if entry.folder.is_empty() {
+            self.folder.as_str()
+        } else {
+            entry.folder.as_str()
+        };
+        Some(Ok((entry.address.clone(), live_folder.to_owned())))
+    }
+    /// True only when `message_id` is an intentionally off-list non-row
+    /// member of an active conversation whose conversation is still represented
+    /// in `entries` (e.g. opened via `thread_pick` from a collapsed thread).
+    /// Returns `false` for a standalone or head message that was removed from `entries`.
+    fn is_offlist_conversation_message(&self, acct: &str, message_id: &str, entries: &[Entry]) -> bool {
+        if acct != self.current().id
+            || message_id.is_empty()
+            || self.thread_tag.is_empty()
+            || self.row_id == message_id
+            || self.thread.len() <= 1
+        {
+            return false;
+        }
+        self.thread.iter().any(|m| val(m, "/id") == message_id)
+            && entries.iter().any(|e| {
+                !e.conversation.is_empty()
+                    && e.conversation == self.thread_tag
+                    && e.id != message_id
+            })
+    }
+    fn is_offlist_conversation_detail(&self, acct: &str, entries: &[Entry]) -> bool {
+        self.is_offlist_conversation_message(acct, &self.selected_id, entries)
+    }
+    /// Reconciles the displayed reading-pane badge against live `entries`
+    /// metadata (folder, sender, presence) and the worker cache during
+    /// `present()`, covering BOTH active selections and the conversation-toggle
+    /// window where `selected_id` is temporarily empty.
+    fn reconcile_detail_bimi_with_entries(&self, entries: &[Entry], ui: &Desktop) {
+        if self.section != "Mail" {
+            return;
+        }
+        let current_acct = self.current().id.as_str();
+        if !self.selected_id.is_empty() && self.selected.is_object() {
+            let acct = if !self.detail_account.is_empty() {
+                self.detail_account.as_str()
+            } else {
+                current_acct
+            };
+            let stored_addr = val(&self.selected, "/from/emailAddress/address");
+            let stored_folder = val(&self.selected, "/folder");
+            if acct != current_acct {
+                self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                return;
+            }
+            match self.live_detail_entry_context(entries, acct, &self.selected_id, &stored_addr) {
+                Some(Ok((live_addr, live_folder))) => {
+                    self.sync_detail_bimi_from_cache_for(
+                        acct,
+                        &self.selected_id,
+                        &live_folder,
+                        &live_addr,
+                        false,
+                        ui,
+                    );
+                }
+                Some(Err(())) => {
+                    self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                }
+                None if self.is_offlist_conversation_detail(acct, entries) => {
+                    self.sync_detail_bimi_from_cache_for(
+                        acct,
+                        &self.selected_id,
+                        &stored_folder,
+                        &stored_addr,
+                        false,
+                        ui,
+                    );
+                }
+                None => {
+                    self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                }
+            }
+            return;
+        }
+        let Some(d) = self.bimi_detail_shown.borrow().clone() else {
+            return;
+        };
+        match self.live_detail_entry_context(entries, &d.account, &d.message_id, &d.sender_address) {
+            Some(Ok((live_addr, live_folder))) => {
+                self.sync_detail_bimi_from_cache_for(
+                    &d.account,
+                    &d.message_id,
+                    &live_folder,
+                    &live_addr,
+                    false,
+                    ui,
+                );
+            }
+            None if self.is_offlist_conversation_message(&d.account, &d.message_id, entries) => {
+                self.sync_detail_bimi_from_cache_for(
+                    &d.account,
+                    &d.message_id,
+                    &d.folder,
+                    &d.sender_address,
+                    false,
+                    ui,
+                );
+            }
+            Some(Err(())) | None => {
+                self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
+            }
+        }
+    }
+    /// Revalidates the currently open reading-pane sender avatar/badge against
+    /// `bimi_ui_allows_message` and worker cache freshness, clearing stale
+    /// badges AND restoring eligible cached positives even on the
+    /// unchanged-detail fast path.
+    fn revalidate_detail_bimi(&self, ui: &Desktop) {
+        if self.section != "Mail" || self.selected_id.is_empty() || !self.selected.is_object() {
+            return;
+        }
+        let acct = if !self.detail_account.is_empty() {
+            self.detail_account.as_str()
+        } else {
+            self.current().id.as_str()
+        };
+        let sel_addr = val(&self.selected, "/from/emailAddress/address");
+        let sel_folder = val(&self.selected, "/folder");
+        self.sync_detail_bimi_from_cache(acct, &sel_folder, &sel_addr, false, ui);
+    }
+    fn prune_bimi_shown(&self) {
+        if self.section != "Mail" {
+            self.bimi_shown.borrow_mut().clear();
+            self.bimi_row_digests.borrow_mut().clear();
+            return;
+        }
+        let current_acct = self.current().id.as_str();
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.as_str()
+        } else {
+            current_acct
+        };
+        let sel_id = self.selected_id.as_str();
+        let detail_shown = self
+            .bimi_detail_shown
+            .borrow()
+            .as_ref()
+            .map(|d| (d.account.clone(), d.message_id.clone()));
+        self.bimi_shown.borrow_mut().retain(|(acct, id), _| {
+            detail_shown
+                .as_ref()
+                .is_some_and(|(da, did)| acct == da && id == did)
+                || (!sel_id.is_empty() && acct == detail_acct && id == sel_id)
+                || (acct == current_acct && self.entries.iter().any(|e| e.id == *id))
+        });
+        self.bimi_row_digests
+            .borrow_mut()
+            .retain(|(acct, id, is_child), _| {
+                acct == current_acct
+                    && self
+                        .entries
+                        .iter()
+                        .any(|e| e.id == *id && e.child == *is_child)
+            });
+    }
+    #[cfg(test)]
+    pub fn bimi_shown_len(&self) -> usize {
+        self.bimi_shown.borrow().len()
+    }
+    #[cfg(test)]
+    pub fn bimi_shown_contains(&self, account: &str, message_id: &str) -> bool {
+        self.bimi_shown
+            .borrow()
+            .contains_key(&(account.to_owned(), message_id.to_owned()))
+    }
+    #[cfg(test)]
+    pub fn bimi_detail_write_count(&self) -> usize {
+        self.bimi_detail_writes.get()
+    }
+    #[cfg(test)]
+    pub fn bimi_detail_fast_path_count(&self) -> usize {
+        self.bimi_detail_fast_path_hits.get()
+    }
+    #[cfg(test)]
+    pub fn set_bimi_delivery_hook(&self, hook: impl FnOnce() + 'static) {
+        *self.bimi_delivery_hook.borrow_mut() = Some(Box::new(hook));
+    }
+    fn clear_visible_bimi_badges(&self, ui: &Desktop) {
+        self.bimi_shown.borrow_mut().clear();
+        self.bimi_row_digests.borrow_mut().clear();
+        *self.bimi_detail_shown.borrow_mut() = None;
+        if let Some(rm) = &self.row_model {
+            for i in 0..rm.row_count() {
+                if let Some(mut row) = rm.row_data(i) {
+                    if row.has_logo || row.verified {
+                        row.logo = slint::Image::default();
+                        row.has_logo = false;
+                        row.verified = false;
+                        row.verified_org = "".into();
+                        rm.set_row_data(i, row);
+                    }
+                }
+            }
+        }
+        ui.set_sender_logo(slint::Image::default());
+        ui.set_sender_has_logo(false);
+        ui.set_sender_verified(false);
+        ui.set_sender_verified_org("".into());
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn invalidate_bimi_messages(&mut self, ui: &Desktop) {
+        self.bimi_invalidation_gen = self.bimi_invalidation_gen.saturating_add(1);
+        if let Some(worker) = &self.bimi {
+            worker.invalidate_messages();
+            self.bimi_invalidation_gen = worker.invalidation_generation();
+        }
+        self.clear_visible_bimi_badges(ui);
+        if self.section == "Mail" && ui.get_show_sender_logos() {
+            self.enqueue_visible_bimi(ui);
+        }
+    }
+    /// Invalidates BIMI state ONLY for messages whose sender's blocked status
+    /// changed between `prev_junk` and `next_junk`, leaving unaffected senders'
+    /// visible logos and cache entries completely intact.
+    pub fn invalidate_bimi_for_sender_change(
+        &mut self,
+        account: &str,
+        prev_junk: &crate::junk::Senders,
+        next_junk: &crate::junk::Senders,
+        ui: &Desktop,
+    ) {
+        let mut affected_ids: Vec<String> = Vec::new();
+        let mut to_reprobe: Vec<crate::bimi::RowProbe> = Vec::new();
+        let show_logos = ui.get_show_sender_logos();
+        let current_acct = self.current().id.clone();
+        if self.section == "Mail" && current_acct == account {
+            let provider = self.receiving_provider();
+            let default_folder = self.folder.clone();
+            let folders = self.current().folders.clone();
+            for (i, entry) in self.entries.iter().enumerate() {
+                if entry.address.is_empty() {
+                    continue;
+                }
+                let was_blocked = prev_junk.is_blocked(&entry.address);
+                let now_blocked = next_junk.is_blocked(&entry.address);
+                if was_blocked == now_blocked {
+                    continue;
+                }
+                if !affected_ids.contains(&entry.id) {
+                    affected_ids.push(entry.id.clone());
+                }
+                if now_blocked {
+                    if let Some(rm) = &self.row_model {
+                        if let Some(mut row) = rm.row_data(i) {
+                            if row.has_logo || row.verified {
+                                row.logo = slint::Image::default();
+                                row.has_logo = false;
+                                row.verified = false;
+                                row.verified_org = "".into();
+                                rm.set_row_data(i, row);
+                            }
+                        }
+                    }
+                } else if show_logos {
+                    let row_folder = if entry.folder.is_empty() {
+                        default_folder.clone()
+                    } else {
+                        entry.folder.clone()
+                    };
+                    let (row_name, row_role) = folders
+                        .iter()
+                        .find(|(fid, _, _, _)| fid == &row_folder)
+                        .map(|(_, name, role, _)| (name.clone(), role.clone()))
+                        .unwrap_or_default();
+                    to_reprobe.push(crate::bimi::RowProbe {
+                        account: current_acct.clone(),
+                        message_id: entry.id.clone(),
+                        folder: row_folder,
+                        folder_name: row_name,
+                        folder_role: row_role,
+                        provider,
+                        sender_address: entry.address.clone(),
+                    });
+                }
+            }
+        }
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.clone()
+        } else {
+            current_acct
+        };
+        let mut reprobe_selected = false;
+        let displayed_detail = self.bimi_detail_shown.borrow().clone();
+        if detail_acct == account && !self.selected_id.is_empty() {
+            let sel_addr = val(&self.selected, "/from/emailAddress/address");
+            if !sel_addr.is_empty() {
+                let was_blocked = prev_junk.is_blocked(&sel_addr);
+                let now_blocked = next_junk.is_blocked(&sel_addr);
+                if was_blocked != now_blocked {
+                    if !affected_ids.contains(&self.selected_id) {
+                        affected_ids.push(self.selected_id.clone());
+                    }
+                    if now_blocked {
+                        *self.bimi_detail_shown.borrow_mut() = None;
+                        ui.set_sender_logo(slint::Image::default());
+                        ui.set_sender_has_logo(false);
+                        ui.set_sender_verified(false);
+                        ui.set_sender_verified_org("".into());
+                        #[cfg(test)]
+                        self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                    } else if show_logos {
+                        reprobe_selected = true;
+                    }
+                }
+            }
+        } else if let Some(d) = displayed_detail {
+            // Even while `selected_id` is temporarily cleared (e.g. during a
+            // conversation expand/collapse toggle), check the displayed reader
+            // badge's stored sender so blocking clears it immediately.
+            if d.account == account && !d.sender_address.is_empty() {
+                let was_blocked = prev_junk.is_blocked(&d.sender_address);
+                let now_blocked = next_junk.is_blocked(&d.sender_address);
+                if was_blocked != now_blocked {
+                    if !affected_ids.contains(&d.message_id) {
+                        affected_ids.push(d.message_id.clone());
+                    }
+                    if now_blocked {
+                        *self.bimi_detail_shown.borrow_mut() = None;
+                        ui.set_sender_logo(slint::Image::default());
+                        ui.set_sender_has_logo(false);
+                        ui.set_sender_verified(false);
+                        ui.set_sender_verified_org("".into());
+                        #[cfg(test)]
+                        self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                    }
+                }
+            }
+        }
+        // Never drop `bimi_shown` for an affected message while the reader still
+        // displays that badge: clear any matching reader badge first.
+        for id in &affected_ids {
+            if self.detail_matches_bimi(account, id) {
+                if self.bimi_detail_shown.borrow_mut().take().is_some()
+                    || ui.get_sender_has_logo()
+                    || ui.get_sender_verified()
+                    || !ui.get_sender_verified_org().is_empty()
+                {
+                    ui.set_sender_logo(slint::Image::default());
+                    ui.set_sender_has_logo(false);
+                    ui.set_sender_verified(false);
+                    ui.set_sender_verified_org("".into());
+                    #[cfg(test)]
+                    self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                }
+            }
+        }
+        if !affected_ids.is_empty() {
+            let mut shown = self.bimi_shown.borrow_mut();
+            let mut row_digests = self.bimi_row_digests.borrow_mut();
+            for id in &affected_ids {
+                shown.remove(&(account.to_owned(), id.clone()));
+                row_digests.remove(&(account.to_owned(), id.clone(), false));
+                row_digests.remove(&(account.to_owned(), id.clone(), true));
+            }
+        }
+        if let Some(worker) = &self.bimi {
+            if !affected_ids.is_empty() {
+                worker.invalidate_affected_messages(account, &affected_ids);
+            }
+            if !to_reprobe.is_empty() {
+                worker.enqueue(to_reprobe);
+            }
+        }
+        if reprobe_selected {
+            let sel_id = self.selected_id.clone();
+            self.reprobe_bimi_message(account, &sel_id, ui);
+        }
+    }
+    fn build_detail_bimi_probe(
+        &self,
+        acct_id: &str,
+        message_id: &str,
+        folder: &str,
+        sender_address: &str,
+    ) -> Option<crate::bimi::RowProbe> {
+        if message_id.is_empty() || sender_address.trim().is_empty() {
+            return None;
+        }
+        let acct = self.accounts.iter().find(|a| a.id == acct_id)?;
+        if acct.id.is_empty() || acct.provider == "local" {
+            return None;
+        }
+        let eff_folder = if folder.is_empty() {
+            if acct_id == self.current().id {
+                self.folder.as_str()
+            } else {
+                ""
+            }
+        } else {
+            folder
+        };
+        if !self.bimi_ui_allows_message(acct_id, eff_folder, sender_address) {
+            return None;
+        }
+        let (folder_name, folder_role) = acct
+            .folders
+            .iter()
+            .find(|(fid, _, _, _)| fid == eff_folder)
+            .map(|(_, name, role, _)| (name.clone(), role.clone()))
+            .unwrap_or_default();
+        let provider = if acct.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            acct.receiving_provider
+        } else {
+            crate::pictures::ReceivingProvider::from_account_config(&json!({
+                "provider": acct.provider
+            }))
+        };
+        Some(crate::bimi::RowProbe {
+            account: acct.id.clone(),
+            message_id: message_id.to_owned(),
+            folder: eff_folder.to_owned(),
+            folder_name,
+            folder_role,
+            provider,
+            sender_address: sender_address.to_owned(),
+        })
+    }
+    fn enqueue_detail_bimi_probe(
+        &self,
+        acct_id: &str,
+        message_id: &str,
+        folder: &str,
+        sender_address: &str,
+        ui: &Desktop,
+    ) {
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let Some(worker) = &self.bimi else { return };
+        if let Some(probe) =
+            self.build_detail_bimi_probe(acct_id, message_id, folder, sender_address)
+        {
+            worker.enqueue(vec![probe]);
+        }
+    }
+    pub fn reprobe_bimi_message(&mut self, account: &str, message_id: &str, ui: &Desktop) {
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let Some(worker) = &self.bimi else { return };
+        let acct = self.current();
+        if acct.id != account || acct.provider == "local" {
+            return;
+        }
+        if let Some(entry) = self.entries.iter().find(|e| e.id == message_id) {
+            let folder = if entry.folder.is_empty() {
+                self.folder.clone()
+            } else {
+                entry.folder.clone()
+            };
+            let (folder_name, folder_role) = acct
+                .folders
+                .iter()
+                .find(|(fid, _, _, _)| fid == &folder)
+                .map(|(_, name, role, _)| (name.clone(), role.clone()))
+                .unwrap_or_default();
+            worker.enqueue(vec![crate::bimi::RowProbe {
+                account: acct.id.clone(),
+                message_id: entry.id.clone(),
+                folder,
+                folder_name,
+                folder_role,
+                provider: self.receiving_provider(),
+                sender_address: entry.address.clone(),
+            }]);
+            return;
+        }
+        if message_id == self.selected_id
+            && self.selected.is_object()
+            && self.is_offlist_conversation_detail(account, &self.entries)
+        {
+            let sel_folder = val(&self.selected, "/folder");
+            let sel_addr = val(&self.selected, "/from/emailAddress/address");
+            self.enqueue_detail_bimi_probe(account, message_id, &sel_folder, &sel_addr, ui);
+        }
+    }
+    fn enqueue_visible_bimi(&self, ui: &Desktop) {
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let Some(worker) = &self.bimi else { return };
+        let acct = self.current();
+        if acct.id.is_empty() || acct.provider == "local" {
+            return;
+        }
+        let provider = self.receiving_provider();
+        let default_folder = self.folder.clone();
+        let mut probes: Vec<crate::bimi::RowProbe> = self
+            .entries
+            .iter()
+            .filter(|e| !e.id.is_empty() && !e.address.is_empty())
+            .map(|e| {
+                let folder = if e.folder.is_empty() {
+                    default_folder.clone()
+                } else {
+                    e.folder.clone()
+                };
+                let (folder_name, folder_role) = acct
+                    .folders
+                    .iter()
+                    .find(|(fid, _, _, _)| fid == &folder)
+                    .map(|(_, name, role, _)| (name.clone(), role.clone()))
+                    .unwrap_or_default();
+                crate::bimi::RowProbe {
+                    account: acct.id.clone(),
+                    message_id: e.id.clone(),
+                    folder,
+                    folder_name,
+                    folder_role,
+                    provider,
+                    sender_address: e.address.clone(),
+                }
+            })
+            .collect();
+        if !self.selected_id.is_empty()
+            && self.selected.is_object()
+            && self.is_offlist_conversation_detail(&acct.id, &self.entries)
+            && !probes
+                .iter()
+                .any(|p| p.account == acct.id && p.message_id == self.selected_id)
+        {
+            let sel_folder = val(&self.selected, "/folder");
+            let sel_addr = val(&self.selected, "/from/emailAddress/address");
+            if let Some(probe) =
+                self.build_detail_bimi_probe(&acct.id, &self.selected_id, &sel_folder, &sel_addr)
+            {
+                probes.push(probe);
+            }
+        }
+        worker.enqueue(probes);
+    }
+    fn apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
+        if self.section != "Mail" || self.selected_id.is_empty() || sender_display.is_empty() {
+            *self.bimi_detail_shown.borrow_mut() = None;
+            ui.set_sender_initials("".into());
+            ui.set_sender_avatar_hue(0);
+            ui.set_sender_logo(slint::Image::default());
+            ui.set_sender_has_logo(false);
+            ui.set_sender_verified(false);
+            ui.set_sender_verified_org("".into());
+            self.prune_bimi_shown();
+            return;
+        }
+        let addr = val(&self.selected, "/from/emailAddress/address");
+        let name = val(&self.selected, "/from/emailAddress/name");
+        let initials = crate::bimi::sender_initials(
+            if name.is_empty() { sender_display } else { &name },
+            &addr,
+        );
+        let hue_key = if !addr.is_empty() { addr.as_str() } else { sender_display };
+        ui.set_sender_initials(initials.into());
+        ui.set_sender_avatar_hue(crate::bimi::avatar_hue(hue_key));
+        let acct = if !self.detail_account.is_empty() {
+            self.detail_account.as_str()
+        } else {
+            self.current().id.as_str()
+        };
+        let sel_folder = val(&self.selected, "/folder");
+        self.sync_detail_bimi_from_cache(acct, &sel_folder, &addr, true, ui);
+        if self.bimi_detail_shown.borrow().is_none()
+            && self.is_offlist_conversation_detail(acct, &self.entries)
+        {
+            self.enqueue_detail_bimi_probe(acct, &self.selected_id, &sel_folder, &addr, ui);
+        }
+        self.prune_bimi_shown();
+    }
+    /// Quietly installs resolved BIMI logos into visible list rows (in-place via
+    /// `VecModel::set_row_data`, never re-laying out the whole list) and the
+    /// reading-pane header when matching.
+    ///
+    /// Out-of-order deliveries within the same `invalidation_gen` are ALL applied;
+    /// stale updates from a superseded invalidation generation (after blocking a
+    /// sender, changing junk status, or toggling the setting) are dropped.
+    pub fn apply_bimi_updates(
+        &mut self,
+        updates: Vec<crate::bimi::UiLogoUpdate>,
+        invalidation_gen: u64,
+        ui: &Desktop,
+    ) {
+        self.apply_bimi_updates_at(
+            updates,
+            invalidation_gen,
+            crate::bimi::now_unix_secs_pub(),
+            ui,
+        );
+    }
+    pub fn apply_bimi_updates_at(
+        &mut self,
+        updates: Vec<crate::bimi::UiLogoUpdate>,
+        invalidation_gen: u64,
+        now: i64,
+        ui: &Desktop,
+    ) {
+        let current_gen = self
+            .bimi
+            .as_ref()
+            .map(|b| b.invalidation_generation())
+            .unwrap_or(self.bimi_invalidation_gen);
+        if invalidation_gen != current_gen {
+            return;
+        }
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let current_acct = self.current().id.clone();
+        let default_folder = self.folder.clone();
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.clone()
+        } else {
+            current_acct.clone()
+        };
+        for upd in updates {
+            // Reject expired positive results BEFORE decoding PNG bytes so delayed
+            // queued deliveries can never bring an expired logo or checkmark back.
+            if upd.rgba_png.is_some() && upd.expires_at > 0 && upd.expires_at <= now {
+                continue;
+            }
+            let upd_sender = upd.sender_address.trim().to_ascii_lowercase();
+            let decoded_img = upd.rgba_png.as_deref().and_then(|bytes| {
+                crate::bimi::decode_png_to_slint_image(bytes)
+                    .map(|img| (img, crate::bimi::png_digest(bytes)))
+            });
+            // If `rgba_png` was `Some` but failed PNG decoding, record its digest so
+            // we validate the message stamp, clear matching surfaces, and evict the
+            // corrupt payload across caches instead of silently leaving stale art.
+            let corrupt_digest = upd
+                .rgba_png
+                .as_deref()
+                .filter(|_| decoded_img.is_none())
+                .map(crate::bimi::png_digest);
+            let key = (upd.account.clone(), upd.message_id.clone());
+
+            // Stage list and reading-pane transitions first (all-or-nothing per delivery)
+            // without mutating any UI surface until the single `delivery_stamp_matches`
+            // validation succeeds.
+            enum StagedRowAction {
+                Apply {
+                    index: usize,
+                    is_child: bool,
+                    show_verified: bool,
+                    verified_org: String,
+                },
+                Clear {
+                    index: usize,
+                    is_child: bool,
+                },
+            }
+            enum StagedDetailAction {
+                None,
+                Apply {
+                    sender_address: String,
+                    folder: String,
+                },
+                Clear,
+            }
+
+            let mut row_indices: Vec<usize> = Vec::new();
+            let mut staged_rows: Vec<StagedRowAction> = Vec::new();
+            let mut check_addrs: Vec<String> = Vec::new();
+
+            if upd.account == current_acct && self.row_model.is_some() {
+                for (i, entry) in self.entries.iter().enumerate() {
+                    if entry.id == upd.message_id {
+                        row_indices.push(i);
+                        if !check_addrs.iter().any(|a| a == &entry.address) {
+                            check_addrs.push(entry.address.clone());
+                        }
+                        if decoded_img.is_none() {
+                            staged_rows.push(StagedRowAction::Clear {
+                                index: i,
+                                is_child: entry.child,
+                            });
+                        } else {
+                            let row_folder = if entry.folder.is_empty() {
+                                default_folder.as_str()
+                            } else {
+                                entry.folder.as_str()
+                            };
+                            let row_sender = entry.address.trim().to_ascii_lowercase();
+                            if upd_sender.is_empty()
+                                || row_sender != upd_sender
+                                || !self.bimi_ui_allows_message(&upd.account, row_folder, &entry.address)
+                            {
+                                staged_rows.push(StagedRowAction::Clear {
+                                    index: i,
+                                    is_child: entry.child,
+                                });
+                            } else {
+                                let show_verified =
+                                    upd.verified && (entry.child || !entry.mixed_senders);
+                                let verified_org = if show_verified {
+                                    upd.verified_org.clone()
+                                } else {
+                                    String::new()
+                                };
+                                staged_rows.push(StagedRowAction::Apply {
+                                    index: i,
+                                    is_child: entry.child,
+                                    show_verified,
+                                    verified_org,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut staged_detail = StagedDetailAction::None;
+            let mut used_toggle_fallback = false;
+            let detail_ctx: Option<(String, String)> = if upd.account == detail_acct
+                && upd.message_id == self.selected_id
+                && !self.selected_id.is_empty()
+            {
+                let stored_addr = val(&self.selected, "/from/emailAddress/address");
+                let stored_folder = val(&self.selected, "/folder");
+                if self.row_model.is_some() {
+                    if upd.account != current_acct {
+                        staged_detail = StagedDetailAction::Clear;
+                        None
+                    } else {
+                        match self.live_detail_entry_context(
+                            &self.entries,
+                            &upd.account,
+                            &self.selected_id,
+                            &stored_addr,
+                        ) {
+                            Some(Ok((live_addr, live_folder))) => Some((live_addr, live_folder)),
+                            Some(Err(())) => {
+                                staged_detail = StagedDetailAction::Clear;
+                                None
+                            }
+                            None if self.is_offlist_conversation_detail(&upd.account, &self.entries) => {
+                                Some((stored_addr, stored_folder))
+                            }
+                            None => {
+                                staged_detail = StagedDetailAction::Clear;
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    Some((stored_addr, stored_folder))
+                }
+            } else if let Some(d) = self
+                .bimi_detail_shown
+                .borrow()
+                .as_ref()
+                .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
+                .cloned()
+            {
+                used_toggle_fallback = true;
+                // Fallback during conversation toggle (`selected_id` empty): apply
+                // the same live-entry sender/folder rule used by `present()`, letting
+                // `bimi_ui_allows_message` enforce Junk/blocked gates without blinking
+                // in virtual views (e.g. Starred).
+                match self.live_detail_entry_context(
+                    &self.entries,
+                    &upd.account,
+                    &upd.message_id,
+                    &d.sender_address,
+                ) {
+                    Some(Ok((live_addr, live_folder))) => Some((live_addr, live_folder)),
+                    None if self.is_offlist_conversation_message(
+                        &upd.account,
+                        &upd.message_id,
+                        &self.entries,
+                    ) =>
+                    {
+                        Some((d.sender_address.clone(), d.folder.clone()))
+                    }
+                    Some(Err(())) | None => {
+                        staged_detail = StagedDetailAction::Clear;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some((sel_addr, sel_folder)) = detail_ctx {
+                if !sel_addr.is_empty() && !check_addrs.iter().any(|a| a == &sel_addr) {
+                    check_addrs.push(sel_addr.clone());
+                }
+                if decoded_img.is_none() {
+                    staged_detail = StagedDetailAction::Clear;
+                } else {
+                    let sel_sender = sel_addr.trim().to_ascii_lowercase();
+                    if !upd_sender.is_empty()
+                        && sel_sender == upd_sender
+                        && self.bimi_ui_allows_message(&upd.account, &sel_folder, &sel_addr)
+                    {
+                        staged_detail = StagedDetailAction::Apply {
+                            sender_address: sel_addr,
+                            folder: sel_folder,
+                        };
+                    } else {
+                        staged_detail = StagedDetailAction::Clear;
+                    }
+                }
+            }
+
+            if row_indices.is_empty() && matches!(staged_detail, StagedDetailAction::None) {
+                if let Some(bad_digest) = corrupt_digest {
+                    if let Some(worker) = &self.bimi {
+                        worker.evict_corrupt_digest_only(bad_digest);
+                    }
+                }
+                continue;
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = self.bimi_delivery_hook.borrow_mut().take() {
+                hook();
+            }
+
+            // Validate once with `delivery_stamp_matches` before publishing ANY surface.
+            let stamp_ok = self.bimi.as_ref().is_none_or(|worker| {
+                check_addrs.iter().all(|addr| {
+                    worker.delivery_stamp_matches(
+                        &upd.account,
+                        &upd.message_id,
+                        addr,
+                        upd.message_stamp,
+                    )
+                })
+            });
+            if !stamp_ok {
+                if let Some(bad_digest) = corrupt_digest {
+                    if let Some(worker) = &self.bimi {
+                        worker.evict_corrupt_digest_only(bad_digest);
+                    }
+                }
+                // If the message is mid-commit or no longer has a valid cached logo
+                // for its current stamp, clear matching badges and expiry tracking
+                // together so list and reader stay in sync with nothing untracked.
+                let clear_stale = self.bimi.as_ref().is_some_and(|worker| {
+                    worker.is_message_pending(&upd.account, &upd.message_id)
+                        || check_addrs.iter().all(|addr| {
+                            worker
+                                .cached_for_message_with_sender(&upd.account, &upd.message_id, addr)
+                                .is_none()
+                        })
+                });
+                if clear_stale {
+                    self.clear_bimi_surfaces_and_tracking(&upd.account, &upd.message_id, ui);
+                }
+                continue;
+            }
+            if let Some(bad_digest) = corrupt_digest {
+                self.clear_bimi_surfaces_and_tracking(&upd.account, &upd.message_id, ui);
+                if let Some(worker) = &self.bimi {
+                    worker.evict_corrupt(&upd.account, &upd.message_id, bad_digest);
+                }
+                continue;
+            }
+
+            // Validation succeeded: publish list rows, reading pane, and `bimi_shown`
+            // expiry tracking together with no early `continue` in between.
+            let mut applied_positive = false;
+            let mut cleared_key = false;
+
+            if let Some(rm) = &self.row_model {
+                // Snapshot per-row digests before applying so duplicate rows never
+                // mask one another and reader writes never mask list rows.
+                let prev_row_digests = self.bimi_row_digests.borrow().clone();
+                for action in staged_rows {
+                    match action {
+                        StagedRowAction::Apply {
+                            index,
+                            is_child,
+                            show_verified,
+                            verified_org,
+                        } => {
+                            if let Some((img, digest)) = decoded_img.as_ref() {
+                                applied_positive = true;
+                                let row_key = (upd.account.clone(), upd.message_id.clone(), is_child);
+                                let prev_digest = prev_row_digests.get(&row_key).copied();
+                                if let Some(mut row) = rm.row_data(index) {
+                                    // Compare per-row artwork digest too so changed brand artwork
+                                    // always updates while identical re-deliveries skip `set_row_data`.
+                                    if !row.has_logo
+                                        || row.verified != show_verified
+                                        || row.verified_org.as_str() != verified_org.as_str()
+                                        || prev_digest != Some(*digest)
+                                    {
+                                        row.logo = img.clone();
+                                        row.has_logo = true;
+                                        row.verified = show_verified;
+                                        row.verified_org = verified_org.into();
+                                        rm.set_row_data(index, row);
+                                    }
+                                }
+                                self.bimi_row_digests.borrow_mut().insert(row_key, *digest);
+                            }
+                        }
+                        StagedRowAction::Clear { index, is_child } => {
+                            cleared_key = true;
+                            self.bimi_row_digests.borrow_mut().remove(&(
+                                upd.account.clone(),
+                                upd.message_id.clone(),
+                                is_child,
+                            ));
+                            if let Some(mut row) = rm.row_data(index) {
+                                if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                                    row.logo = slint::Image::default();
+                                    row.has_logo = false;
+                                    row.verified = false;
+                                    row.verified_org = "".into();
+                                    rm.set_row_data(index, row);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            match staged_detail {
+                StagedDetailAction::Apply {
+                    sender_address,
+                    folder,
+                } => {
+                    if let Some((img, digest)) = decoded_img {
+                        applied_positive = true;
+                        let prev_detail = self.bimi_detail_shown.borrow().clone();
+                        let visual_matches = prev_detail.as_ref().is_some_and(|d| {
+                            d.same_visual(
+                                &upd.account,
+                                &upd.message_id,
+                                digest,
+                                upd.verified,
+                                &upd.verified_org,
+                            )
+                        });
+                        // During a conversation toggle (`selected_id` empty), an identical-artwork
+                        // positive delivery must not extend the displayed reader's expiry unless
+                        // backed by a fresh authoritative cache renewal; genuinely new artwork
+                        // adopts the new expiry normally.
+                        let detail_expires_at = if used_toggle_fallback && visual_matches {
+                            let prev_exp = prev_detail.as_ref().map(|d| d.expires_at).unwrap_or(0);
+                            let renewed_in_cache = self.bimi.as_ref().is_some_and(|worker| {
+                                worker
+                                    .cached_meta_for_message_with_sender(
+                                        &upd.account,
+                                        &upd.message_id,
+                                        &sender_address,
+                                    )
+                                    .is_some_and(|m| {
+                                        m.png_digest == digest
+                                            && m.verified == upd.verified
+                                            && m.verified_org == upd.verified_org
+                                            && m.expires_at > now
+                                            && (upd.expires_at <= 0 || m.expires_at >= upd.expires_at)
+                                    })
+                            });
+                            if renewed_in_cache {
+                                upd.expires_at
+                            } else if prev_exp > 0
+                                && (upd.expires_at <= 0 || prev_exp < upd.expires_at)
+                            {
+                                prev_exp
+                            } else {
+                                upd.expires_at
+                            }
+                        } else {
+                            upd.expires_at
+                        };
+                        let next_detail = DisplayedDetailBimi {
+                            account: upd.account.clone(),
+                            message_id: upd.message_id.clone(),
+                            sender_address,
+                            folder,
+                            png_digest: digest,
+                            verified: upd.verified,
+                            verified_org: upd.verified_org.clone(),
+                            expires_at: detail_expires_at,
+                        };
+                        if !visual_matches
+                            || !ui.get_sender_has_logo()
+                            || ui.get_sender_verified() != upd.verified
+                            || ui.get_sender_verified_org().as_str() != upd.verified_org.as_str()
+                        {
+                            ui.set_sender_logo(img);
+                            ui.set_sender_has_logo(true);
+                            ui.set_sender_verified(upd.verified);
+                            ui.set_sender_verified_org(upd.verified_org.into());
+                            #[cfg(test)]
+                            self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                        }
+                        *self.bimi_detail_shown.borrow_mut() = Some(next_detail);
+                    }
+                }
+                StagedDetailAction::Clear => {
+                    cleared_key = true;
+                    if self.bimi_detail_shown.borrow_mut().take().is_some()
+                        || ui.get_sender_has_logo()
+                        || ui.get_sender_verified()
+                        || !ui.get_sender_verified_org().is_empty()
+                    {
+                        ui.set_sender_logo(slint::Image::default());
+                        ui.set_sender_has_logo(false);
+                        ui.set_sender_verified(false);
+                        ui.set_sender_verified_org("".into());
+                        #[cfg(test)]
+                        self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                    }
+                }
+                StagedDetailAction::None => {}
+            }
+
+            if applied_positive {
+                let mut eff_exp = upd.expires_at;
+                if let Some(d) = self
+                    .bimi_detail_shown
+                    .borrow()
+                    .as_ref()
+                    .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
+                {
+                    if d.expires_at > 0 && (eff_exp <= 0 || d.expires_at < eff_exp) {
+                        eff_exp = d.expires_at;
+                    }
+                }
+                self.bimi_shown.borrow_mut().insert(key, eff_exp);
+            } else if cleared_key {
+                self.bimi_shown.borrow_mut().remove(&key);
+            }
+        }
+    }
+    /// Clears any visible BIMI logos/badges whose validity (`expires_at`) has
+    /// elapsed from both the message list and reading pane, and schedules
+    /// background revalidation when network lookups are allowed (respecting
+    /// "Ask before downloading pictures").
+    pub fn check_bimi_expiry(&mut self, ui: &Desktop) {
+        self.check_bimi_expiry_at(crate::bimi::now_unix_secs_pub(), ui);
+    }
+    pub fn check_bimi_expiry_at(&mut self, now: i64, ui: &Desktop) {
+        if self.section != "Mail" {
+            return;
+        }
+        let current_acct = self.current().id.clone();
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.clone()
+        } else {
+            current_acct.clone()
+        };
+        let detail_expired_self = self
+            .bimi_detail_shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.expires_at > 0 && d.expires_at <= now);
+        let expired_keys: Vec<(String, String)> = self
+            .bimi_shown
+            .borrow()
+            .iter()
+            .filter(|(_, &exp)| exp > 0 && exp <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if expired_keys.is_empty() && !detail_expired_self {
+            return;
+        }
+        let expired_set: std::collections::HashSet<(String, String)> =
+            expired_keys.into_iter().collect();
+        {
+            let mut shown = self.bimi_shown.borrow_mut();
+            let mut row_digests = self.bimi_row_digests.borrow_mut();
+            for k in &expired_set {
+                shown.remove(k);
+                row_digests.remove(&(k.0.clone(), k.1.clone(), false));
+                row_digests.remove(&(k.0.clone(), k.1.clone(), true));
+            }
+        }
+        let provider = self.receiving_provider();
+        let default_folder = self.folder.clone();
+        let folders = self.current().folders.clone();
+        let mut to_revalidate: Vec<crate::bimi::RowProbe> = Vec::new();
+        let mut expired_ids_by_acct: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (acct, id) in &expired_set {
+            expired_ids_by_acct
+                .entry(acct.clone())
+                .or_default()
+                .push(id.clone());
+        }
+
+        if let Some(rm) = &self.row_model {
+            for (i, entry) in self.entries.iter().enumerate() {
+                if !expired_set.contains(&(current_acct.clone(), entry.id.clone())) {
+                    continue;
+                }
+                if let Some(mut row) = rm.row_data(i) {
+                    if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                        row.logo = slint::Image::default();
+                        row.has_logo = false;
+                        row.verified = false;
+                        row.verified_org = "".into();
+                        rm.set_row_data(i, row);
+                    }
+                }
+                if !entry.address.is_empty()
+                    && !to_revalidate
+                        .iter()
+                        .any(|p| p.account == current_acct && p.message_id == entry.id)
+                {
+                    let row_folder = if entry.folder.is_empty() {
+                        default_folder.clone()
+                    } else {
+                        entry.folder.clone()
+                    };
+                    let (row_name, row_role) = folders
+                        .iter()
+                        .find(|(fid, _, _, _)| fid == &row_folder)
+                        .map(|(_, name, role, _)| (name.clone(), role.clone()))
+                        .unwrap_or_default();
+                    to_revalidate.push(crate::bimi::RowProbe {
+                        account: current_acct.clone(),
+                        message_id: entry.id.clone(),
+                        folder: row_folder,
+                        folder_name: row_name,
+                        folder_role: row_role,
+                        provider,
+                        sender_address: entry.address.clone(),
+                    });
+                }
+            }
+        }
+        // Identify the displayed reading-pane badge primarily via `bimi_detail_shown`
+        // (including its own `expires_at`, so another surface's later expiry can never
+        // extend an un-updated reader badge's validity).
+        let detail_shown_key = self
+            .bimi_detail_shown
+            .borrow()
+            .as_ref()
+            .map(|d| (d.account.clone(), d.message_id.clone()));
+        let detail_expired = detail_expired_self
+            || detail_shown_key
+                .as_ref()
+                .is_some_and(|k| expired_set.contains(k))
+            || (!self.selected_id.is_empty()
+                && expired_set.contains(&(detail_acct.clone(), self.selected_id.clone())));
+        if detail_expired {
+            *self.bimi_detail_shown.borrow_mut() = None;
+            ui.set_sender_logo(slint::Image::default());
+            ui.set_sender_has_logo(false);
+            ui.set_sender_verified(false);
+            ui.set_sender_verified_org("".into());
+            #[cfg(test)]
+            self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+            if !self.selected_id.is_empty() {
+                let sel_addr = val(&self.selected, "/from/emailAddress/address");
+                if !sel_addr.is_empty()
+                    && !to_revalidate
+                        .iter()
+                        .any(|p| p.account == detail_acct && p.message_id == self.selected_id)
+                {
+                    let sel_folder = val(&self.selected, "/folder");
+                    let folder = if sel_folder.is_empty() {
+                        default_folder
+                    } else {
+                        sel_folder
+                    };
+                    let (folder_name, folder_role) = folders
+                        .iter()
+                        .find(|(fid, _, _, _)| fid == &folder)
+                        .map(|(_, name, role, _)| (name.clone(), role.clone()))
+                        .unwrap_or_default();
+                    to_revalidate.push(crate::bimi::RowProbe {
+                        account: detail_acct,
+                        message_id: self.selected_id.clone(),
+                        folder,
+                        folder_name,
+                        folder_role,
+                        provider,
+                        sender_address: sel_addr,
+                    });
+                }
+            }
+        }
+        if let Some(worker) = &self.bimi {
+            for (acct, ids) in expired_ids_by_acct {
+                worker.invalidate_affected_messages(&acct, &ids);
+            }
+            if ui.get_show_sender_logos()
+                && !worker.is_ask_before_pictures()
+                && !to_revalidate.is_empty()
+            {
+                worker.enqueue(to_revalidate);
+            }
+        }
+    }
     /// The list row picked, by its message and kind.
     fn picked_row(&self) -> Option<usize> {
         self.entries
@@ -7614,11 +9396,21 @@ impl Workspace {
         }
         Ok(None)
     }
-    /// Scrolls the list so row `i` is in view, from the row heights the
-    /// list draws (desktop.slint).
+    /// Scrolls the list so row `i` is in view, reading the active row heights
+    /// from `Desktop` (single shared source of truth for both LTR and RTL).
     fn reveal(&self, i: usize, ui: &Desktop) {
-        let rtl = crate::i18n::is_rtl();
-        let height = |e: &Entry| list_row_height(&self.section, e.child, !e.categories.is_empty(), rtl);
+        let mail = self.section == "Mail";
+        let mail_h = ui.get_row_height_mail();
+        let child_h = ui.get_row_height_child();
+        let chips_h = ui.get_row_height_chips();
+        let other_h = ui.get_row_height_other();
+        let height = |e: &Entry| {
+            if !mail {
+                return other_h;
+            }
+            let base = if e.child { child_h } else { mail_h };
+            base + if e.categories.is_empty() { 0.0 } else { chips_h }
+        };
         let top: f32 = self.entries.iter().take(i).map(height).sum();
         ui.set_reveal_top(top);
         ui.set_reveal_height(self.entries.get(i).map_or(0.0, height));
@@ -9120,6 +10912,8 @@ mod list_target_tests {
                 child: false,
                 expanded: false,
                 chips: model(vec![]),
+                initials: "A".into(),
+                avatar_hue: 0,
                 ..Default::default()
             }]));
             ui.set_picked(0);
