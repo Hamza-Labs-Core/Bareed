@@ -86,7 +86,111 @@ jobs:
           cargo xtask smoke
       - run: cargo xtask package ${{ matrix.platform }}
       - run: cargo xtask setup ${{ matrix.platform }} --test
-      - run: cargo xtask test-setup ${{ matrix.platform }}
+      - name: Fetch pinned Bareed 0.6.33 and 0.6.34 installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $digests = @{
+            'windows-x64' = '3d020f7cc433e96bc8466e6815f15bf50e134092de1a6cdbab0bdb437a81e61f'
+            'macos-arm64' = '8e5d50c3d6d7ee24a43bb339fbf4ab419f17a369969ee3f6eb474622c0ce279a'
+            'linux-x64' = '99a0b7e96cad0d7dadc3da021549b09819c31d650319cbbbd40908e92a49a458'
+          }
+          $nextDigests = @{
+            'windows-x64' = 'd99fdc8617bc7ca9b9e04a9a26aba86fc5ecb2f5596db472c5767a63d3065352'
+            'macos-arm64' = '662c903e0c959f042e3eac31aaa6129daa5408e92d4059fecf1c76aa0ded6375'
+            'linux-x64' = 'd43a911bd060c9e4b832ab7ef726c77b42f514ea3fb4119b9331c15ee182eae0'
+          }
+          foreach ($version in '0.6.33','0.6.34') {
+            $asset = "BareedSetup-$version-$env:PLATFORM"
+            if ($IsWindows) { $asset += '.exe' }
+            $legacy = Join-Path $env:RUNNER_TEMP $asset
+            $hash = if ($version -eq '0.6.33') { $digests[$env:PLATFORM] } else { $nextDigests[$env:PLATFORM] }
+            gh release download "v$version" --repo Hamza-Labs-Core/Bareed --pattern $asset --dir $env:RUNNER_TEMP --clobber
+            if ($LASTEXITCODE -or (Get-FileHash $legacy).Hash -ne $hash) {
+              throw "Could not verify the released $version installer"
+            }
+            if (!$IsWindows) { chmod 700 $legacy }
+            $var = if ($version -eq '0.6.33') { 'BAREED_LEGACY_SETUP' } else { 'BAREED_LEGACY_SETUP_34' }
+            "$var=$legacy" >> $env:GITHUB_ENV
+          }
+      - if: runner.os == 'Linux'
+        run: |
+          dbus-run-session -- bash -ec '
+            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+            xvfb-run -a cargo xtask test-setup ${{ matrix.platform }}
+          '
+      - name: Test setup with a temporary login keychain
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          saved=()
+          while IFS= read -r item; do saved+=("$item"); done < <(security list-keychains -d user | sed 's/^ *"//;s/"$//')
+          original=$(security default-keychain -d user | sed 's/^ *"//;s/"$//')
+          export BAREED_TEST_MAC_HOME=$(mktemp -d "$RUNNER_TEMP/bareed-home.XXXXXX")
+          keychain="$BAREED_TEST_MAC_HOME/legacy.keychain-db"
+          password=$(openssl rand -hex 24)
+          cleanup() {
+            security list-keychains -d user -s "${saved[@]}"
+            security default-keychain -d user -s "$original"
+            security delete-keychain "$keychain"
+          }
+          security create-keychain -p "$password" "$keychain"
+          trap cleanup EXIT
+          security unlock-keychain -p "$password" "$keychain"
+          for version in 0.6.33 0.6.34; do
+            (
+              export HOME="$BAREED_TEST_MAC_HOME/$version"
+              mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"
+              security list-keychains -d user -s "$keychain"
+              security default-keychain -d user -s "$keychain"
+              security unlock-keychain -p "$password" "$keychain"
+              security default-keychain -d user | grep -F "$keychain"
+              security add-generic-password -s bareed-fixture -a "$version" -w probe
+              security delete-generic-password -s bareed-fixture -a "$version" "$keychain"
+            )
+          done
+          cargo xtask test-setup macos-arm64
+      - if: runner.os == 'Windows'
+        run: cargo xtask test-setup ${{ matrix.platform }}
+      - name: Windows one-click updates and recovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem dist -Filter 'BareedSetup-*-windows-x64.exe')
+          if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
+          $env:BAREED_TEST_SETUP = $setup[0].FullName
+          $env:BAREED_TEST_DESKTOP = (Resolve-Path target/release/bareed-desktop.exe).Path
+          $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
+          foreach ($case in 'legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-failure','upgrade','downgrade','fast','locked') {
+            & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
+          }
+          $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"
+          $env:LOCALAPPDATA = Join-Path $homeDir 'Local'
+          $env:APPDATA = Join-Path $homeDir 'Roaming'
+          $env:BAREED_TEST_ROOT = $homeDir
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA,$env:APPDATA | Out-Null
+          try {
+            cargo test --release --locked -j 2 --bin bareed-desktop -- update::tests::local_signed_release_uses_one_manifest --exact --nocapture
+            if ($LASTEXITCODE) { throw 'Signed setup integration failed' }
+            $install = Start-Process $env:BAREED_TEST_SETUP -ArgumentList '--quiet' -WindowStyle Hidden -PassThru -Wait
+            if ($install.ExitCode -ne 0) { throw 'Recovery fixture installation failed' }
+            $env:BAREED_PAYLOAD = (Resolve-Path dist/windows-x64.tgz).Path
+            # Use the same isolated root for GetTempPath2W, Rust and the
+            # interrupted worker, independent of the runner's TMP defaults.
+            $env:TMP = $homeDir
+            $env:TEMP = $homeDir
+            $env:BAREED_TEST_INTERRUPTED_UPDATE = '1'
+            cargo test --release --locked -j 2 --features installer --bin bareed-setup -- interrupted_update_relaunches_managed_desktop --exact --nocapture
+            if ($LASTEXITCODE) { throw 'Interrupted setup integration failed' }
+          } finally {
+            Get-Process -Name Bareed -ErrorAction SilentlyContinue | Where-Object {
+              $_.Path -and $_.Path.StartsWith("$homeDir\", [StringComparison]::OrdinalIgnoreCase)
+            } | ForEach-Object { [void]$_.CloseMainWindow() }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}

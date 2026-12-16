@@ -346,18 +346,6 @@ impl DnsResolver for DohDnsResolver {
     }
 }
 
-/// Default OS DNS resolver: performs DMARC/BIMI TXT lookups through the OS
-/// resolver (`DnsQuery_W` on Windows, inheriting Windows encrypted DNS/DoH;
-/// `DNSServiceQueryRecord` via macOS `mDNSResponder`, inheriting macOS encrypted
-/// DNS and VPN split-DNS with 50ms poll cancellation; per-call reentrant
-/// `res_nsend` via `dlsym` on Linux, decoding the wire DNS RCODE directly with
-/// zero global lock and zero `h_errno` reads) and A/AAAA lookups through
-/// `ToSocketAddrs` (`getaddrinfo`). Never silently falls back to DoH.
-///
-/// Cancellation is checked immediately before issuing the OS resolver call (and
-/// every 50ms during macOS `DNSServiceQueryRecord` polling); on Windows and Linux
-/// it cannot interrupt an already-blocked `DnsQuery_W`, `res_nsend`, or
-/// `getaddrinfo` call until the OS returns.
 #[cfg(any(target_os = "macos", test))]
 const K_DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
 #[cfg(any(target_os = "macos", test))]
@@ -437,6 +425,41 @@ fn dns_sd_handle_reply(
 }
 
 #[cfg(any(target_os = "macos", test))]
+unsafe extern "C" fn dns_sd_reply_cb(
+    _sd_ref: *mut std::os::raw::c_void,
+    flags: u32,
+    _interface_index: u32,
+    error_code: i32,
+    _fullname: *const std::os::raw::c_char,
+    rrtype: u16,
+    _rrclass: u16,
+    rdlen: u16,
+    rdata: *const std::os::raw::c_void,
+    ttl: u32,
+    context: *mut std::os::raw::c_void,
+) {
+    if context.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(context as *mut DnsSdQueryState) };
+    // Handle nonzero error codes FIRST so `from_raw_parts` is NEVER called on
+    // error replies, non-TXT replies, or non-ADD replies.
+    if error_code != 0 {
+        dns_sd_handle_reply(st, flags, error_code, rrtype, &[], ttl);
+        return;
+    }
+    if rrtype != K_DNS_SERVICE_TYPE_TXT {
+        return;
+    }
+    let raw = if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_null() && rdlen > 0 {
+        unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) }
+    } else {
+        &[]
+    };
+    dns_sd_handle_reply(st, flags, 0, rrtype, raw, ttl);
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn dns_sd_finalize(state: DnsSdQueryState) -> std::result::Result<Vec<TxtRecord>, DnsError> {
     if let Some(code) = state.transient_err {
         return Err(DnsError::Transient(format!(
@@ -460,6 +483,18 @@ const LINUX_RESOLV_CLEANUP_SYMS: &[(&[u8], &str)] = &[
     (b"res_nclose\0", "res_nclose"),
 ];
 
+/// Default OS DNS resolver: performs DMARC/BIMI TXT lookups through the OS
+/// resolver (`DnsQuery_W` on Windows, inheriting Windows encrypted DNS/DoH;
+/// `DNSServiceQueryRecord` via macOS `mDNSResponder`, inheriting macOS encrypted
+/// DNS and VPN split-DNS with 50ms poll cancellation; per-call reentrant
+/// `res_nsend` via `dlsym` on Linux, decoding the wire DNS RCODE directly with
+/// zero global lock and zero `h_errno` reads) and A/AAAA lookups through
+/// `ToSocketAddrs` (`getaddrinfo`). Never silently falls back to DoH.
+///
+/// Cancellation is checked immediately before issuing the OS resolver call (and
+/// every 50ms during macOS `DNSServiceQueryRecord` polling); on Windows and Linux
+/// it cannot interrupt an already-blocked `DnsQuery_W`, `res_nsend`, or
+/// `getaddrinfo` call until the OS returns.
 pub struct SystemDnsResolver;
 
 impl SystemDnsResolver {
@@ -638,31 +673,6 @@ impl SystemDnsResolver {
             fn DNSServiceRefDeallocate(sd_ref: *mut c_void);
         }
 
-        unsafe extern "C" fn reply_cb(
-            _sd_ref: *mut c_void,
-            flags: u32,
-            _interface_index: u32,
-            error_code: i32,
-            _fullname: *const c_char,
-            rrtype: u16,
-            _rrclass: u16,
-            rdlen: u16,
-            rdata: *const c_void,
-            ttl: u32,
-            context: *mut c_void,
-        ) {
-            if context.is_null() {
-                return;
-            }
-            let st = unsafe { &mut *(context as *mut DnsSdQueryState) };
-            let raw = if !rdata.is_null() && rdlen > 0 {
-                unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) }
-            } else {
-                &[]
-            };
-            dns_sd_handle_reply(st, flags, error_code, rrtype, raw, ttl);
-        }
-
         struct StateBoxGuard(*mut DnsSdQueryState);
         impl Drop for StateBoxGuard {
             fn drop(&mut self) {
@@ -698,7 +708,7 @@ impl SystemDnsResolver {
                 c_name.as_ptr(),
                 K_DNS_SERVICE_TYPE_TXT,
                 K_DNS_SERVICE_CLASS_IN,
-                Some(reply_cb),
+                Some(dns_sd_reply_cb),
                 state_ptr.cast::<c_void>(),
             )
         };
@@ -3640,6 +3650,10 @@ pub fn now_unix_secs_pub() -> i64 {
 pub struct UiLogoUpdate {
     pub account: String,
     pub message_id: String,
+    /// Normalized authenticated sender From address this positive update is bound to
+    /// (empty for removal updates). UI delivery rejects positive updates whose
+    /// `sender_address` is empty or differs from the row/detail address.
+    pub sender_address: String,
     /// `Some(png)` installs a verified/certified logo; `None` explicitly clears
     /// any stale logo and checkmark when a message becomes ineligible.
     pub rgba_png: Option<Vec<u8>>,
@@ -3669,10 +3683,21 @@ struct QueueState {
     pending: VecDeque<RowProbe>,
     queued_messages: HashSet<(String, String)>,
     in_flight_domains: HashSet<String>,
-    waiting_for_domain: HashMap<String, Vec<(RowProbe, u64)>>,
+    waiting_for_domain: HashMap<String, Vec<(RowProbe, u64, String)>>,
     /// Bounds distinct custom DKIM-signed selectors accepted per `from_domain`.
     custom_selectors: HashMap<String, Vec<String>>,
     shutdown: bool,
+}
+
+enum ProbeEligibility {
+    Eligible {
+        target: EligibleTarget,
+        authenticated_sender: String,
+    },
+    Ineligible,
+    /// The stored record's From address is empty or no longer equals the
+    /// queued probe's address; drop the probe without caching or displaying art.
+    StaleSenderMismatch,
 }
 
 pub struct Worker {
@@ -3801,26 +3826,25 @@ impl Worker {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
+        let norm_sender = sender.trim().to_ascii_lowercase();
+        if norm_sender.is_empty() {
+            return None;
+        }
         let gen = self.invalidation_gen.load(Ordering::Acquire);
         let policy_epoch = self.store.bimi_policy_epoch();
         let msg_stamp = self
             .store
-            .bimi_effective_stamp(account, message_id, sender);
+            .bimi_effective_stamp(account, message_id, &norm_sender);
         let now = now_unix_secs();
-        let norm_sender = sender.trim().to_ascii_lowercase();
         let entry = self
             .message_cache
             .lock()
             .ok()?
             .get(&(account.to_owned(), message_id.to_owned()))
             .cloned()?;
-        let sender_matches = if norm_sender.is_empty() {
-            true
-        } else {
-            !entry.sender_address.is_empty() && entry.sender_address == norm_sender
-        };
         if entry.rgba_png.is_some()
-            && sender_matches
+            && !entry.sender_address.is_empty()
+            && entry.sender_address == norm_sender
             && entry.invalidation_gen == gen
             && entry.policy_epoch == policy_epoch
             && entry.message_stamp == msg_stamp
@@ -3861,11 +3885,6 @@ impl Worker {
         }
         let png = cached.rgba_png.as_deref()?;
         decode_png_to_slint_image(png)
-    }
-
-    #[cfg(test)]
-    pub fn cached_for_message(&self, account: &str, message_id: &str) -> Option<CachedUiLogo> {
-        self.cached_for_message_with_sender(account, message_id, "")
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -4085,31 +4104,40 @@ impl Worker {
             }
 
             // Evaluate per-message eligibility from the stored record on this background thread.
-            // If ineligible, cache the negative decision keyed by the message's effective stamp
-            // (so list refreshes don't re-queue it until its stamp changes, e.g. when late
-            // headers arrive) AND emit an explicit removal update to clear any stale badge.
-            let Some(mut target) = Self::probe_eligibility(&store, &probe) else {
-                if !is_probe_cancelled() {
-                    let neg = ResolvedBimi {
-                        status: BimiStatus::None,
-                        rgba_png: None,
-                        verified: false,
-                        mark_kind: MarkKind::None,
-                        verified_org: String::new(),
-                        expires_at: i64::MAX,
-                    };
-                    Self::deliver_batch(
-                        &store,
-                        &message_cache,
-                        start_gen,
-                        start_policy_epoch,
-                        &is_cancelled,
-                        &on_ready,
-                        vec![(probe, start_msg_stamp)],
-                        &neg,
-                    );
+            // Require the stored From address to be non-empty and match the probe's address;
+            // otherwise drop the stale probe without caching or showing any artwork.
+            let (mut target, authenticated_sender) = match Self::probe_eligibility(&store, &probe) {
+                ProbeEligibility::Eligible {
+                    target,
+                    authenticated_sender,
+                } => (target, authenticated_sender),
+                ProbeEligibility::StaleSenderMismatch => {
+                    continue;
                 }
-                continue;
+                ProbeEligibility::Ineligible => {
+                    if !is_probe_cancelled() {
+                        let neg = ResolvedBimi {
+                            status: BimiStatus::None,
+                            rgba_png: None,
+                            verified: false,
+                            mark_kind: MarkKind::None,
+                            verified_org: String::new(),
+                            expires_at: i64::MAX,
+                        };
+                        let probe_sender = probe.sender_address.trim().to_ascii_lowercase();
+                        Self::deliver_batch(
+                            &store,
+                            &message_cache,
+                            start_gen,
+                            start_policy_epoch,
+                            &is_cancelled,
+                            &on_ready,
+                            vec![(probe, start_msg_stamp, probe_sender)],
+                            &neg,
+                        );
+                    }
+                    continue;
+                }
             };
 
             // Enforce per-domain bound on distinct custom selectors (org-domain only).
@@ -4154,7 +4182,7 @@ impl Worker {
                         start_policy_epoch,
                         &is_cancelled,
                         &on_ready,
-                        vec![(probe, start_msg_stamp)],
+                        vec![(probe, start_msg_stamp, authenticated_sender)],
                         &resolved,
                     );
                 }
@@ -4171,7 +4199,7 @@ impl Worker {
                         .entry(target.cache_key.clone())
                         .or_default();
                     if waiters.len() < MAX_PENDING_QUEUE {
-                        waiters.push((probe.clone(), start_msg_stamp));
+                        waiters.push((probe.clone(), start_msg_stamp, authenticated_sender.clone()));
                     }
                     false
                 } else {
@@ -4222,7 +4250,7 @@ impl Worker {
                         && !extra.is_empty()
                     {
                         let mut requeued = false;
-                        for (w_probe, w_stamp) in extra.drain(..) {
+                        for (w_probe, w_stamp, _w_sender) in extra.drain(..) {
                             if store.bimi_effective_stamp(
                                 &w_probe.account,
                                 &w_probe.message_id,
@@ -4254,7 +4282,7 @@ impl Worker {
                 extra
             };
             if matches!(resolved.status, BimiStatus::Ok | BimiStatus::None) {
-                let mut waiters = vec![(probe, start_msg_stamp)];
+                let mut waiters = vec![(probe, start_msg_stamp, authenticated_sender)];
                 waiters.extend(extra_waiters);
                 Self::deliver_batch(
                     &store,
@@ -4270,9 +4298,17 @@ impl Worker {
         }
     }
 
-    fn probe_eligibility(store: &Store, probe: &RowProbe) -> Option<EligibleTarget> {
-        let rec = store.record(&probe.account, "Mail", &probe.message_id).ok()?;
-        let map = rec.as_object()?;
+    fn probe_eligibility(store: &Store, probe: &RowProbe) -> ProbeEligibility {
+        let probe_sender = probe.sender_address.trim().to_ascii_lowercase();
+        if probe_sender.is_empty() {
+            return ProbeEligibility::StaleSenderMismatch;
+        }
+        let Ok(rec) = store.record(&probe.account, "Mail", &probe.message_id) else {
+            return ProbeEligibility::Ineligible;
+        };
+        let Some(map) = rec.as_object() else {
+            return ProbeEligibility::Ineligible;
+        };
         let html = map
             .get("pictureHtml")
             .or_else(|| map.get("html"))
@@ -4285,11 +4321,16 @@ impl Worker {
             probe.provider,
             html,
         );
+        // Require a non-empty stored From address that matches the probe's
+        // address so a stale probe for sender A can never authenticate sender B
+        // and cache B's artwork under A.
+        let stored_sender = policy.sender.trim().to_ascii_lowercase();
+        if stored_sender.is_empty() || stored_sender != probe_sender {
+            return ProbeEligibility::StaleSenderMismatch;
+        }
+        policy.sender = stored_sender.clone();
         if policy.folder.is_empty() {
             policy.folder = probe.folder.clone();
-        }
-        if policy.sender.is_empty() {
-            policy.sender = probe.sender_address.trim().to_lowercase();
         }
         policy.trusted_auth_host = store
             .trusted_auth_host(&probe.account)
@@ -4337,13 +4378,19 @@ impl Worker {
                     .collect()
             })
             .unwrap_or_default();
-        evaluate_eligibility(&EligibilityInput {
+        match evaluate_eligibility(&EligibilityInput {
             policy: &policy,
             bimi_selector,
             bimi_selector_dkim_domains: &dkim_domains,
             bimi_selector_dkim_signatures: &dkim_signatures,
             show_sender_logos: store.show_sender_logos().unwrap_or(false),
-        })
+        }) {
+            Some(target) => ProbeEligibility::Eligible {
+                target,
+                authenticated_sender: stored_sender,
+            },
+            None => ProbeEligibility::Ineligible,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4354,7 +4401,7 @@ impl Worker {
         start_policy_epoch: u64,
         is_cancelled: &dyn Fn() -> bool,
         on_ready: &Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
-        probes: Vec<(RowProbe, u64)>,
+        probes: Vec<(RowProbe, u64, String)>,
         resolved: &ResolvedBimi,
     ) {
         if is_cancelled() {
@@ -4381,9 +4428,21 @@ impl Worker {
             if is_cancelled() {
                 return;
             }
-            for (p, msg_stamp) in probes {
+            for (p, msg_stamp, auth_sender) in probes {
+                let norm_auth = auth_sender.trim().to_ascii_lowercase();
+                if png_opt.is_some()
+                    && (norm_auth.is_empty()
+                        || p.sender_address.trim().to_ascii_lowercase() != norm_auth)
+                {
+                    continue;
+                }
+                let stamp_sender = if norm_auth.is_empty() {
+                    p.sender_address.as_str()
+                } else {
+                    norm_auth.as_str()
+                };
                 // Skip only messages whose own effective stamp changed.
-                if store.bimi_effective_stamp(&p.account, &p.message_id, &p.sender_address)
+                if store.bimi_effective_stamp(&p.account, &p.message_id, stamp_sender)
                     != msg_stamp
                 {
                     continue;
@@ -4397,7 +4456,7 @@ impl Worker {
                         rgba_png: png_opt.clone(),
                         verified,
                         verified_org: verified_org.clone(),
-                        sender_address: p.sender_address.trim().to_ascii_lowercase(),
+                        sender_address: norm_auth.clone(),
                         expires_at: resolved.expires_at,
                         invalidation_gen: start_gen,
                         policy_epoch: start_policy_epoch,
@@ -4411,6 +4470,11 @@ impl Worker {
                     updates.push(UiLogoUpdate {
                         account: p.account,
                         message_id: p.message_id,
+                        sender_address: if png_opt.is_some() {
+                            norm_auth
+                        } else {
+                            String::new()
+                        },
                         rgba_png: png_opt.clone(),
                         verified,
                         verified_org: verified_org.clone(),
@@ -5559,6 +5623,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a1".into(),
                 message_id: "row-1".into(),
+                sender_address: "billing@acme.example".into(),
                 rgba_png: Some(png),
                 verified: true,
                 verified_org: "Acme Corporation".into(),
@@ -5986,6 +6051,7 @@ mod tests {
                 vec![UiLogoUpdate {
                     account: "a1".into(),
                     message_id: "m-pixel".into(),
+                    sender_address: "billing@acme.example".into(),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: org_name.into(),
@@ -6037,6 +6103,7 @@ mod tests {
                 vec![UiLogoUpdate {
                     account: "a1".into(),
                     message_id: "m-pixel".into(),
+                    sender_address: String::new(),
                     rgba_png: None,
                     verified: false,
                     verified_org: String::new(),
@@ -6270,12 +6337,19 @@ mod tests {
         }]);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if worker.cached_for_message(acct, "m-junk-later").and_then(|c| c.rgba_png).is_some() {
+            if worker
+                .cached_for_message_with_sender(acct, "m-junk-later", "a@acme.example")
+                .and_then(|c| c.rgba_png)
+                .is_some()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(worker.cached_for_message(acct, "m-junk-later").and_then(|c| c.rgba_png).is_some());
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-junk-later", "a@acme.example")
+            .and_then(|c| c.rgba_png)
+            .is_some());
 
         store
             .cache_policy_headers(
@@ -6289,7 +6363,10 @@ mod tests {
             )
             .unwrap();
         assert!(
-            worker.cached_for_message(acct, "m-junk-later").and_then(|c| c.rgba_png).is_none(),
+            worker
+                .cached_for_message_with_sender(acct, "m-junk-later", "a@acme.example")
+                .and_then(|c| c.rgba_png)
+                .is_none(),
             "message that became spamFlag=YES must not keep serving cached logo"
         );
     }
@@ -7044,8 +7121,8 @@ mod tests {
         ]));
         w.seed_test_bimi_rows(
             vec![
-                crate::store::Entry { id: "m1".into(), title: "One".into(), subtitle: "Alpha".into(), folder: "INBOX".into(), ..Default::default() },
-                crate::store::Entry { id: "m2".into(), title: "Two".into(), subtitle: "Beta".into(), folder: "INBOX".into(), ..Default::default() },
+                crate::store::Entry { id: "m1".into(), title: "One".into(), subtitle: "Alpha".into(), address: "a@alpha.example".into(), folder: "INBOX".into(), ..Default::default() },
+                crate::store::Entry { id: "m2".into(), title: "Two".into(), subtitle: "Beta".into(), address: "b@beta.example".into(), folder: "INBOX".into(), ..Default::default() },
             ],
             rm.clone(),
             &ui,
@@ -7055,6 +7132,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a1".into(),
                 message_id: "m2".into(),
+                sender_address: "b@beta.example".into(),
                 rgba_png: Some(png.clone()),
                 verified: false,
                 verified_org: String::new(),
@@ -7068,6 +7146,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a1".into(),
                 message_id: "m1".into(),
+                sender_address: "a@alpha.example".into(),
                 rgba_png: Some(png.clone()),
                 verified: false,
                 verified_org: String::new(),
@@ -7088,6 +7167,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a1".into(),
                 message_id: "m1".into(),
+                sender_address: "a@alpha.example".into(),
                 rgba_png: Some(png),
                 verified: true,
                 verified_org: "Stale".into(),
@@ -7994,7 +8074,15 @@ mod tests {
                 },
             );
         }
-        assert!(worker.cached_for_message(acct, "msg-a").is_some());
+        assert!(worker
+            .cached_for_message_with_sender(acct, "msg-a", "a@acme.example")
+            .is_some());
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "msg-a", "")
+                .is_none(),
+            "empty sender address must never wildcard-match a cached logo"
+        );
 
         // Fetch headers for UNRELATED msg-b!
         store
@@ -8014,7 +8102,9 @@ mod tests {
             .unwrap();
 
         assert!(
-            worker.cached_for_message(acct, "msg-a").is_some(),
+            worker
+                .cached_for_message_with_sender(acct, "msg-a", "a@acme.example")
+                .is_some(),
             "header fetch for unrelated msg-b must NOT invalidate msg-a's cached logo"
         );
 
@@ -8031,7 +8121,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            worker.cached_for_message(acct, "msg-a").is_none(),
+            worker
+                .cached_for_message_with_sender(acct, "msg-a", "a@acme.example")
+                .is_none(),
             "updating msg-a itself must invalidate msg-a's cached logo"
         );
     }
@@ -9140,6 +9232,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: acct.into(),
                 message_id: "c1".into(),
+                sender_address: "billing@acme.example".into(),
                 rgba_png: Some(png),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -9469,6 +9562,7 @@ mod tests {
                 UiLogoUpdate {
                     account: acct.into(),
                     message_id: "m-acme".into(),
+                    sender_address: "news@acme.example".into(),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -9478,6 +9572,7 @@ mod tests {
                 UiLogoUpdate {
                     account: acct.into(),
                     message_id: "m-beta".into(),
+                    sender_address: "team@beta.example".into(),
                     rgba_png: Some(png),
                     verified: true,
                     verified_org: "Beta Inc".into(),
@@ -9524,9 +9619,16 @@ mod tests {
         // Exercises concurrent `SystemDnsResolver` calls across 4 threads without
         // panicking or serializing behind a global lock.
         // Live OS resolver FFI (`DnsQuery_W` on Windows, `DNSServiceQueryRecord` on
-        // macOS, `dlsym` `res_nsend` on Linux) is opt-in via `BAREED_LIVE_DNS_TEST=1`
-        // so unit tests remain 100% offline by default.
-        let run_live = std::env::var_os("BAREED_LIVE_DNS_TEST").is_some();
+        // macOS, `dlsym` `res_nsend` on Linux) is opt-in ONLY when
+        // `BAREED_LIVE_DNS_TEST=1` so unit tests remain 100% offline by default
+        // (including when `BAREED_LIVE_DNS_TEST=0`).
+        let live_enabled = |val: Option<&str>| val == Some("1");
+        assert!(!live_enabled(None));
+        assert!(!live_enabled(Some("")));
+        assert!(!live_enabled(Some("0")));
+        assert!(!live_enabled(Some("false")));
+        assert!(live_enabled(Some("1")));
+        let run_live = live_enabled(std::env::var("BAREED_LIVE_DNS_TEST").ok().as_deref());
         let handles: Vec<_> = (0..4)
             .map(|i| {
                 std::thread::spawn(move || {
@@ -10677,6 +10779,7 @@ mod tests {
                 vec![UiLogoUpdate {
                     account: acct.into(),
                     message_id: "m-exp".into(),
+                    sender_address: "a@acme.example".into(),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -10802,6 +10905,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-art".into(),
                 message_id: "m-art".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(red_png.clone()),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -10825,6 +10929,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-art".into(),
                 message_id: "m-art".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(red_png),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -10848,6 +10953,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-art".into(),
                 message_id: "m-art".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(green_png),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11254,6 +11360,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-exp".into(),
                 message_id: "m-exp".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(png.clone()),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11275,6 +11382,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-exp".into(),
                 message_id: "m-exp".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(png.clone()),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11297,6 +11405,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-exp".into(),
                 message_id: "m-exp".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(png),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11393,6 +11502,7 @@ mod tests {
                 UiLogoUpdate {
                     account: "a1".into(),
                     message_id: "m1".into(),
+                    sender_address: "a@acme.example".into(),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme".into(),
@@ -11402,6 +11512,7 @@ mod tests {
                 UiLogoUpdate {
                     account: "a1".into(),
                     message_id: "m2".into(),
+                    sender_address: "a@acme.example".into(),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme".into(),
@@ -11439,6 +11550,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a1".into(),
                 message_id: "m4".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(png),
                 verified: true,
                 verified_org: "Acme".into(),
@@ -11505,6 +11617,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-pane".into(),
                 message_id: "m-pane".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(red_png.clone()),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11524,6 +11637,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-pane".into(),
                 message_id: "m-pane".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(red_png),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11552,6 +11666,7 @@ mod tests {
             vec![UiLogoUpdate {
                 account: "a-pane".into(),
                 message_id: "m-pane".into(),
+                sender_address: "a@acme.example".into(),
                 rgba_png: Some(green_png),
                 verified: true,
                 verified_org: "Acme Corp".into(),
@@ -11571,5 +11686,810 @@ mod tests {
         // Past the NEW expiry (`t0 + 600`), badge clears.
         ws.check_bimi_expiry_at(t0 + 601, &ui);
         assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 6 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r6_1_stale_probe_after_from_change_shows_no_logo_for_either_address() {
+        use crate::{Desktop, Row};
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R6SenderMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r6-1";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        // Sync has already updated the stored record's From to B (`b@beta.example`),
+        // which has valid DKIM/DMARC/VMC — while a stale probe still names A (`a@alpha.example`).
+        store
+            .ingest(
+                acct,
+                "m-from",
+                serde_json::json!({
+                    "id": "m-from", "folder": "INBOX", "subject": "Changed sender",
+                    "from": { "emailAddress": { "name": "Beta", "address": "b@beta.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=beta.example; dmarc=pass header.from=beta.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let vmc_pem = ca.issue_leaf(
+            "beta.example",
+            "Beta Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/beta.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        let mut dns_raw = MockDns::new();
+        dns_raw.insert("_dmarc.beta.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns_raw.insert(
+            "default._bimi.beta.example",
+            &format!("v=BIMI1; a={}", server.url("/beta.pem")),
+            86400,
+        );
+        let dns = Arc::new(dns_raw);
+        let batches: Arc<Mutex<Vec<(Vec<UiLogoUpdate>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = batches.clone();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store.clone(),
+            dns.clone(),
+            server.clone(),
+            anchors,
+            Arc::new(move |u, g| {
+                batches_cb.lock().unwrap().push((u, g));
+            }),
+        ));
+
+        // Enqueue the stale probe referring to old sender A (`a@alpha.example`).
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-from".into(),
+            folder: "INBOX".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@alpha.example".into(),
+        }]);
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Stale probe MUST be dropped before eligibility/network: zero DNS/HTTP fetches,
+        // no cached logo under A, B, or empty string, and no positive UI update emitted.
+        assert_eq!(dns.count(), 0, "stale sender probe must perform 0 DNS lookups");
+        assert_eq!(server.fetch_count(), 0, "stale sender probe must perform 0 HTTPS fetches");
+        assert!(worker.cached_for_message_with_sender(acct, "m-from", "a@alpha.example").is_none());
+        assert!(worker.cached_for_message_with_sender(acct, "m-from", "b@beta.example").is_none());
+        assert!(worker.cached_for_message_with_sender(acct, "m-from", "").is_none());
+        assert!(
+            batches.lock().unwrap().is_empty(),
+            "stale sender probe must not emit any logo updates"
+        );
+
+        // Also verify the UI delivery guard rejects mismatched or empty `sender_address`
+        // on BOTH list row and reading pane (and clears any previously displayed art).
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let ws_acct = crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![ws_acct]).unwrap();
+        let rm = std::rc::Rc::new(slint::VecModel::from(vec![Row {
+            title: "Changed sender".into(),
+            subtitle: "Alpha".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "A".into(),
+            avatar_hue: 0,
+            logo: slint::Image::default(),
+            has_logo: false,
+            verified: false,
+            verified_org: "".into(),
+        }]));
+        ws.seed_test_bimi_rows(
+            vec![crate::store::Entry {
+                id: "m-from".into(),
+                title: "Changed sender".into(),
+                subtitle: "Alpha".into(),
+                address: "a@alpha.example".into(),
+                folder: "INBOX".into(),
+                ..Default::default()
+            }],
+            rm.clone(),
+            &ui,
+        );
+        ws.seed_test_bimi_detail(acct, "m-from", "a@alpha.example");
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+
+        // Delivering a positive update authenticated for B (`b@beta.example`) to a row/detail
+        // displaying A (`a@alpha.example`) must NEVER show a logo.
+        ws.apply_bimi_updates(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-from".into(),
+                sender_address: "b@beta.example".into(),
+                rgba_png: Some(png.clone()),
+                verified: true,
+                verified_org: "Beta Corp".into(),
+                message_stamp: 0,
+                expires_at: i64::MAX,
+            }],
+            0,
+            &ui,
+        );
+        assert!(!rm.row_data(0).unwrap().has_logo && !rm.row_data(0).unwrap().verified);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+
+        // Delivering a positive update with an empty `sender_address` must also be rejected.
+        ws.apply_bimi_updates(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-from".into(),
+                sender_address: String::new(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Beta Corp".into(),
+                message_stamp: 0,
+                expires_at: i64::MAX,
+            }],
+            0,
+            &ui,
+        );
+        assert!(!rm.row_data(0).unwrap().has_logo && !rm.row_data(0).unwrap().verified);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+    }
+
+    #[test]
+    fn tdd_r6_2_pre_commit_stamp_pause_cannot_preserve_old_positive_result() {
+        use crate::{Desktop, Row};
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R6CommitMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r6-2";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-race",
+                serde_json::json!({
+                    "id": "m-race", "remote": "rem-race", "folder": "INBOX", "subject": "Order",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!("v=BIMI1; a={}", server.url("/acme.pem")),
+            86400,
+        );
+        let batches: Arc<Mutex<Vec<(Vec<UiLogoUpdate>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = batches.clone();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            server,
+            anchors,
+            Arc::new(move |u, g| {
+                batches_cb.lock().unwrap().push((u, g));
+            }),
+        ));
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let ws_acct = crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![ws_acct]).unwrap();
+        ws.set_bimi(worker.clone());
+        let rm = std::rc::Rc::new(slint::VecModel::from(vec![Row {
+            title: "Order".into(),
+            subtitle: "Acme".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "A".into(),
+            avatar_hue: 0,
+            logo: slint::Image::default(),
+            has_logo: false,
+            verified: false,
+            verified_org: "".into(),
+        }]));
+        ws.seed_test_bimi_rows(
+            vec![crate::store::Entry {
+                id: "m-race".into(),
+                title: "Order".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                ..Default::default()
+            }],
+            rm.clone(),
+            &ui,
+        );
+        ws.seed_test_bimi_detail(acct, "m-race", "a@acme.example");
+
+        let old_stamp = store.bimi_effective_stamp(acct, "m-race", "a@acme.example");
+        let probe = RowProbe {
+            account: acct.into(),
+            message_id: "m-race".into(),
+            folder: "INBOX".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        };
+
+        // Start a write that marks `m-race` as spam (`spamFlag=YES`), PAUSED right before commit!
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store_w = store.clone();
+        let writer = std::thread::spawn(move || {
+            Store::set_before_bimi_commit_hook(entered_tx, release_rx);
+            store_w
+                .cache_policy_headers(
+                    acct,
+                    "m-race",
+                    "rem-race",
+                    &serde_json::json!({
+                        "spamFlag": "YES",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                    }),
+                )
+                .unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("writer must reach pre-commit hook");
+
+        // While paused BEFORE commit: the stamp MUST NOT have bumped yet!
+        assert_eq!(
+            store.bimi_effective_stamp(acct, "m-race", "a@acme.example"),
+            old_stamp,
+            "stamp must NOT be published before RocksDB commit"
+        );
+
+        // Run the worker while the write is paused before commit: it authenticates the old
+        // committed record and produces a positive update stamped with `old_stamp` (never the new stamp!).
+        worker.enqueue(vec![probe.clone()]);
+        let dl = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < dl && batches.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let pre_commit_batches: Vec<_> = batches.lock().unwrap().drain(..).collect();
+        assert_eq!(pre_commit_batches.len(), 1);
+        assert_eq!(pre_commit_batches[0].0[0].message_stamp, old_stamp);
+        assert!(pre_commit_batches[0].0[0].rgba_png.is_some());
+
+        // Apply that pre-commit positive so both row and reading pane currently display it.
+        ws.apply_bimi_updates(pre_commit_batches[0].0.clone(), pre_commit_batches[0].1, &ui);
+        assert!(rm.row_data(0).unwrap().verified);
+        assert!(ui.get_sender_verified());
+
+        // Release commit -> RocksDB commits `spamFlag=YES`, THEN stamp bumps to `new_stamp`.
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let new_stamp = store.bimi_effective_stamp(acct, "m-race", "a@acme.example");
+        assert_ne!(new_stamp, old_stamp, "stamp must bump strictly after commit");
+
+        // The old positive cache entry is immediately invalid under `new_stamp`.
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-race", "a@acme.example")
+                .is_none(),
+            "old positive result must not survive under the post-commit stamp"
+        );
+
+        // Reprobing after commit reads the committed `spamFlag=YES` record and emits an
+        // explicit removal that clears BOTH the list row and the reading pane.
+        worker.enqueue(vec![probe]);
+        let dl2 = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < dl2 && batches.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let post_commit_batches: Vec<_> = batches.lock().unwrap().drain(..).collect();
+        assert!(!post_commit_batches.is_empty(), "post-commit reprobe must emit removal");
+        for (u, g) in post_commit_batches {
+            ws.apply_bimi_updates(u, g, &ui);
+        }
+        assert!(
+            !rm.row_data(0).unwrap().has_logo && !rm.row_data(0).unwrap().verified,
+            "list row must not keep the old positive result after commit"
+        );
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "reading pane must not keep the old positive result after commit"
+        );
+
+        // Replaying the stale pre-commit positive update after commit MUST also be rejected.
+        ws.apply_bimi_updates(pre_commit_batches[0].0.clone(), pre_commit_batches[0].1, &ui);
+        assert!(!rm.row_data(0).unwrap().has_logo && !rm.row_data(0).unwrap().verified);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+    }
+
+    #[test]
+    fn tdd_r6_3_macos_reply_cb_checks_error_before_from_raw_parts() {
+        use std::os::raw::c_void;
+        let bogus_rdata = std::ptr::dangling::<u8>().cast::<c_void>();
+
+        // 1. Nonzero NXDOMAIN error with non-null bogus rdata & rdlen > 0 MUST NOT
+        //    call from_raw_parts and must produce NxDomain.
+        let mut st_nx = DnsSdQueryState::default();
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                K_DNS_SERVICE_FLAGS_ADD,
+                0,
+                K_DNS_SERVICE_ERR_NO_SUCH_NAME,
+                std::ptr::null(),
+                K_DNS_SERVICE_TYPE_TXT,
+                1,
+                32,
+                bogus_rdata,
+                60,
+                (&mut st_nx as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert!(st_nx.done);
+        assert_eq!(dns_sd_finalize(st_nx), Err(DnsError::NxDomain));
+
+        // 2. Nonzero NoSuchRecord error with bogus rdata -> NoRecords.
+        let mut st_nr = DnsSdQueryState::default();
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                K_DNS_SERVICE_FLAGS_ADD,
+                0,
+                K_DNS_SERVICE_ERR_NO_SUCH_RECORD,
+                std::ptr::null(),
+                K_DNS_SERVICE_TYPE_TXT,
+                1,
+                16,
+                bogus_rdata,
+                0,
+                (&mut st_nr as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert!(st_nr.done);
+        assert_eq!(dns_sd_finalize(st_nr), Err(DnsError::NoRecords));
+
+        // 3. Intermediate CNAME (rrtype=5) with bogus rdata MUST be ignored before slice creation.
+        let mut st_cname = DnsSdQueryState::default();
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                K_DNS_SERVICE_FLAGS_ADD,
+                0,
+                0,
+                std::ptr::null(),
+                5,
+                1,
+                24,
+                bogus_rdata,
+                60,
+                (&mut st_cname as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert!(!st_cname.done, "CNAME reply must not end TXT query");
+
+        // 4. Successful TXT reply without ADD flag and with bogus rdata -> NoRecords without deref.
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                std::ptr::null(),
+                K_DNS_SERVICE_TYPE_TXT,
+                1,
+                16,
+                bogus_rdata,
+                30,
+                (&mut st_cname as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert!(st_cname.done);
+        assert_eq!(dns_sd_finalize(st_cname), Err(DnsError::NoRecords));
+
+        // 5. Successful TXT ADD with real wire TXT buffer -> parsed Ok record.
+        let mut st_ok = DnsSdQueryState::default();
+        let payload = b"v=BIMI1; a=https://example.test/cert.pem";
+        let mut rdata = Vec::with_capacity(1 + payload.len());
+        rdata.push(payload.len() as u8);
+        rdata.extend_from_slice(payload);
+        unsafe {
+            dns_sd_reply_cb(
+                std::ptr::null_mut(),
+                K_DNS_SERVICE_FLAGS_ADD,
+                0,
+                0,
+                std::ptr::null(),
+                K_DNS_SERVICE_TYPE_TXT,
+                1,
+                rdata.len() as u16,
+                rdata.as_ptr().cast::<c_void>(),
+                120,
+                (&mut st_ok as *mut DnsSdQueryState).cast::<c_void>(),
+            );
+        }
+        assert!(st_ok.done);
+        assert_eq!(
+            dns_sd_finalize(st_ok),
+            Ok(vec![TxtRecord {
+                value: "v=BIMI1; a=https://example.test/cert.pem".into(),
+                ttl: 120,
+            }])
+        );
+    }
+
+    #[test]
+    fn tdd_r6_4_folder_role_becoming_junk_rejects_cached_and_async_logos() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let acct = "a-role";
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        // Seed a fresh positive cached logo for `("a-role", "m-role")` in folder `F_CUSTOM`.
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-role".into()),
+                CachedUiLogo {
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-role", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let reader = crate::reader::Reader::manual();
+        let ws_acct = crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("F_CUSTOM".into(), "Custom".into(), "custom".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(reader, vec![ws_acct]).unwrap();
+        ws.set_bimi(worker.clone());
+
+        let mk_entries = || {
+            vec![crate::store::Entry {
+                id: "m-role".into(),
+                title: "Statement".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "F_CUSTOM".into(),
+                ..Default::default()
+            }]
+        };
+
+        // 1. While F_CUSTOM has role="custom", BOTH cached row path (`show_rows`) AND cached
+        //    reading-pane path (`apply_detail_sender_avatar`) restore the cached positive logo.
+        ws.test_show_rows(mk_entries(), &ui).unwrap();
+        assert!(
+            ui.get_rows().row_data(0).unwrap().has_logo && ui.get_rows().row_data(0).unwrap().verified,
+            "cached positive should show before folder becomes Junk"
+        );
+        ws.seed_test_bimi_detail_in_folder(acct, "m-role", "F_CUSTOM", "a@acme.example");
+        ws.test_apply_detail_sender_avatar("Acme", &ui);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // 2. Folder's role becomes "junk" while the positive entry is STILL in `worker.message_cache`.
+        ws.set_test_folder_role(acct, "F_CUSTOM", "junk");
+
+        // Existing rows fast-path (`entries == self.entries`) MUST immediately clear stale art.
+        ws.test_show_rows(mk_entries(), &ui).unwrap();
+        let row_same = ui.get_rows().row_data(0).unwrap();
+        assert!(
+            !row_same.has_logo && !row_same.verified,
+            "existing row must clear stale logo once folder role becomes Junk"
+        );
+
+        // Full rebuild cached row path MUST NOT restore the cached positive from `worker.message_cache`.
+        ui.set_rows(crate::workspace::model(vec![]));
+        ws.test_show_rows(mk_entries(), &ui).unwrap();
+        let row_after = ui.get_rows().row_data(0).unwrap();
+        assert!(
+            !row_after.has_logo && !row_after.verified,
+            "cached positive must NOT be restored in list row once folder role becomes Junk"
+        );
+
+        // Cached reading-pane path MUST reject it and clear any already-shown art.
+        ws.seed_test_bimi_detail_in_folder(acct, "m-role", "F_CUSTOM", "a@acme.example");
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ws.test_apply_detail_sender_avatar("Acme", &ui);
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "cached positive must NOT be restored in reading pane once folder role becomes Junk"
+        );
+
+        // 3. Async delivery path (`apply_bimi_updates`) MUST also reject it AND clear any art
+        //    already shown on BOTH row and reading pane.
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ws.apply_bimi_updates(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-role".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-role", "a@acme.example"),
+                expires_at: i64::MAX,
+            }],
+            worker.invalidation_generation(),
+            &ui,
+        );
+        let row_async = ui.get_rows().row_data(0).unwrap();
+        assert!(!row_async.has_logo && !row_async.verified);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+    }
+
+    #[test]
+    fn tdd_r6_7_rtl_verified_header_keyboard_reaches_reader_more_and_geometry() {
+        use crate::Desktop;
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.set_rtl(true);
+        ui.global::<crate::Dir>().set_rtl(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("البريد الوارد".into());
+        ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+        ui.set_show_sender_logos(true);
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+        let sender = "شركة أكمي";
+        let org = "شركة أكمي الدولية";
+        ui.set_subject("كشف الحساب".into());
+        ui.set_sender(sender.into());
+        ui.set_info("إلى: أنا".into());
+        ui.set_sender_initials("شأ".into());
+        ui.set_sender_logo(img);
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ui.set_sender_verified_org(org.into());
+
+        let opened: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let opened_cb = opened.clone();
+        ui.on_menu_items(move |name| {
+            opened_cb.borrow_mut().push(name.to_string());
+            crate::workspace::model(vec!["Message details".into()])
+        });
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let want_more_label = crate::i18n::tr("Message actions");
+        let want_sender_label = format!("{sender}، علامة تجارية موثّقة باسم {org}");
+        let want_logo_label = format!("شعار {org}");
+
+        let more_el = ElementHandle::find_by_accessible_label(&ui, &want_more_label)
+            .next()
+            .expect("RTL reading header must expose Message actions button");
+        let sender_el = ElementHandle::find_by_accessible_label(&ui, &want_sender_label)
+            .next()
+            .expect("RTL reading header must expose verified sender label");
+        let logo_el = ElementHandle::find_by_accessible_label(&ui, &want_logo_label)
+            .next()
+            .expect("RTL reading header must expose verified brand logo");
+
+        // Geometry checks in RTL with verified header showing:
+        // Left-to-right order inside the RTL reading pane: [reader-more] [sender label] [avatar+badge].
+        let mp = more_el.absolute_position();
+        let ms = more_el.size();
+        let sp = sender_el.absolute_position();
+        let ss = sender_el.size();
+        let lp = logo_el.absolute_position();
+        let ls = logo_el.size();
+        assert!(ms.width > 0.0 && ms.height > 0.0, "reader-more must have positive size");
+        assert!(ss.width > 0.0 && ss.height > 0.0, "sender label must have positive size");
+        assert!(ls.width > 0.0 && ls.height > 0.0, "sender logo must have positive size");
+        assert!(
+            mp.x >= 0.0 && lp.x + ls.width <= 575.0,
+            "RTL verified header must stay inside left-hand reading pane: more={mp:?}+{ms:?}, logo={lp:?}+{ls:?}"
+        );
+        assert!(
+            mp.x + ms.width <= sp.x + 1.0,
+            "RTL reader-more ({mp:?}+{ms:?}) must sit strictly left of verified sender label ({sp:?}+{ss:?})"
+        );
+        assert!(
+            sp.x + ss.width <= lp.x + 1.0,
+            "RTL verified sender label ({sp:?}+{ss:?}) must sit strictly left of avatar ({lp:?}+{ls:?})"
+        );
+        assert!(
+            (mp.y - lp.y).abs() < 40.0,
+            "RTL reader-more ({mp:?}) and avatar ({lp:?}) must align in the same header band"
+        );
+
+        // Keyboard reachability: Tab through the RTL focus chain until the reader's More button
+        // receives focus (confirmed via its focus-scheduled tooltip), then press Return.
+        let mut reached_more = false;
+        for _ in 0..120 {
+            ui.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Tab.into(),
+            });
+            ui.window().dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Tab.into(),
+            });
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+            update_timers_and_animations();
+            if ui.global::<crate::Tips>().get_message().as_str() == want_more_label {
+                reached_more = true;
+                ui.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: Key::Return.into(),
+                });
+                ui.window().dispatch_event(WindowEvent::KeyReleased {
+                    text: Key::Return.into(),
+                });
+                update_timers_and_animations();
+                break;
+            }
+        }
+        assert!(
+            reached_more,
+            "keyboard Tab navigation must reach reader-more in RTL with verified header showing"
+        );
+        assert_eq!(
+            ui.get_menu_name().as_str(),
+            "Reader",
+            "pressing Return on focused RTL reader-more must open the Reader menu"
+        );
+        assert!(
+            opened.borrow().iter().any(|name| name == "Reader"),
+            "Reader menu items callback must have been invoked, got {:?}",
+            opened.borrow()
+        );
+        let menu_row = ElementHandle::find_by_element_type_name(&ui, "MenuRow")
+            .next()
+            .expect("Reader flyout MenuRow must be visible after keyboard Return");
+        let menu_top = menu_row.absolute_position().y - 6.0;
+        assert!(
+            (menu_top - (mp.y + ms.height)).abs() < 2.0,
+            "Reader menu top ({menu_top}) must anchor right below reader-more bottom ({})",
+            mp.y + ms.height
+        );
+        ui.hide().unwrap();
     }
 }

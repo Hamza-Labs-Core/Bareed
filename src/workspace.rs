@@ -1203,6 +1203,7 @@ impl Workspace {
     }
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
+        ui.set_profile_loaded(true);
         let acc = self.current();
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
@@ -2161,7 +2162,15 @@ impl Workspace {
                     } else {
                         e.subtitle.as_str()
                     };
-                    let cached = if is_mail && show_logos {
+                    let row_folder = if e.folder.is_empty() {
+                        self.folder.as_str()
+                    } else {
+                        e.folder.as_str()
+                    };
+                    let cached = if is_mail
+                        && show_logos
+                        && self.bimi_ui_allows_message(&acct_id, row_folder, &e.address)
+                    {
                         self.bimi
                             .as_ref()
                             .and_then(|b| b.cached_for_message_with_sender(&acct_id, &e.id, &e.address))
@@ -2211,6 +2220,34 @@ impl Workspace {
             ui.set_rows(ModelRc::from(rm.clone()));
             self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
+        } else if section == "Mail" {
+            // Even when `entries` didn't change (e.g. a folder's role changed to Junk
+            // or a sender became blocked), enforce the shared UI eligibility helper
+            // and clear any stale logo/badge on ineligible rows immediately.
+            let acct_id = self.current().id.clone();
+            if let Some(rm) = &self.row_model {
+                for (i, e) in entries.iter().enumerate() {
+                    let row_folder = if e.folder.is_empty() {
+                        self.folder.as_str()
+                    } else {
+                        e.folder.as_str()
+                    };
+                    if !self.bimi_ui_allows_message(&acct_id, row_folder, &e.address) {
+                        self.bimi_shown
+                            .borrow_mut()
+                            .remove(&(acct_id.clone(), e.id.clone()));
+                        if let Some(mut row) = rm.row_data(i) {
+                            if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                                row.logo = slint::Image::default();
+                                row.has_logo = false;
+                                row.verified = false;
+                                row.verified_org = "".into();
+                                rm.set_row_data(i, row);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.entries = entries;
         self.prune_bimi_shown();
@@ -4934,15 +4971,43 @@ impl Workspace {
         message_id: &str,
         sender_address: &str,
     ) {
+        self.seed_test_bimi_detail_in_folder(account, message_id, "INBOX", sender_address);
+    }
+    #[cfg(test)]
+    pub fn seed_test_bimi_detail_in_folder(
+        &mut self,
+        account: &str,
+        message_id: &str,
+        folder: &str,
+        sender_address: &str,
+    ) {
         self.detail_account = account.to_owned();
         self.selected_id = message_id.to_owned();
         self.selected = serde_json::json!({
             "id": message_id,
-            "folder": "INBOX",
+            "folder": folder,
             "from": { "emailAddress": { "name": "", "address": sender_address } }
         });
         *self.bimi_detail_shown.borrow_mut() = None;
         self.prune_bimi_shown();
+    }
+    #[cfg(test)]
+    pub fn set_test_folder_role(&mut self, account: &str, folder_id: &str, role: &str) {
+        if let Some(acct) = self.accounts.iter_mut().find(|a| a.id == account) {
+            for (fid, _, r, _) in &mut acct.folders {
+                if fid == folder_id {
+                    *r = role.to_owned();
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn test_show_rows(&mut self, entries: Vec<Entry>, ui: &Desktop) -> Result<()> {
+        self.show_rows(entries, ui)
+    }
+    #[cfg(test)]
+    pub fn test_apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
+        self.apply_detail_sender_avatar(sender_display, ui);
     }
     pub fn set_show_sender_logos(&mut self, on: bool, ui: &Desktop) {
         self.bimi_invalidation_gen = self.bimi_invalidation_gen.saturating_add(1);
@@ -4964,6 +5029,50 @@ impl Workspace {
         } else if self.section == "Mail" && ui.get_show_sender_logos() {
             self.enqueue_visible_bimi(ui);
         }
+    }
+    /// Shared UI junk/blocked-sender eligibility check used identically across
+    /// BOTH cached (`show_rows`, `apply_detail_sender_avatar`) and async
+    /// (`apply_bimi_updates_at`) logo paths, evaluated against the message's own
+    /// account, folder, folder role, and sender address.
+    fn bimi_ui_allows_message(&self, account_id: &str, folder: &str, address: &str) -> bool {
+        let norm_addr = address.trim();
+        if norm_addr.is_empty() {
+            return false;
+        }
+        let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) else {
+            return false;
+        };
+        let eff_folder = if folder.is_empty() {
+            if account_id == self.current().id {
+                self.folder.as_str()
+            } else {
+                ""
+            }
+        } else {
+            folder
+        };
+        let (folder_name, folder_role) = acct
+            .folders
+            .iter()
+            .find(|(fid, _, _, _)| fid == eff_folder)
+            .map(|(_, name, role, _)| (name.as_str(), role.as_str()))
+            .unwrap_or(("", ""));
+        let provider = if acct.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            acct.receiving_provider
+        } else {
+            crate::pictures::ReceivingProvider::from_account_config(&json!({
+                "provider": acct.provider
+            }))
+        };
+        if crate::pictures::is_junk_folder(eff_folder, folder_role, provider)
+            || crate::pictures::is_junk_folder_name(folder_name)
+        {
+            return false;
+        }
+        if acct.junk.is_blocked(norm_addr) {
+            return false;
+        }
+        true
     }
     fn prune_bimi_shown(&self) {
         if self.section != "Mail" {
@@ -5236,7 +5345,10 @@ impl Workspace {
         } else {
             self.current().id.as_str()
         };
-        let cached = if ui.get_show_sender_logos() {
+        let sel_folder = val(&self.selected, "/folder");
+        let cached = if ui.get_show_sender_logos()
+            && self.bimi_ui_allows_message(acct, &sel_folder, &addr)
+        {
             self.bimi
                 .as_ref()
                 .and_then(|b| b.cached_for_message_with_sender(acct, &self.selected_id, &addr))
@@ -5283,6 +5395,9 @@ impl Workspace {
             #[cfg(test)]
             self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
         }
+        self.bimi_shown
+            .borrow_mut()
+            .remove(&(acct.to_owned(), self.selected_id.clone()));
         self.prune_bimi_shown();
     }
     /// Quietly installs resolved BIMI logos into visible list rows (in-place via
@@ -5324,8 +5439,6 @@ impl Workspace {
             return;
         }
         let current_acct = self.current().id.clone();
-        let junk_senders = self.current().junk.clone();
-        let provider = self.receiving_provider();
         let default_folder = self.folder.clone();
         let detail_acct = if !self.detail_account.is_empty() {
             self.detail_account.clone()
@@ -5338,6 +5451,7 @@ impl Workspace {
             if upd.rgba_png.is_some() && upd.expires_at > 0 && upd.expires_at <= now {
                 continue;
             }
+            let upd_sender = upd.sender_address.trim().to_ascii_lowercase();
             let decoded_img = upd.rgba_png.as_deref().and_then(|bytes| {
                 crate::bimi::decode_png_to_slint_image(bytes)
                     .map(|img| (img, crate::bimi::png_digest(bytes)))
@@ -5382,16 +5496,22 @@ impl Workspace {
                             } else {
                                 entry.folder.as_str()
                             };
-                            let row_role = self
-                                .current()
-                                .folders
-                                .iter()
-                                .find(|(fid, _, _, _)| fid == row_folder)
-                                .map(|(_, _, role, _)| role.as_str())
-                                .unwrap_or("");
-                            if crate::pictures::is_junk_folder(row_folder, row_role, provider)
-                                || (!entry.address.is_empty() && junk_senders.is_blocked(&entry.address))
+                            let row_sender = entry.address.trim().to_ascii_lowercase();
+                            if upd_sender.is_empty()
+                                || row_sender != upd_sender
+                                || !self.bimi_ui_allows_message(&upd.account, row_folder, &entry.address)
                             {
+                                // Sender mismatch or junk/blocked rejection: clear any stale art already shown.
+                                cleared_key = true;
+                                if let Some(mut row) = rm.row_data(i) {
+                                    if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                                        row.logo = slint::Image::default();
+                                        row.has_logo = false;
+                                        row.verified = false;
+                                        row.verified_org = "".into();
+                                        rm.set_row_data(i, row);
+                                    }
+                                }
                                 continue;
                             }
                             let show_verified = upd.verified && (entry.child || !entry.mixed_senders);
@@ -5425,6 +5545,7 @@ impl Workspace {
                 && !self.selected_id.is_empty()
             {
                 let sel_addr = val(&self.selected, "/from/emailAddress/address");
+                let sel_folder = val(&self.selected, "/folder");
                 let stamp_ok = self.bimi.as_ref().is_none_or(|worker| {
                     worker.effective_stamp(&upd.account, &upd.message_id, &sel_addr)
                         == upd.message_stamp
@@ -5434,8 +5555,10 @@ impl Workspace {
                 }
                 match decoded_img {
                     Some((img, digest)) => {
-                        if !self.in_junk()
-                            && (sel_addr.is_empty() || !junk_senders.is_blocked(&sel_addr))
+                        let sel_sender = sel_addr.trim().to_ascii_lowercase();
+                        if !upd_sender.is_empty()
+                            && sel_sender == upd_sender
+                            && self.bimi_ui_allows_message(&upd.account, &sel_folder, &sel_addr)
                         {
                             applied_positive_digest = Some(digest);
                             let next_detail = (
@@ -5451,6 +5574,21 @@ impl Workspace {
                                 ui.set_sender_verified(upd.verified);
                                 ui.set_sender_verified_org(upd.verified_org.into());
                                 *self.bimi_detail_shown.borrow_mut() = Some(next_detail);
+                                #[cfg(test)]
+                                self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                            }
+                        } else {
+                            // Sender mismatch or junk/blocked rejection: clear any stale art already shown.
+                            cleared_key = true;
+                            if self.bimi_detail_shown.borrow_mut().take().is_some()
+                                || ui.get_sender_has_logo()
+                                || ui.get_sender_verified()
+                                || !ui.get_sender_verified_org().is_empty()
+                            {
+                                ui.set_sender_logo(slint::Image::default());
+                                ui.set_sender_has_logo(false);
+                                ui.set_sender_verified(false);
+                                ui.set_sender_verified_org("".into());
                                 #[cfg(test)]
                                 self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
                             }

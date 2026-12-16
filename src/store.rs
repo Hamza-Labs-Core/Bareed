@@ -627,6 +627,10 @@ thread_local! {
     static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static ON_STORE_RETRY: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static BEFORE_TX_COMMIT_HOOK: std::cell::Cell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::Cell::new(None) };
     /// The store (by address) whose calendar signals this thread is holding
     /// back, and whether any were held. See `Store::calendar_batch`.
     static BATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
@@ -1116,7 +1120,42 @@ struct ArchiveEdits {
     // Source edits that must receive fresh sequences after a folder job.
     deferred: Vec<Value>,
 }
-type Tx<'a> = Transaction<'a, TransactionDB>;
+struct Tx<'a> {
+    inner: Transaction<'a, TransactionDB>,
+    store: &'a Store,
+    pending_bimi_stamps: std::cell::RefCell<BTreeSet<(String, String)>>,
+}
+impl<'a> std::ops::Deref for Tx<'a> {
+    type Target = Transaction<'a, TransactionDB>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl<'a> Tx<'a> {
+    fn queue_bimi_stamp(&self, account: &str, id: &str) {
+        self.pending_bimi_stamps
+            .borrow_mut()
+            .insert((account.to_owned(), id.to_owned()));
+    }
+    fn commit(self) -> std::result::Result<(), rocksdb::Error> {
+        let stamps = self.pending_bimi_stamps.into_inner();
+        #[cfg(test)]
+        if !stamps.is_empty() {
+            if let Some((entered, release)) = BEFORE_TX_COMMIT_HOOK.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        self.inner.commit()?;
+        // Publish per-message BIMI stamps strictly AFTER the RocksDB commit
+        // succeeds so a concurrent BIMI worker can never pair the new stamp
+        // with the old pre-commit record.
+        for (account, id) in stamps {
+            self.store.bump_bimi_message_stamp(&account, &id);
+        }
+        Ok(())
+    }
+}
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
 fn key(parts: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1178,6 +1217,15 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_profile(root, true)
     }
+    /// A synchronous WAL write also commits all preceding writes. TransactionDB
+    /// does not expose flush_wal, so use a tombstone outside the record keys.
+    pub fn sync_for_update(&self) -> Result<()> {
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        self.db.delete_opt(b"bareed-update-barrier", &opts)?;
+        Ok(())
+    }
+
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
         Self::open_profile_with_pool(root, custom, &FD_POOL, effective_nofile_limit())
     }
@@ -2199,7 +2247,11 @@ impl Store {
     fn tx(&self) -> Tx<'_> {
         let mut options = rocksdb::TransactionOptions::default();
         options.set_deadlock_detect(true);
-        self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options)
+        Tx {
+            inner: self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options),
+            store: self,
+            pending_bimi_stamps: std::cell::RefCell::new(BTreeSet::new()),
+        }
     }
     /// Runs a write again, after a growing pause, while it fails on a lock
     /// held by another writer or a busy store; other errors return at once.
@@ -3613,7 +3665,7 @@ impl Store {
     }
     /// `index_conversations` in batches of `size`, stopping after `batches`.
     pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
-        self.index_mail_in("conversation-index", size, batches, &|| false)
+        self.index_mail_in("conversation-index", size, batches, &crate::updating)
     }
     /// Returns true once the v2 search index migration has finished with no
     /// deferred `reindex` messages remaining.
@@ -3967,6 +4019,7 @@ impl Store {
             let mut last: Option<Box<[u8]>> = None;
             let mut rows = self.db.iterator_opt(mode, bounds);
             loop {
+                if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
                 let row = rows.next().transpose()?;
                 let end = row.is_none();
                 if let Some((k, _)) = row {
@@ -4079,6 +4132,7 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
+                    if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
                     if chunks_done >= max_chunks {
                         return Ok(false);
                     }
@@ -4157,6 +4211,7 @@ impl Store {
         let mut indexed = false;
         let mut first_error = None;
         for k in keys {
+            if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 self.db.delete(&k)?;
@@ -4990,7 +5045,7 @@ impl Store {
                 crate::pictures::link_mismatch_changed(old_html, new_html, sender)
             };
             if meta_changed || junk_flag_changed || html_link_changed {
-                self.bump_bimi_message_stamp(account, id);
+                tx.queue_bimi_stamp(account, id);
             }
             if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
@@ -6082,6 +6137,13 @@ impl Store {
             }
             m.insert(key, next);
         }
+    }
+    #[cfg(test)]
+    pub fn set_before_bimi_commit_hook(
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        BEFORE_TX_COMMIT_HOOK.set(Some((entered, release)));
     }
     pub(crate) fn bump_bimi_sender_stamp(&self, account: &str, sender_or_domain: &str) {
         let norm = sender_or_domain

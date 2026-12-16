@@ -689,9 +689,14 @@ export component Desktop inherits Window {
     in property <string> update-status;
     in property <string> available;
     in property <bool> update-busy;
-    in-out property <bool> update-confirm;
+    in property <bool> update-blocked;
+    out property <bool> restarting: update-busy && available != "";
     in property <bool> has-account;
-    in property <bool> show-folders: true;
+    in property <bool> show-folders: false;
+    in property <bool> profile-loaded;
+    in property <string> profile-error;
+    in property <bool> updates-enabled;
+    callback choose-profile();
     in property <string> cal-title; in property <string> cal-account;
     in property <string> cal-view: "month";
     in property <[CalDay]> cal-days; in property <[CalBar]> cal-bars; in property <string> cal-picked;
@@ -815,7 +820,6 @@ export component Desktop inherits Window {
         }
     }
     // A confirmation is for the version it named.
-    changed available => { root.update-confirm = false; }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     pure function tr-action(id: string) -> string {
         if (id == "Mail") { return @tr("Mail"); }
@@ -944,9 +948,17 @@ export component Desktop inherits Window {
                     hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-                if root.available!="": Action { text: @tr("Update"); primary:true; trigger=>{ root.cmd("Settings"); } }
+                if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
+                    ribbon: true; width: self.ribbon-width; height: 28px;
+                    icon: @image-url("icons/refresh.svg"); selected: true;
+                    text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
+                        : root.update-blocked ? @tr("Finish saving") : @tr("Update ready");
+                    hint: root.update-blocked || root.restarting ? root.update-status : @tr("Restart to update Bareed");
+                    enabled: !root.update-busy;
+                    trigger => { root.update(root.available != ""); }
+                }
                 Rectangle { horizontal-stretch: 1; }
-                search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
+                search-input := LineEdit { enabled: root.profile-loaded && root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                     horizontal-alignment: Dir.start;
                     placeholder-text: @tr("Search {}", root.heading.to-lowercase()); accessible-label: @tr("Search current view");
                     edited(s) => { root.search-now(s); } }
@@ -1023,6 +1035,9 @@ export component Desktop inherits Window {
                     trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); } }
             }
         }
+        if root.update-blocked && root.update-status != "": InfoBar {
+            wrap: true; message: root.update-status; emphasized: true; rtl: Dir.rtl;
+        }
         if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { min-height: 32px; background: Colors.chip;
             VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 1px; padding-bottom: 1px;
                 InfoBar {
@@ -1040,7 +1055,20 @@ export component Desktop inherits Window {
                 }
             }
         }
-        HorizontalLayout {
+        if !root.profile-loaded: Rectangle {
+            background: Colors.paper;
+            VerticalLayout {
+                alignment: center; spacing: 16px;
+                Text { text: root.profile-error == "" ? @tr("Opening mailbox...") : root.profile-error;
+                    color: Colors.body; horizontal-alignment: center; wrap: word-wrap; font-size: 16px; }
+                if root.profile-error != "": HorizontalLayout {
+                    alignment: center;
+                    Action { text: @tr("Choose profile folder"); primary: true; height: 36px;
+                        trigger => { root.choose-profile(); } }
+                }
+            }
+        }
+        if root.profile-loaded: HorizontalLayout {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
                     Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
@@ -2106,7 +2134,7 @@ export component Desktop inherits Window {
                             if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px;selectable:true;
                                 horizontal-alignment:root.body-rtl ? right : left;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
-                            if root.needs-mailbox && !root.has-account: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
+                            if root.profile-loaded && root.needs-mailbox && !root.has-account: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
                                 Action { text:@tr("Add account"); primary:true; height:36px; trigger=>{root.cmd("Add account");} }
                             }
                             if root.focus-open && (root.text-previous || root.text-next): FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:8px;
@@ -2336,19 +2364,12 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:@tr("Updates"); note: root.update-confirm ? @tr("Bareed will close to finish the update. Save your work first.") : root.update-status=="" ? @tr("Installed copies check for signed updates at startup.") : root.update-status;
+                        Section { title:@tr("Updates"); note: root.update-status=="" ? @tr("Installed copies check for signed updates at startup.") : root.update-status;
                             Label{text:@tr("Bareed {}", root.release-version);color:Colors.body;height:22px;}
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
-                                Action{text:root.update-busy ? @tr("Please wait...") : root.available=="" ? @tr("Check for updates") : root.update-confirm ? @tr("Close Bareed and update") : @tr("Install {}", root.available);
-                                    primary:root.available!="";trigger=>{
-                                        if (root.update-busy) { return; }
-                                        if (root.available=="") { root.update(false); return; }
-                                        // Updating closes Bareed: ask once before starting.
-                                        if (!root.update-confirm) { root.update-confirm = true; return; }
-                                        root.update-confirm = false;
-                                        root.update(true);
-                                    }}
-                                if root.update-confirm && !root.update-busy: Action{text:@tr("Cancel");trigger=>{root.update-confirm = false;}}
+                                if root.updates-enabled: Action{text:root.update-busy ? @tr("Please wait...") : root.available=="" ? @tr("Check for updates") : @tr("Restart to update Bareed");
+                                    primary:root.available!="";enabled:!root.update-busy;
+                                    trigger=>{root.update(root.available!="");}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
@@ -2383,7 +2404,7 @@ export component Desktop inherits Window {
                 }
             }
         }
-        if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
+        if root.profile-loaded && root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
             height:30px; background:Colors.toolbar;
             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: 16px; padding-right: 16px;
                 Label { text:root.status; color:Colors.body; horizontal-stretch:1; }
@@ -2828,5 +2849,11 @@ export component Desktop inherits Window {
         y:index==2||index==3 ? 7px : index==1||index==6||index==7 ? parent.height - self.height : 0px;
         mouse-cursor:index<2 ? ns-resize : index<4 ? ew-resize : index==4||index==7 ? nwse-resize : nesw-resize;
         pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.chrome("resize"+index);}}
+    }
+    // Keep the submitted compose snapshot stable until its worker replies.
+    if root.restarting: FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { return accept; }
+        TouchArea { mouse-cursor: wait; }
     }
 }
