@@ -18211,6 +18211,45 @@ fn inspection_source_does_not_block_send() {
 }
 
 #[test]
+fn maximize_hit_testing_yields_only_to_overlays_covering_the_caption() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    ui.show().unwrap();
+    assert!(!ui.get_maximize_covered());
+
+    let menu = slint::ModelRc::new(slint::VecModel::from(vec![slint::SharedString::from("Move")]));
+    ui.set_flyout(menu.clone());
+    assert!(ui.get_maximize_covered());
+    ui.set_mode("Calendar".into());
+    ui.set_flyout(menu.clone());
+    assert!(!ui.get_maximize_covered());
+    ui.set_mode("Mail".into());
+    ui.set_form("Compose".into());
+    ui.set_flyout(menu);
+    assert!(!ui.get_maximize_covered());
+    ui.set_flyout(Default::default());
+
+    ui.set_cat_menu_open(true);
+    assert!(!ui.get_maximize_covered());
+    ui.set_form("".into());
+    assert!(ui.get_maximize_covered());
+    ui.set_cat_manage_open(true);
+    assert!(!ui.get_maximize_covered());
+    ui.set_cat_menu_open(false);
+    ui.set_cat_manage_open(false);
+
+    ui.set_help_open(true);
+    ui.set_notices_open(true);
+    assert!(!ui.get_maximize_covered());
+    ui.set_available("0.7".into());
+    assert!(!ui.get_maximize_covered());
+    ui.set_update_busy(true);
+    assert!(ui.get_maximize_covered());
+    ui.set_update_busy(false);
+    assert!(!ui.get_maximize_covered());
+}
+
+#[test]
 fn maximize_bounds_follow_the_caption_button_on_resize_and_direction_change() {
     use i_slint_backend_testing::ElementHandle;
     let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);

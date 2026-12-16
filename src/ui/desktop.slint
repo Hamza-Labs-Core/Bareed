@@ -257,6 +257,10 @@ export component Desktop inherits Window {
         width: maximize-button.width, height: maximize-button.height,
     };
     out property <length> resize-strip: 4px;
+    // These overlays intercept input across the entire window, including the caption.
+    property <bool> ribbon-menu-visible: flyout.length > 0 && mode == "Mail" && form == "";
+    property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
+    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: root.rtl ? "Noto Sans Arabic" : "";
@@ -2091,7 +2095,7 @@ export component Desktop inherits Window {
             }
         }
     } }
-    if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu := RibbonMenu {
+    if root.ribbon-menu-visible: menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
         count: root.flyout.length;
@@ -2108,7 +2112,7 @@ export component Desktop inherits Window {
             trigger => { root.activate-menu-item(item); }
         }
     }
-    if root.cat-menu-open && root.form == "" && !root.cat-manage-open: cats := RibbonMenu {
+    if root.category-menu-visible: cats := RibbonMenu {
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,true); }
         top: root.mode == "Calendar" || !root.cat-from-reader ? 80px : root.menu-top;
