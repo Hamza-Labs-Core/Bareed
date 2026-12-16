@@ -605,8 +605,12 @@ impl Workspace {
         ui.set_form_focus_tick(next);
     }
     pub(crate) fn has_pending_create_consent(&self) -> bool {
-        self.server.editor.as_ref().is_some_and(|ed| {
-            ed.pending_create_reconcile.is_some() && ed.pending_create_needs_consent
+        self.pending_create_consent_account().is_some()
+    }
+    pub(crate) fn pending_create_consent_account(&self) -> Option<String> {
+        self.server.editor.as_ref().and_then(|ed| {
+            (ed.pending_create_reconcile.is_some() && ed.pending_create_needs_consent)
+                .then(|| ed.account().to_owned())
         })
     }
     #[cfg(test)]
@@ -1830,6 +1834,9 @@ impl Workspace {
                 self.repair_deleted_rule_selection(account);
                 if self.section == "Rules" && ui.get_form().is_empty() {
                     let _ = self.refresh(ui);
+                    if was_created && !same_context {
+                        ui.set_status(tr(ui, "Rule created.").into());
+                    }
                 }
             }
             return None;
@@ -1904,7 +1911,9 @@ impl Workspace {
                         self.enter_confirmed_create_pending_appearance(created_id, ui);
                         return None;
                     }
-                    created_missing_no_editor = true;
+                    if created_id.is_some() {
+                        created_missing_no_editor = true;
+                    }
                 }
             }
         }

@@ -524,13 +524,23 @@ impl SignIn {
         self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::CANCELLED
     }
 
+    #[cfg(test)]
     fn save(&self, store: &Store, connected: Value) -> Result<Value> {
+        self.save_for(store, connected, None)
+    }
+
+    pub(crate) fn save_for(
+        &self,
+        store: &Store,
+        connected: Value,
+        expected_account: Option<&str>,
+    ) -> Result<Value> {
         let account = connected["account"].clone();
         required(&account, "/email")?;
         if !self.transition(Self::SAVING) {
             return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
-        Ok(json!({"account":store.connect_account(account)?}))
+        Ok(json!({"account":store.connect_account_matching(account, expected_account)?}))
     }
 }
 
@@ -538,6 +548,10 @@ impl SignIn {
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
 pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
+    let expected_account = config
+        .as_object_mut()
+        .and_then(|o| o.remove("expectedAccount"))
+        .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
     }
@@ -557,7 +571,7 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     // Allow time after code redemption for a recursive Graph folder walk
     // or a large Gmail label listing.
     let event = sign_in_reply(&transport.lines, attempt, transport.read_timeout, progress)?;
-    attempt.save(s, checked(event)?)
+    attempt.save_for(s, checked(event)?, expected_account.as_deref())
 }
 
 fn sign_in_reply(

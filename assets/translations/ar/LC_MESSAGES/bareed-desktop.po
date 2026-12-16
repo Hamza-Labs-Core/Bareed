@@ -4772,6 +4772,12 @@ msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخ�
 msgid "Rule created, but it hasn't appeared on the server yet."
 msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخادم بعد."
 
+msgid "Rule created."
+msgstr "تم إنشاء القاعدة."
+
+msgid "Sign-in matched a different account. Sign in with the original account."
+msgstr "تطابق تسجيل الدخول مع حساب مختلف. سجّل الدخول بالحساب الأصلي."
+
 msgid "Rule created, but Bareed couldn't refresh the server list. Try again."
 msgstr "تم إنشاء القاعدة، لكن تعذّر على بريد تحديث قائمة الخادم. حاول مرة أخرى."
 

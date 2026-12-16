@@ -2370,7 +2370,14 @@ impl Store {
             Ok(true)
         })
     }
-    pub fn connect_account(&self, mut config: Value) -> Result<String> {
+    pub fn connect_account(&self, config: Value) -> Result<String> {
+        self.connect_account_matching(config, None)
+    }
+    pub fn connect_account_matching(
+        &self,
+        mut config: Value,
+        expected_id: Option<&str>,
+    ) -> Result<String> {
         let provider = val(&config, "/provider");
         let identity = if matches!(provider.as_str(), "outlook" | "proton-native") {
             val(&config, "/homeId")
@@ -2392,11 +2399,49 @@ impl Store {
         ]);
         self.retrying(|| {
             let tx = self.tx();
-            let id = tx
+            let existing = tx
                 .get_for_update(&lookup, true)?
                 .map(String::from_utf8)
-                .transpose()?
-                .unwrap_or_else(uid);
+                .transpose()?;
+            let id = if let Some(exp) = expected_id.filter(|s| !s.is_empty()) {
+                if let Some(found) = existing {
+                    if found != exp {
+                        return Err(crate::i18n::tr(
+                            "Sign-in matched a different account. Sign in with the original account.",
+                        )
+                        .into());
+                    }
+                    found
+                } else {
+                    let stored = tx
+                        .get_for_update(&key(&["account", exp]), true)?
+                        .and_then(|bytes| self.unpack(&bytes).ok());
+                    let Some(stored) = stored else {
+                        return Err(crate::i18n::tr(
+                            "Sign-in matched a different account. Sign in with the original account.",
+                        )
+                        .into());
+                    };
+                    let stored_home = val(&stored, "/homeId");
+                    let new_home = val(&config, "/homeId");
+                    let stored_email = val(&stored, "/email");
+                    let new_email = val(&config, "/email");
+                    let matches_expected = if !stored_home.is_empty() {
+                        stored_home == new_home
+                    } else {
+                        !stored_email.is_empty() && stored_email.eq_ignore_ascii_case(&new_email)
+                    };
+                    if !matches_expected {
+                        return Err(crate::i18n::tr(
+                            "Sign-in matched a different account. Sign in with the original account.",
+                        )
+                        .into());
+                    }
+                    exp.to_owned()
+                }
+            } else {
+                existing.unwrap_or_else(uid)
+            };
             config["id"] = json!(id);
             config.as_object_mut().unwrap().remove("categoryConsentMissing");
             crate::junk::ensure_folder(&provider, &mut config["folders"]);

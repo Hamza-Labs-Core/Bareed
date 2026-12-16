@@ -1729,7 +1729,7 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
 }
 impl Workspace {
     pub(crate) fn rule_edited(&mut self, index: i32, ui: &Desktop) -> Option<u64> {
-        if self.server.editor.as_ref().is_some_and(|e| e.remote.is_some()) {
+        if ui.get_busy() || self.server.editor.as_ref().is_some_and(|e| e.remote.is_some()) {
             return None;
         }
         let i = index as usize;
@@ -2794,6 +2794,9 @@ impl Workspace {
         action: &str,
         ui: &Desktop,
     ) -> Result<Option<Value>> {
+        if ui.get_busy() {
+            return Ok(None);
+        }
         let mut e = self.server.editor.clone().ok_or("Editor closed")?;
         let a = self
             .accounts
@@ -2859,7 +2862,11 @@ impl Workspace {
                     self.setup_email = a.email.clone();
                     return Ok(Some(json!({
                         "op": "account",
-                        "body": {"provider": "outlook", "loginHint": a.email}
+                        "body": {
+                            "provider": "outlook",
+                            "loginHint": a.email,
+                            "expectedAccount": a.id
+                        }
                     })));
                 }
                 return Ok(None);
