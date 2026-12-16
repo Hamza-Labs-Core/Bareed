@@ -383,6 +383,7 @@ fn schedule_rule_check(
                         let account = store::val(&request, "/account");
                         queue.submit(
                             Work {
+                                pending: None,
                                 account,
                                 request,
                                 view: w.view_version,
