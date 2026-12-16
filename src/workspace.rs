@@ -6645,16 +6645,20 @@ impl Workspace {
         }
         Ok(None)
     }
-    /// Scrolls the list so row `i` is in view, from the row heights the
-    /// list draws (desktop.slint).
+    /// Scrolls the list so row `i` is in view, reading the active row heights
+    /// from `Desktop` (single shared source of truth for both LTR and RTL).
     fn reveal(&self, i: usize, ui: &Desktop) {
         let mail = self.section == "Mail";
+        let mail_h = ui.get_row_height_mail();
+        let child_h = ui.get_row_height_child();
+        let chips_h = ui.get_row_height_chips();
+        let other_h = ui.get_row_height_other();
         let height = |e: &Entry| {
             if !mail {
-                return 60.0;
+                return other_h;
             }
-            let base = if e.child { 58.0 } else { 76.0 };
-            base + if e.categories.is_empty() { 0.0 } else { 22.0 }
+            let base = if e.child { child_h } else { mail_h };
+            base + if e.categories.is_empty() { 0.0 } else { chips_h }
         };
         let top: f32 = self.entries.iter().take(i).map(height).sum();
         ui.set_reveal_top(top);

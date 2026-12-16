@@ -112,8 +112,13 @@ export global Tips {
     in-out property <length> center;
     in-out property <length> top;
     in-out property <length> bottom;
+    // 0 = toolbar/control/other tip, 1 = list-row VerifiedBadge, 2 = reader VerifiedBadge.
+    // Set when scheduled (pending) as well as when shown so owner-scoped dismissal
+    // cancels pending timers and visible tooltips for that owner without clobbering others.
     in-out property <int> badge-kind;
     public function dismiss() { generation += 1; message = ""; badge-kind = 0; }
+    public function dismiss-non-badge() { if (badge-kind == 0) { dismiss(); } }
+    public function dismiss-badge(kind: int) { if (badge-kind == kind) { dismiss(); } }
 }
 export component Action inherits Rectangle {
     in property <string> text;

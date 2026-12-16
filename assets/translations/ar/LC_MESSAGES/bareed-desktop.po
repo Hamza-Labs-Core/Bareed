@@ -3455,14 +3455,23 @@ msgstr "{}، علامة تجارية موثّقة باسم {}"
 msgid "{}, verified sender"
 msgstr "{}، مرسِل موثّق"
 
-msgid "Sender header: {}, verified brand {}"
-msgstr "ترويسة المرسِل: {}، علامة تجارية موثّقة باسم {}"
+msgid "Collapse message from {}, verified brand {}"
+msgstr "طيّ الرسالة من {}، علامة تجارية موثّقة باسم {}"
 
-msgid "Sender header: {}, verified sender"
-msgstr "ترويسة المرسِل: {}، مرسِل موثّق"
+msgid "Collapse message from {}, verified sender"
+msgstr "طيّ الرسالة من {}، مرسِل موثّق"
 
-msgid "Sender header: {}"
-msgstr "ترويسة المرسِل: {}"
+msgid "Collapse message from {}"
+msgstr "طيّ الرسالة من {}"
+
+msgid "Expand message from {}, verified brand {}"
+msgstr "توسيع الرسالة من {}، علامة تجارية موثّقة باسم {}"
+
+msgid "Expand message from {}, verified sender"
+msgstr "توسيع الرسالة من {}، مرسِل موثّق"
+
+msgid "Expand message from {}"
+msgstr "توسيع الرسالة من {}"
 
 msgid "{}, verified brand {}, {}"
 msgstr "{}، علامة تجارية موثّقة باسم {}، {}"
