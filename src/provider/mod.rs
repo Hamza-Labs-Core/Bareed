@@ -777,7 +777,15 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let mut result = match with_settings(io, &mut config, &mut g, env, consent, |g| {
                         server::reload(&mut server::Microsoft(g), outcome.conflict())
                     }) {
-                        Ok(v) => v,
+                        Ok(mut v) => {
+                            if outcome.is_created() {
+                                v["created"] = json!(true);
+                                if let Some(cid) = outcome.created_id() {
+                                    v["createdId"] = json!(cid);
+                                }
+                            }
+                            v
+                        }
                         Err(reload_err) if kind != "list" && kind != "check" => {
                             let msg = reload_err.to_string();
                             let needs_consent = oauth::is_consent_required(reload_err.as_ref());

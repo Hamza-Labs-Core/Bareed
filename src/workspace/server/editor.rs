@@ -57,10 +57,12 @@ pub(in crate::workspace) struct Editor {
     pub(super) pending_create_confirmed: bool,
     pub(super) pending_create_id: Option<String>,
     pub(super) pending_create_needs_consent: bool,
+    pub(super) pending_create_missing_checks: u8,
     pub(super) reconcile_floor: Option<u64>,
     pub(super) reconcile_token: Option<u64>,
+    /// Pre-create rule IDs captured from the open-time cache snapshot (always present for
+    /// `kind == "create"` editors) and only extended — never emptied — at Save if cache is fresh.
     known_ids: std::collections::HashSet<String>,
-    known_ids_valid: bool,
 }
 impl Editor {
     pub(super) fn is_confirmation(&self) -> bool {
@@ -113,9 +115,6 @@ impl Editor {
     }
     pub(super) fn known_ids_clone(&self) -> std::collections::HashSet<String> {
         self.known_ids.clone()
-    }
-    pub(super) fn known_ids_valid(&self) -> bool {
-        self.known_ids_valid
     }
     pub(super) fn editor_actions(&self) -> &'static [&'static str] {
         if self.pending_create_reconcile.is_some() {
@@ -1824,11 +1823,12 @@ impl Workspace {
             ui.set_rule_error_index(index);
             ui.set_rule_error_rule_index(rule_idx as i32);
             ui.set_rule_error(err_msg.into());
-            ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+            ui.set_rule_error_focus_pending(false);
         } else {
             ui.set_rule_error_index(-1);
             ui.set_rule_error_rule_index(-1);
             ui.set_rule_error("".into());
+            ui.set_rule_error_focus_pending(false);
         }
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
@@ -1968,9 +1968,12 @@ impl Workspace {
         ui.set_rule_error_rule_index(rule_idx as i32);
         ui.set_rule_error_index(field_idx as i32);
         ui.set_rule_error(friendly_msg.into());
-        ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
         if focus {
+            ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+            ui.set_rule_error_focus_pending(true);
             ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
+        } else {
+            ui.set_rule_error_focus_pending(false);
         }
         true
     }
@@ -2011,11 +2014,11 @@ impl Workspace {
                         .unwrap_or(fi);
                     ui.set_rule_error_index(fi as i32);
                     ui.set_rule_error_rule_index(rule_idx as i32);
-                    ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
                 } else {
                     ui.set_rule_error_index(-1);
                     ui.set_rule_error_rule_index(-1);
                 }
+                ui.set_rule_error_focus_pending(false);
                 ui.set_rule_error(tr(ui, &err.to_string()).into());
                 return LiveCheck::Skip;
             }
@@ -2124,6 +2127,7 @@ impl Workspace {
             ui.set_rule_error("".into());
             ui.set_rule_error_index(-1);
             ui.set_rule_error_rule_index(-1);
+            ui.set_rule_error_focus_pending(false);
             return false;
         }
         if !self.show_rule_line_error(&error, false, ui) {
@@ -2255,10 +2259,10 @@ impl Workspace {
             pending_create_confirmed: false,
             pending_create_id: None,
             pending_create_needs_consent: false,
+            pending_create_missing_checks: 0,
             reconcile_floor: None,
             reconcile_token: None,
             known_ids,
-            known_ids_valid: create,
             draft,
             before,
             kind: if create {
@@ -2303,10 +2307,10 @@ impl Workspace {
             pending_create_confirmed: false,
             pending_create_id: None,
             pending_create_needs_consent: false,
+            pending_create_missing_checks: 0,
             reconcile_floor: None,
             reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
-            known_ids_valid: false,
             draft: before.clone(),
             before,
             kind: if turning_on { "activate" } else { "deactivate" }.into(),
@@ -2350,10 +2354,10 @@ impl Workspace {
             pending_create_confirmed: false,
             pending_create_id: None,
             pending_create_needs_consent: false,
+            pending_create_missing_checks: 0,
             reconcile_floor: None,
             reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
-            known_ids_valid: false,
             draft: rule.clone(),
             before: rule,
             kind: "re-enable".into(),
@@ -2766,6 +2770,7 @@ impl Workspace {
         ui.set_rule_error_index(-1);
         ui.set_rule_error_rule_index(-1);
         ui.set_rule_error_focus(0);
+        ui.set_rule_error_focus_pending(false);
         ui.set_rule_preview_open(false);
         ui.set_rule_preview_summary("".into());
         ui.set_rule_preview_note("".into());
@@ -2976,6 +2981,7 @@ impl Workspace {
                     ui.set_rule_error_rule_index(rule_idx as i32);
                     ui.set_rule_error(msg.clone().into());
                     ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus_pending(true);
                     ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
                     return Err(msg.into());
                 }
@@ -3023,6 +3029,7 @@ impl Workspace {
                 ui.set_rule_error_rule_index(-1);
                 ui.set_rule_error(msg.clone().into());
                 ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                ui.set_rule_error_focus_pending(true);
                 ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
             }
             return Err(msg.into());
@@ -3057,6 +3064,7 @@ impl Workspace {
                     ui.set_rule_error_rule_index(-1);
                     ui.set_rule_error(msg.clone().into());
                     ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus_pending(true);
                     ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
                     return Err(msg.into());
                 }
@@ -3087,6 +3095,7 @@ impl Workspace {
                     ui.set_rule_error_rule_index(rule_idx as i32);
                     ui.set_rule_error(msg.clone().into());
                     ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus_pending(true);
                     ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
                 }
                 return Err(msg.into());
@@ -3108,7 +3117,6 @@ impl Workspace {
                 ed.draft = e.draft.clone();
                 if let Some(ids) = fresh_known_ids {
                     ed.known_ids.extend(ids);
-                    ed.known_ids_valid = true;
                 }
             }
         }

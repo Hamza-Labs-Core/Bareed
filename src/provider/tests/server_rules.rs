@@ -1758,3 +1758,118 @@ fn r13_managesieve_create_refusal_returns_not_applied_not_err() {
         );
     }
 }
+#[test]
+fn r16_successful_but_stale_first_reload_carries_created_id_for_graph_proton_and_managesieve() {
+    // 1. Microsoft Graph: POST returns created id "r-graph-stale", immediate GET succeeds without it.
+    let (graph_url, _) = http(|r| {
+        if r.path == "/token" {
+            return review_token();
+        }
+        if r.method == "POST" {
+            return (200, r#"{"id":"r-graph-stale","displayName":"Lag Graph"}"#.into());
+        }
+        (
+            200,
+            json!({"value":[{"id":"r-old","displayName":"Old","isEnabled":true,"sequence":1}]}).to_string(),
+        )
+    });
+    let g_val = request(
+        outlook(&graph_url, &graph_url),
+        json!({"kind":"create","patch":{"displayName":"Lag Graph"}}),
+    )
+    .expect("Graph create with stale reload must return Ok JSON");
+    assert_eq!(g_val["created"], true, "Graph: {g_val}");
+    assert_eq!(g_val["createdId"], "r-graph-stale", "Graph: {g_val}");
+    assert!(
+        !g_val["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "r-graph-stale"),
+        "Graph stale reload omits created id: {g_val}"
+    );
+
+    // 2. Proton: POST /filters returns Filter.ID "pf-stale-1", immediate GET /filters omits it.
+    let old_proton = json!({"ID":"pf-old","Name":"Old","Status":1,"Sieve":"keep;","Version":2,"Priority":1});
+    let old_p = old_proton.clone();
+    let (proton_url, _) = http(move |r| {
+        if r.method == "POST" && r.path.ends_with("/filters") {
+            return (
+                200,
+                json!({"Code":1000,"Filter":{"ID":"pf-stale-1","Name":"Lag Proton","Status":1,"Sieve":"keep;","Version":2}}).to_string(),
+            );
+        }
+        (
+            200,
+            json!({"Code":1000,"Filters":[old_p],"Issues":[]}).to_string(),
+        )
+    });
+    let p_val = request(
+        json!({"provider":"proton-native","testEnv":{"proton":proton_url},"oauth":{"uid":"mock","accessToken":"test"}}),
+        json!({"kind":"create","patch":{"Name":"Lag Proton","Sieve":"keep;"}}),
+    )
+    .expect("Proton create with stale reload must return Ok JSON");
+    assert_eq!(p_val["created"], true, "Proton: {p_val}");
+    assert_eq!(p_val["createdId"], "pf-stale-1", "Proton: {p_val}");
+    assert!(
+        !p_val["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ID"] == "pf-stale-1"),
+        "Proton stale reload omits created id: {p_val}"
+    );
+
+    // 3. ManageSieve: PUTSCRIPT "lag-script" returns OK, immediate LISTSCRIPTS omits "lag-script".
+    let cert = cert();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if !c.line().unwrap_or_default().starts_with("STARTTLS") {
+            return;
+        }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"VERSION\" \"1.0\"");
+        c.say("\"SIEVE\" \"fileinto\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            match line.split_whitespace().next().unwrap_or("") {
+                "AUTHENTICATE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    c.say("\"main\" ACTIVE");
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    let s = "keep;";
+                    c.say(&format!("{{{}}}", s.len()));
+                    c.say(s);
+                    c.say("OK");
+                }
+                "CHECKSCRIPT" | "PUTSCRIPT" => {
+                    c.line();
+                    c.say("OK");
+                }
+                _ => c.say("OK"),
+            }
+        }
+    });
+    let mut sieve_cfg = proton(&cert, port, port);
+    sieve_cfg["testEnv"] = json!({"sievePort": port});
+    let s_val = request(
+        sieve_cfg,
+        json!({"kind":"create","patch":{"id":"lag-script","script":"keep;"}}),
+    )
+    .expect("ManageSieve create with stale reload must return Ok JSON");
+    assert_eq!(s_val["created"], true, "ManageSieve: {s_val}");
+    assert_eq!(s_val["createdId"], "lag-script", "ManageSieve: {s_val}");
+    assert!(
+        !s_val["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "lag-script"),
+        "ManageSieve stale reload omits created id: {s_val}"
+    );
+}

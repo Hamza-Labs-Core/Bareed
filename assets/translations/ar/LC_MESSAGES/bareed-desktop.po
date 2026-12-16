@@ -4787,6 +4787,18 @@ msgstr "التعديل متوقف مؤقتًا حتى تعيد التوصيل و
 msgid "Editing is paused until you reconnect and Bareed refreshes the server list."
 msgstr "التعديل متوقف مؤقتًا حتى تعيد التوصيل ويحدّث بريد قائمة الخادم."
 
+msgid "Rule created. Reconnect this account to refresh server rules."
+msgstr "تم إنشاء القاعدة. أعد توصيل هذا الحساب لتحديث قواعد الخادم."
+
+msgid "Browser sign-in received. Checking your mailbox..."
+msgstr "تم استلام تسجيل الدخول من المتصفح. جارٍ التحقق من صندوق بريدك..."
+
+msgid "Rule wasn't found yet. Refresh once more to confirm before saving again."
+msgstr "لم يتم العثور على القاعدة بعد. حدّث مرة أخرى للتأكيد قبل الحفظ مجددًا."
+
+msgid "Editing is paused until a second Refresh confirms the rule wasn't created."
+msgstr "التعديل متوقف مؤقتًا حتى يؤكد تحديث ثانٍ أن القاعدة لم تُنشأ."
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 

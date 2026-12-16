@@ -322,7 +322,15 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
         }
     };
     match reload(p, outcome.conflict()) {
-        Ok(v) => Ok(v),
+        Ok(mut v) => {
+            if outcome.is_created() {
+                v["created"] = json!(true);
+                if let Some(cid) = outcome.created_id() {
+                    v["createdId"] = json!(cid);
+                }
+            }
+            Ok(v)
+        }
         Err(reload_err) if kind != "list" && kind != "check" => {
             let msg = reload_err.to_string();
             let needs_consent = super::oauth::is_consent_required(reload_err.as_ref());

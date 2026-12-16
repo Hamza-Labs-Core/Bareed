@@ -522,15 +522,27 @@ impl Workspace {
         self.set_reconcile_banner("progress", &text, &hint, ui);
         text
     }
-    fn reconcile_consent_hint(&self, confirmed: bool, ui: &Desktop) -> String {
-        tr(
-            ui,
-            if confirmed {
-                "Editing is paused until you reconnect and Bareed refreshes the server list."
-            } else {
-                "Editing is paused until you reconnect and Bareed checks whether the rule was created."
-            },
-        )
+    fn reconcile_consent_banner(&self, confirmed: bool, ui: &Desktop) -> (String, String) {
+        if confirmed {
+            (
+                tr(
+                    ui,
+                    "Rule created. Reconnect this account to refresh server rules.",
+                ),
+                tr(
+                    ui,
+                    "Editing is paused until you reconnect and Bareed refreshes the server list.",
+                ),
+            )
+        } else {
+            (
+                tr(ui, CONSENT),
+                tr(
+                    ui,
+                    "Editing is paused until you reconnect and Bareed checks whether the rule was created.",
+                ),
+            )
+        }
     }
     fn reconcile_error_banner(&self, confirmed: bool, ui: &Desktop) -> (String, String) {
         if confirmed {
@@ -562,7 +574,6 @@ impl Workspace {
         target_name: &str,
         created_id: Option<&str>,
         known_ids: &std::collections::HashSet<String>,
-        known_ids_valid: bool,
     ) -> Option<String> {
         if let Some(cid) = created_id.filter(|s| !s.is_empty()) {
             return rules
@@ -570,7 +581,7 @@ impl Workspace {
                 .find(|r| rid(r) == cid)
                 .map(|r| rid(r).to_owned());
         }
-        if !known_ids_valid || target_name.is_empty() {
+        if target_name.is_empty() {
             return None;
         }
         rules
@@ -631,7 +642,7 @@ impl Workspace {
             .is_some_and(|ed| ed.accepts_reconcile_failure(account, op))
     }
     pub(crate) fn pending_create_list_finds_rule(&self, account: &str, data: &Value) -> bool {
-        let Some((pending_name, created_id, known_ids, known_ids_valid)) =
+        let Some((pending_name, created_id, known_ids)) =
             self.server.editor.as_ref().and_then(|ed| {
                 ed.is_pending_create(account)
                     .then(|| {
@@ -640,7 +651,6 @@ impl Workspace {
                                 n.clone(),
                                 ed.pending_create_id.clone(),
                                 ed.known_ids_clone(),
-                                ed.known_ids_valid(),
                             )
                         })
                     })
@@ -655,7 +665,6 @@ impl Workspace {
                 pending_name.trim(),
                 created_id.as_deref(),
                 &known_ids,
-                known_ids_valid,
             )
             .is_some()
         })
@@ -681,6 +690,7 @@ impl Workspace {
             ui.set_form_actions(strings(ed.editor_actions()));
         }
         ui.set_sign_in_status("".into());
+        ui.set_sign_in_announcement("".into());
         ui.set_rule_conflict_active(true);
         ui.set_rule_picker_open_index(-1);
         let text = self.set_reconcile_progress_banner(confirmed, ui);
@@ -718,8 +728,7 @@ impl Workspace {
         };
         ui.set_form_actions(strings(actions));
         if needs_consent {
-            let text = tr(ui, CONSENT);
-            let hint = self.reconcile_consent_hint(confirmed, ui);
+            let (text, hint) = self.reconcile_consent_banner(confirmed, ui);
             self.set_reconcile_banner("warning", &text, &hint, ui);
             ui.set_status(text.into());
             ui.set_status_details("".into());
@@ -805,6 +814,7 @@ impl Workspace {
             ed.pending_create_confirmed = confirmed;
             ed.pending_create_id = created_id;
             ed.pending_create_needs_consent = needs_consent;
+            ed.pending_create_missing_checks = 0;
             ed.reconcile_floor = token;
             ed.reconcile_token = token;
             ui.set_form_actions(strings(ed.editor_actions()));
@@ -812,8 +822,7 @@ impl Workspace {
         ui.set_rule_conflict_active(true);
         ui.set_rule_picker_open_index(-1);
         if needs_consent {
-            let text = tr(ui, CONSENT);
-            let hint = self.reconcile_consent_hint(confirmed, ui);
+            let (text, hint) = self.reconcile_consent_banner(confirmed, ui);
             self.set_reconcile_banner("warning", &text, &hint, ui);
             ui.set_status(text.into());
             ui.set_status_details("".into());
@@ -834,13 +843,62 @@ impl Workspace {
         }
         Some(req)
     }
+    fn enter_confirmed_create_pending_appearance(
+        &mut self,
+        created_id: Option<String>,
+        ui: &Desktop,
+    ) {
+        let submitted_name = self
+            .server
+            .editor
+            .as_ref()
+            .map(|ed| {
+                let from_draft = ed.submitted_name();
+                if !from_draft.is_empty() {
+                    from_draft
+                } else {
+                    self.fields
+                        .first()
+                        .map(|f| f.value.trim().to_owned())
+                        .unwrap_or_default()
+                }
+            })
+            .unwrap_or_default();
+        let floor = self.next_server_token();
+        let created_id = created_id.filter(|s| !s.is_empty());
+        if let Some(ed) = self.server.editor.as_mut() {
+            ed.pending_create_reconcile = Some(submitted_name);
+            ed.pending_create_confirmed = true;
+            ed.pending_create_id = created_id;
+            ed.pending_create_needs_consent = false;
+            ed.pending_create_missing_checks = 0;
+            ed.reconcile_floor = Some(floor);
+            ed.reconcile_token = None;
+            ui.set_form_actions(strings(ed.editor_actions()));
+        }
+        ui.set_rule_conflict_active(true);
+        ui.set_rule_picker_open_index(-1);
+        let text = tr(
+            ui,
+            "Rule created, but it hasn't appeared on the server yet. Refresh to check again.",
+        );
+        let hint = tr(
+            ui,
+            "Editing is paused while Bareed waits for the new rule to appear on the server.",
+        );
+        self.set_reconcile_banner("warning", &text, &hint, ui);
+        ui.set_status(text.into());
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
+        self.focus_form_target("Refresh", ui);
+    }
     fn reconcile_pending_create(
         &mut self,
         account: &str,
         op: Option<&ServerRuleOp>,
         ui: &Desktop,
     ) -> bool {
-        let Some((pending_name, confirmed, created_id, known_ids, known_ids_valid, accepts_missing)) =
+        let Some((pending_name, confirmed, created_id, known_ids, accepts_missing)) =
             self.server.editor.as_ref().and_then(|ed| {
                 ed.is_pending_create(account)
                     .then(|| {
@@ -850,7 +908,6 @@ impl Workspace {
                                 ed.pending_create_confirmed,
                                 ed.pending_create_id.clone(),
                                 ed.known_ids_clone(),
-                                ed.known_ids_valid(),
                                 ed.accepts_reconcile_missing(account, op),
                             )
                         })
@@ -872,7 +929,6 @@ impl Workspace {
                     target_name,
                     created_id.as_deref(),
                     &known_ids,
-                    known_ids_valid,
                 )
             });
         // Any list for the same account that contains the created rule may safely resolve "found".
@@ -915,11 +971,47 @@ impl Workspace {
             self.focus_form_target("Refresh", ui);
             return true;
         }
+        // Require two consecutive missing reconcile lists before re-enabling Save so eventual
+        // consistency / Graph list lag on the first check cannot cause a duplicate create.
+        let missing_checks = self
+            .server
+            .editor
+            .as_mut()
+            .map(|ed| {
+                ed.pending_create_missing_checks =
+                    ed.pending_create_missing_checks.saturating_add(1);
+                ed.pending_create_missing_checks
+            })
+            .unwrap_or(0);
+        if missing_checks < 2 {
+            let next_floor = self.next_server_token();
+            if let Some(ed) = self.server.editor.as_mut() {
+                ed.reconcile_floor = Some(next_floor);
+                ed.reconcile_token = None;
+                ui.set_form_actions(strings(ed.editor_actions()));
+            }
+            let text = tr(
+                ui,
+                "Rule wasn't found yet. Refresh once more to confirm before saving again.",
+            );
+            let hint = tr(
+                ui,
+                "Editing is paused until a second Refresh confirms the rule wasn't created.",
+            );
+            self.set_reconcile_banner("warning", &text, &hint, ui);
+            ui.set_rule_conflict_active(true);
+            ui.set_status(text.into());
+            ui.set_status_details("".into());
+            ui.set_status_details_open(false);
+            self.focus_form_target("Refresh", ui);
+            return true;
+        }
         if let Some(ed) = self.server.editor.as_mut() {
             ed.pending_create_reconcile = None;
             ed.pending_create_confirmed = false;
             ed.pending_create_id = None;
             ed.pending_create_needs_consent = false;
+            ed.pending_create_missing_checks = 0;
             ed.reconcile_floor = None;
             ed.reconcile_token = None;
             ui.set_form_actions(strings(ed.editor_actions()));
@@ -1354,8 +1446,7 @@ impl Workspace {
                             confirmed = ed.pending_create_confirmed;
                             ui.set_form_actions(strings(ed.editor_actions()));
                         }
-                        let text = tr(ui, CONSENT);
-                        let hint = self.reconcile_consent_hint(confirmed, ui);
+                        let (text, hint) = self.reconcile_consent_banner(confirmed, ui);
                         self.set_reconcile_banner("warning", &text, &hint, ui);
                         ui.set_status(text.into());
                         ui.set_status_details("".into());
@@ -1437,11 +1528,20 @@ impl Workspace {
             if needs_consent {
                 if same_context {
                     self.show_reconnect_dialog(account, ui);
-                    ui.set_status(tr(ui, CONSENT).into());
+                    ui.set_status(
+                        tr(
+                            ui,
+                            "Rule created. Reconnect this account to refresh server rules.",
+                        )
+                        .into(),
+                    );
                     ui.set_status_details("".into());
                     ui.set_status_details_open(false);
                 }
                 return None;
+            }
+            if let Some(cid) = created_id {
+                self.row_id = format!("{}/{cid}", header(account));
             }
             let mut req = job(account, json!({"kind": "list"}));
             req["backgroundRefresh"] = json!(true);
@@ -1710,13 +1810,27 @@ impl Workspace {
             }
             return None;
         }
+        let created_id = data["createdId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let was_created = data["created"] == true || created_id.is_some();
         if is_bg || !same_context {
             if data["rules"].is_array() {
+                let created_in_list = created_id.as_deref().and_then(|cid| {
+                    data["rules"]
+                        .as_array()
+                        .and_then(|rs| rs.iter().find(|r| rid(r) == cid))
+                        .map(|r| rid(r).to_owned())
+                });
                 self.server
                     .cache
                     .insert(account.into(), (std::time::Instant::now(), data));
                 if self.reconcile_pending_create(account, op_ref, ui) {
                     return None;
+                }
+                if let Some(new_id) = created_in_list {
+                    self.row_id = format!("{}/{new_id}", header(account));
                 }
                 self.repair_deleted_rule_selection(account);
                 if self.section == "Rules" && ui.get_form().is_empty() {
@@ -1760,6 +1874,41 @@ impl Workspace {
                 return None;
             }
         }
+        let mut created_in_list = None;
+        if was_created && !conflict {
+            let pending_editor = self
+                .server
+                .editor
+                .as_ref()
+                .filter(|ed| ed.is_pending_create(account))
+                .map(|ed| (ed.submitted_name(), ed.known_ids_clone()));
+            if let Some(rules) = data["rules"].as_array() {
+                created_in_list = if let Some((submitted_name, known_ids)) = &pending_editor {
+                    Self::find_pending_create_id(
+                        rules,
+                        submitted_name.trim(),
+                        created_id.as_deref(),
+                        known_ids,
+                    )
+                } else {
+                    created_id.as_deref().and_then(|cid| {
+                        rules
+                            .iter()
+                            .find(|r| rid(r) == cid)
+                            .map(|r| rid(r).to_owned())
+                    })
+                };
+                if pending_editor.is_some() && created_in_list.is_none() {
+                    // Server confirmed create, but the immediate reload list was stale and omitted
+                    // the new rule: keep Save locked in confirmed pending-appearance state.
+                    self.server
+                        .cache
+                        .insert(account.into(), (std::time::Instant::now(), data));
+                    self.enter_confirmed_create_pending_appearance(created_id, ui);
+                    return None;
+                }
+            }
+        }
         if self.server.editor.is_some() {
             self.close_form(ui)
         }
@@ -1773,6 +1922,9 @@ impl Workspace {
         self.server
             .cache
             .insert(account.into(), (std::time::Instant::now(), data));
+        if let Some(new_id) = created_in_list {
+            self.row_id = format!("{}/{new_id}", header(account));
+        }
         self.repair_deleted_rule_selection(account);
         ui.set_status(if conflict {
             tr(ui, "Changed elsewhere, reloaded").into()

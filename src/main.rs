@@ -468,11 +468,21 @@ fn reschedule_rule_check(ui: &Desktop, form: u64, delay: Duration) {
         schedule_rule_check(timer, ui.as_weak(), queue, form, delay);
     }
 }
+pub(crate) fn update_sign_in_countdown(ui: &Desktop, seconds: u64) {
+    ui.set_sign_in_status(
+        i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
+    );
+    let once = i18n::tr("Browser sign-in received. Checking your mailbox...");
+    if ui.get_sign_in_announcement().as_str() != once {
+        ui.set_sign_in_announcement(once.into());
+    }
+}
 fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
     if ui.get_sign_in_status().is_empty() {
         ui.set_status(i18n::tr(editor).into());
     } else {
         ui.set_sign_in_status(i18n::tr(sign_in).into());
+        ui.set_sign_in_announcement(i18n::tr(sign_in).into());
     }
 }
 
@@ -823,9 +833,7 @@ fn workers(
                     return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
                         let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
                             if w.form_version == form && w.sign_in.is_some() {
-                                ui.set_sign_in_status(
-                                    i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
-                                );
+                                update_sign_in_countdown(&ui, seconds);
                             }
                         }));
                     });
