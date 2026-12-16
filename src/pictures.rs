@@ -3663,11 +3663,23 @@ pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str
     if old_html == new_html {
         return false;
     }
+    // Links nobody read hold a message as a deceptive one does.
+    if links_unchecked(old_html) != links_unchecked(new_html) {
+        return true;
+    }
     let sender_dom = address_domain(sender).filter(|d| !is_shared_mailbox_domain(d));
     let own = sender_dom.as_deref();
-    // As `suspicion_reason` reads a link: as it is written, with no layout.
-    let found = |html: &str, domain: Option<&str>| linked(html).and_then(|html| written_link_mismatch(html, domain));
-    found(old_html, None) != found(new_html, None) || found(old_html, own) != found(new_html, own)
+    // A link is read as the picture policy reads it, which is what decides
+    // whether a logo is shown: as the page shows it, and as it is written.
+    // Each copy is laid out once, and only when the two differ.
+    let read = |html: &str| -> [Option<LinkMismatch>; 2] {
+        let Some(bounded) = linked(html) else { return [None, None] };
+        let anchors = mail::anchors(bounded);
+        [None, own].map(|domain| {
+            anchors.as_deref().and_then(|anchors| shown_mismatch_in(anchors, domain)).or_else(|| written_link_mismatch(bounded, domain))
+        })
+    };
+    read(old_html) != read(new_html)
 }
 
 #[cfg(test)]
@@ -4269,9 +4281,15 @@ fn is_hard_junk_input(input: &PolicyInput) -> bool {
 /// Shared ordered suspicion rules used by both `classify_message_policy` (briefs/avatars)
 /// and `decide_pictures_with_authorship` (picture banner). Returns the highest-priority
 /// non-junk suspicion reason (if any) plus its optional warning detail.
+///
+/// `laid`: the links are read as the page shows them as well as as they are
+/// written, which lays the page out unless the reader handed its layout
+/// over. The picture banner asks so. A list asks for every row of it, and
+/// reads a link as written only.
 fn suspicion_reason(
     input: &PolicyInput,
     authorship: &Authorship,
+    laid: bool,
 ) -> Option<(BlockReason, Option<WarningDetail>)> {
     if *authorship == Authorship::Failed {
         return Some((BlockReason::AuthFailure, None));
@@ -4290,11 +4308,10 @@ fn suspicion_reason(
     let own_domain = authorship
         .signed_domain()
         .filter(|domain| !is_shared_mailbox_domain(domain));
-    // Here a link is read as it is written, which costs no layout: these
-    // rules are also asked for every row of a list. The page a message is
-    // read in is judged again by what it shows, in
-    // `decide_pictures_with_authorship`, which finds all that this finds.
-    if let Some(link) = linked(&input.html).and_then(|html| written_link_mismatch(html, own_domain)) {
+    // A deceptive link comes before what the provider said of the message,
+    // however the link was found: the warning names the link.
+    let link = if laid { deceptive_link(input, own_domain) } else { linked(&input.html).and_then(|html| written_link_mismatch(html, own_domain)) };
+    if let Some(link) = link {
         return Some((
             BlockReason::LinkDomainMismatch,
             Some(WarningDetail::Link(link)),
@@ -4318,7 +4335,7 @@ fn suspicion_reason(
 pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship) {
     let authorship = authorship(input);
     let suspicious =
-        is_hard_junk_input(input) || suspicion_reason(input, &authorship).is_some();
+        is_hard_junk_input(input) || suspicion_reason(input, &authorship, false).is_some();
     (suspicious, authorship)
 }
 
@@ -4350,15 +4367,10 @@ fn decide_pictures_with_authorship(
         // its links: one that names another site is still warned of.
         return (Decision::Block(BlockReason::PictureBlocked), deceptive().map(WarningDetail::Link));
     }
-    if let Some((reason, detail)) = suspicion_reason(input, authorship) {
+    // The link as the page shows it, and both copies as written, in its
+    // place among the rules: before what the provider said of the message.
+    if let Some((reason, detail)) = suspicion_reason(input, authorship, true) {
         return (Decision::Block(reason), detail);
-    }
-    // The link as the page shows it, and both copies as written.
-    if let Some(link) = deceptive() {
-        return (
-            Decision::Block(BlockReason::LinkDomainMismatch),
-            Some(WarningDetail::Link(link)),
-        );
     }
     // Global "Ask before downloading pictures" toggle:
     // - Sent, Drafts, and Outbox stay trusted.
@@ -7725,6 +7737,52 @@ mod tests {
         assert_eq!(decide_pictures_with_link(&asking, |_, _| false).1, Some(WarningDetail::Unchecked));
         let asking = PolicyInput { ask_before_downloading: true, ..input(&filler) };
         assert_eq!(decide_pictures_with_link(&asking, |_, _| false), (Decision::Block(BlockReason::AskBeforeDownloading), None));
+    }
+
+    /// A link that only the layout finds, in a message the provider also
+    /// flagged: the banner named the flag and not the link, for the rules
+    /// read links as written and came to the flag first.
+    #[test]
+    fn twenty_sixth_6_a_link_the_layout_finds_is_named_before_what_the_provider_said() {
+        let spoof = r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="display:none">.evil-example.test/</span>.test</a></td></tr></table><img src="https://cdn.x.test/a.png">"#;
+        let input = PolicyInput {
+            html: crate::provider::mime::safe_html(spoof),
+            picture_html: crate::provider::mime::picture_html(spoof),
+            spam_flag: Some("YES".into()),
+            ..Default::default()
+        };
+        // As written the link names the site it leads to, and only the flag is found.
+        assert_eq!(suspicion_reason(&input, &authorship(&input), false), Some((BlockReason::ProviderSpamFlag, None)));
+        let (decision, detail) = decide_pictures_with_link(&input, |_, _| false);
+        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+        assert!(matches!(detail, Some(WarningDetail::Link(_))), "{detail:?}");
+        // With no such link the flag is what is said.
+        let honest = spoof.replace("x.evil-example.test", "www.bank-example.test").replace(r#"<span style="display:none">.evil-example.test/</span>"#, "");
+        let input = PolicyInput { html: crate::provider::mime::safe_html(&honest), picture_html: crate::provider::mime::picture_html(&honest), spam_flag: Some("YES".into()), ..Default::default() };
+        assert_eq!(decide_pictures_with_link(&input, |_, _| false), (Decision::Block(BlockReason::ProviderSpamFlag), None));
+    }
+
+    /// A message stored again with a link that only the layout finds, or
+    /// with links nobody read, is judged differently from before: the
+    /// logo of its sender is looked up again.
+    #[test]
+    fn twenty_sixth_5_a_link_the_layout_finds_and_links_nobody_read_change_the_judging() {
+        let plain = "<p>Hello world</p>";
+        let spoof = r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="display:none">.evil-example.test/</span>.test</a></td></tr></table>"#;
+        let honest = r#"<table><tr><td style="padding:8px"><a href="https://www.bank-example.test/">www.bank-example.test</a></td></tr></table>"#;
+        let sender = "news@acme.example";
+        // As written the spoof names the site it leads to.
+        assert!(written_link_mismatch(spoof, None).is_none(), "the test tests nothing: the link is deceptive as written");
+        assert!(link_mismatch_changed(plain, spoof, sender));
+        assert!(link_mismatch_changed(honest, spoof, sender));
+        assert!(link_mismatch_changed(spoof, honest, sender));
+        assert!(!link_mismatch_changed(plain, honest, sender));
+        assert!(!link_mismatch_changed(spoof, spoof, sender));
+        // Too long to be read to its end, with a link in it.
+        let long = format!(r#"{}<a href="https://news-example.test/">News</a>"#, "<p>word</p>".repeat(HTML_LIMIT / 11 + 1));
+        assert!(links_unchecked(&long));
+        assert!(link_mismatch_changed(plain, &long, sender));
+        assert!(link_mismatch_changed(&long, plain, sender));
     }
 
     #[test]

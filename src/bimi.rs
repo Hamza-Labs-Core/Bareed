@@ -10449,6 +10449,64 @@ mod tests {
         );
     }
 
+    /// A stored message that comes again with a link only the layout of
+    /// the page finds, or with links nobody read, is no longer judged as
+    /// it was when its logo was looked up: its stamp moves, and what was
+    /// kept for it under the old stamp is not shown.
+    #[test]
+    fn round26_5_a_link_only_the_layout_finds_and_links_nobody_read_bump_the_stamp() {
+        // A message of plain words is stored, and then comes again as `html`:
+        // its stamp before and after.
+        let stamps = |html: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let acct = "acct-laid";
+            store
+                .save_config(
+                    acct,
+                    &serde_json::json!({
+                        "id": acct, "email": "me@gmail.com", "provider": "imap",
+                        "imap": { "host": "imap.gmail.com" },
+                        "folders": [["INBOX", "Inbox", "inbox", false]]
+                    }),
+                )
+                .unwrap();
+            let put = |html: &str| {
+                store
+                    .merge_remote(
+                        acct,
+                        "rem-laid",
+                        &serde_json::json!({
+                            "remote": "rem-laid", "folder": "INBOX", "subject": "News",
+                            "isRead": false, "flags": [],
+                            "from": { "emailAddress": { "name": "Acme", "address": "news@acme.example" } },
+                            "html": html,
+                            "receivedDateTime": "2026-12-10T10:00:00Z"
+                        }),
+                        &[],
+                    )
+                    .unwrap();
+            };
+            put("<p>Hello world</p>");
+            let id = store.conversations(acct, "INBOX", 0, "", &|| false).unwrap()[0].id.clone();
+            let before = store.bimi_message_stamp(acct, &id);
+            put(html);
+            (before, store.bimi_message_stamp(acct, &id))
+        };
+        let (before, after) = stamps("<p>Hello world, again</p>");
+        assert_eq!(before, after, "words with no link in them moved the stamp");
+        // As written the link names the site it leads to: the part that
+        // says so is not shown.
+        let (before, after) = stamps(
+            r#"<table><tr><td style="padding:8px"><a href="https://x.evil-example.test/">www.bank-example<span style="display:none">.evil-example.test/</span>.test</a></td></tr></table>"#,
+        );
+        assert_ne!(before, after, "a link that names another site on the page did not move the stamp");
+        // Too long to be read to its end, with a link in it.
+        let html = format!(r#"{}<a href="https://news-example.test/">News</a>"#, "<p>word</p>".repeat(crate::pictures::HTML_LIMIT / 11 + 1));
+        let (before, after) = stamps(&html);
+        assert_ne!(before, after, "links nobody read did not move the stamp");
+    }
+
     #[test]
     fn tdd_r3_14_negative_message_cache_prevents_requeue_until_stamp_changes() {
         let tmp = tempfile::tempdir().unwrap();

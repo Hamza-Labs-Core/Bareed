@@ -117,6 +117,13 @@ pub(crate) struct Style {
     /// The element, or one it is in, is pulled out of its place by a
     /// margin below nothing: what it paints may lie over what came before.
     pub(crate) drawn_out: bool,
+    /// A margin below nothing, however small, is on the element, on one
+    /// before it in the page, or on one in it: the layout may have moved
+    /// it out of the place it would have, over what came before. The
+    /// margin under a box pulls the next one, the margin beside a box in
+    /// a line pulls the next in the line, and the margin above a first
+    /// child is its parent's.
+    pub(crate) shifted: bool,
     clipped: bool,
     collapsed: bool,
     // Table context: a table hands these to its own cells.
@@ -203,6 +210,7 @@ impl Default for Style {
             spacer: false,
             hidden: false,
             drawn_out: false,
+            shifted: false,
             clipped: false,
             collapsed: false,
             spacing: 0.,
@@ -1194,6 +1202,12 @@ impl Style {
             self.display = Display::Inline;
         }
         self.drawn_out |= self.pulled();
+        // A margin below nothing moves the box it is on and all that is
+        // laid out after it, by however little: two of them, or seven, add
+        // up. From the first one on, whatever paints may lie over what
+        // came before, and the layout says whether it does.
+        dirs.pulling |= self.margin.iter().any(|m| matches!(m, Len::Px(n) if *n < 0.));
+        self.shifted = dirs.pulling;
         self
     }
 }
@@ -1209,6 +1223,8 @@ struct Dirs {
     explicit: bool,
     /// The document has no doctype a browser would lay out by the standard.
     quirks: bool,
+    /// A margin below nothing has been met: see [`Style::shifted`].
+    pulling: bool,
 }
 
 pub(crate) enum Node {
@@ -1353,7 +1369,10 @@ impl Style {
 const DWARFED: f32 = 0.6;
 /// Text under this size beside larger text is passed over.
 const SMALL: f32 = 9.;
-/// A margin pulls a box this far out of its place before it counts.
+/// A margin pulls a box this far out of its place before the box counts
+/// as pulled, and whatever it paints as lying over what is near it. A
+/// smaller pull, and the pull of a box on those after it, counts too, by
+/// what the layout then finds lying over a link: see [`Style::shifted`].
 const PULL: f32 = -3.;
 impl Style {
     /// Fonts of signs: their letters are not drawn as letters. Only the
@@ -1717,6 +1736,9 @@ impl Flow {
                             self.link = self.active_link.clone();
                             self.run_anchor = self.anchor;
                             self.inked = true;
+                            // And how it looks: the run began with the
+                            // look of the space, which is not the link's.
+                            self.run = Some(style);
                         } else if self.link != self.active_link {
                             // Words of another link, or of none, in a run
                             // that began in a link: the run is not that link.
@@ -1807,7 +1829,7 @@ impl Flow {
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 if name == "img" {
-                    let image = self.current().child(&tag, &mut self.dirs);
+                    let image = self.styled(&tag);
                     if image.hidden {
                         return Some(());
                     }
@@ -1842,7 +1864,7 @@ impl Flow {
                     self.line_break()?;
                 } else if name == "hr" {
                     // A rule has no end tag and no content.
-                    let style = self.current().child(&tag, &mut self.dirs);
+                    let style = self.styled(&tag);
                     if tag.kind == StartTag && !style.hidden {
                         self.flush(None)?;
                         self.boxes += 1;
@@ -1863,7 +1885,7 @@ impl Flow {
                     if self.stack.len() >= 96 {
                         return None;
                     }
-                    let mut style = self.current().child(&tag, &mut self.dirs);
+                    let mut style = self.styled(&tag);
                     if !style.hidden && self.images < super::super::COUNT {
                         if let Some(src) = css::background(&tag) {
                             self.images += 1;
@@ -2002,6 +2024,30 @@ impl Flow {
         Some(())
     }
 
+    /// The style of an element that opens here. The first margin below
+    /// nothing of the page also moves every box it is in: the margin
+    /// above a first child is its parent's, and so on outward. Those boxes
+    /// are open, and what they paint is painted already: they are marked
+    /// now, and so are the links before them.
+    fn styled(&mut self, tag: &html5ever::tokenizer::Tag) -> Style {
+        let before = self.dirs.pulling;
+        let style = self.current().child(tag, &mut self.dirs);
+        if self.dirs.pulling && !before {
+            let mut paints = false;
+            for open in &mut self.stack {
+                open.style.shifted = true;
+                paints |= !open.style.hidden && open.style.paints();
+            }
+            if paints {
+                for anchor in self.said.iter_mut().skip(self.under) {
+                    anchor.overlapped = true;
+                }
+                self.under = self.said.len();
+            }
+        }
+        style
+    }
+
     /// Words of the link that is open are in the run.
     fn spanned(&mut self) {
         if self.anchor > 0 && self.spans.last() != Some(&self.anchor) {
@@ -2045,7 +2091,7 @@ impl Flow {
     /// a link is for the layout to say, which knows where both are; here
     /// every link it could lie over is marked, and none is passed over.
     fn painted(&mut self, style: &Style) {
-        if style.drawn_out {
+        if style.drawn_out || self.dirs.pulling {
             for anchor in self.said.iter_mut().skip(self.under) {
                 anchor.overlapped = true;
             }

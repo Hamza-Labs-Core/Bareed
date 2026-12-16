@@ -13047,6 +13047,35 @@ mod view_tests {
         assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
     }
 
+    /// A message laid out again, as when a picture of it comes, puts the
+    /// tip of the link the keyboard is on where the link now is. It took
+    /// the tip from the badge of a verified sender, which is nobody's as
+    /// the links of a message know owners.
+    #[test]
+    fn twenty_sixth_7_a_page_laid_out_again_leaves_the_tip_of_a_badge() {
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        on_the_terms(&v);
+        let tips = v.ui.global::<crate::Tips>();
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (2, "https://shop.example.test/terms"));
+        // The badge beside the sender takes the tip, as the badge does it.
+        tips.invoke_dismiss();
+        tips.set_badge_kind(2);
+        tips.set_message("Verified sender".into());
+        v.ui.invoke_mail_ring_show(false);
+        assert_eq!((tips.get_badge_kind(), tips.get_owner(), tips.get_message().as_str()), (2, 0, "Verified sender"), "the page laid out again took the tip of the badge");
+        // A badge that is about to show its tip has said so, and shows nothing yet.
+        tips.invoke_dismiss();
+        tips.set_badge_kind(1);
+        v.ui.invoke_mail_ring_show(false);
+        assert_eq!((tips.get_badge_kind(), tips.get_owner(), tips.get_message().as_str()), (1, 0, ""), "the page laid out again took the tip a badge was about to show");
+        // The keys moved to a link take the tip from anyone.
+        v.ui.invoke_mail_ring_show(true);
+        assert_eq!((tips.get_badge_kind(), tips.get_owner(), tips.get_message().as_str()), (0, 2, "https://shop.example.test/terms"));
+        // The menu of a message is one of the things that are open over the window.
+        assert!(!menu_is_open(&v));
+    }
+
     #[test]
     fn eleventh_04_the_item_of_the_menu_the_keys_are_on_is_marked_and_told() {
         // In both themes and in both directions of the window.

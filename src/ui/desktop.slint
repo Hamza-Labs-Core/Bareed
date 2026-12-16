@@ -638,12 +638,14 @@ component MailCanvas inherits Rectangle {
     // now is asked again, and its tip stays the pointer's if it is a link.
     changed page => { root.repoint(); }
     // What is under the pointer is always asked again. Its tip is put
-    // again unless the keyboard has the tip: a new page does not take it back.
+    // again unless the keyboard has the tip, or the badge of a verified
+    // sender has it or is about to: a new page does not take it from them.
+    // The pointer takes it when it moves.
     function repoint() {
         if (!hit.has-hover || hit.pressed) {
             root.unpoint();
-        } else if (Tips.owner != 0 && Tips.owner != 1) {
-            // The keyboard has the tip. What is under the pointer is still known.
+        } else if ((Tips.owner != 0 && Tips.owner != 1) || Tips.badge-kind != 0) {
+            // Another has the tip. What is under the pointer is still known.
             root.untip();
             root.hover = root.under(hit.mouse-x, hit.mouse-y);
         } else {
@@ -950,11 +952,12 @@ export component Desktop inherits Window {
     property <length> mail-origin-y;
     // `taken`: the keyboard was just moved to the link, and its tip takes
     // the place of any other. Otherwise the page only moved or was laid
-    // out again: a tip the pointer is showing stays, and the ring's comes
-    // back when the pointer's goes.
+    // out again: a tip the pointer is showing stays, and so does the tip
+    // of the badge of a verified sender, shown or about to be. The ring's
+    // comes back when the pointer's goes.
     public function mail-ring-show(taken: bool) {
         root.mail-ring-tipped = true;
-        if (!taken && Tips.owner == 1) { return; }
+        if (!taken && (Tips.owner == 1 || Tips.badge-kind != 0)) { return; }
         Tips.dismiss();
         Tips.center = root.mail-origin-x + (root.mail-ring.x + root.mail-ring.w / 2) * 1px;
         Tips.top = root.mail-origin-y + root.mail-ring.y * 1px - 6px;
@@ -1499,7 +1502,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0;
+    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
