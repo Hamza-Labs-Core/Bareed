@@ -7822,7 +7822,7 @@ fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
 
         // Verify real pointer-click activation on scrolled Bcc (bottom) and To (top) remove buttons.
         for (expected_fi, addr) in [(2i32, bcc_addrs[2]), (0i32, to_addrs[0])] {
-            let rm_label = crate::i18n::tr1("Remove {}", addr);
+            let rm_label = crate::i18n::tr1("Remove {}", &addr);
             let (pos, sz) = scroll_into_view(&rm_label);
             let click_pt = LogicalPosition::new(pos.x + sz.width / 2.0, pos.y + sz.height / 2.0);
             removed.lock().unwrap().clear();
