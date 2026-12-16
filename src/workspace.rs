@@ -9976,10 +9976,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
         };
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
-        let script = concat!(
-            "if header :is \"Subject\" \"old\" { keep; }\n",
-            "if header :is \"From\" \"boss@example.test\" { stop; }\n",
-        );
+        let script = "if header :is \"Subject\" \"old\" { keep; stop; }\n";
         let mut v = View::new(false, &[]);
         crate::i18n::apply_ui_lang(&v.ui);
         v.command("Rules").unwrap();
@@ -10023,10 +10020,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 "rules": [{
                     "id": "main",
                     "enabled": true,
-                    "script": concat!(
-                        "if header :is \"Subject\" \"theirs\" { keep; }\n",
-                        "if header :is \"From\" \"boss@example.test\" { stop; }\n",
-                    )
+                    "script": "if header :is \"Subject\" \"theirs\" { keep; stop; }\n"
                 }]
             })),
             &v.ui,
