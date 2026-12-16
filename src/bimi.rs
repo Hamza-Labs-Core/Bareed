@@ -3951,7 +3951,7 @@ impl Worker {
             q.queued_messages
                 .retain(|(a, id)| !(a == account && affected.contains(id.as_str())));
             for waiters in q.waiting_for_domain.values_mut() {
-                waiters.retain(|(p, _)| {
+                waiters.retain(|(p, _, _)| {
                     !(p.account == account && affected.contains(p.message_id.as_str()))
                 });
             }

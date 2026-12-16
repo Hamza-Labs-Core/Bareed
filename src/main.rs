@@ -1756,18 +1756,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_toggle_sender_logos({
         let theme_tx = theme_tx.clone();
-        let live_store = live_store.clone();
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 ui.set_show_sender_logos(on);
-                let rev = live_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|store| store.publish_show_sender_logos(on))
-                    .unwrap_or(0);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_show_sender_logos(on)).unwrap_or(0));
                 with_state(|w| w.set_show_sender_logos(on, &ui));
                 let _ = theme_tx.send(format!("sender-logos:{}:{rev}", u8::from(on)));
             }
@@ -1775,18 +1770,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_toggle_bimi_doh({
         let theme_tx = theme_tx.clone();
-        let live_store = live_store.clone();
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 ui.set_bimi_use_doh(on);
-                let rev = live_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|store| store.publish_bimi_use_doh(on))
-                    .unwrap_or(0);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_bimi_use_doh(on)).unwrap_or(0));
                 let _ = theme_tx.send(format!("bimi-doh:{}:{rev}", u8::from(on)));
             }
         }
