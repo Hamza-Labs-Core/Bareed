@@ -97,6 +97,7 @@ pub(in crate::provider) fn run(
             return Ok(not_applied_json(
                 json!({"singleActive": true}),
                 &e.to_string(),
+                false,
             ));
         }
         Err(e) => return Err(e),
@@ -447,13 +448,19 @@ impl ServerRules for Session {
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
         let cmd = if !on {
             // Never send SETACTIVE "" unless `id` is actually the currently active script.
-            let is_active = self.names()?.into_iter().any(|(n, a)| n == id && a);
+            let is_active = self
+                .names()
+                .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?
+                .into_iter()
+                .any(|(n, a)| n == id && a);
             if !is_active {
                 return Ok(());
             }
             "SETACTIVE \"\"".to_owned()
         } else {
-            format!("SETACTIVE {}", quoted(id)?)
+            let q = quoted(id)
+                .map_err(|e| -> Box<dyn std::error::Error> { PreWriteError(e).into() })?;
+            format!("SETACTIVE {q}")
         };
         let w = self.io.get_mut();
         if let Err(e) = write!(w, "{cmd}\r\n").and_then(|_| w.flush()) {

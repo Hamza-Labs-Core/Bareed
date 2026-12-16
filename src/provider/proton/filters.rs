@@ -1,6 +1,6 @@
 //! API contract: https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/filters.ts
 use super::*;
-use crate::provider::server::ServerRules;
+use crate::provider::server::{PreWriteError, ServerRules};
 const FILTERS: &str = "/mail/v4/filters";
 fn path(id: &str) -> String {
     format!("{FILTERS}/{}", quote(id))
@@ -40,12 +40,13 @@ impl ServerRules for Client {
         Ok(())
     }
     fn create(&mut self, r: &Value) -> Result<()> {
-        let script = required(r, "/Sieve")?;
-        self.check(&script)?;
+        let script = required(r, "/Sieve").map_err(PreWriteError)?;
+        self.check(&script).map_err(PreWriteError)?;
+        let name = required(r, "/Name").map_err(PreWriteError)?;
         self.request(
             "POST",
             FILTERS,
-            json!({"Name":required(r,"/Name")?,"Sieve":script,"Version":2,"Status":1}),
+            json!({"Name":name,"Sieve":script,"Version":2,"Status":1}),
         )?;
         Ok(())
     }
@@ -64,9 +65,11 @@ impl ServerRules for Client {
             }
         } else {
             data["Version"] = json!(2);
-            self.check(&required(&data, "/Sieve")?)?;
+            let script = required(&data, "/Sieve").map_err(PreWriteError)?;
+            self.check(&script).map_err(PreWriteError)?;
         }
-        self.request("PUT", &path(&required(r, "/ID")?), data)?;
+        let id = required(r, "/ID").map_err(PreWriteError)?;
+        self.request("PUT", &path(&id), data)?;
         Ok(())
     }
     fn delete(&mut self, id: &str) -> Result<()> {
@@ -75,9 +78,10 @@ impl ServerRules for Client {
     }
     fn reorder(&mut self, id: &str, position: u64) -> Result<()> {
         let mut ids = self
-            .list()?
+            .list()
+            .map_err(PreWriteError)?
             .iter()
-            .map(|r| required(r, "/ID"))
+            .map(|r| required(r, "/ID").map_err(|e| PreWriteError(e).into()))
             .collect::<Result<Vec<_>>>()?;
         let old = ids.iter().position(|x| x == id).ok_or(FilterConflict)?;
         let new = usize::try_from(position - 1)?;

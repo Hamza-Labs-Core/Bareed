@@ -906,7 +906,8 @@ fn workers(
                     }
                     if op == "server-rules" {
                         let same_context = w.view_version == view && w.form_version == form;
-                        if same_context && !ui.get_cat_manage_open() {
+                        let is_bg = server_op.as_ref().is_some_and(|o| o.background);
+                        if !is_bg && same_context && !ui.get_cat_manage_open() {
                             ui.set_busy(false);
                         }
                         if let Some(refresh_req) = w.finish_server_rule(

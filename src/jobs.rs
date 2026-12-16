@@ -390,8 +390,26 @@ impl<'a> Transport<'a> {
         }
     }
 }
+#[cfg(test)]
+pub(crate) fn checked_reply(v: Value) -> Result<Value> {
+    checked(v)
+}
 fn checked(v: Value) -> Result<Value> {
+    if v["notApplied"] == true
+        || v["outcomeUnknown"] == true
+        || v["deactivatedButDeleteFailed"] == true
+    {
+        return Ok(v);
+    }
     if let Some(e) = v["error"].as_str() {
+        if e == crate::server_rules::CONSENT {
+            return Ok(json!({
+                "notApplied": true,
+                "needsConsent": true,
+                "detail": e,
+                "conflict": false,
+            }));
+        }
         if e == crate::categories::NEEDS_CONSENT || e == crate::provider::oauth::EXPIRED {
             return Err(crate::store::terminal_err(crate::i18n::tr_str(e)));
         }

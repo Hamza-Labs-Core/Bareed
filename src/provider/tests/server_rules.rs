@@ -29,7 +29,10 @@ fn graph_case(kind: &str) {
     }
     let result = request(outlook(&url, &url), change);
     if kind == "locked" {
-        assert!(result.unwrap_err().to_string().contains("read-only"));
+        let val = result.expect("read-only rule must return typed notApplied JSON");
+        assert_eq!(val["notApplied"], true, "expected notApplied=true: {val}");
+        assert!(val.get("error").is_none(), "typed reply must not carry error key: {val}");
+        assert!(val["detail"].as_str().unwrap_or("").contains("read-only"), "{val}");
         return;
     }
     assert_eq!(result.unwrap()["rules"][0]["id"], "r");
@@ -274,8 +277,11 @@ fn graph_error_and_readonly_do_not_write() {
             }
         });
         for kind in ["toggle", "update", "delete", "reorder"] {
-            let err = request(outlook(&url, &url), json!({"kind":kind,"before":rule})).unwrap_err();
-            assert!(err.to_string().contains("read-only"));
+            let val = request(outlook(&url, &url), json!({"kind":kind,"before":rule}))
+                .expect("read-only rule must return typed notApplied JSON");
+            assert_eq!(val["notApplied"], true, "{kind}: {val}");
+            assert!(val.get("error").is_none(), "{kind}: {val}");
+            assert!(val["detail"].as_str().unwrap_or("").contains("read-only"), "{kind}: {val}");
         }
         assert!(log
             .lock()
@@ -501,12 +507,15 @@ fn review_graph_no_replay() {
         }
         (200, "{}".into())
     });
-    let err = request(
+    let val = request(
         outlook(&url, &url),
         json!({"kind":"create","patch":{"displayName":"a"}}),
     )
-    .unwrap_err();
-    assert!(err.to_string().contains("Reconnect"));
+    .expect("post-write reload 403 must return typed outcomeUnknown JSON");
+    assert_eq!(val["outcomeUnknown"], true, "{val}");
+    assert_eq!(val["needsConsent"], true, "{val}");
+    assert!(val.get("error").is_none(), "{val}");
+    assert!(val["detail"].as_str().unwrap_or("").contains("Reconnect"), "{val}");
     let log = log.lock().unwrap();
     assert_eq!(
         log.iter()
@@ -1044,8 +1053,12 @@ fn r9_managesieve_turn_off_unknown_outcome_cases() {
                     "{label}: explicit NO must not set outcomeUnknown: {val}"
                 );
                 assert!(
-                    val["error"].as_str().unwrap_or("").contains("NO"),
-                    "{label}: expected NO in error detail, got: {val}"
+                    val.get("error").is_none(),
+                    "{label}: typed notApplied must not carry an 'error' key that jobs::checked would turn into Err: {val}"
+                );
+                assert!(
+                    val["detail"].as_str().unwrap_or("").contains("NO"),
+                    "{label}: expected NO in detail, got: {val}"
                 );
             }
             _ => {
@@ -1065,8 +1078,12 @@ fn r9_managesieve_turn_off_unknown_outcome_cases() {
                     "{label}: expected deactivatedId=main, got: {val}"
                 );
                 assert!(
-                    !val["error"].as_str().unwrap_or("").is_empty(),
-                    "{label}: expected non-empty error detail, got: {val}"
+                    val.get("error").is_none(),
+                    "{label}: typed outcomeUnknown must not carry an 'error' key that jobs::checked would turn into Err: {val}"
+                );
+                assert!(
+                    !val["detail"].as_str().unwrap_or("").is_empty(),
+                    "{label}: expected non-empty detail, got: {val}"
                 );
             }
         }
@@ -1171,13 +1188,256 @@ fn r10_managesieve_activation_unknown_outcome_and_prewrite_not_applied() {
                 assert_eq!(val["outcomeUnknown"], true, "{label}: {val}");
                 assert_eq!(val["outcomeAction"], "activate", "{label}: {val}");
                 assert_eq!(val["scriptId"], "main", "{label}: {val}");
-                assert!(!val["error"].as_str().unwrap_or("").is_empty(), "{label}: {val}");
+                assert!(val.get("error").is_none(), "{label}: {val}");
+                assert!(!val["detail"].as_str().unwrap_or("").is_empty(), "{label}: {val}");
             }
             Mode::ActivateExplicitNo | Mode::PrewriteAuthFail | Mode::PrewriteListFail => {
                 assert_eq!(val["notApplied"], true, "{label}: {val}");
                 assert_ne!(val["outcomeUnknown"], true, "{label}: {val}");
-                assert!(!val["error"].as_str().unwrap_or("").is_empty(), "{label}: {val}");
+                assert!(val.get("error").is_none(), "{label}: {val}");
+                assert!(!val["detail"].as_str().unwrap_or("").is_empty(), "{label}: {val}");
             }
         }
     }
+}
+
+#[test]
+fn r11_outlook_and_proton_typed_outcome_classification() {
+    let old_graph = json!({"id":"r1","displayName":"VIP","sequence":1,"isEnabled":true});
+    // 1. Outlook toggle PATCH -> HTTP 504 => outcomeUnknown (not notApplied).
+    {
+        let r = old_graph.clone();
+        let (url, _) = http(move |req| {
+            if req.path == "/token" {
+                return review_token();
+            }
+            if req.method == "GET" && req.path.ends_with("/r1") {
+                return (200, r.to_string());
+            }
+            if req.method == "PATCH" {
+                return (504, "{}".into());
+            }
+            (200, json!({"value":[r]}).to_string())
+        });
+        let val = request(
+            outlook(&url, &url),
+            json!({"kind":"toggle","before":old_graph,"enabled":false}),
+        )
+        .expect("Graph 504 must return typed outcomeUnknown");
+        assert_eq!(val["outcomeUnknown"], true, "{val}");
+        assert_eq!(val["singleActive"], false, "{val}");
+        assert_eq!(val["scriptId"], "r1", "{val}");
+        assert_eq!(val["needsConsent"], false, "{val}");
+        assert!(val.get("error").is_none(), "{val}");
+        assert!(val["detail"].as_str().unwrap_or("").contains("504"), "{val}");
+    }
+    // 2. Outlook toggle PATCH -> HTTP 200, then reload GET -> HTTP 500 or HTTP 403 => outcomeUnknown.
+    for reload_status in [500u16, 403u16] {
+        let r = old_graph.clone();
+        let (url, log) = http(move |req| {
+            if req.path == "/token" {
+                return review_token();
+            }
+            if req.method == "GET" && req.path.ends_with("/r1") {
+                return (200, r.to_string());
+            }
+            if req.method == "PATCH" {
+                return (200, r.to_string());
+            }
+            (reload_status, "{}".into())
+        });
+        let val = request(
+            outlook(&url, &url),
+            json!({"kind":"toggle","before":old_graph,"enabled":false}),
+        )
+        .expect("post-write reload failure must return typed outcomeUnknown");
+        assert_eq!(val["outcomeUnknown"], true, "reload {reload_status}: {val}");
+        assert_eq!(val["scriptId"], "r1", "reload {reload_status}: {val}");
+        assert_eq!(
+            val["needsConsent"],
+            reload_status == 403,
+            "reload {reload_status}: {val}"
+        );
+        assert!(val.get("error").is_none(), "reload {reload_status}: {val}");
+        let patches = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.method == "PATCH")
+            .count();
+        assert_eq!(patches, 1, "reload {reload_status} must never replay PATCH");
+    }
+    // 3. Outlook toggle PATCH -> HTTP 400 => notApplied (definitely rejected before applying).
+    {
+        let r = old_graph.clone();
+        let (url, _) = http(move |req| {
+            if req.path == "/token" {
+                return review_token();
+            }
+            if req.method == "GET" && req.path.ends_with("/r1") {
+                return (200, r.to_string());
+            }
+            if req.method == "PATCH" {
+                return (400, "{}".into());
+            }
+            (200, json!({"value":[r]}).to_string())
+        });
+        let val = request(
+            outlook(&url, &url),
+            json!({"kind":"toggle","before":old_graph,"enabled":false}),
+        )
+        .expect("Graph 400 must return typed notApplied");
+        assert_eq!(val["notApplied"], true, "{val}");
+        assert_ne!(val["outcomeUnknown"], true, "{val}");
+        assert_eq!(val["needsConsent"], false, "{val}");
+        assert!(val.get("error").is_none(), "{val}");
+    }
+    // 4. Outlook toggle PATCH -> HTTP 403 (both attempts) => notApplied with needsConsent=true.
+    {
+        let r = old_graph.clone();
+        let (url, _) = http(move |req| {
+            if req.path == "/token" {
+                return review_token();
+            }
+            if req.method == "GET" && req.path.ends_with("/r1") {
+                return (200, r.to_string());
+            }
+            if req.method == "PATCH" {
+                return (403, "{}".into());
+            }
+            (200, json!({"value":[r]}).to_string())
+        });
+        let val = request(
+            outlook(&url, &url),
+            json!({"kind":"toggle","before":old_graph,"enabled":false}),
+        )
+        .expect("Graph 403 on write must return typed notApplied with needsConsent");
+        assert_eq!(val["notApplied"], true, "{val}");
+        assert_eq!(val["needsConsent"], true, "{val}");
+        assert!(val.get("error").is_none(), "{val}");
+    }
+    // 5. Proton toggle PUT -> HTTP 502, reload HTTP 500, and PUT HTTP 400.
+    let old_proton = json!({"ID":"p1","Name":"PVIP","Status":1,"Sieve":"keep;","Version":2,"Priority":1});
+    for (label, put_status, reload_status, expect_unknown) in [
+        ("proton_put_502", 502u16, 200u16, true),
+        ("proton_reload_500", 200u16, 500u16, true),
+        ("proton_put_400", 400u16, 200u16, false),
+    ] {
+        let r = old_proton.clone();
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote_s = wrote.clone();
+        let (url, _) = http(move |req| {
+            if req.path == "/core/v4/users" {
+                return (200, json!({"Code":1000,"User":{"Subscribed":1}}).to_string());
+            }
+            if req.method == "PUT" && req.path.ends_with("/disable") {
+                wrote_s.store(true, std::sync::atomic::Ordering::SeqCst);
+                return (
+                    put_status,
+                    json!({"Code": if put_status == 200 { 1000 } else { 2000 }}).to_string(),
+                );
+            }
+            if req.method == "GET"
+                && req.path == "/mail/v4/filters"
+                && wrote_s.load(std::sync::atomic::Ordering::SeqCst)
+                && reload_status != 200
+            {
+                return (reload_status, json!({"Code": 2000}).to_string());
+            }
+            (
+                200,
+                json!({"Code":1000,"Filters":[r],"Filter":r}).to_string(),
+            )
+        });
+        let val = request(
+            json!({"provider":"proton-native","testEnv":{"proton":url},"oauth":{"uid":"mock","accessToken":"test"}}),
+            json!({"kind":"toggle","before":old_proton,"enabled":false}),
+        )
+        .unwrap_or_else(|e| panic!("{label}: expected typed JSON, got Err({e})"));
+        assert!(val.get("error").is_none(), "{label}: {val}");
+        if expect_unknown {
+            assert_eq!(val["outcomeUnknown"], true, "{label}: {val}");
+            assert_eq!(val["scriptId"], "p1", "{label}: {val}");
+        } else {
+            assert_eq!(val["notApplied"], true, "{label}: {val}");
+            assert_ne!(val["outcomeUnknown"], true, "{label}: {val}");
+        }
+    }
+}
+
+#[test]
+fn r11_managesieve_activation_conflict_failed_reload_returns_not_applied() {
+    let cert = cert();
+    let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let list_calls_s = list_calls.clone();
+    let setactive_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let setactive_s = setactive_called.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+        c.say("\"SIEVE\" \"fileinto\"");
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() {
+            return;
+        }
+        c.say("OK");
+        c.secure();
+        c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+        c.say("\"SIEVE\" \"fileinto\"");
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            let cmd = line.split_whitespace().next().unwrap_or("");
+            match cmd {
+                "AUTHENTICATE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    let n = list_calls_s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Call 0: verify_current -> get("x"); Call 1: active_id() sees "z" instead of expected "y".
+                    // Call 2: reload after conflict fails with BYE!
+                    if n >= 2 {
+                        c.say("BYE \"connection lost during reload\"");
+                        return;
+                    }
+                    c.say("\"x\"");
+                    c.say("\"z\" ACTIVE");
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    let script = "keep;";
+                    c.say(&format!("{{{}}}", script.len()));
+                    c.say(script);
+                    c.say("OK");
+                }
+                "SETACTIVE" => {
+                    setactive_s.store(true, std::sync::atomic::Ordering::SeqCst);
+                    c.say("OK");
+                }
+                _ => c.say("OK"),
+            }
+        }
+    });
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort": port});
+    let change = json!({
+        "kind": "toggle",
+        "enabled": true,
+        "expectedActive": "y",
+        "before": {"id": "x", "enabled": false, "script": "keep;"}
+    });
+    let val = request(config, change)
+        .expect("conflict + failed reload must return typed notApplied JSON");
+    assert!(
+        !setactive_called.load(std::sync::atomic::Ordering::SeqCst),
+        "SETACTIVE must not have been written on conflict"
+    );
+    assert!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+        "conflict path must have attempted reload LISTSCRIPTS"
+    );
+    assert_eq!(val["notApplied"], true, "nothing was written, must be notApplied: {val}");
+    assert_ne!(
+        val["outcomeUnknown"], true,
+        "conflict + failed reload must NOT report outcomeUnknown: {val}"
+    );
+    assert!(val.get("error").is_none(), "{val}");
 }

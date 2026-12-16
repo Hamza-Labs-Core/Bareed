@@ -57,6 +57,9 @@ impl Editor {
     pub(super) fn is_confirmation(&self) -> bool {
         !matches!(self.kind.as_str(), "create" | "update")
     }
+    pub(super) fn is_confirmation_for(&self, account: &str) -> bool {
+        self.account == account && self.is_confirmation()
+    }
 }
 #[derive(Clone)]
 enum Binding {
@@ -1532,28 +1535,6 @@ fn translate_sieve_diagnostic(reason: &str, ui: &Desktop) -> Option<String> {
         return None;
     };
     Some(tr(ui, key))
-}
-pub(super) fn is_transport_error(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("10060")
-        || lower.contains("actively refused")
-        || lower.contains("connection refused")
-        || lower.contains("10061")
-        || lower.contains("os error")
-        || lower.contains("could not find")
-        || lower.contains("failed to lookup")
-        || lower.contains("network is unreachable")
-        || lower.contains("host unreachable")
-        || lower.contains("connection reset")
-        || lower.contains("connection dropped")
-        || lower.contains("broken pipe")
-        || lower.contains("unexpected eof")
-        || lower.contains("incomplete managesieve")
-        || lower.contains("certificate")
-        || lower.contains("tls")
-        || lower.contains("handshake")
 }
 pub(super) fn friendly_server_error(raw: &str, ui: &Desktop) -> (String, Option<String>) {
     let lower = raw.to_ascii_lowercase();

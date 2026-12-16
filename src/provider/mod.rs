@@ -680,8 +680,21 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
                 return io.emit(&json!({"autoReplies":setting}));
             }
-            if op=="server-rules" && data["change"]["kind"]!="list" {
-                io.refresh(&mut config,true,|c|oauth::settings_access(c,env,crate::server_rules::CONSENT))?;
+            if op == "server-rules" && data["change"]["kind"] != "list" {
+                if let Err(e) = io.refresh(&mut config, true, |c| {
+                    oauth::settings_access(c, env, crate::server_rules::CONSENT)
+                }) {
+                    let msg = e.to_string();
+                    let needs_consent = msg == crate::server_rules::CONSENT;
+                    if data["change"]["kind"] != "check" {
+                        return io.emit(&server::not_applied_json(
+                            json!({"graph": true, "reorder": true}),
+                            &msg,
+                            needs_consent,
+                        ));
+                    }
+                    return Err(e);
+                }
             } else if op != "connect" && !oauth::usable(&config["oauth"]) {
                 io.refresh(&mut config, false, |c| oauth::access(c, env))?;
             }
@@ -737,13 +750,49 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"folders":g.folders()?}))
                 }
                 "server-rules" => {
-                    let consent=crate::server_rules::CONSENT;
-                    let change=&data["change"];
+                    let consent = crate::server_rules::CONSENT;
+                    let change = &data["change"];
+                    let kind = val(change, "/kind");
+                    let id = server::identity(&change["before"]).to_owned();
+                    let caps = json!({"graph": true, "reorder": true});
                     // A failed refetch may retry GET, never replay a successful mutation.
-                    let conflict=with_settings(io,&mut config,&mut g,env,consent,
-                        |g|server::mutate(&mut server::Microsoft(g),change))?;
-                    let mut result=with_settings(io,&mut config,&mut g,env,consent,
-                        |g|server::reload(&mut server::Microsoft(g),conflict))?;
+                    let conflict = match with_settings(io, &mut config, &mut g, env, consent, |g| {
+                        server::mutate(&mut server::Microsoft(g), change)
+                    }) {
+                        Ok(conflict) => conflict,
+                        Err(e) if kind != "list" && kind != "check" => {
+                            let out = server::classify_mutation_error(
+                                caps,
+                                &id,
+                                kind == "toggle" && change["enabled"] == true,
+                                e.as_ref(),
+                            );
+                            return io.emit(&out);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let mut result = match with_settings(io, &mut config, &mut g, env, consent, |g| {
+                        server::reload(&mut server::Microsoft(g), conflict)
+                    }) {
+                        Ok(v) => v,
+                        Err(reload_err) if kind != "list" && kind != "check" => {
+                            let msg = reload_err.to_string();
+                            let needs_consent = msg == consent;
+                            let out = if conflict {
+                                server::not_applied_json(caps, &msg, needs_consent)
+                            } else {
+                                server::outcome_unknown_json(
+                                    caps,
+                                    &id,
+                                    kind == "toggle" && change["enabled"] == true,
+                                    &msg,
+                                    needs_consent,
+                                )
+                            };
+                            return io.emit(&out);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     // This header isn't normally synced. Fetch it only for
                     // the message explicitly chosen as a template.
                     let remote=val(change,"/sourceMessage");

@@ -18,7 +18,7 @@ mod send;
 mod srp;
 #[cfg(test)]
 mod tests;
-const REFUSED: &str = "Proton has not yet approved Bareed as a mail app";
+pub(super) const REFUSED: &str = "Proton has not yet approved Bareed as a mail app";
 fn required(v: &Value, p: &str) -> Result<String> {
     let s = val(v, p);
     if s.is_empty() {
@@ -427,10 +427,23 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
     }
     api.channel = Some(io.clone());
     if op == "server-rules" {
-        if data["change"]["kind"]!="check" {
+        let kind = val(&data["change"], "/kind");
+        if kind != "check" {
             // PRODUCT_BIT.MAIL, as used by Proton's hasPaidMail helper.
-            let user=api.get("/core/v4/users")?;
-            api.paid_mail=user["User"]["Subscribed"].as_u64().unwrap_or_default() & 1 != 0;
+            match api.get("/core/v4/users") {
+                Ok(user) => {
+                    api.paid_mail =
+                        user["User"]["Subscribed"].as_u64().unwrap_or_default() & 1 != 0;
+                }
+                Err(e) if kind != "list" => {
+                    return io.emit(&super::server::not_applied_json(
+                        json!({"reorder": true, "proton": true}),
+                        &e.to_string(),
+                        false,
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         }
         return io.emit(&super::server::execute(&mut api, &data["change"])?);
     }

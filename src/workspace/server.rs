@@ -477,6 +477,36 @@ impl Workspace {
     ) {
         let _ = self.finish_server_rule(account, None, true, result, ui);
     }
+    fn show_reconnect_dialog(&mut self, account: &str, ui: &Desktop) {
+        if self
+            .server
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.is_confirmation_for(account))
+        {
+            self.close_form(ui);
+        }
+        if !ui.get_form().is_empty() {
+            return;
+        }
+        let Some(a) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account && a.provider == "outlook")
+        else {
+            return;
+        };
+        self.setup_email = a.email.clone();
+        self.dialog(ui, "Server rules", vec![], None, &["Cancel", "Reconnect"]);
+        ui.set_form_title(
+            format!(
+                "{} \u{2013} {}",
+                tr(ui, "Server rules"),
+                crate::bidi::safe_address(&self.setup_email)
+            )
+            .into(),
+        );
+    }
     pub(crate) fn finish_server_rule(
         &mut self,
         account: &str,
@@ -485,20 +515,24 @@ impl Workspace {
         result: std::result::Result<Value, String>,
         ui: &Desktop,
     ) -> Option<Value> {
-        if same_context {
-            ui.set_form_lock_dismiss(false);
-        } else {
-            self.discard_rule_seed(account);
+        let is_bg = op.is_some_and(|o| o.background);
+        if !is_bg {
+            if same_context {
+                ui.set_form_lock_dismiss(false);
+            } else {
+                self.discard_rule_seed(account);
+            }
         }
         let tracked = if op.is_none() {
             self.server.in_flight_op.remove(account)
         } else {
             if let Some(o) = op {
-                if self
-                    .server
-                    .in_flight_op
-                    .get(account)
-                    .is_some_and(|t| t.kind == o.kind && t.token == o.token)
+                if !o.background
+                    && self
+                        .server
+                        .in_flight_op
+                        .get(account)
+                        .is_some_and(|t| t.kind == o.kind && t.token == o.token)
                 {
                     self.server.in_flight_op.remove(account);
                 }
@@ -506,9 +540,27 @@ impl Workspace {
             None
         };
         let op_ref = op.or(tracked.as_ref());
+        let is_bg = op_ref.is_some_and(|o| o.background);
+        let is_single_active = op_ref.is_some_and(|o| o.single_active)
+            || self
+                .server
+                .cache
+                .get(account)
+                .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
+        let per_rule_op = !is_single_active
+            && op_ref.is_some_and(|o| matches!(o.kind.as_str(), "toggle" | "delete"));
+        let rule_name = op_ref
+            .map(|o| {
+                if !o.label.is_empty() {
+                    o.label.as_str()
+                } else {
+                    o.id.as_str()
+                }
+            })
+            .unwrap_or("");
         let data = match result {
             Err(e) => {
-                if op_ref.is_some_and(|o| o.background) {
+                if is_bg {
                     return None;
                 }
                 if self
@@ -531,12 +583,6 @@ impl Workspace {
                 {
                     self.server.pending_activate = None;
                 }
-                let is_single_active = op_ref.is_some_and(|o| o.single_active)
-                    || self
-                        .server
-                        .cache
-                        .get(account)
-                        .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
                 let is_state_op = op_ref.is_some_and(|o| {
                     o.kind == "deactivate-and-delete"
                         || (o.kind == "toggle" && o.enabled.is_some())
@@ -605,26 +651,30 @@ impl Workspace {
                     }
                     return None;
                 }
-                let per_rule_op = !is_single_active
-                    && op_ref.is_some_and(|o| matches!(o.kind.as_str(), "toggle" | "delete"));
-                let rule_name = op_ref
-                    .map(|o| {
-                        if !o.label.is_empty() {
-                            o.label.as_str()
-                        } else {
-                            o.id.as_str()
-                        }
-                    })
-                    .unwrap_or("");
-                if per_rule_op && e != CONSENT && editor::is_transport_error(&e) {
+                let is_consent = e == CONSENT || e == tr(ui, CONSENT);
+                let lower = e.to_ascii_lowercase();
+                let is_definite_client = is_consent
+                    || lower.contains("read-only")
+                    || e.contains("Manage filters in Proton")
+                    || e == tr(ui, "Manage filters in Proton");
+                if per_rule_op && !is_definite_client {
                     if let Some(o) = op_ref {
                         if !o.id.is_empty() {
                             self.server
                                 .unconfirmed_rules
                                 .insert((account.to_owned(), o.id.clone()));
-                            let _ = self.refresh(ui);
                         }
                     }
+                    if same_context
+                        && self
+                            .server
+                            .editor
+                            .as_ref()
+                            .is_some_and(Editor::is_confirmation)
+                    {
+                        self.close_form(ui);
+                    }
+                    let _ = self.refresh(ui);
                     if !rule_name.is_empty() && (same_context || ui.get_form().is_empty()) {
                         let msg = crate::i18n::tr_fmt(
                             "Couldn't update rule \"{}\". Check your connection and refresh Server rules.",
@@ -641,23 +691,23 @@ impl Workspace {
                 if !same_context {
                     return None;
                 }
-                if e == CONSENT && ui.get_form().is_empty() {
-                    if let Some(a) = self
-                        .accounts
-                        .iter()
-                        .find(|a| a.id == account && a.provider == "outlook")
-                    {
-                        self.setup_email = a.email.clone();
-                        self.dialog(ui, "Server rules", vec![], None, &["Cancel", "Reconnect"]);
-                        ui.set_form_title(
-                            format!(
-                                "{} \u{2013} {}",
-                                tr(ui, "Server rules"),
-                                crate::bidi::safe_address(&self.setup_email)
-                            )
-                            .into(),
-                        );
-                    }
+                if is_consent {
+                    self.show_reconnect_dialog(account, ui);
+                    ui.set_rule_error("".into());
+                    ui.set_rule_error_index(-1);
+                    ui.set_rule_error_rule_index(-1);
+                    ui.set_status(tr(ui, CONSENT).into());
+                    ui.set_status_details("".into());
+                    ui.set_status_details_open(false);
+                    return None;
+                }
+                if self
+                    .server
+                    .editor
+                    .as_ref()
+                    .is_some_and(Editor::is_confirmation)
+                {
+                    self.close_form(ui);
                 }
                 if !self.show_rule_line_error(&e, ui) {
                     ui.set_rule_error("".into());
@@ -665,7 +715,7 @@ impl Workspace {
                     ui.set_rule_error_rule_index(-1);
                 }
                 let (friendly, details) = editor::friendly_server_error(&e, ui);
-                let status = if per_rule_op && !rule_name.is_empty() && e != CONSENT {
+                let status = if per_rule_op && !rule_name.is_empty() {
                     format!("{}: {friendly}", crate::bidi::isolate_auto(rule_name))
                 } else {
                     friendly
@@ -677,7 +727,7 @@ impl Workspace {
             }
             Ok(v) => v,
         };
-        if same_context {
+        if same_context && !is_bg {
             ui.set_status_details("".into());
             ui.set_status_details_open(false);
         }
@@ -831,7 +881,22 @@ impl Workspace {
             {
                 self.server.seed = None;
             }
-            if !same_context {
+            if is_bg || !same_context {
+                return None;
+            }
+            let raw = data["detail"]
+                .as_str()
+                .or_else(|| data["error"].as_str())
+                .unwrap_or("");
+            let needs_consent = data["needsConsent"] == true || raw == CONSENT;
+            if needs_consent {
+                self.show_reconnect_dialog(account, ui);
+                ui.set_rule_error("".into());
+                ui.set_rule_error_index(-1);
+                ui.set_rule_error_rule_index(-1);
+                ui.set_status(tr(ui, CONSENT).into());
+                ui.set_status_details("".into());
+                ui.set_status_details_open(false);
                 return None;
             }
             if self
@@ -842,26 +907,87 @@ impl Workspace {
             {
                 self.close_form(ui);
             }
-            let raw = val(&data, "/error");
-            if !self.show_rule_line_error(&raw, ui) {
+            if !self.show_rule_line_error(raw, ui) {
                 ui.set_rule_error("".into());
                 ui.set_rule_error_index(-1);
                 ui.set_rule_error_rule_index(-1);
             }
-            let (friendly, details) = editor::friendly_server_error(&raw, ui);
-            ui.set_status(friendly.into());
+            let (friendly, details) = editor::friendly_server_error(raw, ui);
+            let status = if per_rule_op && !rule_name.is_empty() {
+                format!("{}: {friendly}", crate::bidi::isolate_auto(rule_name))
+            } else {
+                friendly
+            };
+            ui.set_status(status.into());
             ui.set_status_details(details.unwrap_or_default().into());
             ui.set_status_details_open(false);
             return None;
         }
         if data["outcomeUnknown"] == true {
+            if is_bg {
+                return None;
+            }
+            let details = data["detail"]
+                .as_str()
+                .or_else(|| data["error"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            let single_active_unknown = data["singleActive"] == true
+                || (data["singleActive"].is_null() && is_single_active);
+            if !single_active_unknown {
+                let target_id = data["scriptId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| op_ref.map(|o| o.id.as_str()).filter(|s| !s.is_empty()))
+                    .unwrap_or("");
+                if !target_id.is_empty() {
+                    self.server
+                        .unconfirmed_rules
+                        .insert((account.to_owned(), target_id.to_owned()));
+                }
+                if same_context
+                    && self
+                        .server
+                        .editor
+                        .as_ref()
+                        .is_some_and(Editor::is_confirmation)
+                {
+                    self.close_form(ui);
+                }
+                let _ = self.refresh(ui);
+                let needs_consent = data["needsConsent"] == true || details == CONSENT;
+                if needs_consent {
+                    if same_context {
+                        self.show_reconnect_dialog(account, ui);
+                        ui.set_status(tr(ui, CONSENT).into());
+                        ui.set_status_details("".into());
+                        ui.set_status_details_open(false);
+                    }
+                    return None;
+                }
+                if same_context || ui.get_form().is_empty() {
+                    let msg = if !rule_name.is_empty() {
+                        crate::i18n::tr_fmt(
+                            "Couldn't update rule \"{}\". Check your connection and refresh Server rules.",
+                            &[&crate::bidi::isolate_auto(rule_name)],
+                        )
+                    } else {
+                        editor::friendly_server_error(&details, ui).0
+                    };
+                    ui.set_status(msg.into());
+                    ui.set_status_details(details.into());
+                    ui.set_status_details_open(false);
+                }
+                let mut req = job(account, json!({"kind": "list"}));
+                req["backgroundRefresh"] = json!(true);
+                return Some(req);
+            }
             let activating = data["outcomeAction"] == "activate";
             let name = data["scriptId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| val(&data, "/deactivatedId"));
-            let details = val(&data, "/error");
             let (short, detail) = if activating {
                 let s = tr(ui, "Filtering state unconfirmed");
                 let d = if name.is_empty() {
@@ -1041,7 +1167,7 @@ impl Workspace {
             }
             return None;
         }
-        if !same_context {
+        if is_bg || !same_context {
             if data["rules"].is_array() {
                 self.server
                     .cache

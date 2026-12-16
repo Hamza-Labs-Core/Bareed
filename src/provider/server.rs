@@ -24,7 +24,7 @@ pub(super) trait ServerRules {
         Ok(())
     }
 }
-fn identity(rule: &Value) -> &str {
+pub(super) fn identity(rule: &Value) -> &str {
     rule["id"]
         .as_str()
         .or_else(|| rule["ID"].as_str())
@@ -48,6 +48,28 @@ impl std::fmt::Display for ExplicitNo {
     }
 }
 impl std::error::Error for ExplicitNo {}
+/// An error proven to occur before any mutation request leaves the wire.
+#[derive(Debug)]
+pub(super) struct PreWriteError(pub(super) Box<dyn std::error::Error>);
+impl std::fmt::Display for PreWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for PreWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+/// A read-only server rule rejected before any write is sent.
+#[derive(Debug)]
+pub(super) struct ReadOnlyRule;
+impl std::fmt::Display for ReadOnlyRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("This rule is read-only. Edit in Outlook on the web.")
+    }
+}
+impl std::error::Error for ReadOnlyRule {}
 /// Returned when a single-active `SETACTIVE` command has been written to the
 /// connection and the outcome could not be confirmed (EOF, BYE, reset, TLS
 /// close_notify, timeout, or post-write reload failure).
@@ -63,13 +85,13 @@ impl std::fmt::Display for OutcomeUnknown {
     }
 }
 impl std::error::Error for OutcomeUnknown {}
-fn outcome_unknown_json(
-    p: &dyn ServerRules,
+pub(super) fn outcome_unknown_json(
+    caps: Value,
     id: &str,
     activating: bool,
-    error: &str,
+    detail: &str,
+    needs_consent: bool,
 ) -> Value {
-    let caps = p.capabilities();
     let single_active = caps["singleActive"] == true;
     json!({
         "outcomeUnknown": true,
@@ -77,18 +99,51 @@ fn outcome_unknown_json(
         "singleActive": single_active,
         "deactivatedId": id,
         "scriptId": id,
-        "error": error,
+        "detail": detail,
+        "needsConsent": needs_consent,
         "capabilities": caps,
         "conflict": false,
     })
 }
-pub(super) fn not_applied_json(caps: Value, error: &str) -> Value {
+pub(super) fn not_applied_json(caps: Value, detail: &str, needs_consent: bool) -> Value {
     json!({
         "notApplied": true,
-        "error": error,
+        "detail": detail,
+        "needsConsent": needs_consent,
         "capabilities": caps,
         "conflict": false,
     })
+}
+fn is_definitely_not_applied(e: &(dyn std::error::Error + 'static)) -> bool {
+    if e.is::<PreWriteError>()
+        || e.is::<ReadOnlyRule>()
+        || e.is::<ExplicitNo>()
+        || e.is::<super::smtp::Permanent>()
+    {
+        return true;
+    }
+    if let Some(status) = graph::status_of(e) {
+        return (400..500).contains(&status) && status != 408;
+    }
+    if let Some(ue) = e.downcast_ref::<ureq::Error>() {
+        return super::net::never_sent(ue);
+    }
+    let msg = e.to_string();
+    msg == crate::server_rules::CONSENT || msg == super::proton::REFUSED
+}
+pub(super) fn classify_mutation_error(
+    caps: Value,
+    id: &str,
+    activating: bool,
+    e: &(dyn std::error::Error + 'static),
+) -> Value {
+    let msg = e.to_string();
+    let needs_consent = msg == crate::server_rules::CONSENT;
+    if is_definitely_not_applied(e) {
+        not_applied_json(caps, &msg, needs_consent)
+    } else {
+        outcome_unknown_json(caps, id, activating, &msg, needs_consent)
+    }
 }
 fn is_conflict_err(e: &(dyn std::error::Error + 'static), kind: &str) -> bool {
     e.is::<Changed>()
@@ -99,7 +154,7 @@ fn is_conflict_err(e: &(dyn std::error::Error + 'static), kind: &str) -> bool {
 fn verify_current(p: &mut dyn ServerRules, old: &Value, id: &str) -> Result<Value> {
     let current = p.get(id)?;
     if current["isReadOnly"] == true || current["hasError"] == true {
-        return Err("This rule is read-only. Edit in Outlook on the web.".into());
+        return Err(ReadOnlyRule.into());
     }
     let mut comparable = current.clone();
     if !old["structured"].is_boolean() {
@@ -125,28 +180,36 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
         )?;
         return Ok(json!({"checked":true}));
     }
+    let caps = p.capabilities();
+    let single_active = caps["singleActive"] == true;
     if kind == "deactivate-and-delete" {
         let old = &c["before"];
         let id = identity(old);
         if id.is_empty() {
-            return Err("Missing rule ID".into());
+            return Ok(not_applied_json(caps, "Missing rule ID", false));
         }
         match verify_current(p, old, id) {
             Ok(_) => {
                 if let Err(e) = p.set_enabled(id, false) {
                     if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
-                        return Ok(outcome_unknown_json(p, &unk.id, unk.activating, &unk.error));
+                        return Ok(outcome_unknown_json(
+                            caps,
+                            &unk.id,
+                            unk.activating,
+                            &unk.error,
+                            false,
+                        ));
                     }
-                    if p.capabilities()["singleActive"] == true {
-                        return Ok(not_applied_json(p.capabilities(), &e.to_string()));
+                    if single_active {
+                        return Ok(not_applied_json(caps, &e.to_string(), false));
                     }
-                    return Err(e);
+                    return Ok(classify_mutation_error(caps, id, false, e.as_ref()));
                 }
                 if let Err(err) = p.delete(id) {
                     let mut out = match reload(p, false) {
                         Ok(v) => v,
                         Err(reload_err) => json!({
-                            "capabilities": p.capabilities(),
+                            "capabilities": caps,
                             "conflict": false,
                             "reloadFailed": true,
                             "reloadError": reload_err.to_string(),
@@ -159,45 +222,82 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
                 }
                 return match reload(p, false) {
                     Ok(v) => Ok(v),
-                    Err(reload_err) if p.capabilities()["singleActive"] == true => {
-                        Ok(outcome_unknown_json(p, id, false, &reload_err.to_string()))
+                    Err(reload_err) => {
+                        let msg = reload_err.to_string();
+                        let needs_consent = msg == crate::server_rules::CONSENT;
+                        Ok(outcome_unknown_json(caps, id, false, &msg, needs_consent))
                     }
-                    Err(e) => Err(e),
                 };
             }
-            Err(e) if is_conflict_err(e.as_ref(), &kind) => return reload(p, true),
-            Err(e) if p.capabilities()["singleActive"] == true => {
-                return Ok(not_applied_json(p.capabilities(), &e.to_string()));
+            Err(e) if is_conflict_err(e.as_ref(), &kind) => {
+                return match reload(p, true) {
+                    Ok(v) => Ok(v),
+                    Err(reload_err) => {
+                        let msg = reload_err.to_string();
+                        let needs_consent = msg == crate::server_rules::CONSENT;
+                        Ok(not_applied_json(caps, &msg, needs_consent))
+                    }
+                };
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                let msg = e.to_string();
+                let needs_consent = msg == crate::server_rules::CONSENT;
+                return Ok(not_applied_json(caps, &msg, needs_consent));
+            }
         }
     }
+    let id = identity(&c["before"]).to_owned();
+    let activating = kind == "toggle" && c["enabled"] == true;
     let conflict = match mutate(p, c) {
         Ok(conflict) => conflict,
         Err(e) => {
             if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
-                return Ok(outcome_unknown_json(p, &unk.id, unk.activating, &unk.error));
+                return Ok(outcome_unknown_json(
+                    caps,
+                    &unk.id,
+                    unk.activating,
+                    &unk.error,
+                    false,
+                ));
             }
-            if kind == "toggle" && p.capabilities()["singleActive"] == true {
-                return Ok(not_applied_json(p.capabilities(), &e.to_string()));
+            if kind == "toggle" && single_active {
+                return Ok(not_applied_json(caps, &e.to_string(), false));
+            }
+            if !single_active && kind != "list" && kind != "check" {
+                return Ok(classify_mutation_error(caps, &id, activating, e.as_ref()));
             }
             return Err(e);
         }
     };
     match reload(p, conflict) {
         Ok(v) => Ok(v),
-        Err(reload_err)
-            if kind == "toggle"
-                && c["enabled"].is_boolean()
-                && !conflict
-                && p.capabilities()["singleActive"] == true =>
-        {
-            Ok(outcome_unknown_json(
-                p,
-                identity(&c["before"]),
-                c["enabled"] == true,
-                &reload_err.to_string(),
-            ))
+        Err(reload_err) if kind == "toggle" && c["enabled"].is_boolean() && single_active => {
+            if conflict {
+                Ok(not_applied_json(caps, &reload_err.to_string(), false))
+            } else {
+                Ok(outcome_unknown_json(
+                    caps,
+                    &id,
+                    activating,
+                    &reload_err.to_string(),
+                    false,
+                ))
+            }
+        }
+        Err(reload_err) if !single_active && kind != "list" && kind != "check" => {
+            let msg = reload_err.to_string();
+            let needs_consent = msg == crate::server_rules::CONSENT;
+            if conflict {
+                Ok(not_applied_json(caps, &msg, needs_consent))
+            } else {
+                Ok(outcome_unknown_json(
+                    caps,
+                    &id,
+                    activating,
+                    &msg,
+                    needs_consent,
+                ))
+            }
         }
         Err(e) => Err(e),
     }
@@ -216,9 +316,18 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
             return p.create(patch);
         }
         if id.is_empty() {
-            return Err("Missing rule ID".into());
+            return Err(PreWriteError("Missing rule ID".into()).into());
         }
-        let current = verify_current(p, old, id)?;
+        let current = match verify_current(p, old, id) {
+            Ok(v) => v,
+            Err(e)
+                if is_conflict_err(e.as_ref(), &kind)
+                    || matches!(graph::status_of(e.as_ref()), Some(401 | 403)) =>
+            {
+                return Err(e);
+            }
+            Err(e) => return Err(PreWriteError(e).into()),
+        };
         match kind.as_str() {
             "update" => p.update(&current, patch),
             "delete" => p.delete(id),
@@ -227,10 +336,12 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
                 p.delete(id)
             }
             "toggle" => {
-                let on = c["enabled"].as_bool().ok_or("Missing state")?;
+                let on = c["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| PreWriteError("Missing state".into()))?;
                 if on {
                     if let Some(expected_active) = c["expectedActive"].as_str() {
-                        let actual = p.active_id()?.unwrap_or_default();
+                        let actual = p.active_id().map_err(PreWriteError)?.unwrap_or_default();
                         if actual != expected_active && actual != id {
                             return Err(Changed.into());
                         }
@@ -245,9 +356,9 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
                 c["sequence"]
                     .as_u64()
                     .filter(|s| *s > 0)
-                    .ok_or("Invalid position")?,
+                    .ok_or_else(|| PreWriteError("Invalid position".into()))?,
             ),
-            _ => Err("Unknown rule operation".into()),
+            _ => Err(PreWriteError("Unknown rule operation".into()).into()),
         }
     })();
     let mut conflict = false;
@@ -305,7 +416,10 @@ impl ServerRules for Microsoft<'_> {
     }
     fn update(&mut self, old: &Value, patch: &Value) -> Result<()> {
         let mut delta = json!({});
-        for (key, value) in patch.as_object().ok_or("Invalid rule")? {
+        for (key, value) in patch
+            .as_object()
+            .ok_or_else(|| PreWriteError("Invalid rule".into()))?
+        {
             if value == &old[key] {
                 continue;
             }
@@ -316,11 +430,14 @@ impl ServerRules for Microsoft<'_> {
                     if merged.is_null() {
                         merged = json!({})
                     }
-                    for (k, v) in value.as_object().ok_or("Invalid rule field")? {
+                    for (k, v) in value
+                        .as_object()
+                        .ok_or_else(|| PreWriteError("Invalid rule field".into()))?
+                    {
                         if !crate::server_rules::graph_fields(key == "actions")
                             .contains(&k.as_str())
                         {
-                            return Err("Unknown rule field".into());
+                            return Err(PreWriteError("Unknown rule field".into()).into());
                         }
                         merged[k] = v.clone();
                     }
@@ -328,7 +445,7 @@ impl ServerRules for Microsoft<'_> {
                         delta[key] = merged
                     }
                 }
-                _ => return Err("Unknown rule property".into()),
+                _ => return Err(PreWriteError("Unknown rule property".into()).into()),
             }
         }
         if delta != json!({}) {
@@ -342,7 +459,13 @@ impl ServerRules for Microsoft<'_> {
         Ok(())
     }
     fn reorder(&mut self, id: &str, n: u64) -> Result<()> {
-        let rules = self.list()?;
+        let rules = self.list().map_err(|e| {
+            if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) {
+                e
+            } else {
+                PreWriteError(e).into()
+            }
+        })?;
         let to = usize::try_from(n.checked_sub(1).ok_or(Changed)?)?;
         let sequence = rules
             .get(to)

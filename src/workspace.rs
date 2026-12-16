@@ -9025,28 +9025,44 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             actions.iter().any(|a| a == "Turn off and delete"),
             "deleting active singleActive script must offer 'Turn off and delete', got {actions:?}"
         );
-        let req = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
-        assert_eq!(req["change"]["kind"], "deactivate-and-delete");
-        // Also check NO (ACTIVE) fallback error mapping in EN and AR.
+        // Check typed notApplied NO (ACTIVE) handling through the real job decoder in BOTH EN and AR.
         for rtl in [false, true] {
             let _lang = crate::i18n::test_support::ScopedLang::new(if rtl {
                 crate::i18n::Lang::Ar
             } else {
                 crate::i18n::Lang::En
             });
-            let reply = if !rtl {
-                Ok(json!({
-                    "notApplied": true,
-                    "error": r#"NO (ACTIVE) "Cannot delete active script""#,
-                    "capabilities": {"sieve": "fileinto", "singleActive": true},
-                    "conflict": false
-                }))
-            } else {
-                Err(r#"NO (ACTIVE) "Cannot delete active script""#.into())
-            };
-            v.w.server_result("a", reply, &v.ui);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.run(Lane::List);
+            let row_idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+            v.w.pick(row_idx, &v.ui).unwrap();
+            v.command("Delete").unwrap();
+            let req = v.w.submit_server("Turn off and delete", &v.ui).unwrap().unwrap();
+            assert_eq!(req["change"]["kind"], "deactivate-and-delete");
+            let raw_reply = json!({
+                "notApplied": true,
+                "detail": r#"NO (ACTIVE) "Cannot delete active script""#,
+                "needsConsent": false,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            });
+            let decoded = crate::jobs::checked_reply(raw_reply).map_err(|e| e.to_string());
+            assert!(
+                decoded.is_ok(),
+                "rtl={rtl}: jobs::checked_reply must preserve typed notApplied, got {decoded:?}"
+            );
+            v.w.finish_server_rule("a", None, true, decoded, &v.ui);
             let st = v.ui.get_status().to_string();
-            assert!(!st.starts_with("NO "), "raw NO (ACTIVE) leaked: {st}");
+            assert!(!st.starts_with("NO "), "rtl={rtl}: raw NO (ACTIVE) leaked: {st}");
+            assert!(
+                v.ui.get_form().is_empty(),
+                "rtl={rtl}: notApplied must close confirmation dialog without opening recovery dialog"
+            );
+            v.run(Lane::List);
+            assert!(
+                v.ui.get_rows().iter().any(|r| r.title == "main"),
+                "rtl={rtl}: notApplied must keep cached rule intact"
+            );
             if rtl {
                 assert!(st.contains("أوقف"), "missing Arabic active-delete hint: {st}");
             } else {
@@ -10980,6 +10996,405 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.run(Lane::List);
         let row_reconciled = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
         assert_eq!(row_reconciled.subtitle.as_str(), "Disabled");
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            saved_status,
+            "successful background refresh must not clear the user's status message"
+        );
+    }
+    #[test]
+    fn r11_job_decoder_preserves_not_applied_and_outcome_unknown() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        // 1. Both detail-keyed AND legacy error-keyed notApplied survive jobs::checked_reply as Ok(...).
+        for payload in [
+            json!({
+                "notApplied": true,
+                "detail": r#"NO "Refused""#,
+                "needsConsent": false,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            }),
+            json!({
+                "notApplied": true,
+                "error": r#"NO "Refused""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            }),
+        ] {
+            let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+            v.w.pick(idx, &v.ui).unwrap();
+            v.command("Toggle").unwrap();
+            let _ = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+            let decoded = crate::jobs::checked_reply(payload).map_err(|e| e.to_string());
+            assert!(
+                decoded.is_ok(),
+                "jobs::checked_reply must NOT convert typed notApplied into Err: {decoded:?}"
+            );
+            v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+            v.run(Lane::List);
+            assert!(v.ui.get_form().is_empty(), "notApplied must close confirmation and not open recovery");
+            assert!(v.ui.get_rows().iter().any(|r| r.title == "main"), "notApplied must keep cache");
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+            assert!(!hdr_sub.to_lowercase().contains("filtering"), "no warning on refusal: {hdr_sub}");
+            assert!(v.ui.get_status_details().contains("Refused"));
+        }
+        // 2. Typed outcomeUnknown survives jobs::checked_reply as Ok(...) and opens recovery dialog.
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        let _ = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+        let unknown_payload = json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": true,
+            "deactivatedId": "main",
+            "scriptId": "main",
+            "detail": "Incomplete ManageSieve response",
+            "needsConsent": false,
+            "capabilities": {"sieve": "fileinto", "singleActive": true},
+            "conflict": false
+        });
+        let decoded = crate::jobs::checked_reply(unknown_payload).map_err(|e| e.to_string());
+        assert!(
+            decoded.is_ok(),
+            "jobs::checked_reply must preserve typed outcomeUnknown: {decoded:?}"
+        );
+        v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+        v.run(Lane::List);
+        assert!(
+            !v.ui.get_form().is_empty(),
+            "outcomeUnknown must open recovery dialog"
+        );
+        assert!(
+            !v.ui.get_rows().iter().any(|r| r.title == "main"),
+            "outcomeUnknown on singleActive must clear stale cached script"
+        );
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+        assert!(
+            hdr_sub.to_lowercase().contains("filtering may be off"),
+            "expected filtering-may-be-off warning on header, got: {hdr_sub}"
+        );
+    }
+    #[test]
+    fn r11_outlook_504_and_reload_errors_mark_unconfirmed_with_background_refresh() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let seed_list = json!({
+            "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+            "rules": [{
+                "id": "r1",
+                "displayName": "VIP Invoices",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["invoice"]},
+                "actions": {"markAsRead": true}
+            }]
+        });
+        v.w.server_result("a", Ok(seed_list.clone()), &v.ui);
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+
+        // Case 1 & 2: Raw Err("Microsoft Graph returned HTTP 504.") and Err("protocol: unexpected frame")
+        // default to unconfirmed + background list refresh.
+        for err_msg in [
+            "Microsoft Graph returned HTTP 504.",
+            "protocol: unexpected frame",
+            "body data reading stalled",
+        ] {
+            v.w.server_result("a", Ok(seed_list.clone()), &v.ui);
+            v.run(Lane::List);
+            v.w.pick(idx, &v.ui).unwrap();
+            let _ = v.command("Toggle").unwrap().unwrap();
+            let req = v
+                .w
+                .finish_server_rule("a", None, true, Err(err_msg.into()), &v.ui)
+                .unwrap_or_else(|| panic!("{err_msg}: must trigger background refresh"));
+            assert_eq!(req["backgroundRefresh"], true, "{err_msg}");
+            assert_eq!(req["change"]["kind"], "list", "{err_msg}");
+            v.run(Lane::List);
+            let row = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+            assert_eq!(
+                row.subtitle.as_str(),
+                "Unconfirmed — refresh to check",
+                "{err_msg}: row must be marked unconfirmed"
+            );
+        }
+
+        // Case 3: Typed outcomeUnknown (mutation OK + reload HTTP 500) through jobs::checked_reply.
+        v.w.server_result("a", Ok(seed_list.clone()), &v.ui);
+        v.run(Lane::List);
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let decoded_500 = crate::jobs::checked_reply(json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": false,
+            "deactivatedId": "r1",
+            "scriptId": "r1",
+            "detail": "Microsoft Graph returned HTTP 500.",
+            "needsConsent": false,
+            "capabilities": {"graph": true, "reorder": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        assert!(decoded_500.is_ok());
+        let req_500 = v
+            .w
+            .finish_server_rule("a", None, true, decoded_500, &v.ui)
+            .expect("reload 500 outcomeUnknown must trigger background refresh");
+        assert_eq!(req_500["backgroundRefresh"], true);
+        v.run(Lane::List);
+        let row_500 = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(row_500.subtitle.as_str(), "Unconfirmed — refresh to check");
+
+        // Case 4: Typed outcomeUnknown (mutation OK + reload HTTP 403 / CONSENT) marks row unconfirmed
+        // AND opens Reconnect dialog.
+        v.w.server_result("a", Ok(seed_list), &v.ui);
+        v.run(Lane::List);
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let decoded_403 = crate::jobs::checked_reply(json!({
+            "outcomeUnknown": true,
+            "outcomeAction": "deactivate",
+            "singleActive": false,
+            "deactivatedId": "r1",
+            "scriptId": "r1",
+            "detail": crate::server_rules::CONSENT,
+            "needsConsent": true,
+            "capabilities": {"graph": true, "reorder": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        assert!(decoded_403.is_ok());
+        assert!(v.w.finish_server_rule("a", None, true, decoded_403, &v.ui).is_none());
+        assert_eq!(v.ui.get_form().as_str(), "Server rules", "reload 403 must open Reconnect dialog");
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
+        let row_403 = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(
+            row_403.subtitle.as_str(),
+            "Unconfirmed — refresh to check",
+            "mutation OK + reload 403 must still mark row unconfirmed"
+        );
+    }
+    #[test]
+    fn r11_reconnect_dialog_in_en_and_ar_for_toggle_and_delete_confirmation() {
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            for op_case in ["toggle", "delete"] {
+                let mut v = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&v.ui);
+                let mut cfg = v.store.config("a").unwrap();
+                cfg["provider"] = json!("outlook");
+                v.store.save_config("a", &cfg).unwrap();
+                v.w.accounts[0].provider = "outlook".into();
+                v.command("Rules").unwrap();
+                v.run(Lane::List);
+                v.w.server_result(
+                    "a",
+                    Ok(json!({
+                        "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                        "rules": [{
+                            "id": "r1",
+                            "displayName": "VIP Invoices",
+                            "isEnabled": true,
+                            "sequence": 1,
+                            "conditions": {"subjectContains": ["invoice"]},
+                            "actions": {"markAsRead": true}
+                        }]
+                    })),
+                    &v.ui,
+                );
+                v.run(Lane::List);
+                let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+                v.w.pick(idx, &v.ui).unwrap();
+                if op_case == "toggle" {
+                    let _ = v.command("Toggle").unwrap().unwrap();
+                } else {
+                    v.command("Delete").unwrap();
+                    assert!(
+                        !v.ui.get_form().is_empty(),
+                        "{label}/{op_case}: delete confirmation modal must be open"
+                    );
+                    let req = v.w.submit_server("Delete", &v.ui).unwrap().unwrap();
+                    assert_eq!(req["change"]["kind"], "delete");
+                    assert!(
+                        !v.ui.get_form().is_empty(),
+                        "{label}/{op_case}: delete confirmation modal stays open while request runs"
+                    );
+                }
+                // Drive through the real job decoder (jobs::checked_reply), where raw {"error": CONSENT}
+                // would previously have been translated into Arabic before workspace/server.rs saw it.
+                let decoded = crate::jobs::checked_reply(json!({
+                    "error": crate::server_rules::CONSENT
+                }))
+                .map_err(|e| e.to_string());
+                assert!(
+                    decoded.is_ok(),
+                    "{label}/{op_case}: jobs::checked_reply must preserve needsConsent discriminator: {decoded:?}"
+                );
+                let follow = v.w.finish_server_rule("a", None, true, decoded, &v.ui);
+                assert!(follow.is_none(), "{label}/{op_case}: CONSENT must not queue background refresh");
+                assert_eq!(
+                    v.ui.get_form().as_str(),
+                    "Server rules",
+                    "{label}/{op_case}: Reconnect dialog must open (replacing delete confirmation if open)"
+                );
+                let actions: Vec<String> = v
+                    .ui
+                    .get_form_actions()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                assert!(
+                    actions.iter().any(|a| a == "Reconnect"),
+                    "{label}/{op_case}: Reconnect button missing: {actions:?}"
+                );
+                let expected_status = crate::i18n::tr_str(crate::server_rules::CONSENT);
+                assert_eq!(
+                    v.ui.get_status().as_str(),
+                    expected_status,
+                    "{label}/{op_case}: status must show localized CONSENT message"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r11_background_refresh_preserves_status_details_and_open_form() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let _ = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Err("Microsoft Graph returned HTTP 504.".into()),
+                &v.ui,
+            )
+            .expect("504 must queue background refresh");
+        v.run(Lane::List);
+        // Simulate an active foreground operation (busy=true) and visible status/details while
+        // the background refresh finishes.
+        v.ui.set_busy(true);
+        v.ui.set_status("Foreground action in progress".into());
+        v.ui.set_status_details("HTTP 504 detail".into());
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+        };
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": false,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_busy(), "background refresh must not clear busy");
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Foreground action in progress",
+            "background refresh must not clear status"
+        );
+        assert_eq!(
+            v.ui.get_status_details().as_str(),
+            "HTTP 504 detail",
+            "background refresh must not clear status details"
+        );
+        let row = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(
+            row.subtitle.as_str(),
+            "Disabled",
+            "background refresh must still reconcile cache and row state"
+        );
+        // Also ensure an open editor form stays open when a background refresh succeeds.
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Edit").unwrap();
+        assert!(!v.ui.get_form().is_empty());
+        v.ui.set_status("Editing draft".into());
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        assert!(!v.ui.get_form().is_empty(), "background refresh must not close an open editor form");
+        assert_eq!(v.ui.get_status().as_str(), "Editing draft");
     }
     #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {
