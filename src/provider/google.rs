@@ -11,6 +11,224 @@ const UNAVAILABLE: &str =
 const EXPIRED: &str = "Google sign-in expired. Sign in again.";
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const API: &str = "https://oauth2.googleapis.com";
+pub const PEOPLE_API: &str = "https://people.googleapis.com";
+
+/// Whether the Google OAuth token already carries a Contacts/People read scope.
+/// Bareed's Gmail sign-in currently requests only `https://mail.google.com/ openid email`
+/// while Google verification is pending; we never add new scopes automatically.
+/// Exact Google People photo hosts allowed for signed photo downloads (no bearer token sent).
+pub fn is_allowed_photo_url(photo_url: &str, https_only: bool, people_base: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(photo_url) else {
+        return false;
+    };
+    if https_only {
+        parsed.scheme() == "https"
+            && parsed.host_str().is_some_and(|h| {
+                matches!(
+                    h.to_ascii_lowercase().as_str(),
+                    "lh3.googleusercontent.com"
+                        | "lh4.googleusercontent.com"
+                        | "lh5.googleusercontent.com"
+                        | "lh6.googleusercontent.com"
+                )
+            })
+    } else {
+        photo_url.starts_with(people_base)
+    }
+}
+
+pub fn has_contacts_scope(config: &Value) -> bool {
+    config["oauth"]["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .any(|s| {
+            s == "https://www.googleapis.com/auth/contacts.readonly"
+                || s == "https://www.googleapis.com/auth/contacts"
+        })
+}
+
+/// Distinct outcomes for Google People API photo lookups so only definite
+/// absences are cached long-term (never 403 auth failures or malformed replies).
+pub enum PhotoLookup {
+    Found(Vec<u8>),
+    Absent,
+    AuthError,
+    Malformed,
+}
+
+static PEOPLE_WARMED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn people_warmed() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    PEOPLE_WARMED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+pub fn clear_warmup_cache_for_test() {
+    people_warmed().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+const PEOPLE_WARMUP_TTL_SECS: i64 = 86_400;
+
+/// Fetches a contact's photo from the Google People API ONLY when the account's
+/// already-granted OAuth scopes include Contacts access.
+pub fn contact_photo(
+    io: &mut Io,
+    config: &mut Value,
+    env: &Env,
+    email: &str,
+    max_bytes: usize,
+) -> Result<PhotoLookup> {
+    if !has_contacts_scope(config) {
+        return Ok(PhotoLookup::AuthError);
+    }
+    let target = crate::avatar::normalize_email(email);
+    if target.is_empty() {
+        return Ok(PhotoLookup::Absent);
+    }
+    let people_base = if cfg!(test) && !env.https_only {
+        config["testEnv"]["people"]
+            .as_str()
+            .unwrap_or(PEOPLE_API)
+            .trim_end_matches('/')
+            .to_owned()
+    } else {
+        PEOPLE_API.to_owned()
+    };
+    let warm_key = format!("{}|{}", people_base, val(config, "/email").to_lowercase());
+    let now = chrono::Utc::now().timestamp();
+    let persisted_warm = config["googlePeopleWarmedAt"]
+        .as_i64()
+        .is_some_and(|ts| now.saturating_sub(ts) < PEOPLE_WARMUP_TTL_SECS);
+    let did_warm = std::cell::Cell::new(false);
+    let outcome = with_auth(io, config, env, |cfg| {
+        use std::io::Read;
+        let token = val(cfg, "/oauth/accessToken");
+        let agent = net::http(10, env.https_only);
+        let search_url = format!("{people_base}/v1/people:searchContacts");
+
+        // Google People API requires an initial warm-up call with `query=""` so
+        // the server populates its search cache; persist `googlePeopleWarmedAt`
+        // across fresh provider child processes so warm-up doesn't repeat on every lookup.
+        let needs_warmup = !persisted_warm && {
+            let set = people_warmed().lock().unwrap_or_else(|e| e.into_inner());
+            !set.contains(&warm_key)
+        };
+        if needs_warmup {
+            let warm_resp = agent
+                .get(&search_url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .query("query", "")
+                .query("readMask", "emailAddresses")
+                .call()?;
+            let warm_status = warm_resp.status().as_u16();
+            if warm_status == 401 {
+                return Err(format!("Google People API returned HTTP {warm_status}.").into());
+            }
+            if warm_status == 403 {
+                return Ok(PhotoLookup::AuthError);
+            }
+            if !(200..300).contains(&warm_status) && warm_status != 404 {
+                return Err(format!("Google People warm-up returned HTTP {warm_status}.").into());
+            }
+            let mut set = people_warmed().lock().unwrap_or_else(|e| e.into_inner());
+            if set.len() > 256 {
+                set.clear();
+            }
+            set.insert(warm_key.clone());
+            did_warm.set(true);
+        }
+
+        let mut resp = agent
+            .get(&search_url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .query("query", &target)
+            .query("readMask", "emailAddresses,photos")
+            .call()?;
+        let status = resp.status().as_u16();
+        if status == 403 {
+            return Ok(PhotoLookup::AuthError);
+        }
+        if status == 404 {
+            return Ok(PhotoLookup::Absent);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Google People API returned HTTP {status}.").into());
+        }
+        let Ok(raw_body) = resp.body_mut().with_config().limit(1024 * 1024).read_to_vec() else {
+            return Ok(PhotoLookup::Malformed);
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(&raw_body) else {
+            return Ok(PhotoLookup::Malformed);
+        };
+        let photo_url = body["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("person"))
+            .find(|person| {
+                person["emailAddresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| crate::avatar::normalize_email(&val(e, "/value")) == target)
+            })
+            .and_then(|person| {
+                person["photos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["default"] != true)
+                    .and_then(|p| p["url"].as_str())
+                    .map(str::to_owned)
+            });
+        let Some(photo_url) = photo_url else {
+            return Ok(PhotoLookup::Absent);
+        };
+        if !is_allowed_photo_url(&photo_url, env.https_only, &people_base) {
+            return Ok(PhotoLookup::Malformed);
+        }
+        // Google People photo URLs on lh*.googleusercontent.com are signed and must NEVER
+        // receive the user's Gmail OAuth Bearer token.
+        let mut img_resp = agent.get(&photo_url).call()?;
+        let img_status = img_resp.status().as_u16();
+        if img_status == 404 {
+            return Ok(PhotoLookup::Absent);
+        }
+        if img_status == 403 {
+            return Err("Google signed photo URL returned HTTP 403.".into());
+        }
+        if !(200..300).contains(&img_status) {
+            return Err(format!("Google photo download returned HTTP {img_status}.").into());
+        }
+        if let Some(len) = img_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if len > max_bytes {
+                return Ok(PhotoLookup::Malformed);
+            }
+        }
+        let mut bytes = Vec::new();
+        img_resp
+            .body_mut()
+            .as_reader()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Ok(PhotoLookup::Malformed);
+        }
+        Ok(PhotoLookup::Found(bytes))
+    })?;
+    if did_warm.get() {
+        config["googlePeopleWarmedAt"] = json!(now);
+        let _ = io.emit(&json!({"credentials":{"googlePeopleWarmedAt":now}}));
+    }
+    Ok(outcome)
+}
 
 fn registration(id: &str, secret: &str) -> Result<(String, String)> {
     if id.trim().is_empty() || secret.trim().is_empty() {
@@ -96,7 +314,7 @@ pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
         json!({"provider":"imap","google":true,"email":email,"username":email,
         "imapHost":"imap.gmail.com","imapPort":993,"imapTls":"TLS",
         "smtpHost":"smtp.gmail.com","smtpPort":465,"smtpTls":"TLS",
-        "oauth":oauth::credentials(&reply, None)?}),
+        "oauth":oauth::credentials_with_scope(&reply, None, None)?}),
     )
 }
 
@@ -165,11 +383,12 @@ impl std::error::Error for Rejected {}
 
 fn refresh(config: &Value, env: &Env) -> Result<Value> {
     let previous = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = config["oauth"]["scope"].as_str();
     let reply = token(
         env,
         &[("grant_type", "refresh_token"), ("refresh_token", previous)],
     )?;
-    oauth::credentials(&reply, Some(previous))
+    oauth::credentials_with_scope(&reply, Some(previous), prev_scope)
 }
 
 /// Only a rejection during AUTH can trigger a retry. Never replay SMTP DATA.

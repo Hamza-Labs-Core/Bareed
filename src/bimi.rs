@@ -6204,6 +6204,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         w.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -6505,6 +6506,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -6618,6 +6620,7 @@ mod tests {
                 has_logo: false,
                 verified: false,
                 verified_org: "".into(),
+                ..Default::default()
             }]));
             ws.seed_test_bimi_rows(
                 vec![crate::store::Entry {
@@ -7717,12 +7720,14 @@ mod tests {
                 preview: "".into(), count: 1, child: false, expanded: false, chips: crate::workspace::model(vec![]),
                 initials: "A".into(), avatar_hue: 0, logo: slint::Image::default(), has_logo: false,
                 verified: false, verified_org: "".into(),
+                ..Default::default()
             },
             Row {
                 title: "Two".into(), subtitle: "Beta".into(), meta: "09:00".into(), unread: false,
                 preview: "".into(), count: 1, child: false, expanded: false, chips: crate::workspace::model(vec![]),
                 initials: "B".into(), avatar_hue: 1, logo: slint::Image::default(), has_logo: false,
                 verified: false, verified_org: "".into(),
+                ..Default::default()
             },
         ]));
         w.seed_test_bimi_rows(
@@ -9498,6 +9503,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -9812,6 +9818,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         };
         let rm = std::rc::Rc::new(slint::VecModel::from(vec![make_row(false, 2), make_row(true, 1)]));
         ws.seed_test_bimi_rows(
@@ -9936,6 +9943,7 @@ mod tests {
                     has_logo: true,
                     verified: true,
                     verified_org: org.into(),
+                    ..Default::default()
                 },
                 Row {
                     title: subj_multi.into(),
@@ -9953,6 +9961,7 @@ mod tests {
                     has_logo: true,
                     verified: true,
                     verified_org: org.into(),
+                    ..Default::default()
                 },
                 Row {
                     title: subj_unverified_multi.into(),
@@ -9970,6 +9979,7 @@ mod tests {
                     has_logo: false,
                     verified: false,
                     verified_org: "".into(),
+                    ..Default::default()
                 },
             ]));
             ui.set_picked(0);
@@ -10127,6 +10137,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         };
         let rm = std::rc::Rc::new(slint::VecModel::from(vec![mk_row("Acme"), mk_row("Beta")]));
         ws.seed_test_bimi_rows(
@@ -11379,6 +11390,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -11487,6 +11499,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -12117,6 +12130,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -12258,6 +12272,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         };
         let mk_entry = |id: &str| crate::store::Entry {
             id: id.into(),
@@ -12613,6 +12628,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -12797,6 +12813,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         }]));
         ws.seed_test_bimi_rows(
             vec![crate::store::Entry {
@@ -17564,6 +17581,7 @@ mod tests {
             has_logo: true,
             verified: true,
             verified_org: "Acme Corp".into(),
+            ..Default::default()
         }]));
         ui.set_rows(ModelRc::from(rm.clone()));
         ui.set_picked(0);
@@ -18619,6 +18637,7 @@ mod tests {
                 has_logo: true,
                 verified: true,
                 verified_org: row_org.into(),
+                ..Default::default()
             }]));
             ui.set_rows(ModelRc::from(rm));
             ui.set_picked(0);
@@ -18780,6 +18799,7 @@ mod tests {
             has_logo: verified,
             verified,
             verified_org: if verified { org.into() } else { "".into() },
+            ..Default::default()
         };
 
         for (lang, rtl, org0, tip0, org2, tip2, org3, tip3, reader_org, reader_tip) in cases {
@@ -20022,6 +20042,7 @@ mod tests {
                 has_logo: true,
                 verified: true,
                 verified_org: format!("Org {i}").into(),
+                ..Default::default()
             })
             .collect();
         ui.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(rows))));
@@ -20082,7 +20103,7 @@ mod tests {
             ui.window().dispatch_event(WindowEvent::KeyReleased { text });
         };
 
-        let list_scroll = ElementHandle::find_by_element_id(&ui, "Desktop::listscroll")
+        let list_scroll = ElementHandle::find_by_element_id(&ui, "Desktop::list-scroll")
             .next()
             .expect("listscroll must exist");
         let list_pos = list_scroll.absolute_position();
@@ -20366,7 +20387,7 @@ mod tests {
             } else {
                 0.0
             };
-            let scroll = ElementHandle::find_by_element_id(&ui, "Desktop::listscroll")
+            let scroll = ElementHandle::find_by_element_id(&ui, "Desktop::list-scroll")
                 .next()
                 .expect("listscroll must exist");
             let vp_top = scroll.absolute_position().y;
@@ -20444,6 +20465,7 @@ mod tests {
             has_logo: true,
             verified: true,
             verified_org: org.into(),
+            ..Default::default()
         };
 
         let ui = Desktop::new().unwrap();
@@ -20685,6 +20707,7 @@ mod tests {
                     has_logo: true,
                     verified: true,
                     verified_org: org.into(),
+                    ..Default::default()
                 },
                 crate::Row {
                     title: "Standalone 1".into(),
@@ -20702,6 +20725,7 @@ mod tests {
                     has_logo: false,
                     verified: false,
                     verified_org: "".into(),
+                    ..Default::default()
                 },
                 crate::Row {
                     title: "Standalone 2".into(),
@@ -20719,6 +20743,7 @@ mod tests {
                     has_logo: false,
                     verified: false,
                     verified_org: "".into(),
+                    ..Default::default()
                 },
             ];
             ui.set_rows(slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(rows))));
@@ -21121,6 +21146,7 @@ mod tests {
                 text: "Earlier 1".into(),
                 open: false,
                 unread: false,
+                ..Default::default()
             },
             ThreadItem {
                 sender: "Prev 2".into(),
@@ -21129,6 +21155,7 @@ mod tests {
                 text: "Earlier 2".into(),
                 open: false,
                 unread: false,
+                ..Default::default()
             },
         ]));
         ui.set_thread_focus(2);
@@ -21445,6 +21472,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         };
         ui.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
             mk("Msg 0", "Alice"),
@@ -21629,6 +21657,7 @@ mod tests {
             has_logo: false,
             verified: false,
             verified_org: "".into(),
+            ..Default::default()
         };
         ui.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
             mk("R0"),
