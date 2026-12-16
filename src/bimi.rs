@@ -11937,17 +11937,38 @@ mod tests {
             )
             .unwrap();
 
-        let vmc_pem = ca.issue_leaf(
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
             "acme.example",
             "Acme Corp",
             "Registered Mark",
             VALID_SVG,
             (2024, 1, 1),
             (2030, 1, 1),
+            501,
+            Some(&crl_server.url("/clean.crl")),
         );
         let mut routes = HashMap::new();
         routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
         let server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
         let mut dns = MockDns::new();
         dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
         dns.insert(
@@ -11960,7 +11981,7 @@ mod tests {
         let worker = Arc::new(Worker::with_backends_and_anchors(
             store.clone(),
             Arc::new(dns),
-            server,
+            Arc::new(DualServer(server, crl_server)),
             anchors,
             Arc::new(move |u, g| {
                 batches_cb.lock().unwrap().push((u, g));
