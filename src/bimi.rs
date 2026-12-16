@@ -7331,6 +7331,7 @@ mod tests {
                         sender_address: "a@acme.example".into(),
                     },
                     0u64,
+                    "a@acme.example".to_owned(),
                 )];
                 // Deliberately acquire `queue.0.lock()` inside `is_cancelled` (the exact
                 // reverse lock path that used to AB-BA deadlock when `enqueue()` nested
@@ -10103,7 +10104,7 @@ mod tests {
                     .unwrap()
                     .waiting_for_domain
                     .get("acme.example|default|org")
-                    .is_some_and(|v| v.iter().any(|(p, _)| p.message_id == "waiter-2"))
+                    .is_some_and(|v| v.iter().any(|(p, _, _)| p.message_id == "waiter-2"))
             };
             if parked {
                 break;

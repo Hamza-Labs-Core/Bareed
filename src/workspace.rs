@@ -5003,7 +5003,9 @@ impl Workspace {
     }
     #[cfg(test)]
     pub fn test_show_rows(&mut self, entries: Vec<Entry>, ui: &Desktop) -> Result<()> {
-        self.show_rows(entries, ui)
+        let accounts = self.accounts.clone();
+        let local = self.local.categories.clone();
+        self.present(entries, accounts, local, (0, 0), ui)
     }
     #[cfg(test)]
     pub fn test_apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
