@@ -125,19 +125,32 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
+          saved=()
+          while IFS= read -r item; do saved+=("$item"); done < <(security list-keychains -d user | sed 's/^ *"//;s/"$//')
           original=$(security default-keychain -d user | sed 's/^ *"//;s/"$//')
           export BAREED_TEST_MAC_HOME=$(mktemp -d "$RUNNER_TEMP/bareed-home.XXXXXX")
-          mkdir -p "$BAREED_TEST_MAC_HOME/Library/Keychains"
-          keychain="$BAREED_TEST_MAC_HOME/Library/Keychains/login.keychain-db"
+          keychain="$BAREED_TEST_MAC_HOME/legacy.keychain-db"
           password=$(openssl rand -hex 24)
           cleanup() {
+            security list-keychains -d user -s "${saved[@]}"
             security default-keychain -d user -s "$original"
             security delete-keychain "$keychain"
           }
           security create-keychain -p "$password" "$keychain"
           trap cleanup EXIT
-          security default-keychain -d user -s "$keychain"
           security unlock-keychain -p "$password" "$keychain"
+          for version in 0.6.33 0.6.34; do
+            (
+              export HOME="$BAREED_TEST_MAC_HOME/$version"
+              mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"
+              security list-keychains -d user -s "$keychain"
+              security default-keychain -d user -s "$keychain"
+              security unlock-keychain -p "$password" "$keychain"
+              security default-keychain -d user | grep -F "$keychain"
+              security add-generic-password -s bareed-fixture -a "$version" -w probe
+              security delete-generic-password -s bareed-fixture -a "$version" "$keychain"
+            )
+          done
           cargo xtask test-setup macos-arm64
       - if: runner.os == 'Windows'
         run: cargo xtask test-setup ${{ matrix.platform }}

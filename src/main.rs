@@ -1268,7 +1268,11 @@ fn open_after_update(root: &std::path::Path, custom: bool, failed: bool) -> Resu
 fn guard_open<T>(open: impl FnOnce() -> Result<T> + std::panic::UnwindSafe) -> std::result::Result<T, &'static str> {
     std::panic::catch_unwind(open)
         .map_err(|_| i18n::tr("Cannot open the mailbox database."))?
-        .map_err(|e| profile_message(e.as_ref()))
+        .map_err(|e| {
+            #[cfg(unix)]
+            eprintln!("{}", startup_message(e.as_ref()));
+            profile_message(e.as_ref())
+        })
 }
 
 fn reveal_profile(ui: &Desktop) {

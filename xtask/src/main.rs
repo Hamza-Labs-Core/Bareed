@@ -431,11 +431,12 @@ fi
 /// spawn. CI supplies the official release installer for the initial install.
 #[cfg(unix)]
 fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture: &str) -> Result {
-    let home = match env::var_os("BAREED_TEST_MAC_HOME") {
-        Some(parent) => tempfile::tempdir_in(parent)?,
-        None => tempfile::tempdir()?,
+    let home = tempfile::tempdir()?;
+    // Match the HOME used by security(1) to configure the CI keychain.
+    let resolved = match env::var_os("BAREED_TEST_MAC_HOME") {
+        Some(parent) if cfg!(target_os = "macos") => Path::new(&parent).join(old).canonicalize()?,
+        _ => home.path().canonicalize()?,
     };
-    let resolved = home.path().canonicalize()?;
     let h = resolved.as_path();
     let data = h.join(".local/share");
     let mac = target == "macos-arm64";
@@ -443,6 +444,9 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let current = base.join(if mac { "Bareed.app" } else { "current" });
     let marker = current.join(if mac { "Contents/Resources/.bareed-version" } else { ".bareed-version" });
     let profile = if mac { h.join("Library/Application Support") } else { data.clone() };
+    if base.try_exists()? || profile.join("Bareed").try_exists()? {
+        return Err("Expected a fresh legacy test home".into());
+    }
     fs::create_dir_all(&profile)?;
     let legacy = env::var_os(fixture);
     let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
