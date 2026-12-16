@@ -3724,3 +3724,6 @@ msgstr "معلومات الإصدار قديمة"
 
 msgid "Missing release publication time"
 msgstr "وقت نشر الإصدار مفقود"
+
+msgid "Pictures from this sender are blocked. A link shows {} but opens {}."
+msgstr "الصور من هذا المرسِل محظورة. يظهر في أحد الروابط {} لكنه يفتح {}."

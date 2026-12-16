@@ -95,7 +95,7 @@ struct Shown {
     doc: Arc<Document>,
     seen: HashMap<usize, Seen>,
     /// What each link is called: its words. Made once for the message.
-    names: HashMap<String, String>,
+    names: HashMap<usize, String>,
     /// How much room the words take that stand in for a linked picture
     /// which is not shown, by leaf, for one window scale.
     stood: RefCell<HashMap<usize, (f32, f32)>>,
@@ -115,8 +115,10 @@ struct Shown {
 impl Shown {
     /// What a link box or a linked picture is called: the words of the
     /// link, or else where it leads.
-    fn named(&self, link: &str) -> String {
-        self.names.get(link).map(String::as_str).unwrap_or(link).chars().take(160).collect()
+    /// The link is known by which anchor it is, not by where it leads:
+    /// two that lead to one address are each called by their own words.
+    fn named(&self, anchor: usize, link: &str) -> String {
+        self.names.get(&anchor).map(String::as_str).unwrap_or(link).chars().take(160).collect()
     }
 
     /// The picture is on its way or may be: it is carried in the message,
@@ -134,7 +136,7 @@ impl Shown {
             return leaf.label.clone();
         }
         if leaf.worded {
-            return self.named(&leaf.link);
+            return self.named(leaf.anchor, &leaf.link);
         }
         leaf.link.chars().take(160).collect()
     }
@@ -254,30 +256,26 @@ pub(crate) fn roomy(style: &Style) -> bool {
     style.reserve() || provisional(style).is_some()
 }
 
-/// What each link of a message is called: the words of the link.
-fn names(leaves: &[tree::Leaf]) -> HashMap<String, String> {
-    let mut names: HashMap<String, String> = HashMap::new();
-    for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && leaf.src.is_empty()) {
-        let label = leaf.label.trim();
-        if label.is_empty() {
-            continue;
-        }
-        let name = names.entry(leaf.link.clone()).or_default();
-        if name.len() < 640 {
-            if !name.is_empty() {
-                name.push(' ');
-            }
-            name.push_str(label);
-        }
-    }
-    // A link around a picture and no words is called what the picture is.
-    for leaf in leaves.iter().filter(|leaf| !leaf.link.is_empty() && !leaf.src.is_empty()) {
-        let label = leaf.label.trim();
-        if !label.is_empty() && !names.contains_key(&leaf.link) {
-            names.insert(leaf.link.clone(), label.to_owned());
+/// What each link of a message is called: its own words, as the page
+/// shows them, or else what the first picture in it says. By anchor,
+/// counted from one as the parser counts them.
+fn names(anchors: &[tree::Anchor]) -> HashMap<usize, String> {
+    let mut names = HashMap::new();
+    for (at, anchor) in anchors.iter().enumerate() {
+        let words = anchor.words.trim();
+        let name = if words.is_empty() { anchor.said.first().map(String::as_str).unwrap_or("") } else { words };
+        if !name.is_empty() {
+            names.insert(at + 1, name.chars().take(640).collect());
         }
     }
     names
+}
+
+/// What every link of a message says, as the page shows it, for the check
+/// of each against where it leads. None: the page is not laid out, and
+/// the message is shown as rich text.
+pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
+    tree::parse(html).map(|(tree, _)| tree.anchors)
 }
 
 /// Declared as one pixel or less each way.
@@ -505,7 +503,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         for (_, shown) in screen.shown.iter().take(old) {
             *shown.shaped.borrow_mut() = (0., HashMap::new());
         }
-        let names = names(&doc.leaves);
+        let names = names(&doc.tree.anchors);
         let room = std::cell::Cell::new(screen.expect);
         screen.shown.push_back((
             id,
@@ -1419,7 +1417,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> Vec<c
                         } else if item.leaf > 0 {
                             shown.pictured(&shown.doc.leaves[item.leaf - 1]).into()
                         } else {
-                            shown.named(&item.link).into()
+                            shown.named(item.anchor, &item.link).into()
                         },
                         link: item.link.as_str().into(),
                         ..base(item, 0)
@@ -2222,6 +2220,38 @@ mod shown {
         let (_, leaves) = tree::parse(apart).unwrap();
         let picture = leaves.iter().find(|leaf| !leaf.src.is_empty()).unwrap();
         assert!(picture.anchor == 2 && !picture.worded, "anchor {} worded {}", picture.anchor, picture.worded);
+    }
+
+    #[test]
+    fn thirteenth_05_two_links_to_one_address_are_each_called_by_their_own_words() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let html = r#"<div style="font-size:16px"><a href="https://x.test/shop" style="display:block;background:#123456;padding:10px;color:#ffffff">Shop now</a><a href="https://x.test/shop" style="display:block;background:#654321;padding:10px;color:#ffffff">Read the story</a><p>Or <a href="https://x.test/shop">look around</a> first.</p></div>"#;
+        let row = &rows(layout(html).unwrap())[0];
+        let boxes: Vec<String> = items(row).into_iter().filter(|i| i.kind == 0 && !i.link.is_empty()).map(|i| i.label.to_string()).collect();
+        // Each box is told by the words in it, and not by all the words that lead where it leads.
+        assert_eq!(boxes, ["Shop now", "Read the story"]);
+        // The parser says which link each run of words and each box is.
+        let (tree, leaves) = tree::parse(html).unwrap();
+        let said: Vec<&str> = tree.anchors.iter().map(|anchor| anchor.words.trim()).collect();
+        assert_eq!(said, ["Shop now", "Read the story", "look around"]);
+        let of = |words: &str| leaves.iter().find(|leaf| leaf.label.contains(words)).map(|leaf| leaf.anchor);
+        assert_eq!((of("Shop now"), of("Read the story")), (Some(1), Some(2)));
+        // A run with words outside the link is no one link.
+        assert_eq!(of("look around"), Some(0));
+        let mut linked = Vec::new();
+        fn walk(nodes: &[tree::Node], out: &mut Vec<usize>) {
+            for node in nodes {
+                if let tree::Node::Box(el) = node {
+                    if el.anchor > 0 {
+                        out.push(el.anchor);
+                    }
+                    walk(&el.children, out);
+                }
+            }
+        }
+        walk(&tree.root.children, &mut linked);
+        assert_eq!(linked, [1, 2]);
     }
 
     #[test]

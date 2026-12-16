@@ -29,6 +29,8 @@ pub(crate) struct Item {
     pub(crate) style: Style,
     pub(crate) border: [f32; 4],
     pub(crate) link: String,
+    /// The link it is in, as the parser counted them. None: 0.
+    pub(crate) anchor: usize,
     pub(crate) marker: String,
     /// Line height as the factor Slint applies.
     pub(crate) factor: f32,
@@ -638,6 +640,7 @@ impl<'a> Engine<'a> {
                 style: *s,
                 border,
                 link: el.link.clone(),
+                anchor: el.anchor,
                 ..Default::default()
             });
         }
@@ -830,6 +833,7 @@ impl<'a> Engine<'a> {
                     kind: Kind::Paint,
                     leaf: s.leaf,
                     link: leaf.link.clone(),
+                anchor: leaf.anchor,
                     ..Default::default()
                 });
             }
@@ -863,6 +867,7 @@ impl<'a> Engine<'a> {
             leaf: s.leaf,
             style: *s,
             link: leaf.link.clone(),
+                anchor: leaf.anchor,
             ink: [ml + b[3] + s.padding[3], mt + b[0] + s.padding[0], w, h],
             ..Default::default()
         });
@@ -1091,6 +1096,7 @@ impl<'a> Engine<'a> {
                                 leaf: s.leaf,
                                 style: s,
                                 link: leaf.link.clone(),
+                anchor: leaf.anchor,
                                 factor,
                                 nowrap: true,
                                 align: 0,
@@ -1134,6 +1140,7 @@ impl<'a> Engine<'a> {
                                 leaf: s.leaf,
                                 style: s,
                                 link: leaf.link.clone(),
+                anchor: leaf.anchor,
                                 factor,
                                 nowrap: verbatim,
                                 align,

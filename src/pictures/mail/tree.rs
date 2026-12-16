@@ -892,6 +892,8 @@ pub(crate) struct Element {
     pub(crate) style: Style,
     pub(crate) children: Vec<Node>,
     pub(crate) link: String,
+    /// The link it is, counted from one as the links open. None: 0.
+    pub(crate) anchor: usize,
     pub(crate) marker: String,
     pub(crate) id: usize,
 }
@@ -948,6 +950,42 @@ impl Leaf {
 
 pub(crate) struct Tree {
     pub(crate) root: Element,
+    /// What each link of the page says, in the order they open.
+    pub(crate) anchors: Vec<Anchor>,
+}
+
+/// A link as the page shows it: where it leads and what it says there.
+/// This is what the reader sees, and so what is checked against the
+/// address before the reader is told the link is what it says.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Anchor {
+    /// The address as written, and as the page opens it.
+    pub(crate) href: String,
+    pub(crate) link: String,
+    /// The words shown in it, with runs of space as one. Hidden text is
+    /// not in them. Boxes and pictures part the words.
+    pub(crate) words: String,
+    /// The same without text too small to read, which is as good as hidden.
+    pub(crate) legible: String,
+    /// What each picture in it says, which stands for a blocked picture.
+    pub(crate) said: Vec<String>,
+}
+
+/// Text under this size is not read: it can only be there to be scanned.
+const LEGIBLE: f32 = 6.;
+
+/// Add shown text to the words of a link the way the page sets it: any
+/// run of space is one space, and marks that take no room are not there.
+fn say(words: &mut String, text: &str) {
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !words.is_empty() && !words.ends_with(' ') {
+                words.push(' ');
+            }
+        } else if !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}') {
+            words.push(c);
+        }
+    }
 }
 
 struct Open {
@@ -957,6 +995,8 @@ struct Open {
     boxed: bool,
     start: usize,
     link: String,
+    /// The link this element opened, counted from one. None: 0.
+    anchor: usize,
     marker: String,
     skipped: bool,
     id: usize,
@@ -972,7 +1012,10 @@ struct Flow {
     anchor: usize,
     anchors: usize,
     worded: std::collections::HashSet<usize>,
+    said: Vec<Anchor>,
     link: String,
+    /// The link the whole run is in, as `link` says where it leads.
+    run_anchor: usize,
     link_fg: Option<u32>,
     /// The run is preformatted: `raw` holds it as written.
     verbatim: bool,
@@ -1072,6 +1115,7 @@ impl Flow {
             crate::bidi::strip_bidi_controls(&crate::rich::caption(&self.html))
         };
         let link = std::mem::take(&mut self.link);
+        let run_anchor = std::mem::take(&mut self.run_anchor);
         let link_fg = self.link_fg.take();
         let run = self.run.take();
         let current = self.current();
@@ -1119,13 +1163,13 @@ impl Flow {
             self.leaves.push(Leaf {
                 style,
                 label,
-                link,
                 text,
                 is_markdown,
                 src: String::new(),
                 rtl,
-                anchor: 0,
+                anchor: if link.is_empty() { 0 } else { run_anchor },
                 worded: false,
+                link,
             });
             if self.trail > 0 {
                 self.nodes.push(Node::Break(style, self.trail));
@@ -1206,8 +1250,10 @@ impl Flow {
                     if self.run.is_none() {
                         self.run = Some(style);
                         self.link = self.active_link.clone();
+                        self.run_anchor = self.anchor;
                     }
                     self.verbatim = true;
+                    self.tell(&t, style.size);
                     self.raw.push_str(&t);
                     return Some(());
                 }
@@ -1218,6 +1264,7 @@ impl Flow {
                     // `pre-wrap` keeps the author's line breaks and still wraps.
                     for (n, line) in t.split('\n').enumerate() {
                         if n > 0 {
+                            self.part();
                             self.line_break()?;
                         }
                         if !line.is_empty() {
@@ -1246,9 +1293,11 @@ impl Flow {
                     if self.run.is_none() {
                         self.run = Some(style);
                         self.link = self.active_link.clone();
+                        self.run_anchor = self.anchor;
                         self.lead = self.space || t.starts_with(char::is_whitespace);
                     } else if self.link != self.active_link {
                         self.link.clear();
+                        self.run_anchor = 0;
                     }
                     // A link has a colour of its own when the link, or
                     // something inside it, set one. The same colour as the
@@ -1270,6 +1319,7 @@ impl Flow {
                 } else if !t.is_empty() {
                     self.space = true;
                 }
+                self.tell(&t, style.size);
                 self.html
                     .push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
             }
@@ -1279,6 +1329,19 @@ impl Flow {
                     let image = self.current().child(&tag, &mut self.dirs);
                     if image.hidden {
                         return Some(());
+                    }
+                    // What the picture says is checked whether or not it is
+                    // one of the pictures the page has room for.
+                    if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
+                        if let Some(alt) = tag.attrs.iter().find(|a| &*a.name.local == "alt") {
+                            let mut said = String::new();
+                            say(&mut said, &alt.value);
+                            if !said.is_empty() {
+                                anchor.said.push(said);
+                            }
+                        }
+                        say(&mut anchor.words, " ");
+                        say(&mut anchor.legible, " ");
                     }
                     if let Some(src) = super::super::source(&tag).filter(|_| self.images < super::super::COUNT) {
                         self.images += 1;
@@ -1291,6 +1354,7 @@ impl Flow {
                         self.flush(Some((src, image, alt)))?;
                     }
                 } else if name == "br" {
+                    self.part();
                     self.line_break()?;
                 } else if name == "hr" {
                     // A rule has no end tag and no content.
@@ -1306,6 +1370,7 @@ impl Flow {
                             style,
                             children: Vec::new(),
                             link: String::new(),
+                            anchor: 0,
                             marker: String::new(),
                             id: self.boxes,
                         })));
@@ -1339,6 +1404,11 @@ impl Flow {
                         }
                     }
                     let boxed = style.display != Display::Inline;
+                    // A box that is shown parts the words. One that is not
+                    // shown is not there, and the words on its two sides meet.
+                    if boxed && !style.hidden {
+                        self.part();
+                    }
                     if style.barrier() && !self.current().hidden {
                         self.flush(None)?;
                         self.boxes += 1;
@@ -1350,6 +1420,7 @@ impl Flow {
                             style,
                             children: Vec::new(),
                             link: String::new(),
+                            anchor: 0,
                             marker: String::new(),
                             id: self.boxes,
                         })));
@@ -1386,11 +1457,14 @@ impl Flow {
                     }
                     let mut open = String::new();
                     let mut link = String::new();
+                    let mut opened = 0;
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
                         link = crate::rich::url(&a.value).unwrap_or_default();
                         self.active_link = link.clone();
                         self.anchors += 1;
                         self.anchor = self.anchors;
+                        opened = self.anchor;
+                        self.said.push(Anchor { href: a.value.to_string(), link: link.clone(), ..Default::default() });
                         if !boxed {
                             open = format!(
                                 "<a href=\"{}\">",
@@ -1410,6 +1484,7 @@ impl Flow {
                         style,
                         boxed,
                         start: self.nodes.len(),
+                        anchor: opened,
                         link,
                         marker,
                         skipped: style.hidden,
@@ -1431,6 +1506,24 @@ impl Flow {
         Some(())
     }
 
+    /// Shown text is among the words of the link it is in.
+    fn tell(&mut self, text: &str, size: f32) {
+        if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
+            say(&mut anchor.words, text);
+            if size >= LEGIBLE {
+                say(&mut anchor.legible, text);
+            }
+        }
+    }
+
+    /// A box or a line break parts the words of the link it is in.
+    fn part(&mut self) {
+        if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
+            say(&mut anchor.words, " ");
+            say(&mut anchor.legible, " ");
+        }
+    }
+
     /// Close the innermost open element.
     fn close(&mut self) -> Option<()> {
         let top = self.stack.last()?;
@@ -1444,13 +1537,27 @@ impl Flow {
             boxed,
             start,
             link,
+            anchor,
             marker,
             skipped,
             id,
         } = self.stack.pop()?;
+        if boxed && !skipped {
+            self.part();
+        }
         if name == "a" {
-            self.active_link.clear();
-            self.anchor = 0;
+            // An anchor that is no link, inside one that is, ends nothing:
+            // what follows it is still in the link around it.
+            match self.stack.iter().rev().find(|open| open.anchor > 0) {
+                Some(around) => {
+                    self.active_link = around.link.clone();
+                    self.anchor = around.anchor;
+                }
+                None => {
+                    self.active_link.clear();
+                    self.anchor = 0;
+                }
+            }
         }
         if matches!(name.as_str(), "ul" | "ol") {
             self.lists.pop();
@@ -1472,6 +1579,7 @@ impl Flow {
                 style,
                 children,
                 link,
+                anchor,
                 marker,
                 id,
             })));
@@ -1647,8 +1755,9 @@ pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
         style: flow.body,
         children: flow.nodes,
         link: String::new(),
+        anchor: 0,
         marker: String::new(),
         id: 0,
     };
-    Some((Tree { root }, flow.leaves))
+    Some((Tree { root, anchors: flow.said }, flow.leaves))
 }

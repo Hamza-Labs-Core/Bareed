@@ -8548,19 +8548,25 @@ mod view_tests {
         assert!(width < 431.5, "the host fills the tip and may be cut at its end: {width} px");
         // And that is the width of heavy letters, not of ordinary ones.
         assert!(width >= letters * 6., "the host has {width} px for {letters} letters");
-        // Measured: the host is as wide as it asks to be when nothing holds it.
-        let asked = |v: &View| ElementHandle::find_by_element_id(&v.ui, "Tooltip::lead-whole").next().expect("the host is measured").size().width;
-        let given = |v: &View| ElementHandle::find_by_element_id(&v.ui, "Tooltip::lead").next().expect("the host is shown").size().width;
-        assert!(asked(&v) > 40. && given(&v) >= asked(&v) - 0.5, "the host asks for {} px and has {}", asked(&v), given(&v));
-        // A host wider than the 330 px the tip once gave it is still whole,
-        // up to the 432 the tip gives now.
-        tips.set_lead(format!("{}.evil.tk", "m".repeat(34)).into());
-        slint::platform::update_timers_and_animations();
-        v.ui.window().take_snapshot().unwrap();
-        let (asked, given) = (asked(&v), given(&v));
+        // Measured against itself: every heavy letter more makes the host
+        // as much wider, on past the 330 px the tip once gave it.
+        let wide = |letters: usize| -> f32 {
+            let lead = format!("{}.evil.tk", "m".repeat(letters));
+            tips.set_lead(lead.as_str().into());
+            slint::platform::update_timers_and_animations();
+            v.ui.window().take_snapshot().unwrap();
+            ElementHandle::find_by_accessible_label(&v.ui, &lead).map(|e| e.size().width).filter(|w| *w > 0.).fold(f32::MAX, f32::min)
+        };
+        let (ten, twenty) = (wide(10), wide(20));
+        let each = (twenty - ten) / 10.;
+        assert!(ten < 300. && each > 6., "ten heavy letters have {ten} px and twenty have {twenty}");
+        let asked = ten + each * 24.;
+        let given = wide(34);
         assert!(asked > 330., "34 heavy letters ask for only {asked} px");
-        assert!(given >= asked.min(432.) - 0.5, "the host asks for {asked} px and has {given}");
-        let (left, right) = (shown.absolute_position().x, shown.absolute_position().x + width);
+        assert!(given >= asked.min(432.) - 2., "the host asks for {asked} px and has {given}");
+        let lead = tips.get_lead().to_string();
+        let shown = ElementHandle::find_by_accessible_label(&v.ui, &lead).find(|e| e.size().width > 0. && e.size().width <= given + 0.5).expect("the host is shown");
+        let (left, right) = (shown.absolute_position().x, shown.absolute_position().x + shown.size().width);
         assert!(left >= tooltip.absolute_position().x && right <= tooltip.absolute_position().x + tooltip.size().width + 0.5, "the host runs from {left} to {right}");
     }
 
@@ -8596,10 +8602,21 @@ mod view_tests {
 
     #[test]
     fn eleventh_04_the_item_of_the_menu_the_keys_are_on_is_marked_and_told() {
+        // In both themes and in both directions of the window.
+        for (dark, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            menu_item_is_marked(dark, rtl);
+        }
+    }
+
+    fn menu_item_is_marked(dark: bool, rtl: bool) {
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
         use slint::platform::Key;
         use slint::ComponentHandle;
         let v = reading(LINKS, (1200, 800));
+        v.ui.set_dark(dark);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        v.ui.set_rtl(rtl);
+        settled(&v);
         on_the_terms(&v);
         press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
         assert!(menu_is_open(&v));
@@ -8912,6 +8929,7 @@ mod view_tests {
 
     #[test]
     fn twelfth_04_a_tip_is_taken_away_by_whose_it_is_and_not_by_what_it_says() {
+        use i_slint_backend_testing::ElementHandle;
         use slint::platform::Key;
         use slint::ComponentHandle;
         let v = reading(TWINS, (1200, 800));
@@ -8925,35 +8943,61 @@ mod view_tests {
         let (same, terms) = (middle(links[1]), middle(links[2]));
         let beside = pointer(&v, origin, plain.x + 20., plain.y + 10.);
         let tips = v.ui.global::<crate::Tips>();
-        let tip = || (tips.get_owner(), tips.get_message().to_string());
+        let across = v.ui.window().size().width as f32 / v.ui.window().scale_factor();
+        // Whose the tip is, by where it is on screen: under the pointer (1)
+        // or under the link the keyboard is on (2). And what it says.
+        let tip = |pointer: slint::LogicalPosition| -> (i32, String) {
+            let message = tips.get_message().to_string();
+            if message.is_empty() {
+                return (0, message);
+            }
+            let shown = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").find(|e| e.size().width > 40.).expect("the tip is shown");
+            let (at, size) = (shown.absolute_position(), shown.size());
+            let placed = |center: f32, bottom: f32| {
+                (at.x - (center - size.width / 2.).clamp(4., across - size.width - 4.)).abs() < 2. && (at.y - (bottom + 6.)).abs() < 2.
+            };
+            let ring = v.ui.get_mail_ring();
+            let by_pointer = placed(pointer.x, pointer.y + 20.);
+            let by_ring = v.ui.get_mail_ring_doc() > 0 && placed(origin.x + ring.x + ring.w / 2., origin.y + ring.y + ring.h + 2.);
+            let whose = match (by_pointer, by_ring) {
+                (true, false) => 1,
+                (false, true) => 2,
+                _ => panic!("the tip {message:?} is at {at:?}, {size:?}: by the pointer {by_pointer}, by the ring {by_ring}"),
+            };
+            (whose, message)
+        };
         click(&v, beside);
         // The keyboard is on the first link, and the pointer on the other link to the same address.
         assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
-        assert_eq!(tip(), (2, "https://shop.example.test/offer".to_owned()));
+        assert_eq!(tip(beside), (2, "https://shop.example.test/offer".to_owned()));
         moved_to(&v, same);
-        assert_eq!(tip(), (1, "https://shop.example.test/offer".to_owned()), "the tip says the same and is the pointer's now");
+        assert_eq!(tip(same), (1, "https://shop.example.test/offer".to_owned()), "the tip says the same and is the pointer's now");
         // Escape leaves the links. The tip says what the ring's said, and is not the ring's.
         assert_eq!(keyed(&v, Key::Escape), None);
-        assert_eq!(tip(), (1, "https://shop.example.test/offer".to_owned()), "leaving the links took away the pointer's tip");
+        assert_eq!(tip(same), (1, "https://shop.example.test/offer".to_owned()), "leaving the links took away the pointer's tip");
         moved_to(&v, beside);
-        assert_eq!(tip(), (0, String::new()));
+        assert_eq!(tip(beside), (0, String::new()));
         // The keyboard on the first link again, and the pointer on the link to another address.
         assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
         moved_to(&v, terms);
-        assert_eq!(tip(), (1, "https://other.example.test/terms".to_owned()));
-        // The page is laid out again under both. The ring is put again, and the pointer's tip stays.
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()));
+        // The page is laid out again under both. The ring is put again, and the pointer's tip stays:
+        // at once, and when what was put off has been done and a frame drawn.
         assert!(crate::pictures::mail::resize(&v.ui, 520.));
-        assert_eq!(tip(), (1, "https://other.example.test/terms".to_owned()), "laying the page out again put the ring's tip over the pointer's");
-        v.ui.invoke_mail_ring_show(false);
-        assert_eq!(tip().0, 1);
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()), "laying the page out again put the ring's tip over the pointer's");
+        settled(&v);
+        let (_, again) = canvas(&v);
+        let under = again.iter().find(|i| i.kind == 6 && i.label == "the terms").expect("the link is on the new page");
+        assert!((under.x - links[2].x).abs() < 1. && (under.y - links[2].y).abs() < 1., "the link moved from under the pointer, and the test tests nothing");
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()), "the new page took the pointer's tip away, though the pointer is still on the link");
         // The pointer's tip goes, and the ring's is back.
         moved_to(&v, beside);
-        assert_eq!(tip(), (2, "https://shop.example.test/offer".to_owned()));
+        assert_eq!(tip(beside), (2, "https://shop.example.test/offer".to_owned()));
         // A Tab is the keyboard's own move: its tip takes the place of the pointer's.
         moved_to(&v, same);
-        assert_eq!(tip().0, 1);
+        assert_eq!(tip(same).0, 1);
         assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
-        assert_eq!(tip(), (2, "https://shop.example.test/offer".to_owned()));
+        assert_eq!(tip(same), (2, "https://shop.example.test/offer".to_owned()));
     }
 
     #[test]
@@ -9029,6 +9073,89 @@ mod view_tests {
         slint::platform::update_timers_and_animations();
         v.ui.window().take_snapshot().unwrap();
         assert_eq!(tips.get_message(), "", "a tip came back when the menu closed");
+        // The keyboard on one link, and the right button on another: the
+        // menu is the pointer's, and when it goes the pointer's tip is not back.
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        let beside = pointer(&v, origin, plain.x + 20., plain.y + 10.);
+        click(&v, beside);
+        moved_to(&v, beside);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert_eq!(tips.get_message(), "https://shop.example.test/offer");
+        moved_to(&v, position);
+        assert_eq!(tips.get_message(), "https://other.example.test/terms");
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(menu_is_open(&v));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        assert_ne!(tips.get_message(), "https://other.example.test/terms", "the pointer's tip is over its own menu");
+        press_keys(&v, &[Key::Escape.into()]);
+        assert!(!menu_is_open(&v));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        assert_ne!(tips.get_message(), "https://other.example.test/terms", "the pointer's tip came back when its menu closed");
+    }
+
+    #[test]
+    fn thirteenth_05_a_link_that_names_another_site_is_warned_of_though_the_sender_is_blocked() {
+        use crate::pictures::{BlockReason, Decision};
+        let html = r#"<div style="font-size:14px;padding:16px"><table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a></div>"#;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(html, (1200, 800));
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut job = v.picture_job.take().unwrap();
+            // The reader blocked the pictures of this sender, as the worker finds in the store.
+            job.policy.picture_blocked = true;
+            let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| true);
+            assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked), "the block is kept");
+            assert!(link.is_some(), "the link is not warned of");
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), link);
+            v.ui.set_blocked_pictures(true);
+            settled(&v);
+            assert_eq!(v.ui.get_picture_block_reason(), "picture-blocked");
+            let warning = v.ui.get_picture_warning();
+            assert_eq!(warning.kind, "link");
+            // The bar says both: the pictures are blocked, and where the link really leads.
+            let said = v.ui.get_blocked_picture_message().to_string();
+            assert!(said.contains("www.bank-example.test") && said.contains("login.evil-example.test"), "{said:?}");
+            let plain = {
+                crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), None);
+                v.ui.get_blocked_picture_message().to_string()
+            };
+            assert!(said.chars().count() > plain.chars().count() + 30 && !plain.contains("evil-example"), "{said:?} and {plain:?}");
+            if lang == crate::i18n::Lang::En {
+                assert_eq!(plain, "Pictures from this sender are blocked.");
+                assert!(said.starts_with("Pictures from this sender are blocked. A link shows "), "{said:?}");
+            } else {
+                assert!(!said.starts_with("Pictures") && !plain.is_ascii(), "the bar is not translated: {said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn thirteenth_07_the_copy_with_the_pictures_reaches_the_check_from_the_reader() {
+        use crate::pictures::{BlockReason, Decision};
+        // The plain copy has no picture in it. Only the picture copy says what the picture claims.
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let plain = r#"<p>Hello there</p><a href="https://login.evil-example.test/x"></a>"#;
+        let pictures = r#"<p>Hello there</p><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a>"#;
+        assert!(!plain.contains("<img") && !plain.contains("bank-example"));
+        mail["html"] = json!(plain);
+        mail["pictureHtml"] = json!(pictures);
+        let mut v = View::new(false, &[("a", mail)]);
+        let job = v.picture_job.take().expect("the message reaches the picture worker");
+        assert!(!job.policy.html.contains("<img") && !job.policy.html.contains("bank-example"), "{}", job.policy.html);
+        assert!(job.policy.picture_html.contains("bank-example"), "the reader did not hand the picture copy to the check");
+        let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false);
+        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+        crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), link);
+        let warning = v.ui.get_picture_warning();
+        assert!(warning.kind == "link" && warning.target.contains("login.evil-example.test"), "{:?} {:?}", warning.kind, warning.target);
+        // Without the picture copy the same message says nothing against itself.
+        let mut blind = job.policy.clone();
+        blind.picture_html.clear();
+        assert_ne!(crate::pictures::decide_pictures_with_link(&blind, |_, _| false).0, Decision::Block(BlockReason::LinkDomainMismatch));
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";

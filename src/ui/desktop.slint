@@ -306,7 +306,12 @@ component MailCanvas inherits Rectangle {
     // What was under the pointer is not once the page moves under it, or
     // is another page.
     changed absolute-position => { root.moved(self.absolute-position.y); root.unpoint(); }
-    changed page => { root.unpoint(); }
+    // Another page under a pointer that has not moved: what is under it
+    // now is asked again, and its tip stays the pointer's if it is a link.
+    changed page => { root.repoint(); }
+    function repoint() {
+        if (hit.has-hover && !hit.pressed) { root.point(); } else { root.unpoint(); }
+    }
     function unpoint() { root.untip(); root.hover = { link: "", host: "", tip: "", text: false }; }
     // Only the pointer's own tip is taken away, not one put up since:
     // by whose it is, not by what it says.
@@ -611,6 +616,12 @@ export component Desktop inherits Window {
         : root.picture-warning.kind == "relay" ? @tr("Pictures blocked. An organization unrelated to {} relayed this message through Microsoft 365.", root.picture-warning.target)
         : root.picture-warning.kind == "tenant-relay" ? @tr("Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}.", root.picture-warning.shown, root.picture-warning.target)
         : @tr("This message may be suspicious. Pictures were blocked to help protect your privacy.");
+    // What the bar of pictures blocked by the reader's own choice says.
+    out property <string> blocked-picture-message:
+        root.picture-block-reason != "picture-blocked" ? @tr("Pictures blocked for your privacy")
+        : root.picture-warning.kind == "link"
+            ? @tr("Pictures from this sender are blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
+            : @tr("Pictures from this sender are blocked.");
     in property <AuthorshipNote> authorship-note;
     out property <string> authorship-message:
         root.authorship-note.kind == "relay" ? @tr("This message came through {}'s mail servers, but we couldn't confirm {} sent it.", root.authorship-note.relay, root.authorship-note.domain)
@@ -2254,9 +2265,11 @@ export component Desktop inherits Window {
                                 && root.picture-block-reason != "blocked-sender"
                                 && root.picture-block-reason != "pending"
                                 && root.picture-block-reason != "suspicious": InfoBar {
-                                message: root.picture-block-reason == "picture-blocked"
-                                    ? @tr("Pictures from this sender are blocked.")
-                                    : @tr("Pictures blocked for your privacy");
+                                // A sender whose pictures are blocked is still warned of
+                                // when one of its links names another site than it opens.
+                                emphasized: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
+                                wrap: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
+                                message: root.blocked-picture-message;
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");

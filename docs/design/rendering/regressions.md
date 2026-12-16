@@ -6,6 +6,26 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Thirteenth review of `0c792d7`: a link is checked by what the page shows of it
+
+Two reviewers read `0c792d7` and both said fix, mostly because the warning for a link that names another site could still be got around. Written without building or running anything on the author's machine: Desktop CI is the only place its tests have run.
+
+The check used to read the markup with a tokenizer of its own, and so saw another message than the reader does. It now asks the page parser what every link shows: its words with hidden text left out and space set as the page sets it, and what each picture in it says. The markup is then read once more as written, which is what the rich text shows when the page is not laid out. Either reading finding a link that names another site is enough. `Authorship::signed_domain()` is still the only thing that lets a sender's own name stand over another address.
+
+| # | Finding | Test | Now |
+| --- | --- | --- | --- |
+| 1 | An anchor with no address inside a link ended the link for the check and not for the page: the picture in it stood in as another site's name with no warning | `thirteenth_01_an_anchor_that_is_no_link_does_not_end_the_link_it_is_in` | Neither reading lets an anchor that is no link end the link around it, and the page parser gives the link back to the words after it |
+| 2 | 2,048 bytes of space or hidden text in a link pushed what followed out of the check | `thirteenth_02_padding_pushes_nothing_of_a_link_out_of_the_check` | What a picture says is checked alone as soon as it is read. Words are read a stretch at a time to the end of the link, with any run of space as one |
+| 3 | Hidden text made the markup read as the site the link leads to while the page showed another | `thirteenth_03_a_link_is_checked_by_the_words_the_page_shows_of_it` | The words the page shows are the words checked. Text under 6 px is also left out for a second look |
+| 4 | Only the first 256 links were checked | `thirteenth_04_every_link_of_a_long_newsletter_is_checked` | No count of links. The work is bounded by the 512 KiB the reader lays out. A copy longer than that is held as one that may deceive, with no link named |
+| P1 | A sender whose pictures the reader blocked was shown only "Pictures from this sender are blocked", whatever its links said | `thirteenth_05_a_sender_whose_pictures_are_blocked_is_still_warned_of`, `thirteenth_05_a_link_that_names_another_site_is_warned_of_though_the_sender_is_blocked` | The block is kept and the bar also says what the link shows and what it opens, in both languages |
+| 5 | A link box was called by all the words that lead to its address, so two links to one address took each other's names | `thirteenth_05_two_links_to_one_address_are_each_called_by_their_own_words` | Names are kept by anchor. Runs of text, boxes and painted items carry the anchor they are in |
+| 6 | A page laid out again took the pointer's tip away, and the ring's came up in its place | `twelfth_04_a_tip_is_taken_away_by_whose_it_is_and_not_by_what_it_says` | The page asks again what is under a pointer that has not moved. The test does what was put off and draws a frame before it looks |
+| 7 | Nothing failed without the line that hands the picture copy to the check | `thirteenth_07_the_copy_with_the_pictures_reaches_the_check_from_the_reader` | A message whose plain copy has no picture is warned of by its picture copy |
+| 8 | Tests leaned on what the fix added | `twelfth_04`, `eleventh_01`, `twelfth_09`, `eleventh_04` | Whose a tip is, is read from where it is on screen. The host's width is measured against shorter hosts. The right button is tried with the keyboard on another link. The outline is measured in both themes and both directions |
+
+Not covered: the block of a sender's pictures is set on the policy in the window test, as the worker sets it from the store, and is not driven through the store. No test shows the 6 px rule on its own.
+
 ## Twelfth review of `a6aff47`: what a picture says is checked, and a tip belongs to whoever put it up
 
 Two reviewers read `a6aff47` and both said fix. Nine items came out of it. Written, like the three rounds before, without building or running anything on the author's machine: Desktop CI is the only place its tests have run.
