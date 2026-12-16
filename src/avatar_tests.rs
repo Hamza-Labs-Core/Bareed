@@ -11563,21 +11563,24 @@ fn r9_04_enrichment_saturation_retries_current_generation_when_slot_frees() {
     let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
 
-    // 1. Saturate all 4 global slots with slow messages 1..=4.
+    // 1. Saturate all 4 global slots with slow messages 1..=4, waiting for each worker to
+    //    enter the HTTP mock before advancing `detail_generation` so earlier generations don't
+    //    exit on epoch mismatch before acquiring their HTTP wait.
     for i in 1..=4 {
         let mid = format!("m-r9-sat-{i}");
         let idx = entries.iter().position(|e| e.id == mid).unwrap();
         let rec = store.record(acct, "Mail", &mid).unwrap();
         w.pick(idx, &ui).unwrap();
         w.detail_arrived(u64::MAX, idx, rec, &ui).unwrap();
-    }
-    {
         let (lk, cv) = &*slow_arrived;
         let guard = lk.lock().unwrap();
         let (guard, _) = cv
-            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n < 4)
+            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n < i)
             .unwrap();
-        assert_eq!(*guard, 4, "R9-4: expected all 4 slow workers to saturate global slots");
+        assert_eq!(
+            *guard, i,
+            "R9-4: expected slow worker {i} to reach mock barrier and hold a global slot"
+        );
     }
 
     // 2. Open message 5 while all 4 slots are saturated: it must queue (not bypass the 4-slot cap).
