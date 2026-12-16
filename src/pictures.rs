@@ -4541,6 +4541,7 @@ pub(crate) fn render_judged_fixture(
         is_junk: block_reason == Some(BlockReason::Junk),
         failed_pictures: false,
         enriched_policy: None,
+        enrichment_pending: false,
     };
     install_with_banner(w, ui, banner, version(&job.html, &blocks), job.prepared.structured, blocks);
     (decision, detail)
@@ -4565,6 +4566,7 @@ pub(crate) fn render_failed_fixture(w: &mut crate::workspace::Workspace, ui: &De
         is_junk: false,
         failed_pictures: true,
         enriched_policy: None,
+        enrichment_pending: false,
     };
     install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }
@@ -4589,6 +4591,7 @@ pub(crate) fn render_painted_fixture(w: &mut crate::workspace::Workspace, ui: &D
         is_junk: false,
         failed_pictures: false,
         enriched_policy: None,
+        enrichment_pending: false,
     };
     install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }
@@ -4618,6 +4621,7 @@ pub(crate) fn render_allowed_fixture(w: &mut crate::workspace::Workspace, ui: &D
         is_junk: false,
         failed_pictures: false,
         enriched_policy: None,
+        enrichment_pending: false,
     };
     install_with_banner(w, ui, banner, version(&job.html, &blocks), structured, blocks);
 }

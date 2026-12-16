@@ -10108,6 +10108,7 @@ mod view_tests {
                     is_junk: false,
                     failed_pictures: failed,
                     enriched_policy: None,
+                    enrichment_pending: false,
                 },
             );
             let buf = ui.window().take_snapshot().unwrap();

@@ -31,6 +31,10 @@ Both reviewers said FIX on `dfa0013`, whose run 49801269247 was green on all thr
 | P3 pictures laid side by side one way on a page shown smaller | The copies keep their size while the box does not, and the picture was still taken to hide the surface where it would at full size | On a page shown smaller such a picture is not taken to hide the surface | none of its own |
 | P3 space before a preformatted link | The run was begun by the space, as no link | The first words of the run say what link it is | `twenty_fifth_5_*` |
 
+### The run of `ba13e8b`
+
+Run 49809314909 built the program and did not build its tests, on Ubuntu and macOS: `missing field enrichment_pending in initializer of BannerState`, five times. **A fault of the merge.** `main` gave `BannerState` that field, and five places that make one in tests of this branch, four fixtures in `src/pictures.rs` and one in the window tests of `src/workspace.rs`, did not have it. They were in no conflict, so the merge did not show them. Each now says `enrichment_pending: false`, as `main`'s own fixtures do. No test ran in that run, so nothing of round 25 is measured by it.
+
 ### Limits that are known and stay
 
 - A link that has words in a run painted plain is never cleared by that run: only what lies over it is known, not which of its words are the link's.
