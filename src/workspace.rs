@@ -9976,7 +9976,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             platform::{Key, PointerEventButton, WindowEvent, update_timers_and_animations},
         };
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
-        let script = "if header :is \"Subject\" \"old\" { keep; stop; }\n";
+        let script = "keep;\nstop;\nif header :is \"Subject\" \"old\" { keep; }\n";
         let mut v = View::new(false, &[]);
         crate::i18n::apply_ui_lang(&v.ui);
         v.command("Rules").unwrap();
@@ -10020,7 +10020,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 "rules": [{
                     "id": "main",
                     "enabled": true,
-                    "script": "if header :is \"Subject\" \"theirs\" { keep; stop; }\n"
+                    "script": "keep;\nstop;\nif header :is \"Subject\" \"theirs\" { keep; }\n"
                 }]
             })),
             &v.ui,
@@ -10035,7 +10035,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let submits_cb = submits.clone();
         v.ui.on_submit(move |a| submits_cb.borrow_mut().push(a.to_string()));
 
-        v.ui.window().set_size(slint::PhysicalSize::new(1100, 900));
+        v.ui.set_form_height(840.0);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 1000));
         v.ui.show().unwrap();
         update_timers_and_animations();
 
