@@ -12549,16 +12549,60 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             ComponentHandle,
             platform::{Key, WindowEvent, update_timers_and_animations},
         };
-        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            for dark in [false, true] {
+            let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
             let mut v = View::new(false, &[]);
             crate::i18n::apply_ui_lang(&v.ui);
+            v.ui.set_dark(dark);
             let mut cfg = v.store.config("a").unwrap();
             cfg["provider"] = json!("outlook");
             v.store.save_config("a", &cfg).unwrap();
             v.w.accounts[0].provider = "outlook".into();
-            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            let win_size = if lang == crate::i18n::Lang::Ar {
+                slint::PhysicalSize::new(640, 760)
+            } else {
+                slint::PhysicalSize::new(1100, 820)
+            };
+            v.ui.window().set_size(win_size);
             v.ui.show().unwrap();
+            let assert_reconnect_geometry = |ui: &Desktop, phase: &str| {
+                let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-slot must exist"));
+                let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-primary must exist"));
+                let sign_in = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-sign-in must exist"));
+                let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-hint must exist"));
+                let slot_top = slot.absolute_position().y;
+                let slot_bottom = slot_top + slot.size().height;
+                let p_top = primary.absolute_position().y;
+                let p_bottom = p_top + primary.size().height;
+                let s_top = sign_in.absolute_position().y;
+                let s_bottom = s_top + sign_in.size().height;
+                let h_top = hint.absolute_position().y;
+                let h_bottom = h_top + hint.size().height;
+                assert!(
+                    p_top >= slot_top - 0.5
+                        && p_bottom <= s_top + 0.5
+                        && s_bottom <= h_top + 0.5
+                        && h_bottom <= slot_bottom + 0.5,
+                    "{label}/{phase}: reconnect labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
+                );
+                let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    slot_bottom <= actions_top + 0.5,
+                    "{label}/{phase}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                );
+            };
             let submitted = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
             let submitted_c = submitted.clone();
             v.ui.on_submit(move |a| *submitted_c.borrow_mut() = a.to_string());
@@ -13134,16 +13178,60 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r15_reconcile_live_region_recovery_descriptions_per_state_hints_and_stable_height_en_and_ar() {
         use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
         use slint::{ComponentHandle, platform::update_timers_and_animations};
-        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            for dark in [false, true] {
+            let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
             let mut v = View::new(false, &[]);
             crate::i18n::apply_ui_lang(&v.ui);
+            v.ui.set_dark(dark);
             let mut cfg = v.store.config("a").unwrap();
             cfg["provider"] = json!("outlook");
             v.store.save_config("a", &cfg).unwrap();
             v.w.accounts[0].provider = "outlook".into();
-            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            let win_size = if lang == crate::i18n::Lang::Ar {
+                slint::PhysicalSize::new(640, 760)
+            } else {
+                slint::PhysicalSize::new(1100, 820)
+            };
+            v.ui.window().set_size(win_size);
             v.ui.show().unwrap();
+            let assert_reconnect_geometry = |ui: &Desktop, phase: &str| {
+                let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-slot must exist"));
+                let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-primary must exist"));
+                let sign_in = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-sign-in must exist"));
+                let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-hint must exist"));
+                let slot_top = slot.absolute_position().y;
+                let slot_bottom = slot_top + slot.size().height;
+                let p_top = primary.absolute_position().y;
+                let p_bottom = p_top + primary.size().height;
+                let s_top = sign_in.absolute_position().y;
+                let s_bottom = s_top + sign_in.size().height;
+                let h_top = hint.absolute_position().y;
+                let h_bottom = h_top + hint.size().height;
+                assert!(
+                    p_top >= slot_top - 0.5
+                        && p_bottom <= s_top + 0.5
+                        && s_bottom <= h_top + 0.5
+                        && h_bottom <= slot_bottom + 0.5,
+                    "{label}/{phase}: reconnect labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
+                );
+                let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    slot_bottom <= actions_top + 0.5,
+                    "{label}/{phase}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                );
+            };
             v.command("Rules").unwrap();
             v.run(Lane::List);
             let existing = json!({
@@ -13711,16 +13799,60 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r16_reconnect_shows_sign_in_progress_and_errors_keeps_confirmed_wording_and_skips_countdown_chatter_en_ar() {
         use i_slint_backend_testing::ElementHandle;
         use slint::{ComponentHandle, platform::update_timers_and_animations};
-        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            for dark in [false, true] {
+            let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
             let mut v = View::new(false, &[]);
             crate::i18n::apply_ui_lang(&v.ui);
+            v.ui.set_dark(dark);
             let mut cfg = v.store.config("a").unwrap();
             cfg["provider"] = json!("outlook");
             v.store.save_config("a", &cfg).unwrap();
             v.w.accounts[0].provider = "outlook".into();
-            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            let win_size = if lang == crate::i18n::Lang::Ar {
+                slint::PhysicalSize::new(640, 760)
+            } else {
+                slint::PhysicalSize::new(1100, 820)
+            };
+            v.ui.window().set_size(win_size);
             v.ui.show().unwrap();
+            let assert_reconnect_geometry = |ui: &Desktop, phase: &str| {
+                let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-slot must exist"));
+                let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-primary must exist"));
+                let sign_in = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-sign-in must exist"));
+                let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-hint must exist"));
+                let slot_top = slot.absolute_position().y;
+                let slot_bottom = slot_top + slot.size().height;
+                let p_top = primary.absolute_position().y;
+                let p_bottom = p_top + primary.size().height;
+                let s_top = sign_in.absolute_position().y;
+                let s_bottom = s_top + sign_in.size().height;
+                let h_top = hint.absolute_position().y;
+                let h_bottom = h_top + hint.size().height;
+                assert!(
+                    p_top >= slot_top - 0.5
+                        && p_bottom <= s_top + 0.5
+                        && s_bottom <= h_top + 0.5
+                        && h_bottom <= slot_bottom + 0.5,
+                    "{label}/{phase}: reconnect labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
+                );
+                let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    slot_bottom <= actions_top + 0.5,
+                    "{label}/{phase}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                );
+            };
             v.command("Rules").unwrap();
             v.run(Lane::List);
             let existing = json!({
@@ -13779,6 +13911,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 .next()
                 .unwrap_or_else(|| panic!("{label}: sign-in progress must be visible inside rule-status-slot"));
             assert!(sign_in_el.size().height > 0.0, "{label}: sign-in label must have non-zero height");
+            assert_reconnect_geometry(&v.ui, "reconnect-progress");
             let waiting = crate::i18n::tr_str("Waiting for sign-in in your browser. Choose Cancel to stop.");
             assert_eq!(v.ui.get_sign_in_status().as_str(), waiting, "{label}");
             let live_waiting = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
@@ -13795,6 +13928,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             crate::update_sign_in_countdown(&v.ui, 12);
             update_timers_and_animations();
             let _ = v.ui.window().take_snapshot();
+            assert_reconnect_geometry(&v.ui, "reconnect-countdown");
             assert!(v.ui.get_sign_in_status().contains("12"), "{label}");
             let checking_once =
                 crate::i18n::tr_str("Browser sign-in received. Checking your mailbox...");
@@ -13835,6 +13969,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 .next()
                 .unwrap_or_else(|| panic!("{label}: sign-in error must be visible inside rule-status-slot"));
             assert!(err_el.size().height > 0.0, "{label}");
+            assert_reconnect_geometry(&v.ui, "reconnect-failure");
             assert_eq!(v.ui.get_rule_reconcile_text().as_str(), confirmed_consent, "{label}");
             let live_err = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
                 .next()
@@ -13845,6 +13980,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 live_err.contains(&confirmed_consent) && live_err.contains("Browser closed"),
                 "{label}: live region must announce auth failure alongside confirmed headline, got: {live_err:?}"
             );
+            }
         }
     }
     #[test]
@@ -13916,11 +14052,20 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert_eq!(v.ui.get_rule_error_index(), num_idx as i32);
         assert!(!v.ui.get_rule_error().is_empty());
 
-        // 3. Add a line / rebuild the fields model while the passive error is showing:
-        // recreated Interval field's `init` must NOT steal focus due to stale rule-error-focus > 0.
-        let mut rebuilt = v.w.fields.clone();
-        rebuilt.push(field("Extra line", String::new()));
-        v.ui.set_fields(model(rebuilt));
+        // 3. Add a line and recreate the offending Interval LineEdit in-place while the passive error
+        // is showing (keeping Rule name alive): Interval's `init` must NOT steal focus from Rule name.
+        let fields_model = v.ui.get_fields();
+        let vec_model = fields_model
+            .as_any()
+            .downcast_ref::<slint::VecModel<Field>>()
+            .expect("fields model must be VecModel");
+        vec_model.push(field("Extra line", String::new()));
+        let mut swapped = v.w.fields[num_idx].clone();
+        swapped.choices = strings(&["opt"]);
+        vec_model.set_row_data(num_idx, swapped);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        vec_model.set_row_data(num_idx, v.w.fields[num_idx].clone());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
 
@@ -13928,10 +14073,10 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Z".into() });
         v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "Z".into() });
         update_timers_and_animations();
-        assert_ne!(
+        assert_eq!(
             edited_field.get(),
-            num_idx as i32,
-            "recreated field init must NOT grab focus while passive error shows after earlier Save error"
+            name_idx as i32,
+            "Rule name must still receive the keystroke after adding a line and recreating Interval"
         );
     }
     #[test]
@@ -14052,6 +14197,321 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                     "The rule wasn't created. You can save again."
                 );
             }
+        }
+    }
+    #[test]
+    fn r17_late_create_reply_after_cancel_or_nav_keeps_selection_and_updates_cache() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let r_old = json!({
+            "id": "r-old",
+            "displayName": "Old",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        let r_other = json!({
+            "id": "r-other",
+            "displayName": "Other",
+            "isEnabled": true,
+            "sequence": 2,
+            "conditions": {"subjectContains": ["other"]},
+            "actions": {"markAsRead": true}
+        });
+        let caps = json!({"graph": true, "reorder": true, "singleActive": false});
+        v.w.server_result("a", Ok(json!({"capabilities": caps, "rules": [r_old, r_other]})), &v.ui);
+        v.run(Lane::List);
+
+        // Case 1: Save -> Cancel -> pick r-other -> late successful reload arrives.
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Late Rule".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "late".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let (view_before, form_before) = (v.w.view_version, v.w.form_version);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        let other_idx = v.w.entries.iter().position(|e| e.id == "@rules/a/r-other").unwrap();
+        v.w.pick(other_idx, &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a/r-other");
+
+        let r_new = json!({
+            "id": "r-new-1",
+            "displayName": "Late Rule",
+            "isEnabled": true,
+            "sequence": 3,
+            "conditions": {"subjectContains": ["late"]},
+            "actions": {"markAsRead": true}
+        });
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before,
+            form_before,
+            None,
+            Ok(json!({
+                "created": true,
+                "createdId": "r-new-1",
+                "capabilities": caps,
+                "rules": [r_old, r_other, r_new],
+                "conflict": false
+            })),
+        );
+        v.run(Lane::List);
+        assert_eq!(
+            v.w.row_id, "@rules/a/r-other",
+            "late successful create after Cancel must NOT jump selection away from r-other"
+        );
+        assert!(
+            v.w.entries.iter().any(|e| e.id == "@rules/a/r-new-1"),
+            "background cache update must still add r-new-1 to the rules list"
+        );
+
+        // Case 2: Save -> Cancel -> pick r-other -> late confirmed create whose reload failed.
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Late Fail Reload".into(), &v.ui);
+        if v.w.fields.len() > 1 {
+            v.w.edit_field(1, "late2".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let (view_before2, form_before2) = (v.w.view_version, v.w.form_version);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        let other_idx = v.w.entries.iter().position(|e| e.id == "@rules/a/r-other").unwrap();
+        v.w.pick(other_idx, &v.ui).unwrap();
+        let follow = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before2,
+            form_before2,
+            None,
+            Ok(json!({
+                "createConfirmed": true,
+                "createdId": "r-new-2",
+                "detail": "HTTP 503",
+                "needsConsent": false,
+                "capabilities": caps,
+                "conflict": false
+            })),
+        );
+        assert_eq!(
+            follow.as_ref().and_then(|r| r["backgroundRefresh"].as_bool()),
+            Some(true),
+            "late confirmed create reload failure must still trigger background refresh"
+        );
+        assert_eq!(
+            v.w.row_id, "@rules/a/r-other",
+            "late confirmed create reload failure after Cancel must NOT overwrite row_id"
+        );
+
+        // Case 3: Navigate to Mail -> late replies (both reload ok and reload failed) must NOT leak
+        // a server-rule id into Mail's shared selection state.
+        v.command("Mail").unwrap();
+        v.run(Lane::List);
+        let mail_row_id = v.w.row_id.clone();
+        assert!(!mail_row_id.starts_with("@rules/"));
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before,
+            form_before,
+            None,
+            Ok(json!({
+                "created": true,
+                "createdId": "r-new-3",
+                "capabilities": caps,
+                "rules": [r_old, r_other, r_new, {"id": "r-new-3", "displayName": "Nav Rule", "isEnabled": true, "sequence": 4}],
+                "conflict": false
+            })),
+        );
+        assert_eq!(v.w.row_id, mail_row_id, "late successful reload in Mail must not set server-rule row_id");
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view_before2,
+            form_before2,
+            None,
+            Ok(json!({
+                "createConfirmed": true,
+                "createdId": "r-new-4",
+                "detail": "HTTP 503",
+                "needsConsent": false,
+                "capabilities": caps,
+                "conflict": false
+            })),
+        );
+        assert_eq!(v.w.row_id, mail_row_id, "late confirmed-create reload fail in Mail must not set server-rule row_id");
+    }
+    #[test]
+    fn r17_reconcile_error_or_timeout_resets_consecutive_missing_count() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for interrupt_by_timeout in [false, true] {
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            let list_without = json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            });
+            v.w.server_result("a", Ok(list_without.clone()), &v.ui);
+            v.run(Lane::List);
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            v.w.pick(hdr_idx, &v.ui).unwrap();
+            v.command("New").unwrap();
+            v.w.edit_field(0, "Consecutive Rule".into(), &v.ui);
+            if v.w.fields.len() > 1 {
+                v.w.edit_field(1, "cons".into(), &v.ui);
+            }
+            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+            let req1 = v
+                .w
+                .finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "outcomeUnknown": true,
+                        "singleActive": false,
+                        "scriptId": "",
+                        "detail": "HTTP 504",
+                        "needsConsent": false,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                )
+                .unwrap();
+            let op1 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req1["reconcileToken"].as_u64(),
+                reconcile_gen: req1["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+
+            // 1. First missing list (count -> 1, Save stays locked).
+            v.w.finish_server_rule("a", Some(&op1), true, Ok(list_without.clone()), &v.ui);
+            assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+            // 2. Intervening error or timeout MUST reset consecutive missing count to 0.
+            let req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let tok2 = req2["reconcileToken"].as_u64().unwrap();
+            if interrupt_by_timeout {
+                assert!(v.w.timeout_pending_create_reconcile("a", tok2, &v.ui));
+            } else {
+                let op2 = ServerRuleOp {
+                    kind: "list".into(),
+                    background: true,
+                    reconcile_token: Some(tok2),
+                    reconcile_gen: req2["reconcileGen"].as_u64(),
+                    ..Default::default()
+                };
+                v.w.finish_server_rule("a", Some(&op2), true, Err("HTTP 503".into()), &v.ui);
+            }
+
+            // 3. First missing list AFTER the error/timeout must NOT re-enable Save (count is 1, not 2).
+            let req3 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op3 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req3["reconcileToken"].as_u64(),
+                reconcile_gen: req3["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&op3), true, Ok(list_without.clone()), &v.ui);
+            assert!(
+                !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "timeout={interrupt_by_timeout}: missing list after error/timeout must reset streak to 1 and keep Save locked"
+            );
+            assert!(v.ui.get_rule_conflict_active());
+
+            // 4. Second consecutive missing list after the error/timeout unlocks Save.
+            let req4 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+            let op4 = ServerRuleOp {
+                kind: "list".into(),
+                background: true,
+                reconcile_token: req4["reconcileToken"].as_u64(),
+                reconcile_gen: req4["reconcileGen"].as_u64(),
+                ..Default::default()
+            };
+            v.w.finish_server_rule("a", Some(&op4), true, Ok(list_without), &v.ui);
+            assert!(
+                v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+                "timeout={interrupt_by_timeout}: two consecutive missing lists must restore Save"
+            );
+            assert!(!v.ui.get_rule_conflict_active());
+        }
+    }
+    #[test]
+    fn r17_confirmed_create_missing_from_list_without_editor_sets_pending_status_en_and_ar() {
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let existing = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            let caps = json!({"graph": true, "reorder": true, "singleActive": false});
+            v.w.server_result("a", Ok(json!({"capabilities": caps, "rules": [existing]})), &v.ui);
+            v.run(Lane::List);
+            assert!(v.ui.get_form().is_empty(), "{label}: no editor should be pending");
+
+            v.w.finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "created": true,
+                    "createdId": "r-missing-no-editor",
+                    "capabilities": caps,
+                    "rules": [existing],
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                crate::i18n::tr_str("Rule created, but it hasn't appeared on the server yet."),
+                "{label}: confirmed create missing from list without editor must report pending status"
+            );
         }
     }
     #[test]

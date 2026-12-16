@@ -717,6 +717,7 @@ impl Workspace {
             .filter(|ed| ed.is_pending_create(account) && ed.pending_create_reconcile.is_some())
             .map(|ed| {
                 ed.reconcile_token = None;
+                ed.pending_create_missing_checks = 0;
                 (
                     ed.pending_create_needs_consent,
                     ed.pending_create_confirmed,
@@ -1443,6 +1444,7 @@ impl Workspace {
                         if let Some(ed) = self.server.editor.as_mut() {
                             ed.pending_create_needs_consent = true;
                             ed.reconcile_token = None;
+                            ed.pending_create_missing_checks = 0;
                             confirmed = ed.pending_create_confirmed;
                             ui.set_form_actions(strings(ed.editor_actions()));
                         }
@@ -1540,8 +1542,10 @@ impl Workspace {
                 }
                 return None;
             }
-            if let Some(cid) = created_id {
-                self.row_id = format!("{}/{cid}", header(account));
+            if same_context {
+                if let Some(cid) = created_id {
+                    self.row_id = format!("{}/{cid}", header(account));
+                }
             }
             let mut req = job(account, json!({"kind": "list"}));
             req["backgroundRefresh"] = json!(true);
@@ -1817,20 +1821,11 @@ impl Workspace {
         let was_created = data["created"] == true || created_id.is_some();
         if is_bg || !same_context {
             if data["rules"].is_array() {
-                let created_in_list = created_id.as_deref().and_then(|cid| {
-                    data["rules"]
-                        .as_array()
-                        .and_then(|rs| rs.iter().find(|r| rid(r) == cid))
-                        .map(|r| rid(r).to_owned())
-                });
                 self.server
                     .cache
                     .insert(account.into(), (std::time::Instant::now(), data));
                 if self.reconcile_pending_create(account, op_ref, ui) {
                     return None;
-                }
-                if let Some(new_id) = created_in_list {
-                    self.row_id = format!("{}/{new_id}", header(account));
                 }
                 self.repair_deleted_rule_selection(account);
                 if self.section == "Rules" && ui.get_form().is_empty() {
@@ -1875,6 +1870,7 @@ impl Workspace {
             }
         }
         let mut created_in_list = None;
+        let mut created_missing_no_editor = false;
         if was_created && !conflict {
             let pending_editor = self
                 .server
@@ -1898,14 +1894,17 @@ impl Workspace {
                             .map(|r| rid(r).to_owned())
                     })
                 };
-                if pending_editor.is_some() && created_in_list.is_none() {
-                    // Server confirmed create, but the immediate reload list was stale and omitted
-                    // the new rule: keep Save locked in confirmed pending-appearance state.
-                    self.server
-                        .cache
-                        .insert(account.into(), (std::time::Instant::now(), data));
-                    self.enter_confirmed_create_pending_appearance(created_id, ui);
-                    return None;
+                if created_in_list.is_none() {
+                    if pending_editor.is_some() {
+                        // Server confirmed create, but the immediate reload list was stale and omitted
+                        // the new rule: keep Save locked in confirmed pending-appearance state.
+                        self.server
+                            .cache
+                            .insert(account.into(), (std::time::Instant::now(), data));
+                        self.enter_confirmed_create_pending_appearance(created_id, ui);
+                        return None;
+                    }
+                    created_missing_no_editor = true;
                 }
             }
         }
@@ -1928,6 +1927,8 @@ impl Workspace {
         self.repair_deleted_rule_selection(account);
         ui.set_status(if conflict {
             tr(ui, "Changed elsewhere, reloaded").into()
+        } else if created_missing_no_editor {
+            tr(ui, "Rule created, but it hasn't appeared on the server yet.").into()
         } else {
             "".into()
         });

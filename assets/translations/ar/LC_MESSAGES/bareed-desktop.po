@@ -4769,6 +4769,9 @@ msgstr "تم إنشاء القاعدة. بانتظار ظهورها على ال�
 msgid "Rule created, but it hasn't appeared on the server yet. Refresh to check again."
 msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخادم بعد. حدّث للتحقق مرة أخرى."
 
+msgid "Rule created, but it hasn't appeared on the server yet."
+msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخادم بعد."
+
 msgid "Rule created, but Bareed couldn't refresh the server list. Try again."
 msgstr "تم إنشاء القاعدة، لكن تعذّر على بريد تحديث قائمة الخادم. حاول مرة أخرى."
 
