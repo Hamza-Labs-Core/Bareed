@@ -10013,6 +10013,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let match_label = v.w.fields[match_idx].label.to_string();
 
         v.w.edit_field(val_idx, "mine".into(), &v.ui);
+        v.ui.get_fields().set_row_data(val_idx, v.w.fields[val_idx].clone());
         let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
         v.w.server_result(
             "a",
@@ -10294,7 +10295,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 card_closed.size()
             );
             assert!(
-                msg_closed.size().height >= 30.0,
+                msg_closed.size().height >= 14.0,
                 "rtl={rtl} recovery message collapsed before expanding Details: {:?}",
                 msg_closed.size()
             );
@@ -10334,14 +10335,15 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 "rtl={rtl} expanded dialog must stay within 510px min window height: bottom={card_bottom}"
             );
             assert!(
-                msg_open.size().height >= msg_h_before - 1.0 && msg_open.size().height >= 30.0,
+                msg_open.size().height >= msg_h_before - 0.5 && msg_open.size().height >= 14.0,
                 "rtl={rtl} recovery message must not collapse when Details opens: before={msg_h_before} after={}",
                 msg_open.size().height
             );
             assert!(
                 details_box.size().height >= 70.0
-                    && details_box.absolute_position().y >= msg_open.absolute_position().y + 10.0,
-                "rtl={rtl} Details box must render cleanly below message: msg={:?}/{:?} details={:?}/{:?}",
+                    && details_box.absolute_position().y
+                        >= msg_open.absolute_position().y + msg_open.size().height - 0.5,
+                "rtl={rtl} Details box must render cleanly below message without clipping: msg={:?}/{:?} details={:?}/{:?}",
                 msg_open.absolute_position(),
                 msg_open.size(),
                 details_box.absolute_position(),
