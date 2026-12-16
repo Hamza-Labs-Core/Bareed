@@ -3758,10 +3758,12 @@ enum ProbeEligibility {
         target: EligibleTarget,
         authenticated_sender: String,
     },
-    Ineligible,
-    /// The stored record's From address is empty or no longer equals the
-    /// queued probe's address; drop the probe without caching or displaying art.
-    StaleSenderMismatch,
+    Ineligible {
+        folder_junk: bool,
+    },
+    /// The stored record's From address or physical folder no longer matches the
+    /// queued probe's context; drop the stale probe without caching or displaying art.
+    StaleContext,
 }
 
 pub struct Worker {
@@ -4598,10 +4600,10 @@ impl Worker {
                     target,
                     authenticated_sender,
                 } => (target, authenticated_sender),
-                ProbeEligibility::StaleSenderMismatch => {
+                ProbeEligibility::StaleContext => {
                     continue;
                 }
-                ProbeEligibility::Ineligible => {
+                ProbeEligibility::Ineligible { folder_junk } => {
                     if !is_probe_cancelled() {
                         let neg = ResolvedBimi {
                             status: BimiStatus::None,
@@ -4622,6 +4624,7 @@ impl Worker {
                             &on_ready,
                             vec![(probe, start_msg_stamp, probe_sender)],
                             &neg,
+                            folder_junk,
                         );
                     }
                     continue;
@@ -4666,6 +4669,9 @@ impl Worker {
                         .ok()
                         .is_some_and(|mut ud| ud.get(&d).is_some());
                     if is_bad {
+                        if let Ok(mut dc) = domain_cache.lock() {
+                            dc.remove(&target.cache_key);
+                        }
                         let _ = store.delete_bimi_cache(&target.cache_key);
                     } else {
                         Self::record_digest_cache_key(&digest_cache_keys, d, &target.cache_key);
@@ -4684,6 +4690,7 @@ impl Worker {
                         &on_ready,
                         vec![(probe, start_msg_stamp, authenticated_sender)],
                         &resolved,
+                        false,
                     );
                 }
                 continue;
@@ -4809,6 +4816,7 @@ impl Worker {
                     &on_ready,
                     waiters,
                     &resolved,
+                    false,
                 );
             }
         }
@@ -4817,13 +4825,44 @@ impl Worker {
     fn probe_eligibility(store: &Store, probe: &RowProbe) -> ProbeEligibility {
         let probe_sender = probe.sender_address.trim().to_ascii_lowercase();
         if probe_sender.is_empty() {
-            return ProbeEligibility::StaleSenderMismatch;
+            return ProbeEligibility::StaleContext;
         }
         let Ok(rec) = store.record(&probe.account, "Mail", &probe.message_id) else {
-            return ProbeEligibility::Ineligible;
+            return ProbeEligibility::Ineligible { folder_junk: false };
         };
         let Some(map) = rec.as_object() else {
-            return ProbeEligibility::Ineligible;
+            return ProbeEligibility::Ineligible { folder_junk: false };
+        };
+        let stored_folder = map
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let probe_folder = probe.folder.trim();
+        let folder_changed = !stored_folder.is_empty()
+            && !probe_folder.is_empty()
+            && stored_folder != probe_folder;
+        let eff_folder = if !stored_folder.is_empty() {
+            stored_folder
+        } else {
+            probe_folder
+        };
+        // Resolve the stored folder's CURRENT role from Store instead of trusting
+        // the queued probe's potentially stale folder_role/folder_name (e.g. a
+        // message moved from Inbox to an opaque Graph Junk folder before dequeue).
+        let resolved_role = store
+            .folder_role(&probe.account, eff_folder)
+            .ok()
+            .flatten();
+        let eff_role: &str = match resolved_role.as_deref() {
+            Some(r) if !r.is_empty() => r,
+            _ if !folder_changed => probe.folder_role.as_str(),
+            _ => "",
+        };
+        let eff_folder_name: &str = if folder_changed {
+            ""
+        } else {
+            probe.folder_name.as_str()
         };
         let html = map
             .get("pictureHtml")
@@ -4833,7 +4872,7 @@ impl Worker {
         let mut policy = policy_input_from_map(
             &probe.account,
             map,
-            Some(&probe.folder_role),
+            Some(eff_role),
             probe.provider,
             html,
         );
@@ -4842,19 +4881,29 @@ impl Worker {
         // and cache B's artwork under A.
         let stored_sender = policy.sender.trim().to_ascii_lowercase();
         if stored_sender.is_empty() || stored_sender != probe_sender {
-            return ProbeEligibility::StaleSenderMismatch;
+            return ProbeEligibility::StaleContext;
         }
         policy.sender = stored_sender.clone();
         if policy.folder.is_empty() {
             policy.folder = probe.folder.clone();
         }
         if is_bimi_junk_folder(
-            &policy.folder,
-            &probe.folder_name,
-            &probe.folder_role,
+            eff_folder,
+            eff_folder_name,
+            eff_role,
             probe.provider,
         ) {
-            return ProbeEligibility::Ineligible;
+            return ProbeEligibility::Ineligible { folder_junk: true };
+        }
+        // Reject stale non-virtual folder context (e.g. probe queued for Inbox
+        // after message moved to another folder whose role/name differs).
+        let probe_is_virtual = probe_folder.starts_with('@')
+            || matches!(
+                probe.folder_role.trim().to_ascii_lowercase().as_str(),
+                "starred" | "flagged" | "all" | "snoozed"
+            );
+        if folder_changed && !probe_is_virtual {
+            return ProbeEligibility::StaleContext;
         }
         policy.trusted_auth_host = store
             .trusted_auth_host(&probe.account)
@@ -4913,7 +4962,7 @@ impl Worker {
                 target,
                 authenticated_sender: stored_sender,
             },
-            None => ProbeEligibility::Ineligible,
+            None => ProbeEligibility::Ineligible { folder_junk: false },
         }
     }
 
@@ -4928,6 +4977,7 @@ impl Worker {
         on_ready: &Arc<dyn Fn(Vec<UiLogoUpdate>, u64) + Send + Sync>,
         probes: Vec<(RowProbe, u64, String)>,
         resolved: &ResolvedBimi,
+        force_folder_junk: bool,
     ) {
         if is_cancelled() {
             return;
@@ -4985,12 +5035,13 @@ impl Worker {
                 {
                     continue;
                 }
-                let probe_junk = is_bimi_junk_folder(
-                    &p.folder,
-                    &p.folder_name,
-                    &p.folder_role,
-                    p.provider,
-                );
+                let probe_junk = force_folder_junk
+                    || is_bimi_junk_folder(
+                        &p.folder,
+                        &p.folder_name,
+                        &p.folder_role,
+                        p.provider,
+                    );
                 let had_positive = mc
                     .get(&(p.account.clone(), p.message_id.clone()))
                     .is_some_and(|prev| prev.rgba_png.is_some());
@@ -17641,5 +17692,1019 @@ mod tests {
         );
 
         ui.hide().unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 15 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r15_1_queued_inbox_probe_moved_to_opaque_graph_junk_never_verifies() {
+        use crate::Desktop;
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R15GraphJunkMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r15-1";
+        let opaque_junk_id = "AAMkAGI2TG93AAA=";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@outlook.com",
+                    "provider": "outlook",
+                    "folders": [
+                        { "id": "INBOX", "name": "Inbox", "role": "inbox" },
+                        { "id": opaque_junk_id, "name": "Junk Email", "role": "junk" }
+                    ]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-move-junk",
+                serde_json::json!({
+                    "id": "m-move-junk",
+                    "remote": "rem-mj",
+                    "folder": "INBOX",
+                    "subject": "Invoice",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mail.protection.outlook.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            1501,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                server.url("/acme.pem")
+            ),
+            86400,
+        );
+
+        let batches: Arc<Mutex<Vec<(Vec<UiLogoUpdate>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = batches.clone();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            Arc::new(DualServer(server.clone(), crl_server)),
+            anchors,
+            Arc::new(move |u, g| batches_cb.lock().unwrap().push((u, g))),
+        ));
+
+        // 1. Pause worker dequeue and queue an Inbox probe BEFORE the move.
+        worker.set_test_pause_dequeue(true);
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-move-junk".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Microsoft,
+            sender_address: "a@acme.example".into(),
+        }]);
+
+        // 2. Move the message to the opaque Graph Junk folder BEFORE dequeue
+        //    (without setting `isJunk: true` on the record).
+        let moved = store
+            .move_sender_mail(
+                acct,
+                "a@acme.example",
+                &["m-move-junk".into()],
+                "INBOX",
+                opaque_junk_id,
+            )
+            .unwrap();
+        assert_eq!(moved, 1);
+        let stored_after = store.record(acct, "Mail", "m-move-junk").unwrap();
+        assert_eq!(stored_after["folder"], opaque_junk_id);
+        assert!(stored_after.get("isJunk").is_none());
+
+        // 3. Unpause worker and wait for the queued Inbox probe to finish.
+        worker.set_test_pause_dequeue(false);
+        assert!(worker.wait_processed_at_least(1, Duration::from_secs(3)));
+
+        // 4. Worker must NEVER have fetched or cached a positive logo, and delivering
+        //    any emitted batches to a still-visible Inbox row + reader shows no logo.
+        assert_eq!(
+            server.fetch_count(),
+            0,
+            "moved-to-opaque-Junk probe must not fetch VMC certificate"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-move-junk", "a@acme.example")
+                .is_none(),
+            "moved-to-opaque-Junk message must not have a positive cache entry"
+        );
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@outlook.com".into(),
+            provider: "outlook".into(),
+            receiving_provider: ReceivingProvider::Microsoft,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                (opaque_junk_id.into(), "Junk Email".into(), "junk".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+        let stale_inbox_entry = crate::store::Entry {
+            id: "m-move-junk".into(),
+            title: "Invoice".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            ..Default::default()
+        };
+        let stale_inbox_json = serde_json::json!({
+            "id": "m-move-junk",
+            "folder": "INBOX",
+            "subject": "Invoice",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+        ws.present(vec![stale_inbox_entry], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, stale_inbox_json, &ui).unwrap();
+
+        let emitted: Vec<_> = batches.lock().unwrap().drain(..).collect();
+        for (u, g) in emitted {
+            assert!(
+                u.iter().all(|upd| upd.rgba_png.is_none()),
+                "moved-to-opaque-Junk probe must never emit a positive UiLogoUpdate"
+            );
+            ws.apply_bimi_updates(u, g, &ui);
+        }
+        assert!(
+            !ui.get_rows().row_data(0).unwrap().has_logo
+                && !ui.get_rows().row_data(0).unwrap().verified,
+            "still-visible Inbox row must not display a verified logo after move to opaque Junk"
+        );
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "reading pane must not display a verified logo after move to opaque Junk"
+        );
+    }
+
+    #[test]
+    fn tdd_r15_2_cold_cache_thread_pick_resolves_offlist_member_and_clears_on_delete() {
+        use crate::Desktop;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R15ColdThreadMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r15-2";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@gmail.com",
+                    "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [
+                        { "id": "INBOX", "name": "Inbox", "role": "inbox" },
+                        { "id": "JUNK", "name": "Spam", "role": "junk" }
+                    ]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-head-cold",
+                serde_json::json!({
+                    "id": "m-head-cold",
+                    "remote": "rem-head-cold",
+                    "folder": "INBOX",
+                    "subject": "Thread",
+                    "from": { "emailAddress": { "name": "Other", "address": "o@other.example" } },
+                    "receivedDateTime": "2026-12-10T11:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                }),
+                &[],
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-older-cold",
+                serde_json::json!({
+                    "id": "m-older-cold",
+                    "remote": "rem-older-cold",
+                    "folder": "INBOX",
+                    "subject": "Thread",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+        store
+            .bind_remote_for_test(acct, "rem-older-cold", "m-older-cold")
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-junk-cold",
+                serde_json::json!({
+                    "id": "m-junk-cold",
+                    "remote": "rem-junk-cold",
+                    "folder": "JUNK",
+                    "subject": "Thread",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T09:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            1502,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                server.url("/acme.pem")
+            ),
+            86400,
+        );
+
+        let batches: Arc<Mutex<Vec<(Vec<UiLogoUpdate>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = batches.clone();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            Arc::new(DualServer(server, crl_server)),
+            anchors,
+            Arc::new(move |u, g| batches_cb.lock().unwrap().push((u, g))),
+        ));
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("JUNK".into(), "Spam".into(), "junk".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let head_entry = crate::store::Entry {
+            id: "m-head-cold".into(),
+            title: "Thread".into(),
+            subtitle: "Other".into(),
+            address: "o@other.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-cold".into(),
+            count: 3,
+            child: false,
+            mixed_senders: true,
+            ..Default::default()
+        };
+        let thread_items = serde_json::json!([
+            { "id": "m-head-cold", "sender": "Other", "date": "2026-12-10T11:00:00Z", "folder": "INBOX", "text": "Latest", "read": true },
+            { "id": "m-older-cold", "sender": "Acme", "date": "2026-12-10T10:00:00Z", "folder": "INBOX", "text": "Earlier", "read": true },
+            { "id": "m-junk-cold", "sender": "Acme", "date": "2026-12-10T09:00:00Z", "folder": "JUNK", "text": "Junk", "read": true }
+        ]);
+        let head_json = serde_json::json!({
+            "id": "m-head-cold",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Other", "address": "o@other.example" } },
+            "body": "Latest",
+            "receivedDateTime": "2026-12-10T11:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+        let older_json = serde_json::json!({
+            "id": "m-older-cold",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Earlier",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+        let junk_older_json = serde_json::json!({
+            "id": "m-junk-cold",
+            "folder": "JUNK",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Junk",
+            "receivedDateTime": "2026-12-10T09:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+
+        // 1. Open head row on a completely cold cache, then thread_pick `m-older-cold`.
+        ws.present(vec![head_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, head_json, &ui).unwrap();
+        ws.thread_pick(1, &ui).unwrap();
+        ws.show_detail(0, older_json.clone(), &ui).unwrap();
+        assert_eq!(ws.selected_id(), "m-older-cold");
+
+        // Wait for the reader-enqueued probe for `m-older-cold` to resolve via mock DNS/HTTPS.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut resolved_older = false;
+        while std::time::Instant::now() < deadline && !resolved_older {
+            let drained: Vec<_> = batches.lock().unwrap().drain(..).collect();
+            for (u, g) in drained {
+                if u.iter().any(|upd| upd.message_id == "m-older-cold" && upd.rgba_png.is_some()) {
+                    resolved_older = true;
+                }
+                ws.apply_bimi_updates(u, g, &ui);
+            }
+            if !resolved_older {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        assert!(
+            resolved_older,
+            "cold-cache thread_pick must enqueue and resolve a reader probe for the off-list member"
+        );
+        assert!(
+            ui.get_sender_has_logo()
+                && ui.get_sender_verified()
+                && ui.get_sender_verified_org().as_str() == "Acme Corp",
+            "reading pane must display resolved verified logo for off-list conversation member"
+        );
+
+        // 2. `reprobe_bimi_message` must also enqueue a probe for the off-list selected member.
+        worker.invalidate_affected_messages(acct, &["m-older-cold".into()]);
+        let enq_before = worker.enqueued_probe_count();
+        ws.reprobe_bimi_message(acct, "m-older-cold", &ui);
+        assert!(
+            worker.enqueued_probe_count() > enq_before,
+            "reprobe_bimi_message must enqueue probe for off-list conversation detail"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline
+            && worker
+                .cached_for_message_with_sender(acct, "m-older-cold", "a@acme.example")
+                .is_none()
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        for (u, g) in batches.lock().unwrap().drain(..) {
+            ws.apply_bimi_updates(u, g, &ui);
+        }
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // 3. Opening a Junk-folder off-list member must still obey the Junk gate (no probe/logo).
+        let enq_before_junk = worker.enqueued_probe_count();
+        ws.thread_pick(2, &ui).unwrap();
+        ws.show_detail(0, junk_older_json, &ui).unwrap();
+        assert_eq!(ws.selected_id(), "m-junk-cold");
+        assert_eq!(
+            worker.enqueued_probe_count(),
+            enq_before_junk,
+            "Junk-folder off-list conversation member must not enqueue a BIMI probe"
+        );
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+
+        // 4. Re-select `m-older-cold`, then delete it in Store -> badge clears immediately.
+        ws.thread_pick(1, &ui).unwrap();
+        ws.show_detail(0, older_json, &ui).unwrap();
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        store.remove_remote(acct, "INBOX", "rem-older-cold").unwrap();
+        ws.present(vec![head_entry], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_sender_has_logo()
+                && !ui.get_sender_verified()
+                && ui.get_sender_verified_org().is_empty(),
+            "deleting resolved off-list conversation member in Store must clear reader badge"
+        );
+    }
+
+    #[test]
+    fn tdd_r15_3_thread_picked_message_retains_badge_during_conversation_toggle() {
+        use crate::Desktop;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r15-3";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        worker.set_test_pause_dequeue(true);
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        let exp = now + 3600;
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            for id in ["m-head-t", "m-older-t"] {
+                mc.insert(
+                    (acct.into(), id.into()),
+                    CachedUiLogo {
+                        png_digest: png_digest(&png),
+                        rgba_png: Some(png.clone()),
+                        verified: true,
+                        verified_org: "Acme Corp".into(),
+                        sender_address: "a@acme.example".into(),
+                        folder_junk: false,
+                        expires_at: exp,
+                        invalidation_gen: worker.invalidation_generation(),
+                        policy_epoch: store.bimi_policy_epoch(),
+                        message_stamp: store.bimi_effective_stamp(acct, id, "a@acme.example"),
+                    },
+                );
+            }
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let head_entry = crate::store::Entry {
+            id: "m-head-t".into(),
+            title: "Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-tog-offlist".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        };
+        let thread_items = serde_json::json!([
+            { "id": "m-head-t", "sender": "Acme", "date": "2026-12-10T11:00:00Z", "folder": "INBOX", "text": "Latest", "read": true },
+            { "id": "m-older-t", "sender": "Acme", "date": "2026-12-10T10:00:00Z", "folder": "INBOX", "text": "Earlier", "read": true }
+        ]);
+        let head_json = serde_json::json!({
+            "id": "m-head-t",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Latest",
+            "receivedDateTime": "2026-12-10T11:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+        let older_json = serde_json::json!({
+            "id": "m-older-t",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Earlier",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+
+        ws.present(vec![head_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, head_json, &ui).unwrap();
+        ws.thread_pick(1, &ui).unwrap();
+        ws.show_detail(0, older_json, &ui).unwrap();
+        assert_eq!(ws.selected_id(), "m-older-t");
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // Toggle the conversation row (`again == true` -> `selected_id` becomes empty
+        // while `bimi_detail_shown` holds off-list `m-older-t`).
+        ws.pick(0, &ui).unwrap();
+        assert!(ws.selected_id().is_empty());
+
+        // 1. `present()` with collapsed `[head_entry]` MUST retain `m-older-t`'s badge.
+        ws.present(vec![head_entry], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "thread-picked message must retain its verified badge on present during conversation toggle"
+        );
+
+        // 2. Async delivery during the toggle MUST also retain `m-older-t`'s badge.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-older-t".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-older-t", "a@acme.example"),
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "thread-picked message must retain its verified badge on async delivery during toggle"
+        );
+
+        // 3. Removing the conversation from `entries` clears the toggled badge immediately.
+        ws.present(vec![], vec![mk_acct()], vec![], (0, 0), &ui).unwrap();
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+    }
+
+    #[test]
+    fn tdd_r15_4_bulk_prune_over_16k_does_not_wipe_unrelated_cached_logos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r15-4";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@gmail.com",
+                    "provider": "imap",
+                    "folders": [
+                        { "id": "INBOX", "name": "Inbox", "role": "inbox" },
+                        { "id": "ARCHIVE", "name": "Archive", "role": "archive" }
+                    ]
+                }),
+            )
+            .unwrap();
+
+        // Ingest 16,500 Archive messages + 1 Inbox message.
+        let mut bulk: Vec<(String, serde_json::Value)> = Vec::with_capacity(16_501);
+        for i in 0..16_500usize {
+            let id = format!("m-arch-{i}");
+            bulk.push((
+                id,
+                serde_json::json!({
+                    "folder": "ARCHIVE",
+                    "remote": format!("r-arch-{i}"),
+                    "subject": "Old",
+                    "from": { "emailAddress": { "name": "Old", "address": "old@archive.example" } },
+                    "receivedDateTime": "2026-01-01T00:00:00Z"
+                }),
+            ));
+        }
+        bulk.push((
+            "m-inbox-keep".into(),
+            serde_json::json!({
+                "folder": "INBOX",
+                "remote": "r-inbox-keep",
+                "subject": "Important",
+                "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                "receivedDateTime": "2026-12-10T10:00:00Z"
+            }),
+        ));
+        store.ingest_many(acct, bulk).unwrap();
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let exp = now_unix_secs() + 3600;
+        let epoch_before = store.bimi_policy_epoch();
+
+        // Observe and cache ONE unrelated Inbox message AND ONE Archive message (`m-arch-42`).
+        let inbox_stamp = store.bimi_effective_stamp(acct, "m-inbox-keep", "a@acme.example");
+        let arch_obs_stamp = store.bimi_effective_stamp(acct, "m-arch-42", "old@archive.example");
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-inbox-keep".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: epoch_before,
+                    message_stamp: inbox_stamp,
+                },
+            );
+            mc.insert(
+                (acct.into(), "m-arch-42".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Old Corp".into(),
+                    sender_address: "old@archive.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: epoch_before,
+                    message_stamp: arch_obs_stamp,
+                },
+            );
+        }
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-inbox-keep", "a@acme.example")
+            .is_some());
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-arch-42", "old@archive.example")
+            .is_some());
+
+        // Prune all 16,500 Archive messages (>16,384 stamp cap).
+        store.prune(acct, "ARCHIVE", &HashSet::new()).unwrap();
+
+        assert_eq!(
+            store.bimi_policy_epoch(),
+            epoch_before,
+            "bulk prune of >16k unobserved messages must not overflow and bump bimi_policy_epoch"
+        );
+        assert!(
+            store.bimi_message_stamp_count() <= 16,
+            "bulk prune must only stamp BIMI-observed messages, got {} stamps",
+            store.bimi_message_stamp_count()
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-inbox-keep", "a@acme.example")
+                .is_some(),
+            "unrelated cached Inbox logo must survive a >16k Archive prune"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-arch-42", "old@archive.example")
+                .is_none(),
+            "observed Archive message deleted during bulk prune must still be invalidated"
+        );
+    }
+
+    #[test]
+    fn tdd_r15_5_known_bad_digest_removed_from_domain_cache_on_fast_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r15-5";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@gmail.com",
+                    "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [{ "id": "INBOX", "name": "Inbox", "role": "inbox" }]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-bad-fast",
+                serde_json::json!({
+                    "id": "m-bad-fast",
+                    "remote": "rem-bad-fast",
+                    "folder": "INBOX",
+                    "subject": "Order",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let corrupt = b"corrupt-fast-path-png-r15".to_vec();
+        let digest = png_digest(&corrupt);
+        let cache_key = "acme.example|default|org";
+        let bad_resolved = ResolvedBimi {
+            status: BimiStatus::Ok,
+            rgba_png: Some(corrupt),
+            verified: true,
+            mark_kind: MarkKind::Vmc,
+            verified_org: "Acme Corp".into(),
+            expires_at: now_unix_secs() + 3600,
+        };
+
+        // Seed corrupt entry directly into BOTH `domain_cache` and persisted `bimi_cache`
+        // while `undecodable_digests` already knows `digest` is bad (simulating fast-path race).
+        store
+            .put_bimi_cache(cache_key, &serde_json::to_value(&bad_resolved).unwrap())
+            .unwrap();
+        worker
+            .domain_cache
+            .lock()
+            .unwrap()
+            .insert(cache_key.to_owned(), bad_resolved);
+        worker
+            .undecodable_digests
+            .lock()
+            .unwrap()
+            .insert(digest, ());
+
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-bad-fast".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+        assert!(worker.wait_processed_at_least(1, Duration::from_secs(3)));
+
+        assert!(
+            worker
+                .domain_cache
+                .lock()
+                .unwrap()
+                .get(&cache_key.to_owned())
+                .is_none(),
+            "known-bad digest must be removed from domain_cache on the mem_hit fast path"
+        );
+        assert!(
+            store.get_bimi_cache(cache_key).unwrap().is_none(),
+            "known-bad digest must also be deleted from persisted bimi_cache on the fast path"
+        );
+    }
+
+    #[test]
+    fn tdd_r15_6_keyboard_focus_reveals_and_dismisses_verified_tooltip_en_and_ar() {
+        use crate::{Desktop, Row, Tips};
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle, ModelRc,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+
+        let cases = [
+            (
+                crate::i18n::Lang::En,
+                false,
+                "Acme Row",
+                "Verified brand: Acme Row",
+                "Beta Reader",
+                "Verified brand: Beta Reader",
+            ),
+            (
+                crate::i18n::Lang::Ar,
+                true,
+                "شركة أكمي الدولية",
+                "علامة تجارية موثّقة: شركة أكمي الدولية",
+                "مؤسسة بيتا للتقنية",
+                "علامة تجارية موثّقة: مؤسسة بيتا للتقنية",
+            ),
+        ];
+
+        for (lang, rtl, row_org, want_row_tip, reader_org, want_reader_tip) in cases {
+            let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+            let ui = Desktop::new().unwrap();
+            crate::i18n::apply_ui_lang(&ui);
+            ui.global::<Tips>().invoke_dismiss();
+            ui.set_rtl(rtl);
+            ui.global::<crate::Dir>().set_rtl(rtl);
+            ui.set_profile_loaded(true);
+            ui.set_show_folders(true);
+            ui.set_has_account(true);
+            ui.set_mode("Mail".into());
+            ui.set_heading("Inbox".into());
+            ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+            ui.set_show_sender_logos(true);
+
+            let rm = std::rc::Rc::new(slint::VecModel::from(vec![Row {
+                title: "Statement".into(),
+                subtitle: "Acme".into(),
+                meta: "10:00".into(),
+                unread: false,
+                preview: "Preview".into(),
+                count: 1,
+                child: false,
+                expanded: false,
+                chips: crate::workspace::model(vec![]),
+                initials: "AC".into(),
+                avatar_hue: 0,
+                logo: img.clone(),
+                has_logo: true,
+                verified: true,
+                verified_org: row_org.into(),
+            }]));
+            ui.set_rows(ModelRc::from(rm));
+            ui.set_picked(0);
+            ui.set_subject("Statement".into());
+            ui.set_sender("Beta".into());
+            ui.set_info("b@beta.example".into());
+            ui.set_sender_initials("BE".into());
+            ui.set_sender_logo(img.clone());
+            ui.set_sender_has_logo(true);
+            ui.set_sender_verified(true);
+            ui.set_sender_verified_org(reader_org.into());
+
+            ui.show().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+            update_timers_and_animations();
+
+            let press = |key: Key| {
+                let text: slint::SharedString = key.into();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            };
+            let tab_until_tip = |want: &str| -> bool {
+                for _ in 0..120 {
+                    press(Key::Tab);
+                    mock_elapsed_time(Duration::from_millis(1));
+                    mock_elapsed_time(Duration::from_millis(300));
+                    update_timers_and_animations();
+                    if ui.global::<Tips>().get_message().as_str() == want {
+                        return true;
+                    }
+                }
+                false
+            };
+
+            // 1. Keyboard-only Tab reaches verified row -> reveals org tooltip -> Escape dismisses.
+            assert!(
+                tab_until_tip(want_row_tip),
+                "{lang:?}: keyboard Tab must reveal row verified tooltip {want_row_tip:?}"
+            );
+            press(Key::Escape);
+            update_timers_and_animations();
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: Escape must dismiss keyboard-focused row verified tooltip"
+            );
+
+            // 2. Keyboard-only Tab reaches verified reader header -> reveals org tooltip -> Escape dismisses.
+            assert!(
+                tab_until_tip(want_reader_tip),
+                "{lang:?}: keyboard Tab must reveal reader header verified tooltip {want_reader_tip:?}"
+            );
+            press(Key::Escape);
+            update_timers_and_animations();
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: Escape must dismiss keyboard-focused reader verified tooltip"
+            );
+
+            // 3. Tabbing back to row then Tabbing away (focus loss, NO Escape) dismisses immediately.
+            assert!(
+                tab_until_tip(want_row_tip),
+                "{lang:?}: keyboard Tab must reach row verified tooltip on second pass"
+            );
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            update_timers_and_animations();
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: focus loss (Tab away) must dismiss row verified tooltip immediately"
+            );
+
+            // 4. Tabbing to reader header then Tabbing away (focus loss, NO Escape) dismisses immediately.
+            assert!(
+                tab_until_tip(want_reader_tip),
+                "{lang:?}: keyboard Tab must reach reader verified tooltip on second pass"
+            );
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            update_timers_and_animations();
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: focus loss (Tab away) must dismiss reader verified tooltip immediately"
+            );
+
+            ui.hide().unwrap();
+        }
     }
 }

@@ -79,12 +79,14 @@ component SenderAvatar inherits Rectangle {
 }
 component VerifiedBadge inherits Rectangle {
     in property <bool> shown: true;
+    in property <bool> focused: false;
     in property <int> badge-kind: 1;
     in property <string> org;
     in property <length> badge-size: 14px;
     in property <color> ring-color: Colors.paper;
     callback clicked;
     property <int> tip-req: -1;
+    property <bool> tip-active: badge-hit.has-hover || root.focused;
     property <string> tip-text: root.org != "" ? @tr("Verified brand: {}", root.org) : @tr("Verified sender");
     visible: root.shown;
     width: badge-size;
@@ -106,18 +108,27 @@ component VerifiedBadge inherits Rectangle {
     changed shown => {
         if (!root.shown) {
             root.cancel-tip();
+        } else if (root.focused && !badge-hit.has-hover) {
+            root.schedule-tip();
+        }
+    }
+    changed focused => {
+        if (root.focused && root.shown && !badge-hit.has-hover) {
+            root.schedule-tip();
+        } else if (!root.focused && !badge-hit.has-hover) {
+            root.cancel-tip();
         }
     }
     changed tip-text => {
-        if (root.shown && root.tip-req == Tips.generation && Tips.message != "" && badge-hit.has-hover) {
+        if (root.shown && root.tip-req == Tips.generation && Tips.message != "" && root.tip-active) {
             Tips.message = root.tip-text;
         }
     }
     tip-delay := Timer {
         interval: 250ms;
-        running: root.shown && root.tip-req == Tips.generation && Tips.message == "" && badge-hit.has-hover;
+        running: root.shown && root.tip-req == Tips.generation && Tips.message == "" && root.tip-active;
         triggered => {
-            if (root.shown && root.tip-req == Tips.generation && badge-hit.has-hover) {
+            if (root.shown && root.tip-req == Tips.generation && root.tip-active) {
                 Tips.badge-kind = root.badge-kind;
                 Tips.message = root.tip-text;
                 Tips.center = root.absolute-position.x + root.width / 2;
@@ -140,7 +151,7 @@ component VerifiedBadge inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { Tips.dismiss(); root.clicked(); }
         changed has-hover => {
-            if (self.has-hover && root.shown) { root.schedule-tip(); } else { root.cancel-tip(); }
+            if (self.has-hover && root.shown) { root.schedule-tip(); } else if (!self.has-hover && !root.focused) { root.cancel-tip(); }
         }
     }
 }
@@ -1245,6 +1256,14 @@ export component Desktop inherits Window {
                         VerticalLayout { alignment:start;
                             for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px)) + (r.chips.length > 0 ? (Dir.rtl ? 26px : 22px) : 0px)) : (Dir.rtl ? 68px : 60px);background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
+                                row-keys := FocusScope {
+                                    enabled: root.mode == "Mail";
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Escape) { Tips.dismiss(); }
+                                        if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); shortcuts.focus(); root.select-row(i); return accept; }
+                                        return reject;
+                                    }
+                                }
                                 rh:=TouchArea{mouse-cursor:pointer;clicked=>{shortcuts.focus();root.select-row(i);}}
                                 FlexboxLayout {
                                     flex-direction: Dir.row;
@@ -1269,6 +1288,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: r.verified;
+                                            focused: row-keys.has-focus;
                                             badge-kind: 1;
                                             x: Dir.rtl ? 0px : parent.width - self.width;
                                             y: (r.child ? 28px : 34px) - self.height;
@@ -1884,6 +1904,18 @@ export component Desktop inherits Window {
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
                             Rectangle { border-radius:6px; background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
+                                reader-hdr-keys := FocusScope {
+                                    enabled: root.mode == "Mail" && root.sender != "";
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Escape) { Tips.dismiss(); }
+                                        if ((e.text == Key.Return || e.text == " ") && root.thread-focus >= 0) {
+                                            Tips.dismiss();
+                                            root.thread-pick(root.thread-focus);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
                                 fold := TouchArea { enabled:root.thread-focus >= 0; mouse-cursor:root.thread-focus >= 0 ? pointer : default;
                                     clicked => { root.thread-pick(root.thread-focus); } }
                                 HorizontalLayout { spacing: 10px; alignment: stretch;
@@ -1903,6 +1935,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: root.sender-verified;
+                                            focused: reader-hdr-keys.has-focus;
                                             badge-kind: 2;
                                             x: parent.width - self.width;
                                             y: parent.height - self.height;
@@ -1954,6 +1987,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: root.sender-verified;
+                                            focused: reader-hdr-keys.has-focus;
                                             badge-kind: 2;
                                             x: 0px;
                                             y: parent.height - self.height;

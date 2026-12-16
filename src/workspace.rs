@@ -5421,25 +5421,28 @@ impl Workspace {
         };
         Some(Ok((entry.address.clone(), live_folder.to_owned())))
     }
-    /// True only when `self.selected_id` is an intentionally off-list non-row
+    /// True only when `message_id` is an intentionally off-list non-row
     /// member of an active conversation whose conversation is still represented
     /// in `entries` (e.g. opened via `thread_pick` from a collapsed thread).
     /// Returns `false` for a standalone or head message that was removed from `entries`.
-    fn is_offlist_conversation_detail(&self, acct: &str, entries: &[Entry]) -> bool {
+    fn is_offlist_conversation_message(&self, acct: &str, message_id: &str, entries: &[Entry]) -> bool {
         if acct != self.current().id
-            || self.selected_id.is_empty()
+            || message_id.is_empty()
             || self.thread_tag.is_empty()
-            || self.row_id == self.selected_id
+            || self.row_id == message_id
             || self.thread.len() <= 1
         {
             return false;
         }
-        self.thread.iter().any(|m| val(m, "/id") == self.selected_id)
+        self.thread.iter().any(|m| val(m, "/id") == message_id)
             && entries.iter().any(|e| {
                 !e.conversation.is_empty()
                     && e.conversation == self.thread_tag
-                    && e.id != self.selected_id
+                    && e.id != message_id
             })
+    }
+    fn is_offlist_conversation_detail(&self, acct: &str, entries: &[Entry]) -> bool {
+        self.is_offlist_conversation_message(acct, &self.selected_id, entries)
     }
     /// Reconciles the displayed reading-pane badge against live `entries`
     /// metadata (folder, sender, presence) and the worker cache during
@@ -5502,6 +5505,16 @@ impl Workspace {
                     &d.message_id,
                     &live_folder,
                     &live_addr,
+                    false,
+                    ui,
+                );
+            }
+            None if self.is_offlist_conversation_message(&d.account, &d.message_id, entries) => {
+                self.sync_detail_bimi_from_cache_for(
+                    &d.account,
+                    &d.message_id,
+                    &d.folder,
+                    &d.sender_address,
                     false,
                     ui,
                 );
@@ -5776,6 +5789,73 @@ impl Workspace {
             self.reprobe_bimi_message(account, &sel_id, ui);
         }
     }
+    fn build_detail_bimi_probe(
+        &self,
+        acct_id: &str,
+        message_id: &str,
+        folder: &str,
+        sender_address: &str,
+    ) -> Option<crate::bimi::RowProbe> {
+        if message_id.is_empty() || sender_address.trim().is_empty() {
+            return None;
+        }
+        let acct = self.accounts.iter().find(|a| a.id == acct_id)?;
+        if acct.id.is_empty() || acct.provider == "local" {
+            return None;
+        }
+        let eff_folder = if folder.is_empty() {
+            if acct_id == self.current().id {
+                self.folder.as_str()
+            } else {
+                ""
+            }
+        } else {
+            folder
+        };
+        if !self.bimi_ui_allows_message(acct_id, eff_folder, sender_address) {
+            return None;
+        }
+        let (folder_name, folder_role) = acct
+            .folders
+            .iter()
+            .find(|(fid, _, _, _)| fid == eff_folder)
+            .map(|(_, name, role, _)| (name.clone(), role.clone()))
+            .unwrap_or_default();
+        let provider = if acct.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            acct.receiving_provider
+        } else {
+            crate::pictures::ReceivingProvider::from_account_config(&json!({
+                "provider": acct.provider
+            }))
+        };
+        Some(crate::bimi::RowProbe {
+            account: acct.id.clone(),
+            message_id: message_id.to_owned(),
+            folder: eff_folder.to_owned(),
+            folder_name,
+            folder_role,
+            provider,
+            sender_address: sender_address.to_owned(),
+        })
+    }
+    fn enqueue_detail_bimi_probe(
+        &self,
+        acct_id: &str,
+        message_id: &str,
+        folder: &str,
+        sender_address: &str,
+        ui: &Desktop,
+    ) {
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let Some(worker) = &self.bimi else { return };
+        if let Some(probe) =
+            self.build_detail_bimi_probe(acct_id, message_id, folder, sender_address)
+        {
+            worker.enqueue(vec![probe]);
+        }
+    }
     pub fn reprobe_bimi_message(&mut self, account: &str, message_id: &str, ui: &Desktop) {
         if !ui.get_show_sender_logos() || self.section != "Mail" {
             return;
@@ -5785,29 +5865,37 @@ impl Workspace {
         if acct.id != account || acct.provider == "local" {
             return;
         }
-        let Some(entry) = self.entries.iter().find(|e| e.id == message_id) else {
+        if let Some(entry) = self.entries.iter().find(|e| e.id == message_id) {
+            let folder = if entry.folder.is_empty() {
+                self.folder.clone()
+            } else {
+                entry.folder.clone()
+            };
+            let (folder_name, folder_role) = acct
+                .folders
+                .iter()
+                .find(|(fid, _, _, _)| fid == &folder)
+                .map(|(_, name, role, _)| (name.clone(), role.clone()))
+                .unwrap_or_default();
+            worker.enqueue(vec![crate::bimi::RowProbe {
+                account: acct.id.clone(),
+                message_id: entry.id.clone(),
+                folder,
+                folder_name,
+                folder_role,
+                provider: self.receiving_provider(),
+                sender_address: entry.address.clone(),
+            }]);
             return;
-        };
-        let folder = if entry.folder.is_empty() {
-            self.folder.clone()
-        } else {
-            entry.folder.clone()
-        };
-        let (folder_name, folder_role) = acct
-            .folders
-            .iter()
-            .find(|(fid, _, _, _)| fid == &folder)
-            .map(|(_, name, role, _)| (name.clone(), role.clone()))
-            .unwrap_or_default();
-        worker.enqueue(vec![crate::bimi::RowProbe {
-            account: acct.id.clone(),
-            message_id: entry.id.clone(),
-            folder,
-            folder_name,
-            folder_role,
-            provider: self.receiving_provider(),
-            sender_address: entry.address.clone(),
-        }]);
+        }
+        if message_id == self.selected_id
+            && self.selected.is_object()
+            && self.is_offlist_conversation_detail(account, &self.entries)
+        {
+            let sel_folder = val(&self.selected, "/folder");
+            let sel_addr = val(&self.selected, "/from/emailAddress/address");
+            self.enqueue_detail_bimi_probe(account, message_id, &sel_folder, &sel_addr, ui);
+        }
     }
     fn enqueue_visible_bimi(&self, ui: &Desktop) {
         if !ui.get_show_sender_logos() || self.section != "Mail" {
@@ -5820,7 +5908,7 @@ impl Workspace {
         }
         let provider = self.receiving_provider();
         let default_folder = self.folder.clone();
-        let probes: Vec<crate::bimi::RowProbe> = self
+        let mut probes: Vec<crate::bimi::RowProbe> = self
             .entries
             .iter()
             .filter(|e| !e.id.is_empty() && !e.address.is_empty())
@@ -5847,6 +5935,21 @@ impl Workspace {
                 }
             })
             .collect();
+        if !self.selected_id.is_empty()
+            && self.selected.is_object()
+            && self.is_offlist_conversation_detail(&acct.id, &self.entries)
+            && !probes
+                .iter()
+                .any(|p| p.account == acct.id && p.message_id == self.selected_id)
+        {
+            let sel_folder = val(&self.selected, "/folder");
+            let sel_addr = val(&self.selected, "/from/emailAddress/address");
+            if let Some(probe) =
+                self.build_detail_bimi_probe(&acct.id, &self.selected_id, &sel_folder, &sel_addr)
+            {
+                probes.push(probe);
+            }
+        }
         worker.enqueue(probes);
     }
     fn apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
@@ -5877,6 +5980,11 @@ impl Workspace {
         };
         let sel_folder = val(&self.selected, "/folder");
         self.sync_detail_bimi_from_cache(acct, &sel_folder, &addr, true, ui);
+        if self.bimi_detail_shown.borrow().is_none()
+            && self.is_offlist_conversation_detail(acct, &self.entries)
+        {
+            self.enqueue_detail_bimi_probe(acct, &self.selected_id, &sel_folder, &addr, ui);
+        }
         self.prune_bimi_shown();
     }
     /// Quietly installs resolved BIMI logos into visible list rows (in-place via
@@ -6075,6 +6183,14 @@ impl Workspace {
                     &d.sender_address,
                 ) {
                     Some(Ok((live_addr, live_folder))) => Some((live_addr, live_folder)),
+                    None if self.is_offlist_conversation_message(
+                        &upd.account,
+                        &upd.message_id,
+                        &self.entries,
+                    ) =>
+                    {
+                        Some((d.sender_address.clone(), d.folder.clone()))
+                    }
                     Some(Err(())) | None => {
                         staged_detail = StagedDetailAction::Clear;
                         None

@@ -824,6 +824,11 @@ pub struct Store {
     /// whose BIMI-relevant fields changed, so updating one message never invalidates
     /// another row's cached logo.
     bimi_message_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
+    /// Bounded set of `(account, id)` messages whose BIMI stamp has actually been
+    /// observed (cached, probed, or queried). Bulk prunes skip stamping unobserved
+    /// deleted messages so pruning >16k old messages never overflows `bimi_message_stamps`
+    /// and wipes unrelated cached logos.
+    bimi_observed_messages: std::sync::RwLock<std::collections::HashSet<(String, String)>>,
     /// Per-message refcount of transactions currently mid-commit (marked right
     /// before `inner.commit()` and cleared right after `bump_bimi_message_stamp`).
     /// While > 0, BIMI cache reads miss so the old positive logo is never served
@@ -1180,6 +1185,7 @@ struct Tx<'a> {
     inner: Transaction<'a, TransactionDB>,
     store: &'a Store,
     pending_bimi_stamps: std::cell::RefCell<BTreeSet<(String, String)>>,
+    pending_bimi_deletes: std::cell::RefCell<BTreeSet<(String, String)>>,
 }
 impl<'a> std::ops::Deref for Tx<'a> {
     type Target = Transaction<'a, TransactionDB>;
@@ -1193,8 +1199,22 @@ impl<'a> Tx<'a> {
             .borrow_mut()
             .insert((account.to_owned(), id.to_owned()));
     }
+    /// Queues a bulk-deletion BIMI stamp that only writes to `bimi_message_stamps`
+    /// if `(account, id)` was actually observed by BIMI, preventing large prunes
+    /// from overflowing the 16,384 stamp cap and wiping unrelated cached logos.
+    fn queue_bimi_delete_stamp(&self, account: &str, id: &str) {
+        self.pending_bimi_deletes
+            .borrow_mut()
+            .insert((account.to_owned(), id.to_owned()));
+    }
     fn commit(self) -> std::result::Result<(), rocksdb::Error> {
-        let stamps = self.pending_bimi_stamps.into_inner();
+        let mut stamps = self.pending_bimi_stamps.into_inner();
+        let deletes = self.pending_bimi_deletes.into_inner();
+        for (account, id) in &deletes {
+            if self.store.is_bimi_message_observed(account, id) {
+                stamps.insert((account.clone(), id.clone()));
+            }
+        }
         #[cfg(test)]
         if !stamps.is_empty() {
             if let Some((entered, release)) = BEFORE_TX_COMMIT_HOOK.take() {
@@ -1203,7 +1223,7 @@ impl<'a> Tx<'a> {
             }
         }
         // Mark stamps pending BEFORE `inner.commit()` and hold until AFTER
-        // `bump_bimi_message_stamp` completes: cache reads miss throughout the
+        // `bump_bimi_message_stamps_batch` completes: cache reads miss throughout the
         // commit-to-bump window without exposing the new stamp pre-commit.
         let _pending = PendingBimiGuard::enter(self.store, &stamps);
         self.inner.commit()?;
@@ -1214,8 +1234,15 @@ impl<'a> Tx<'a> {
                 let _ = release.recv();
             }
         }
-        for (account, id) in &stamps {
-            self.store.bump_bimi_message_stamp(account, id);
+        // Re-check bulk deletes in case another thread observed `(account, id)`
+        // concurrently during `inner.commit()`.
+        for (account, id) in &deletes {
+            if self.store.is_bimi_message_observed(account, id) {
+                stamps.insert((account.clone(), id.clone()));
+            }
+        }
+        if !stamps.is_empty() {
+            self.store.bump_bimi_message_stamps_batch(&stamps);
         }
         Ok(())
     }
@@ -1398,6 +1425,7 @@ impl Store {
             picture_policy_epoch: AtomicU64::new(0),
             bimi_policy_epoch: AtomicU64::new(0),
             bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_observed_messages: std::sync::RwLock::new(std::collections::HashSet::new()),
             bimi_pending_commits: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_pending_count: std::sync::atomic::AtomicUsize::new(0),
             bimi_sender_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
@@ -1472,6 +1500,7 @@ impl Store {
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
+                bimi_observed_messages,
                 bimi_pending_commits,
                 bimi_pending_count,
                 bimi_sender_stamps,
@@ -1537,6 +1566,7 @@ impl Store {
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
+                bimi_observed_messages,
                 bimi_pending_commits,
                 bimi_pending_count,
                 bimi_sender_stamps,
@@ -2321,6 +2351,7 @@ impl Store {
             inner: self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options),
             store: self,
             pending_bimi_stamps: std::cell::RefCell::new(BTreeSet::new()),
+            pending_bimi_deletes: std::cell::RefCell::new(BTreeSet::new()),
         }
     }
     /// Runs a write again, after a growing pause, while it fails on a lock
@@ -2616,6 +2647,9 @@ impl Store {
             .forget(account);
         if let Ok(mut stamps) = self.bimi_message_stamps.write() {
             stamps.retain(|(acc, _), _| acc != account);
+        }
+        if let Ok(mut obs) = self.bimi_observed_messages.write() {
+            obs.retain(|(acc, _)| acc != account);
         }
         if let Ok(mut stamps) = self.bimi_sender_stamps.write() {
             stamps.retain(|(acc, _), _| acc != account);
@@ -6175,7 +6209,42 @@ impl Store {
             .and_then(|m| m.get(&(account.to_owned(), id.to_owned())).copied())
             .is_some_and(|c| c > 0)
     }
+    fn note_bimi_message_observed(&self, account: &str, id: &str) {
+        const OBSERVED_CAP: usize = 16_384;
+        if account.is_empty() || id.is_empty() {
+            return;
+        }
+        let key = (account.to_owned(), id.to_owned());
+        if let Ok(obs) = self.bimi_observed_messages.read() {
+            if obs.contains(&key) {
+                return;
+            }
+        }
+        if let Ok(mut obs) = self.bimi_observed_messages.write() {
+            if obs.len() >= OBSERVED_CAP && !obs.contains(&key) {
+                obs.clear();
+                self.bump_bimi_policy_epoch();
+            }
+            obs.insert(key);
+        }
+    }
+    fn is_bimi_message_observed(&self, account: &str, id: &str) -> bool {
+        let key = (account.to_owned(), id.to_owned());
+        if self
+            .bimi_observed_messages
+            .read()
+            .ok()
+            .is_some_and(|obs| obs.contains(&key))
+        {
+            return true;
+        }
+        self.bimi_message_stamps
+            .read()
+            .ok()
+            .is_some_and(|m| m.contains_key(&key))
+    }
     pub(crate) fn bimi_effective_stamp(&self, account: &str, id: &str, sender: &str) -> u64 {
+        self.note_bimi_message_observed(account, id);
         let msg = self.bimi_message_stamp(account, id);
         let norm = sender.trim().to_ascii_lowercase();
         let mut h = msg.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -6227,6 +6296,33 @@ impl Store {
             }
             m.insert(key, next);
         }
+    }
+    pub(crate) fn bump_bimi_message_stamps_batch(&self, stamps: &BTreeSet<(String, String)>) {
+        if stamps.is_empty() {
+            return;
+        }
+        const CAP: usize = 16_384;
+        if let Ok(mut m) = self.bimi_message_stamps.write() {
+            let new_keys = stamps.iter().filter(|k| !m.contains_key(*k)).count();
+            if m.len() + new_keys > CAP {
+                m.clear();
+                self.bump_bimi_policy_epoch();
+                return;
+            }
+            let base = self
+                .bimi_stamp_seq
+                .fetch_add(stamps.len() as u64, Ordering::AcqRel);
+            for (idx, key) in stamps.iter().enumerate() {
+                m.insert(key.clone(), base + idx as u64 + 1);
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn bimi_message_stamp_count(&self) -> usize {
+        self.bimi_message_stamps
+            .read()
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
     #[cfg(test)]
     pub fn set_before_bimi_commit_hook(
@@ -11492,7 +11588,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
-        tx.queue_bimi_stamp(account, id);
+        tx.queue_bimi_delete_stamp(account, id);
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
@@ -13953,7 +14049,7 @@ impl Store {
         for kind in ["Mail", "wake"] {
             tx.delete(Self::record_key(a, kind, id))?
         }
-        tx.queue_bimi_stamp(a, id);
+        tx.queue_bimi_delete_stamp(a, id);
         tx.delete(key(&["brief", a, id]))?;
         tx.delete(key(&["recheck", a, id]))?;
         tx.delete(key(&["focused-reindex", a, id]))?;
