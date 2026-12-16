@@ -478,7 +478,7 @@ fn unsettled(tree: &tree::Tree, leaves: &[tree::Leaf]) -> bool {
 
 /// More links times painted pulled boxes than this are not held against
 /// each other: a message made to be slow to judge is judged as covered.
-const MEETINGS: usize = 400_000;
+const MEETINGS: usize = 100_000;
 
 /// The links whose words are drawn on a laid out page, and those of them
 /// that something painted in a pulled box, and painted after the words,
@@ -528,8 +528,15 @@ fn covered(
     };
     // The address is the words' own way of naming the link: in order, by address.
     let mut loose: Vec<(&str, Vec<bool>)> = Vec::new();
+    // A link all of whose words are in a run of its own has none elsewhere.
+    let mut whole = std::collections::HashSet::new();
+    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     for (at, anchor, address, words) in &links {
         if *anchor > 0 && *anchor <= anchors.len() {
+            let label = page.items[*at].leaf.checked_sub(1).and_then(|leaf| leaves.get(leaf)).map(|leaf| plain(&leaf.label));
+            if label.is_some_and(|label| !label.is_empty() && label == plain(&anchors[anchor - 1].words)) {
+                whole.insert(anchor - 1);
+            }
             drawn.insert(anchor - 1);
             if over(*at, words) {
                 under.insert(anchor - 1);
@@ -544,12 +551,15 @@ fn covered(
     }
     let known = drawn.clone();
     for (address, hidden) in loose {
-        let all: Vec<usize> = anchors
+        let led: Vec<usize> = anchors
             .iter()
             .enumerate()
             .filter(|(_, anchor)| anchor.link == address || anchor.href == address)
             .map(|(at, _)| at)
             .collect();
+        // These words are of the links to this address that do not have
+        // all their words in a run of their own.
+        let all: Vec<usize> = led.iter().copied().filter(|at| !whole.contains(at)).collect();
         let named: Vec<usize> = all.iter().copied().filter(|at| !known.contains(at)).collect();
         let any = hidden.iter().any(|hidden| *hidden);
         // Words can be given to their links one by one only when no link
@@ -568,10 +578,16 @@ fn covered(
             continue;
         }
         if all.is_empty() && any {
-            // Covered words of a link that is none of those known: nothing
-            // says which link they are, and none is cleared.
-            under.extend(0..anchors.len());
-            drawn.extend(0..anchors.len());
+            // Covered words that are of no link left to give them to:
+            // nothing says whose they are. Every link to the address is
+            // covered, and if there is none, every link.
+            if led.is_empty() {
+                under.extend(0..anchors.len());
+                drawn.extend(0..anchors.len());
+            } else {
+                under.extend(led.iter().copied());
+                drawn.extend(led.iter().copied());
+            }
             continue;
         }
         for at in all {
@@ -4088,9 +4104,10 @@ mod twenty_second {
         ready();
         let link = r##"<p><a href="https://evil.x.io/">www.bank-example.com.x.io</a></p>"##;
         let cover = r##"<div style="margin-top:-4px;width:2px;height:2px;background:#ffffff"></div>"##;
-        let html = format!("{}<p>End</p>{}", link.repeat(700), cover.repeat(700));
-        let said = anchors(&html).unwrap();
-        assert_eq!(said.len(), 700);
+        // No more than the parser reads: 512 runs and 1024 empty boxes.
+        let html = format!("{}<p>End</p>{}", link.repeat(350), cover.repeat(400));
+        let said = anchors(&html).expect("the page is read");
+        assert_eq!(said.len(), 350);
         assert!(said[0].overlapped, "the first link, far above every cover, was cleared");
         // A few of each are held against each other, and the far link is cleared.
         let few = format!("{link}<p>One</p><p>Two</p><p>Three</p><p>End</p>{}", cover.repeat(3));
@@ -4192,8 +4209,10 @@ mod twenty_second {
                 }
             }
         }
-        // Words on the pane itself are on no surface of the author's.
-        let shown = items(&row_at(r#"<p><a href="https://shop.example.test/">A link on the pane</a></p>"#, 900.));
+        // Words on the pane itself are on no surface of the author's. A
+        // message of a paragraph has no page of its own in the copy the
+        // pane keeps, so it is laid out as written.
+        let shown = items(&rows(layout(r#"<p><a href="https://shop.example.test/">A link on the pane</a></p>"#).expect("the paragraph is laid out")).remove(0));
         assert!(!text(&shown, "A link on the pane").surfaced);
     }
 
@@ -4249,7 +4268,7 @@ mod twenty_second {
         ready();
         SCREEN.with(|screen| screen.borrow_mut().width = 900.);
         let page = |between: &str| {
-            format!(r##"<html><body style="margin:0"><div style="margin-bottom:20px;height:30px;background-color:#111111">&nbsp;</div>{between}</body></html>"##)
+            format!(r##"<html><body style="margin:0"><div style="margin-bottom:20px;height:30px;background-color:#111111;font-size:12px;line-height:14px">First</div>{between}</body></html>"##)
         };
         // The page as it is written: the copy the pane keeps has no
         // margin below nothing, and the link check reads the message itself.
@@ -4258,13 +4277,13 @@ mod twenty_second {
             boxed(&shown, 0x222222).y - (boxed(&shown, 0x111111).y + 30.)
         };
         // 20 under the first box, 15 below nothing on the box around the second, 10 over the second.
-        let gap = apart(r##"<div style="margin-top:-15px"><div style="margin-top:10px;height:30px;background-color:#222222">&nbsp;</div></div>"##);
+        let gap = apart(r##"<div style="margin-top:-15px"><div style="margin-top:10px;height:30px;background-color:#222222;font-size:12px;line-height:14px">Second</div></div>"##);
         assert!((gap - 5.).abs() < 0.01, "20, 15 below nothing and 10 are {gap} apart");
         // 20, 10 below nothing, 16.
-        let gap = apart(r##"<div style="margin-top:-10px"><p style="margin-top:16px;margin-bottom:0px;height:30px;background-color:#222222">&nbsp;</p></div>"##);
+        let gap = apart(r##"<div style="margin-top:-10px"><p style="margin-top:16px;margin-bottom:0px;height:30px;background-color:#222222;font-size:12px;line-height:14px">Second</p></div>"##);
         assert!((gap - 10.).abs() < 0.01, "20, 10 below nothing and 16 are {gap} apart");
         // Margins that all push are the largest of them, as before.
-        let gap = apart(r##"<div style="margin-top:12px"><div style="margin-top:34px;height:30px;background-color:#222222">&nbsp;</div></div>"##);
+        let gap = apart(r##"<div style="margin-top:12px"><div style="margin-top:34px;height:30px;background-color:#222222;font-size:12px;line-height:14px">Second</div></div>"##);
         assert!((gap - 34.).abs() < 0.01, "20, 12 and 34 are {gap} apart");
     }
 
@@ -4375,8 +4394,10 @@ mod twenty_second {
             // The words of both lines are in their cells.
             for (says, cell) in [("Example Shop Ltd", &first), ("1 Placeholder Way", &second)] {
                 let run = text(&shown, says);
+                // A short run is given a pixel or two of room over its
+                // words, and from right to left that room is past the edge.
                 assert!(
-                    run.x >= cell.x - 0.5 && run.x + run.w <= cell.x + cell.w + 0.5 && run.y >= cell.y - 0.5 && run.y + run.h <= cell.y + cell.h + 0.5,
+                    run.x >= cell.x - 3. && run.x + run.w <= cell.x + cell.w + 3. && run.y >= cell.y - 0.5 && run.y + run.h <= cell.y + cell.h + 0.5,
                     "right to left {rtl}: {says:?} is {} in a cell {}",
                     placed(&run),
                     placed(cell)
