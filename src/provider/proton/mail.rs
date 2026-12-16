@@ -127,7 +127,7 @@ impl Client {
             ("3", "Trash", "trash"),
             ("10", "Starred", "starred"),
         ] {
-            folders.push(json!({"id":id,"name":name,"role":role}))
+            folders.push(json!({"id":id,"name":name,"role":role,"roleSource":"provider"}))
         }
         for f in list(&self.get("/core/v4/labels?Type=3")?, "Labels")? {
             let name = f["Path"]
@@ -136,7 +136,7 @@ impl Client {
                 .unwrap_or(f["Name"].as_str().unwrap_or_default());
             folders.push(json!({"id":required(f,"/ID")?,"name":name,"role":""}))
         }
-        folders.push(json!({"id":"5","name":"All Mail","role":"all"}));
+        folders.push(json!({"id":"5","name":"All Mail","role":"all","roleSource":"provider"}));
         Ok((
             folders,
             list(&self.get("/core/v4/labels?Type=1")?, "Labels")?.to_vec(),
@@ -151,6 +151,34 @@ impl Client {
             .collect::<Vec<_>>();
         io.emit(&json!({"masterCategories":categories}))?;
         Ok((folders, labels))
+    }
+    /// Refreshes Proton active mailbox addresses from `/core/v4/addresses` and emits a
+    /// replacement `providerAliases` snapshot (never touching manual user `aliases`).
+    /// On error, emits `providerAliasesAttemptedAt` so subsequent syncs back off for 24h
+    /// without clearing existing `providerAliases`.
+    fn emit_provider_aliases(&self, io: &mut Io) -> Result<()> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let Ok(all) = self.get("/core/v4/addresses") else {
+            return io.emit(&json!({"providerAliasesAttemptedAt": now_ts}));
+        };
+        let mut aliases: Vec<String> = Vec::new();
+        for a in all["Addresses"].as_array().into_iter().flatten() {
+            let addr = val(a, "/Email");
+            if a["Status"] == 1
+                && !addr.is_empty()
+                && crate::avatar::address_photo_eligible(&addr)
+            {
+                if let Some(norm) = crate::junk::normalize_address(&addr) {
+                    if !aliases.contains(&norm) {
+                        aliases.push(norm);
+                    }
+                }
+            }
+        }
+        io.emit(&json!({
+            "providerAliases": aliases,
+            "providerAliasesFetchedAt": now_ts,
+        }))
     }
     fn describe(
         &self,
@@ -170,10 +198,17 @@ impl Client {
         }
         metadata(item, &catalogue.0, &catalogue.1)
     }
-    pub(super) fn sync(&self, io: &mut Io, cursors: &Value) -> Result<()> {
+    pub(super) fn sync(&self, io: &mut Io, cursors: &Value, config: &Value) -> Result<()> {
         let mut catalogue = self.catalogue(io)?;
         let mut cursor = val(cursors, "/proton");
         let mut reset = false;
+        let last_aliases_at = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut aliases_refreshed = false;
+        if last_aliases_at <= 0 || last_aliases_at > now_ts || now_ts - last_aliases_at >= 86_400 {
+            let _ = self.emit_provider_aliases(io);
+            aliases_refreshed = true;
+        }
         loop {
             if cursor.is_empty() {
                 // Keep the event anchor from before the first page so changes
@@ -218,12 +253,22 @@ impl Client {
                     return Err(crate::i18n::tr("Proton repeatedly requested a mailbox rebuild.").into());
                 }
                 catalogue = self.catalogue(io)?;
+                if !aliases_refreshed {
+                    let _ = self.emit_provider_aliases(io);
+                    aliases_refreshed = true;
+                }
                 reset = true;
                 cursor.clear();
                 continue;
             }
             if event["Labels"].as_array().is_some_and(|l| !l.is_empty()) {
                 catalogue = self.catalogue(io)?;
+            }
+            if !aliases_refreshed
+                && event["Addresses"].as_array().is_some_and(|a| !a.is_empty())
+            {
+                let _ = self.emit_provider_aliases(io);
+                aliases_refreshed = true;
             }
             for change in event["Messages"].as_array().into_iter().flatten() {
                 let id = required(change, "/ID")?;

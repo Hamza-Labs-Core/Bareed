@@ -1,15 +1,34 @@
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
-export { Dir, Tool, Toolbar, Tips } from "widgets.slint";
+export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
 export struct MailHop { origin: string, receiver: string, at: string, delay: string }
 export struct CategoryChip { name: string, swatch: color, has-color: bool }
 export struct CategoryOption { id: string, name: string, color-code: string, swatch: color, has-color: bool, checked: bool }
 export struct ColorPreset { code: string, label: string, swatch: color }
-export struct Row { title: string, subtitle: string, meta: string, unread: bool, preview:string, count: int, child: bool, expanded: bool, chips: [CategoryChip] }
+export struct Row {
+    title: string, subtitle: string, meta: string, unread: bool, preview: string,
+    count: int, child: bool, expanded: bool, chips: [CategoryChip],
+    show-avatar: bool, avatar-photo: image, has-avatar-photo: bool,
+    avatar-initials: string, avatar-name: string, avatar-bg: color, avatar-fg: color,
+}
 // One message of the conversation in the reading pane, other than the one shown in full.
-export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
+export struct ThreadItem {
+    sender: string, info: string, preview: string, text: string, open: bool, unread: bool,
+    avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
+    avatar-bg: color, avatar-fg: color,
+}
+export struct RecipientChip {
+    field-index: int, name: string, address: string,
+    avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
+    avatar-bg: color, avatar-fg: color,
+}
+export struct AutocompleteItem {
+    name: string, address: string,
+    avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
+    avatar-bg: color, avatar-fg: color,
+}
 export struct Nav { name: string, icon-index: int }
 export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string] }
 export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
@@ -277,22 +296,162 @@ component AuthPill inherits Rectangle {
 export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
 
+component Avatar inherits Rectangle {
+    in property <length> size: 36px;
+    in property <image> photo;
+    in property <bool> has-photo;
+    in property <string> initials;
+    in property <string> label;
+    in property <color> bg: Colors.chip;
+    in property <color> fg: Colors.chip-ink;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    clip: true;
+    background: has-photo ? transparent : bg;
+    accessible-role: image;
+    accessible-label: label;
+    if !has-photo: Text {
+        text: initials;
+        color: fg;
+        font-size: size * 0.39;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if has-photo: Image {
+        width: parent.width;
+        height: parent.height;
+        source: photo;
+        image-fit: cover;
+        accessible-role: none;
+    }
+}
+component ChipRemoveButton inherits FocusScope {
+    in property <string> label;
+    callback trigger;
+    width: 24px;
+    height: 24px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.trigger(); } }
+    key-pressed(e) => {
+        if (!root.enabled) { return reject; }
+        if (e.text == Key.Return || e.text == " ") {
+            root.trigger();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: root.enabled && root.has-focus ? 2px : 0px;
+        border-color: root.enabled && root.has-focus ? Colors.accent : transparent;
+        background: root.enabled && (rc-rm.has-hover || root.has-focus) ? Colors.hover : transparent;
+        Text { text: "×"; color: !root.enabled ? Colors.chip-disabled : (root.has-focus ? Colors.ink : Colors.muted); font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+    }
+    rc-rm := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.trigger(); } }
+    }
+}
+component RecipientChipBar inherits FlexboxLayout {
+    in property <[RecipientChip]> chips;
+    in property <int> field-index;
+    callback remove(int, string);
+    flex-direction: Dir.row;
+    flex-wrap: wrap;
+    spacing: 5px;
+    alignment: start;
+    for chip in root.chips: rc-chip := Rectangle {
+        height: 26px;
+        width: min(240px, rc-lbl.preferred-width + 60px);
+        clip: true;
+        border-radius: 13px;
+        background: Colors.chip;
+        border-width: 1px;
+        border-color: Colors.edge;
+        FlexboxLayout {
+            flex-direction: Dir.row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            alignment: start;
+            padding-left: Dir.rtl ? 2px : 3px;
+            padding-right: Dir.rtl ? 3px : 2px;
+            spacing: 4px;
+            Avatar {
+                size: 20px;
+                photo: chip.avatar-photo;
+                has-photo: chip.has-avatar-photo;
+                initials: chip.avatar-initials;
+                label: chip.has-avatar-photo
+                    ? @tr("Photo of {}", chip.name != "" ? chip.name : chip.address)
+                    : @tr("Initials for {}", chip.name != "" ? chip.name : chip.address);
+                bg: chip.avatar-bg;
+                fg: chip.avatar-fg;
+            }
+            rc-lbl := Text {
+                text: chip.name != "" ? chip.name : chip.address;
+                color: Colors.chip-ink;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+                max-width: 178px;
+                horizontal-stretch: 1;
+            }
+            ChipRemoveButton {
+                label: @tr("Remove {}", chip.address);
+                trigger => { root.remove(root.field-index, chip.address); }
+            }
+        }
+    }
+}
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
+    in property <bool> rtl;
     callback pick;
     border-radius:6px; border-width:1px; border-color:Colors.edge;
     background: th.has-hover ? Colors.hover : Colors.list;
     accessible-role:button; accessible-label:item.sender + ", " + item.info;
     accessible-action-default => { root.pick(); }
     th := TouchArea { mouse-cursor:pointer; clicked => { root.pick(); } }
-    VerticalLayout { padding:10px; spacing:4px;
-        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:6px; height:18px;
-            if item.unread: Rectangle { width:6px; height:6px; border-radius:3px; background:Colors.accent; }
-            Label { text:item.sender; font-weight:600; horizontal-stretch:1; }
-            Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
+    HorizontalLayout { padding:10px; spacing:10px;
+        if !root.rtl: Avatar {
+            size: 28px;
+            photo: item.avatar-photo;
+            has-photo: item.has-avatar-photo;
+            initials: item.avatar-initials;
+            label: item.has-avatar-photo ? @tr("Photo of {}", item.sender) : @tr("Initials for {}", item.sender);
+            bg: item.avatar-bg;
+            fg: item.avatar-fg;
         }
-        if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
-        if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; horizontal-alignment:Dir.start; }
+        VerticalLayout { spacing:4px; horizontal-stretch:1;
+            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:6px; height:18px;
+                if item.unread: Rectangle { width:6px; height:6px; border-radius:3px; background:Colors.accent; }
+                Label { text:item.sender; font-weight:600; horizontal-stretch:1; }
+                Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
+            }
+            if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
+            if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; horizontal-alignment:Dir.start; }
+        }
+        if root.rtl: Avatar {
+            size: 28px;
+            photo: item.avatar-photo;
+            has-photo: item.has-avatar-photo;
+            initials: item.avatar-initials;
+            label: item.has-avatar-photo ? @tr("Photo of {}", item.sender) : @tr("Initials for {}", item.sender);
+            bg: item.avatar-bg;
+            fg: item.avatar-fg;
+        }
     }
 }
 // A message laid out by Rust: every item is painted where the layout put it.
@@ -552,7 +711,7 @@ export component Desktop inherits Window {
     // These overlays intercept input across the entire window, including the caption.
     property <bool> ribbon-menu-visible: flyout.length > 0 && mode == "Mail" && form == "";
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible;
+    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: root.rtl ? "Noto Sans Arabic" : "";
@@ -573,6 +732,41 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    in property <bool> show-reading-avatar;
+    in property <image> reading-avatar-photo;
+    in property <bool> reading-has-avatar-photo;
+    in property <string> reading-avatar-initials;
+    in property <string> reading-avatar-label;
+    in property <color> reading-avatar-bg: Colors.chip;
+    in property <color> reading-avatar-fg: Colors.chip-ink;
+    in-out property <bool> show-contact-photos: true;
+    callback toggle-contact-photos(bool);
+    callback list-viewport(length, length);
+    public pure function row-height(mail: bool, child: bool, has-chips: bool) -> length {
+        return mail
+            ? ((child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px))
+                + (has-chips ? (Dir.rtl ? 26px : 22px) : 0px))
+            : (Dir.rtl ? 68px : 60px);
+    }
+    in property <[RecipientChip]> recipient-chips;
+    in property <[RecipientChip]> to-chips;
+    in property <[RecipientChip]> cc-chips;
+    in property <[RecipientChip]> bcc-chips;
+    in property <int> autocomplete-field: -1;
+    in-out property <int> autocomplete-index: -1;
+    in property <bool> autocomplete-stale: false;
+    in-out property <bool> recipient-focused: false;
+    in-out property <int> focused-recipient-field: -1;
+    in property <[AutocompleteItem]> autocomplete-items;
+    callback remove-recipient(int, string);
+    callback pick-autocomplete(int, string);
+    callback dismiss-autocomplete();
+    in property <bool> form-contact-photo;
+    in property <bool> form-contact-photo-busy;
+    in property <bool> contact-has-photo;
+    in property <image> contact-photo-preview;
+    in property <string> contact-photo-initials;
+    callback pick-contact-photo(bool);
     in property <[BodyBlock]> body-blocks;
     // The dark theme adapts the colours of messages made for a light page.
     in-out property <bool> adapt-mail: true;
@@ -1033,6 +1227,14 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> preview-blocks;
     in-out property <bool> has-quote;
     in-out property <string> editor-body; in property <[string]> form-actions;
+    in property <[string]> alias-chips;
+    in property <[string]> provider-alias-chips;
+    in property <string> provider-alias-heading;
+    in property <bool> alias-sent-unverified;
+    in property <[bool]> account-sent-unverified;
+    in-out property <string> alias-input;
+    callback add-alias(string);
+    callback remove-alias(string);
     in property <string> release-version;
     in property <string> update-status;
     in property <string> available;
@@ -1159,7 +1361,7 @@ export component Desktop inherits Window {
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { shortcuts.focus(); } }
     changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
+    changed form => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } Tips.dismiss(); if (root.form != "New message") { root.recipient-focused = false; root.focused-recipient-field = -1; } if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -1191,6 +1393,8 @@ export component Desktop inherits Window {
         if (id == "Compose") { return @tr("Compose"); }
         if (id == "New folder") { return @tr("New folder"); }
         if (id == "Add account") { return @tr("Add account"); }
+        if (id == "Enable directory photos") { return @tr("Enable directory photos"); }
+        if (id == "Aliases") { return @tr("Aliases"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
@@ -1640,7 +1844,9 @@ export component Desktop inherits Window {
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
-                    ScrollView { content-width:self.width;vertical-stretch:1;
+                    list-scroll := ScrollView { content-width:self.width;vertical-stretch:1;
+                        changed content-y => { root.list-viewport(-self.content-y, self.visible-height); }
+                        changed visible-height => { root.list-viewport(-self.content-y, self.visible-height); }
                         // Keeps a row moved to with the keyboard in view.
                         property <int> asked: root.reveal;
                         changed asked => {
@@ -1651,31 +1857,60 @@ export component Desktop inherits Window {
                             }
                         }
                         VerticalLayout { alignment:start;
-                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px)) + (r.chips.length > 0 ? (Dir.rtl ? 26px : 22px) : 0px)) : (Dir.rtl ? 68px : 60px);background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                            for r[i] in root.rows: Rectangle { height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
-                                VerticalLayout {padding-left: Dir.rtl ? 10px : (r.child ? 32px : 13px);padding-right: Dir.rtl ? (r.child ? 32px : 13px) : 10px;padding-top:9px;padding-bottom:9px;spacing:2px;
-                                    FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
-                                        if r.count > 1: Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
-                                        if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
-                                        Label{text:r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;}
-                                        if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
-                                            count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
+                                HorizontalLayout {
+                                    padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
+                                    padding-right: Dir.rtl ? (r.child ? 32px : 11px) : 10px;
+                                    padding-top: 9px;
+                                    padding-bottom: 9px;
+                                    spacing: 10px;
+                                    if !Dir.rtl && r.show-avatar: VerticalLayout { alignment: center;
+                                        Avatar {
+                                            size: r.child ? 28px : 36px;
+                                            photo: r.avatar-photo;
+                                            has-photo: r.has-avatar-photo;
+                                            initials: r.avatar-initials;
+                                            label: r.has-avatar-photo ? @tr("Photo of {}", r.avatar-name) : @tr("Initials for {}", r.avatar-name);
+                                            bg: r.avatar-bg;
+                                            fg: r.avatar-fg;
                                         }
-                                        Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
                                     }
-                                    if !r.child: Label{text:r.title;color:Colors.body;font-size:12px;}
-                                    if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
-                                    if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
-                                        for c in r.chips: Rectangle {
-                                            height:18px; border-radius:9px;
-                                            background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
-                                            border-width:1px;
-                                            border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
-                                            width: min(108px, row-chip-t.preferred-width + 26px);
-                                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 5px; padding-right: Dir.rtl ? 5px : 6px; spacing:4px; alignment:start;
-                                                Rectangle { width:6px; height:6px; border-radius:3px; background: c.has-color ? c.swatch : Colors.chip-ink; }
-                                                row-chip-t := Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:10px; font-weight:500; vertical-alignment:center; overflow:elide; }
+                                    VerticalLayout { spacing:2px; horizontal-stretch:1;
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
+                                            if r.count > 1: Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
+                                            if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
+                                            Label{text:r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;}
+                                            if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
+                                                count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                             }
+                                            Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
+                                        }
+                                        if !r.child: Label{text:r.title;color:Colors.body;font-size:12px;}
+                                        if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
+                                        if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
+                                            for c in r.chips: Rectangle {
+                                                height:18px; border-radius:9px;
+                                                background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
+                                                border-width:1px;
+                                                border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
+                                                width: min(108px, row-chip-t.preferred-width + 26px);
+                                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 5px; padding-right: Dir.rtl ? 5px : 6px; spacing:4px; alignment:start;
+                                                    Rectangle { width:6px; height:6px; border-radius:3px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                                    row-chip-t := Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:10px; font-weight:500; vertical-alignment:center; overflow:elide; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if Dir.rtl && r.show-avatar: VerticalLayout { alignment: center;
+                                        Avatar {
+                                            size: r.child ? 28px : 36px;
+                                            photo: r.avatar-photo;
+                                            has-photo: r.has-avatar-photo;
+                                            initials: r.avatar-initials;
+                                            label: r.has-avatar-photo ? @tr("Photo of {}", r.avatar-name) : @tr("Initials for {}", r.avatar-name);
+                                            bg: r.avatar-bg;
+                                            fg: r.avatar-fg;
                                         }
                                     }
                                 }
@@ -2268,31 +2503,55 @@ export component Desktop inherits Window {
                         changed visible-height => { root.mail-viewed(self.visible-height); }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
+                            for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; pick => { root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
                             Rectangle { border-radius:6px; background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
                                 fold := TouchArea { enabled:root.thread-focus >= 0; mouse-cursor:root.thread-focus >= 0 ? pointer : default;
                                     clicked => { root.thread-pick(root.thread-focus); } }
-                                VerticalLayout { spacing:6px;
-                                    reader-head := Rectangle {
-                                        property <bool> has-menu: root.mode == "Mail" && root.tools.length > 0 && root.tools[0] != "Compose";
-                                        height: self.has-menu ? 32px : 20px;
-                                        Label {
-                                            x: root.rtl && parent.has-menu ? 38px : 0px;
-                                            width: parent.width - (parent.has-menu ? 38px : 0px);
-                                            horizontal-alignment: root.rtl ? right : left;
-                                            text: root.sender; font-weight: 600; font-size: 14px;
-                                        }
-                                        if reader-head.has-menu: reader-more := IconAction {
-                                            x: root.rtl ? 0px : parent.width - self.width;
-                                            command: "More"; hint: @tr("Message actions");
-                                            trigger => {
-                                                root.open-menu("Reader", root.menu-start(reader-more.absolute-position.x, reader-more.width));
-                                                root.menu-top = reader-more.absolute-position.y + reader-more.height;
-                                            }
+                                HorizontalLayout { spacing: 12px;
+                                    if !root.rtl && root.show-reading-avatar: VerticalLayout { alignment: center;
+                                        Avatar {
+                                            size: 40px;
+                                            photo: root.reading-avatar-photo;
+                                            has-photo: root.reading-has-avatar-photo;
+                                            initials: root.reading-avatar-initials;
+                                            label: root.reading-avatar-label;
+                                            bg: root.reading-avatar-bg;
+                                            fg: root.reading-avatar-fg;
                                         }
                                     }
-                                    Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;}
+                                    VerticalLayout { spacing:6px; horizontal-stretch:1;
+                                        reader-head := Rectangle {
+                                            property <bool> has-menu: root.mode == "Mail" && root.tools.length > 0 && root.tools[0] != "Compose";
+                                            height: self.has-menu ? 32px : 20px;
+                                            Label {
+                                                x: root.rtl && parent.has-menu ? 38px : 0px;
+                                                width: parent.width - (parent.has-menu ? 38px : 0px);
+                                                horizontal-alignment: root.rtl ? right : left;
+                                                text: root.sender; font-weight: 600; font-size: 14px;
+                                            }
+                                            if reader-head.has-menu: reader-more := IconAction {
+                                                x: root.rtl ? 0px : parent.width - self.width;
+                                                command: "More"; hint: @tr("Message actions");
+                                                trigger => {
+                                                    root.open-menu("Reader", root.menu-start(reader-more.absolute-position.x, reader-more.width));
+                                                    root.menu-top = reader-more.absolute-position.y + reader-more.height;
+                                                }
+                                            }
+                                        }
+                                        Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;horizontal-alignment: root.rtl ? right : left;}
+                                    }
+                                    if root.rtl && root.show-reading-avatar: VerticalLayout { alignment: center;
+                                        Avatar {
+                                            size: 40px;
+                                            photo: root.reading-avatar-photo;
+                                            has-photo: root.reading-has-avatar-photo;
+                                            initials: root.reading-avatar-initials;
+                                            label: root.reading-avatar-label;
+                                            bg: root.reading-avatar-bg;
+                                            fg: root.reading-avatar-fg;
+                                        }
+                                    }
                                 }
                             }
                             if root.thread-focus < 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
@@ -2601,7 +2860,7 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; pick => { root.thread-pick(root.thread-focus + 1 + k); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; rtl:root.rtl; pick => { root.thread-pick(root.thread-focus + 1 + k); } }
                         }
                     }
                 }
@@ -2613,12 +2872,20 @@ export component Desktop inherits Window {
                             Action{text:@tr("Keyboard shortcuts");hint:@tr("Show keyboard shortcuts (F1 or ?)");height:32px;trigger=>{root.help-open = true;}}
                         }
                         Section { title:@tr("Accounts"); note: root.account-names.length == 0 ? @tr("No mailbox connected yet. Calendar, People and Tasks are kept on this computer until you add one.") : @tr("Mailboxes connected to Bareed on this computer.");
-                            for name[i] in root.account-names: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px; spacing:10px;
-                                Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
-                                    Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
-                                Label { text:name; horizontal-stretch:1; }
-                                Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
-                                Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
+                            for name[i] in root.account-names: VerticalLayout { spacing: 4px;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px; spacing:10px;
+                                    Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
+                                        Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
+                                    Label { text:name; horizontal-stretch:1; }
+                                    Action { text:@tr("Aliases"); hint:@tr("Aliases for {}", name); height:30px; trigger=>{root.account-setting("Aliases", i);} }
+                                    Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
+                                    Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
+                                }
+                                if i < root.account-sent-unverified.length && root.account-sent-unverified[i]: InfoBar {
+                                    message: @tr("Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.");
+                                    rtl: root.rtl;
+                                    wrap: true;
+                                }
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px; height:32px;
                                 Action { text:@tr("Add account"); primary:true; trigger=>{root.cmd("Add account");} }
@@ -2636,6 +2903,13 @@ export component Desktop inherits Window {
                                     hint:@tr("Keep the colors of messages in the dark theme");trigger=>{root.toggle-adapt-mail(false);}}
                                 Action{text:@tr("On");primary:root.adapt-mail;checkable:true;checked:root.adapt-mail;
                                     hint:@tr("Adapt the colors of messages to the dark theme");trigger=>{root.toggle-adapt-mail(true);}}
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Contact photos"); note:@tr("Show photos from your contacts and organisation directory beside people's names.");
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px; height:32px;
+                                Action{text:@tr("Show contact photos"); primary:root.show-contact-photos; checkable:true; checked:root.show-contact-photos; trigger=>{root.toggle-contact-photos(true);}}
+                                Action{text:@tr("Initials only"); primary:!root.show-contact-photos; checkable:true; checked:!root.show-contact-photos; trigger=>{root.toggle-contact-photos(false);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
@@ -3029,6 +3303,32 @@ export component Desktop inherits Window {
     // that uses it first.
     if root.form!="" && !root.inspecting: FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         capture-key-pressed(e) => {
+            if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
+                if (e.text == Key.Escape) {
+                    root.dismiss-autocomplete();
+                    return accept;
+                }
+                if (!root.autocomplete-stale) {
+                    if (e.text == Key.DownArrow) {
+                        root.autocomplete-index = root.autocomplete-index + 1 >= root.autocomplete-items.length
+                            ? 0
+                            : root.autocomplete-index + 1;
+                        return accept;
+                    }
+                    if (e.text == Key.UpArrow) {
+                        root.autocomplete-index = root.autocomplete-index <= 0
+                            ? root.autocomplete-items.length - 1
+                            : root.autocomplete-index - 1;
+                        return accept;
+                    }
+                    if (e.text == Key.Return && !e.modifiers.control) {
+                        if (root.autocomplete-index >= 0 && root.autocomplete-index < root.autocomplete-items.length) {
+                            root.pick-autocomplete(root.autocomplete-field, root.autocomplete-items[root.autocomplete-index].address);
+                            return accept;
+                        }
+                    }
+                }
+            }
             if (e.text == Key.Return && e.modifiers.control) {
                 root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
                 if (root.key-result != "") { return accept; }
@@ -3044,11 +3344,116 @@ export component Desktop inherits Window {
         Rectangle { width:min(580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
                 Label{text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
-                ScrollView {content-width:self.width;vertical-stretch:1;
+                form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
-                        for field[i] in root.fields: VerticalLayout{spacing:3px;
+                        for field[i] in root.fields: field-row := VerticalLayout{spacing:3px;
+                            property <int> focus-edit-seq: 0;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if root.form == "New message" && i == 0 && root.to-chips.length > 0: RecipientChipBar {
+                                chips: root.to-chips;
+                                field-index: 0;
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); field-row.focus-edit-seq += 1; }
+                            }
+                            if root.form == "New message" && i == 1 && root.cc-chips.length > 0: RecipientChipBar {
+                                chips: root.cc-chips;
+                                field-index: 1;
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); field-row.focus-edit-seq += 1; }
+                            }
+                            if root.form == "New message" && i == 2 && root.bcc-chips.length > 0: RecipientChipBar {
+                                chips: root.bcc-chips;
+                                field-index: 2;
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); field-row.focus-edit-seq += 1; }
+                            }
+                            if field.choices.length==0 && !field.multiline: LineEdit{
+                                property <int> focus-seq: field-row.focus-edit-seq;
+                                changed focus-seq => { self.focus(); }
+                                text:field.value;
+                                horizontal-alignment:field.secret ? left : Dir.start;
+                                accessible-label:field.label;
+                                input-type:field.secret?InputType.password:InputType.text;
+                                changed has-focus => {
+                                    if (root.form == "New message" && i < 3) {
+                                        if (self.has-focus) {
+                                            root.focused-recipient-field = i;
+                                            root.recipient-focused = true;
+                                        } else if (root.focused-recipient-field == i) {
+                                            root.focused-recipient-field = -1;
+                                            root.recipient-focused = false;
+                                            root.dismiss-autocomplete();
+                                        }
+                                    }
+                                }
+                                edited(s)=>{root.change-field(i,s);}
+                            }
+                            if root.form == "New message" && root.autocomplete-field == i && root.autocomplete-items.length > 0: Rectangle {
+                                background: Colors.list;
+                                border-width: 1px;
+                                border-color: Colors.edge;
+                                border-radius: 6px;
+                                accessible-role: list;
+                                accessible-item-count: root.autocomplete-items.length;
+                                // Single polite live status announced once when the list enters the stale state,
+                                // never repeated per suggestion row or per keystroke.
+                                autocomplete-live-status := Rectangle {
+                                    width: 0px;
+                                    height: 0px;
+                                    clip: true;
+                                    accessible-role: text;
+                                    accessible-live-region: polite;
+                                    accessible-label: root.autocomplete-stale ? @tr("Updating suggestions") : "";
+                                }
+                                VerticalLayout { padding: 4px; spacing: 2px;
+                                    for sug[j] in root.autocomplete-items: Rectangle {
+                                        property <bool> highlighted: !root.autocomplete-stale && j == root.autocomplete-index;
+                                        height: 36px;
+                                        border-radius: 5px;
+                                        border-width: self.highlighted ? 1px : 0px;
+                                        border-color: self.highlighted ? Colors.accent : transparent;
+                                        background: !root.autocomplete-stale && (self.highlighted || sug-hit.has-hover) ? Colors.hover : transparent;
+                                        accessible-role: list-item;
+                                        accessible-label: sug.name + " " + sug.address;
+                                        accessible-enabled: !root.autocomplete-stale;
+                                        accessible-item-selectable: !root.autocomplete-stale;
+                                        accessible-item-selected: self.highlighted;
+                                        accessible-item-index: j;
+                                        accessible-item-count: root.autocomplete-items.length;
+                                        accessible-action-default => { if (!root.autocomplete-stale) { root.pick-autocomplete(i, sug.address); } }
+                                        sug-hit := TouchArea {
+                                            mouse-cursor: root.autocomplete-stale ? default : pointer;
+                                            changed has-hover => { if (self.has-hover && !root.autocomplete-stale) { root.autocomplete-index = j; } }
+                                            clicked => { if (!root.autocomplete-stale) { root.pick-autocomplete(i, sug.address); } }
+                                        }
+                                        HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                            if !root.rtl: VerticalLayout { alignment: center;
+                                                Avatar {
+                                                    size: 24px;
+                                                    photo: sug.avatar-photo;
+                                                    has-photo: sug.has-avatar-photo;
+                                                    initials: sug.avatar-initials;
+                                                    label: sug.has-avatar-photo ? @tr("Photo of {}", sug.name) : @tr("Initials for {}", sug.name);
+                                                    bg: sug.avatar-bg;
+                                                    fg: sug.avatar-fg;
+                                                }
+                                            }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 0px;
+                                                Label { text: sug.name; font-size: 12px; font-weight: 600; horizontal-alignment: root.rtl ? right : left; }
+                                                Label { text: sug.address; font-size: 11px; color: Colors.muted; horizontal-alignment: root.rtl ? right : left; }
+                                            }
+                                            if root.rtl: VerticalLayout { alignment: center;
+                                                Avatar {
+                                                    size: 24px;
+                                                    photo: sug.avatar-photo;
+                                                    has-photo: sug.has-avatar-photo;
+                                                    initials: sug.avatar-initials;
+                                                    label: sug.has-avatar-photo ? @tr("Photo of {}", sug.name) : @tr("Initials for {}", sug.name);
+                                                    bg: sug.avatar-bg;
+                                                    fg: sug.avatar-fg;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;horizontal-alignment:Dir.start;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if field.choices.length>0: ComboBox {
                                 model: field.choices;
@@ -3060,6 +3465,152 @@ export component Desktop inherits Window {
                                     root.change-field(i, self.current-index >= 0 && self.current-index < field.choice-keys.length
                                         ? field.choice-keys[self.current-index]
                                         : s);
+                                }
+                            }
+                        }
+                        if root.form-contact-photo: HorizontalLayout { spacing: 10px; alignment: root.rtl ? end : start; height: 52px;
+                            if !root.rtl: Avatar {
+                                size: 48px;
+                                photo: root.contact-photo-preview;
+                                has-photo: root.contact-has-photo;
+                                initials: root.contact-photo-initials;
+                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                            }
+                            HorizontalLayout { spacing: 6px; alignment: center;
+                                Action { text: @tr("Choose photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(true); } } }
+                                if root.contact-has-photo: Action { text: @tr("Remove photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(false); } } }
+                            }
+                            if root.rtl: Avatar {
+                                size: 48px;
+                                photo: root.contact-photo-preview;
+                                has-photo: root.contact-has-photo;
+                                initials: root.contact-photo-initials;
+                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                            }
+                        }
+                        if root.form == "Aliases": alias-panel := VerticalLayout {
+                            property <int> focus-edit-seq: 0;
+                            spacing: 10px;
+                            Label {
+                                text: @tr("Add extra email addresses that belong to this account so Bareed recognizes your own mail.");
+                                color: Colors.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.alias-sent-unverified: InfoBar {
+                                message: @tr("Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.");
+                                rtl: root.rtl;
+                                wrap: true;
+                            }
+                            if root.provider-alias-chips.length > 0: VerticalLayout { spacing: 5px;
+                                Label {
+                                    text: root.provider-alias-heading;
+                                    color: Colors.muted;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                }
+                                FlexboxLayout {
+                                    flex-direction: Dir.row;
+                                    flex-wrap: wrap;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for addr in root.provider-alias-chips: Rectangle {
+                                        height: 26px;
+                                        width: min(320px, ro-lbl.preferred-width + 22px);
+                                        clip: true;
+                                        border-radius: 13px;
+                                        background: Colors.list;
+                                        border-width: 1px;
+                                        border-color: Colors.edge;
+                                        accessible-role: text;
+                                        accessible-label: addr + " · " + root.provider-alias-heading;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: center;
+                                            ro-lbl := Text {
+                                                text: addr;
+                                                color: Colors.muted;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                max-width: 298px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.alias-chips.length == 0 && root.provider-alias-chips.length == 0: Label {
+                                text: @tr("No aliases added yet.");
+                                color: Colors.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.alias-chips.length > 0: FlexboxLayout {
+                                flex-direction: Dir.row;
+                                flex-wrap: wrap;
+                                spacing: 6px;
+                                alignment: start;
+                                for addr in root.alias-chips: Rectangle {
+                                    height: 26px;
+                                    width: min(320px, al-lbl.preferred-width + 42px);
+                                    clip: true;
+                                    border-radius: 13px;
+                                    background: Colors.chip;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    FlexboxLayout {
+                                        flex-direction: Dir.row;
+                                        flex-wrap: no-wrap;
+                                        cross-axis-alignment: center;
+                                        alignment: start;
+                                        padding-left: Dir.rtl ? 3px : 9px;
+                                        padding-right: Dir.rtl ? 9px : 3px;
+                                        spacing: 4px;
+                                        al-lbl := Text {
+                                            text: addr;
+                                            color: Colors.chip-ink;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            max-width: 274px;
+                                            horizontal-stretch: 1;
+                                        }
+                                        ChipRemoveButton {
+                                            label: @tr("Remove {}", addr);
+                                            enabled: !root.busy;
+                                            trigger => {
+                                                if (!root.busy) {
+                                                    root.remove-alias(addr);
+                                                    alias-panel.focus-edit-seq += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            FlexboxLayout {
+                                flex-direction: Dir.row;
+                                flex-wrap: no-wrap;
+                                alignment: stretch;
+                                spacing: 6px;
+                                height: 34px;
+                                alias-input-edit := LineEdit {
+                                    property <int> focus-seq: alias-panel.focus-edit-seq;
+                                    init => { self.focus(); }
+                                    changed focus-seq => { self.focus(); }
+                                    enabled: !root.busy;
+                                    text <=> root.alias-input;
+                                    placeholder-text: @tr("alias@example.com");
+                                    horizontal-alignment: left;
+                                    accessible-label: @tr("Alias email address");
+                                    horizontal-stretch: 1;
+                                    accepted(s) => { if (!root.busy) { root.add-alias(s); } }
+                                }
+                                Action {
+                                    text: @tr("Add");
+                                    enabled: !root.busy;
+                                    trigger => { if (!root.busy) { root.add-alias(root.alias-input); } }
                                 }
                             }
                         }
@@ -3119,7 +3670,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;enabled:(!root.busy && !root.form-contact-photo-busy) || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"));trigger=>{if ((!root.busy && !root.form-contact-photo-busy) || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

@@ -11,6 +11,7 @@ pub(super) struct Keys {
     pub address_id: String,
     pub display_name: String,
     pub email: String,
+    pub all_emails: Vec<String>,
     pub addresses: Vec<SignedSecretKey>,
 }
 // rPGP's plain secret parameters and Password implement ZeroizeOnDrop.
@@ -162,11 +163,23 @@ impl Client {
             email: String::new(),
             address_id: String::new(),
             display_name: String::new(),
+            all_emails: vec![],
             addresses: vec![],
         };
         let mut addresses = list(&all, "Addresses")?.iter().collect::<Vec<_>>();
         addresses.sort_by_key(|a| a["Order"].as_u64().unwrap_or(u64::MAX));
         for address in addresses {
+            let addr_email = val(address, "/Email");
+            if address["Status"] == 1
+                && !addr_email.is_empty()
+                && crate::avatar::address_photo_eligible(&addr_email)
+            {
+                if let Some(norm) = crate::junk::normalize_address(&addr_email) {
+                    if !keys.all_emails.contains(&norm) {
+                        keys.all_emails.push(norm);
+                    }
+                }
+            }
             for k in list(address, "Keys")? {
                 let result = (|| -> Result<SignedSecretKey> {
                     if val(k, "/Token").is_empty() {

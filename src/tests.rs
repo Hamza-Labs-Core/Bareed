@@ -16015,6 +16015,7 @@ fn capture_picture_screenshots() {
             child: false,
             expanded: false,
             chips: workspace::model(vec![]),
+            ..Default::default()
         },
         Row {
             title: "Q4 Design Review notes".into(),
@@ -16026,6 +16027,7 @@ fn capture_picture_screenshots() {
             child: false,
             expanded: false,
             chips: workspace::model(vec![]),
+            ..Default::default()
         },
     ]));
     ui.set_picked(0);
