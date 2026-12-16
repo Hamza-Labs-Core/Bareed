@@ -10673,7 +10673,7 @@ mod tests {
         let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
         let exp: i64 = 1_765_003_600;
         let install = |ws: &mut crate::workspace::Workspace| {
-            ws.apply_bimi_updates(
+            ws.apply_bimi_updates_at(
                 vec![UiLogoUpdate {
                     account: acct.into(),
                     message_id: "m-exp".into(),
@@ -10684,6 +10684,7 @@ mod tests {
                     expires_at: exp,
                 }],
                 worker.invalidation_generation(),
+                exp - 10,
                 &ui,
             );
         };
