@@ -3185,6 +3185,9 @@ const FRONT_WORDS: &[&str] = &[
     "static", "blog", "docs", "dev", "secure", "login", "account", "accounts", "portal", "cloud", "console", "view", "click", "link", "links", "track", "info",
 ];
 
+/// Sites that are known by one of those words on a country's ending.
+const FRONT_BRANDS: &[&str] = &["mail.ru", "web.de", "mail.de", "email.it", "m.me", "go.jp"];
+
 /// An ending a reader takes for the end of a site's name: the old general
 /// ones, and those of countries with what stands under them (`co.uk`,
 /// `com.sa`, `paypal.de`, `du.ae`). The newer endings (`aws`, `cloud`,
@@ -3198,7 +3201,7 @@ fn site_ending(name: &str) -> bool {
     if matches!(last, "com" | "net" | "org" | "edu" | "gov" | "mil" | "int" | "info" | "biz") {
         return parts.len() >= 2;
     }
-    last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()) && (parts.len() >= 3 || (parts.len() == 2 && !FRONT_WORDS.contains(&parts[0])))
+    last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()) && (parts.len() >= 3 || (parts.len() == 2 && (!FRONT_WORDS.contains(&parts[0]) || FRONT_BRANDS.contains(&name))))
 }
 
 /// What is left of each name in these words when its end is covered: the
@@ -3214,23 +3217,6 @@ fn site_ending(name: &str) -> bool {
 /// by the same rules as any other word.
 fn fronts_of_names(words: &str) -> String {
     let mut fronts = String::new();
-    let mut add = |front: String, cut_at_hyphen: bool| {
-        if !site_ending(&front) {
-            return;
-        }
-        // Honest sites have names like `info-center`: a cut at a hyphen
-        // counts only where it leaves one of the endings most taken for a site's.
-        if cut_at_hyphen && ["info", "biz", "int", "mil"].iter().any(|end| front.ends_with(&format!(".{end}"))) {
-            return;
-        }
-        // A leading `www.` makes a name of anything: without it the
-        // front is a name only if it ends as names do.
-        let front = front.strip_prefix("www.").unwrap_or(&front);
-        if fronts.len() + front.len() < 2 * LINK_TEXT_LIMIT && !hosts_written(front).is_empty() {
-            fronts.push_str(front);
-            fronts.push(' ');
-        }
-    };
     for host in hosts_written(words) {
         let parts: Vec<&str> = host.split('.').collect();
         let own = registrable_domain(&host).split('.').count();
@@ -3238,13 +3224,36 @@ fn fronts_of_names(words: &str) -> String {
             continue;
         }
         let before = parts.len() - own;
-        for cut in 2..=before {
-            add(parts[..cut].join("."), false);
-        }
+        // Each front of this name, and whether it was cut at a hyphen.
+        let mut cuts: Vec<(String, bool)> = (2..=before).map(|cut| (parts[..cut].join("."), false)).collect();
         if before >= 1 {
             let first = parts[before];
-            for (at, _) in first.match_indices('-').filter(|(at, _)| *at > 0) {
-                add(format!("{}.{}", parts[..before].join("."), &first[..at]), true);
+            cuts.extend(first.match_indices('-').filter(|(at, _)| *at > 0).map(|(at, _)| (format!("{}.{}", parts[..before].join("."), &first[..at]), true)));
+        }
+        let mut found: Vec<String> = Vec::new();
+        for (front, cut_at_hyphen) in cuts {
+            if !site_ending(&front) {
+                continue;
+            }
+            // Honest sites have names like `info-center`: a cut at a hyphen
+            // counts only where it leaves one of the endings most taken for a site's.
+            if cut_at_hyphen && ["info", "biz", "int", "mil"].iter().any(|end| front.ends_with(&format!(".{end}"))) {
+                continue;
+            }
+            // A leading `www.` makes a name of anything: without it the
+            // front is a name only if it ends as names do.
+            let front = front.strip_prefix("www.").unwrap_or(&front);
+            if !hosts_written(front).is_empty() && !found.iter().any(|known| known == front) {
+                found.push(front.to_owned());
+            }
+        }
+        // `bank-example.co` beside `bank-example.co.uk` is the same name read
+        // short of its country: only the whole of it is a name.
+        let whole = |short: &String| found.iter().any(|long| long.strip_prefix(short.as_str()).is_some_and(|rest| rest.len() == 3 && rest.starts_with('.')));
+        for front in found.iter().filter(|front| !whole(front)) {
+            if fronts.len() + front.len() < 2 * LINK_TEXT_LIMIT {
+                fronts.push_str(front);
+                fronts.push(' ');
             }
         }
     }
@@ -3499,32 +3508,23 @@ fn linked(html: &str) -> Option<&str> {
 /// tags compares every attribute of a tag with every other.
 const TAG_PARTS: usize = 512;
 
-/// Every `<` of this copy that starts a tag with more than [`TAG_PARTS`]
-/// attribute names, from the last to the first, until `found` says stop.
-///
-/// A reader of tags may take any `<` before a letter for the start of a
-/// tag, depending on what it is in: a comment, a script, a title. Which it
-/// is in is not reckoned here. Every such `<` is counted as if it were a
-/// start, by the states a tag goes through once it has started, which are
-/// the same wherever it stands. The copy is read once from its end: for
-/// each place and each state, how many names begin from there to the end
-/// of the tag is what it is at the next place, and one more where a name
-/// begins.
-fn crowded_starts(html: &str, mut found: impl FnMut(usize) -> bool) {
+/// The states of a tag after its `<`, as the HTML standard names them, and
+/// where each byte leads from each.
+mod tag {
     // The states of a tag after its `<`, as the HTML standard names them.
-    const NAME: usize = 0; // tag name
-    const BEFORE: usize = 1; // before attribute name
-    const ATTR: usize = 2; // attribute name
-    const AFTER: usize = 3; // after attribute name
-    const VALUE: usize = 4; // before attribute value
-    const DOUBLE: usize = 5; // attribute value, double-quoted
-    const SINGLE: usize = 6; // attribute value, single-quoted
-    const BARE: usize = 7; // attribute value, unquoted
-    const QUOTED: usize = 8; // after attribute value, quoted
-    const SLASH: usize = 9; // self-closing start tag
-    const END: usize = 10;
+    pub(super) const NAME: usize = 0; // tag name
+    pub(super) const BEFORE: usize = 1; // before attribute name
+    pub(super) const ATTR: usize = 2; // attribute name
+    pub(super) const AFTER: usize = 3; // after attribute name
+    pub(super) const VALUE: usize = 4; // before attribute value
+    pub(super) const DOUBLE: usize = 5; // attribute value, double-quoted
+    pub(super) const SINGLE: usize = 6; // attribute value, single-quoted
+    pub(super) const BARE: usize = 7; // attribute value, unquoted
+    pub(super) const QUOTED: usize = 8; // after attribute value, quoted
+    pub(super) const SLASH: usize = 9; // self-closing start tag
+    pub(super) const END: usize = 10;
     // Where a byte leads from a state, and whether a name begins with it.
-    fn step(state: usize, b: u8) -> (usize, u32) {
+    pub(super) fn step(state: usize, b: u8) -> (usize, u32) {
         let space = matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
         match state {
             NAME => match b {
@@ -3584,6 +3584,21 @@ fn crowded_starts(html: &str, mut found: impl FnMut(usize) -> bool) {
             },
         }
     }
+}
+
+/// Every `<` of this copy that starts a tag with more than [`TAG_PARTS`]
+/// attribute names, from the last to the first, until `found` says stop.
+///
+/// A reader of tags may take any `<` before a letter for the start of a
+/// tag, depending on what it is in: a comment, a script, a title. Which it
+/// is in is not reckoned here. Every such `<` is counted as if it were a
+/// start, by the states a tag goes through once it has started, which are
+/// the same wherever it stands. The copy is read once from its end: for
+/// each place and each state, how many names begin from there to the end
+/// of the tag is what it is at the next place, and one more where a name
+/// begins.
+fn crowded_starts(html: &str, mut found: impl FnMut(usize) -> bool) {
+    use tag::*;
     let bytes = html.as_bytes();
     // A crowded tag is longer than twice its parts: a shorter copy has none.
     if bytes.len() <= 2 * TAG_PARTS {
@@ -3625,29 +3640,76 @@ pub(crate) fn crowded_tag(html: &str) -> bool {
     crowded
 }
 
-/// The copy with every crowded tag made into text: its `<` is written as
-/// a reader shows one, and no reader of tags takes it for a tag. Nothing
-/// else changes, and what was no crowded tag before is none after, since
-/// the letters put in the place of a `<` are letters to every state of a
-/// tag as the `<` was. A copy with no such tag is given back as it is.
+/// The copy with every crowded tag cut down to its name: `<p a b c …>`
+/// becomes `<p>`, and `</style a b c …>` becomes `</style>`, so that what
+/// the tag opened or closed is still opened or closed and only its
+/// attributes are gone. A copy with no such tag is given back as it is.
+///
+/// This changes what a reader of tags makes of the copy where the crowded
+/// tag was not a tag to it: inside a script or a comment, text that looked
+/// like a crowded tag is cut down too, and a script may end elsewhere than
+/// it did. That is taken: the copy is cleaned after this, and nothing of a
+/// script or a comment is kept. What is cut away may leave another tag
+/// crowded that was not, where one began inside the other; the copy is
+/// read again until none is, and after a few rounds whatever is left is
+/// made text, which can leave none.
 pub(crate) fn uncrowded(html: &str) -> std::borrow::Cow<'_, str> {
+    use tag::*;
+    let mut copy = std::borrow::Cow::Borrowed(html);
+    for _ in 0..4 {
+        let mut starts = Vec::new();
+        crowded_starts(&copy, |start| {
+            starts.push(start);
+            true
+        });
+        if starts.is_empty() {
+            return copy;
+        }
+        let bytes = copy.as_bytes();
+        let mut cut = String::with_capacity(copy.len());
+        let mut from = 0;
+        for start in starts.into_iter().rev() {
+            // A start inside a tag already cut away went with it.
+            if start < from {
+                continue;
+            }
+            let closing = bytes.get(start + 1) == Some(&b'/');
+            let named = start + 1 + usize::from(closing);
+            let name = named + bytes[named..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+            // To the end of the tag, as its states say where that is.
+            let (mut state, mut end) = (NAME, name);
+            while end < bytes.len() && state != END {
+                state = step(state, bytes[end]).0;
+                end += 1;
+            }
+            cut.push_str(&copy[from..start]);
+            cut.push_str(if closing { "</" } else { "<" });
+            cut.push_str(&copy[named..name]);
+            cut.push('>');
+            from = end;
+        }
+        cut.push_str(&copy[from..]);
+        copy = cut.into();
+    }
     let mut starts = Vec::new();
-    crowded_starts(html, |start| {
+    crowded_starts(&copy, |start| {
         starts.push(start);
         true
     });
     if starts.is_empty() {
-        return html.into();
+        return copy;
     }
-    let mut copy = String::with_capacity(html.len() + 3 * starts.len());
+    // The letters put in the place of a `<` are letters to every state
+    // of a tag as the `<` was: no other tag counts more names for it.
+    let mut text = String::with_capacity(copy.len() + 3 * starts.len());
     let mut from = 0;
     for start in starts.into_iter().rev() {
-        copy.push_str(&html[from..start]);
-        copy.push_str("&lt;");
+        text.push_str(&copy[from..start]);
+        text.push_str("&lt;");
         from = start + 1;
     }
-    copy.push_str(&html[from..]);
-    copy.into()
+    text.push_str(&copy[from..]);
+    text.into()
 }
 
 /// A copy has a link in it: the start of an anchor with an address. It is
@@ -6722,7 +6784,7 @@ mod tests {
             assert!(crowded_tag(&bomb), "{what}");
             let bounded = uncrowded(&bomb);
             assert!(!crowded_tag(&bounded), "{what}");
-            assert_eq!(bounded.len(), bomb.len() + 3, "one tag is made text, and nothing else is touched: {what}");
+            assert!(bounded.len() < 200, "the tag is cut down to its name: {what}: {} letters are left", bounded.len());
             let (safe, pictures) = crate::provider::mime::stored_html(&bomb);
             assert!(!crowded_tag(&safe) && !crowded_tag(&pictures), "{what}");
             assert!(safe.contains("Hello there") && safe.contains("Second row"), "{what}: {}", &safe[..safe.len().min(120)]);
@@ -6732,9 +6794,9 @@ mod tests {
                     assert!(tag.attrs.len() <= 32, "{what}: a tag of {} attributes was stored", tag.attrs.len());
                 }
             });
-            // The layout and the check of its links read it without trouble, whatever they make of it.
-            let _ = mail::anchors(&safe);
-            assert!(!links_unchecked(&safe) || safe.len() > HTML_LIMIT, "{what}");
+            // What is stored is short, and the layout and the check of its links read it.
+            assert!(safe.len() < 400 && !links_unchecked(&safe), "{what}: {} letters are stored", safe.len());
+            assert!(mail::anchors(&safe).is_some_and(|links| links.is_empty()), "{what}");
         }
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(30), "cleaning and reading six such messages took {took:?}");
@@ -6744,7 +6806,24 @@ mod tests {
         // Every crowded tag of a copy is made text, and the rest is as it was.
         let crowd: String = (0..TAG_PARTS + 1).map(|n| format!("b{n} ")).collect();
         let two = format!("<p {crowd}>one</p><b>kept</b><i {crowd}>two</i>");
-        assert_eq!(*uncrowded(&two), format!("&lt;p {crowd}>one</p><b>kept</b>&lt;i {crowd}>two</i>"));
+        assert_eq!(&*uncrowded(&two), "<p>one</p><b>kept</b><i>two</i>");
+        // A crowded tag that closes something still closes it: what follows a style, a script,
+        // a title or a text area is still in the message.
+        for name in ["style", "script", "title", "textarea"] {
+            let closed = format!("<p>Hello there</p><{name}>x</{name} {crowd}><p>Second row</p><a href=\"https://evil.x.io/\">www.bank-example.com</a>");
+            assert_eq!(*uncrowded(&closed), format!("<p>Hello there</p><{name}>x</{name}><p>Second row</p><a href=\"https://evil.x.io/\">www.bank-example.com</a>"));
+            let (safe, _) = crate::provider::mime::stored_html(&closed);
+            assert!(safe.contains("Hello there") && safe.contains("Second row"), "{name}: {safe}");
+            // The link after it is read, and found out.
+            let links = mail::anchors(&safe).expect("the page is laid out");
+            assert_eq!(links.iter().map(|a| a.href.as_str()).collect::<Vec<_>>(), ["https://evil.x.io/"], "{name}");
+            let found = first_link_mismatch(&safe, None).expect("the link names another site");
+            assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "evil.x.io"), "{name}");
+        }
+        // A tag that begins inside another that is cut away goes with it, and nothing is left crowded.
+        let nested = format!("<p>Hello there</p><x a='<i {crowd}' {crowd}><p>Second row</p>");
+        let cut = uncrowded(&nested);
+        assert!(!crowded_tag(&cut) && cut.starts_with("<p>Hello there</p>") && cut.ends_with("<p>Second row</p>") && cut.len() < 80, "{cut}");
         // One attribute fewer is a tag as any other.
         let full: String = (0..TAG_PARTS).map(|n| format!("b{n} ")).collect();
         assert!(!crowded_tag(&format!("<p {full}>one</p>")) && crowded_tag(&format!("<p {full}b>one</p>")));

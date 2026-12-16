@@ -6,6 +6,34 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Nineteenth review
+
+Both reviewers said FIX on `dcf8fba`. The CI run of round 17, 49718635898, had failed with three tests on every system; the run of round 18, 49720965386, was still running when this round was written. What changed, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| 0a | The probe test found no buttons: the inline probe is compiled without the names of its elements | The buttons are found by their accessible role. The order they are gone through and the order they are placed in are checked apart, and the words drawn on each are looked for on the window | `tests::toolbar::sixteenth_05_*` |
+| 0b | At the top of a message the row did not move with a bar that grew | It did: the fixture's page was wider than the narrow pane (a 360 px picture), was shown smaller there, and every row moved up in its page. The fixture is now narrower than any pane. The test holds the top of the page to the bar on every frame, and the row to its place in the page | `view_tests::seventeenth_05_the_top_*` |
+| 0c | Far down the message a row jumped 261 px when the window narrowed | The same cause: the page was shown at about three quarters of its size. That jump was real for such a page, and nothing kept the reader's place across a new width. `resize()` now finds the run at the top of the pane again and scrolls by as far as that point of it moved, in the same update; the pane also stops at its new foot. `held` says apart where the page is, where the row is in it, how far the pane is scrolled and what room is kept | `view_tests::nineteenth_0c_*` (a page that is shown smaller); `seventeenth_05_what_is_read_*` (one that is not) |
+| 1a | A crowded closing tag was made text, and what followed a style or a script was lost | A crowded tag is cut down to its name, opening or closing: `</style a b …>` becomes `</style>` | `pictures::tests::eighteenth_02_*`: style, script, title and textarea, each with the paragraphs and the link after it |
+| 1b–1d | The reckoning of reach was an estimate, and a cover could be placed where it undercounted or overcounted | The estimate is gone. The parser marks every link that anything painted in a pulled box could lie over (`Style::drawn_out`, inherited). `mail::uncover` then lays the page out as the pane does, at 320, 480, 680, 900 and 1200, and a link stays marked only if something painted in a pulled box, painted after the link's words, is drawn over those words or within 24 px of them at one of the widths | `mail::shown::fifteenth_08_*`: every shape of rounds 15 to 18, and for a long paragraph, two and four cells side by side, lines one pixel high, letters one pixel wide and letters over each other, a picture with only a height and a box with a `max-width`: wherever the pane draws the cover over the link, the link is known as covered |
+| 2.1 | `bank-example.co.uk-x.io` also read `bank-example.co` | A front that another front continues with a country's ending is dropped | `fifteenth_08` |
+| 2.2 | A crowded tag made text put thousands of letters before the message | Cut down to its name it leaves nothing. `picture_html` measures the message after that, so a message over the limit only by such a tag is laid out | `eighteenth_02` (what is stored is under 400 letters and its links are read); `view_tests::nineteenth_22_*`, a short message and one over the limit, English and Arabic |
+| 2.3 | A bar that shrank by more than the pane was scrolled moved the rows by the rest | The rest is kept as room over the message (`held-room`, inside the message's own layout), and is given back as the reader scrolls into it or a bar grows again | `view_tests::nineteenth_23_*` (two tests: shrink first, and the foot of the message), English and Arabic, every frame |
+| P3 | `mail.ru` and `web.de` were never read as fronts; a comment said nothing changes | `FRONT_BRANDS` names them. The comment on `uncrowded` says what does change | `fifteenth_08` |
+
+Limits, said plainly:
+
+- Nothing was run here. Every scroll test of rounds 17 to 19 is unproven until CI says so.
+- **Covers are looked for at five widths, not at the reader's.** A cover that lies over a link only at a width between two of them, and further than 24 px from the link at both, is not found. The 24 px also means a painted, pulled box right beside or right under a link marks it though it covers nothing.
+- The link's place is the box around all its words: a link that wraps over two lines is taken to fill both. The cover is not held against the letters of the host alone.
+- The tests of 1b to 1d say: where the pane draws the cover over the link, the link is marked. They do not say the engine draws those shapes as a browser does.
+- `uncover` runs where the message is parsed for the pane, once for a message, and only when something painted stands in a pulled box. It then lays the page out five times with one shaping.
+- **Known false positive.** A painted pulled box that is drawn over or beside `shop.net-a-porter.com` reads `shop.net`. One drawn elsewhere does not.
+- **Still open.** A cover that ends in the middle of a part with no hyphen in it.
+- 2.2: a tag that began inside a crowded tag goes with it. After four rounds of cutting, whatever is still crowded is made text.
+- 2.3: the room kept is not given back when the reader scrolls up, only when they scroll down or a bar grows; it goes when another message opens.
+
 ## Eighteenth review
 
 Both reviewers said FIX on `d24f949`. Its CI run, 49718635898, was still running when this round began; nothing of it was known. What changed, and the test that fails without it:

@@ -15523,12 +15523,26 @@ mod toolbar {
                     }
                 }
                 // Each button tells a screen reader what it does, in this language, in the order they are read.
-                let mut read: Vec<(f32, f32, String)> = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&ui, "InfoLink")
+                // They are found by what they are to a screen reader: the probe is compiled
+                // without the names of its elements.
+                let mut read: Vec<(f32, f32, String)> = i_slint_backend_testing::ElementQuery::from_root(&ui)
+                    .match_descendants()
+                    .match_accessible_role(i_slint_backend_testing::AccessibleRole::Button)
+                    .find_all()
+                    .into_iter()
                     .filter(|e| e.size().width > 1.)
                     .map(|e| (e.absolute_position().y.round(), e.absolute_position().x, e.accessible_label().unwrap_or_default().to_string()))
                     .collect();
+                // In the order a screen reader goes through them, as they stand in the bar.
+                assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the order they are gone through");
+                // And in the order they are read on the bar: down it, and across from where a line starts.
                 read.sort_by(|a, b| a.0.total_cmp(&b.0).then(if rtl { b.1.total_cmp(&a.1) } else { a.1.total_cmp(&b.1) }));
-                assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}");
+                assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the order they are placed in");
+                // The words drawn on each button are the catalog's.
+                for text in [crate::i18n::tr("Download pictures"), crate::i18n::tr("Always allow sender")] {
+                    let drawn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, text).filter(|e| e.size().width > 1. && e.size().height > 1.).count();
+                    assert!(drawn > 0, "{what}: no button is drawn with the words {text:?}");
+                }
                 assert_eq!([ui.get_a1_label().to_string(), ui.get_a2_label().to_string()], hints, "{what}");
                 // Tab goes to the first action and then the second, Shift+Tab back, and Enter and Space take them.
                 let (h1, h2) = (ui.get_hits1(), ui.get_hits2());

@@ -609,6 +609,9 @@ export component Desktop inherits Window {
     // Room where the picture bar was, kept while the message stays open so
     // that allowing pictures moves nothing.
     in property <bool> picture-room;
+    // Room kept over the message so that a bar that went from above it
+    // moves nothing, when the pane was scrolled by less than the bar was high.
+    in-out property <length> held-room;
     // How high the bar of blocked pictures was when it was last shown. The
     // room kept for it when it goes is as high, however many lines it said.
     in-out property <length> picture-bar-height: 30px;
@@ -2136,9 +2139,28 @@ export component Desktop inherits Window {
                     }
                     reading := ScrollView{content-width:self.width;vertical-stretch:1;
                         property <int> shift-tick: root.mail-shift-tick;
-                        changed shift-tick => { self.content-y = min(0px, self.content-y - root.mail-shift); root.mail-shift = 0px; }
+                        // The message was laid out again and what is read moved in it: the pane
+                        // follows, and no further than the pane now has to scroll.
+                        changed shift-tick => {
+                            self.content-y = max(min(0px, self.visible-height - self.content-height), min(0px, self.content-y - root.mail-shift));
+                            root.mail-shift = 0px;
+                        }
                         property <int> top-tick: root.mail-top-tick;
-                        changed top-tick => { self.content-y = 0px; }
+                        changed top-tick => { root.held-room = 0px; self.content-y = 0px; }
+                        // Room kept above the message is given back as the reader scrolls
+                        // into it: the pane is scrolled that much less, and nothing in view
+                        // moves but by the reader's own scrolling.
+                        changed content-y => {
+                            if (root.held-room > 0px && self.content-y < 0px) {
+                                if (root.held-room > -self.content-y) {
+                                    root.held-room = root.held-room + self.content-y;
+                                    self.content-y = 0px;
+                                } else {
+                                    self.content-y = self.content-y + root.held-room;
+                                    root.held-room = 0px;
+                                }
+                            }
+                        }
                         changed visible-height => { root.mail-viewed(self.visible-height); }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
@@ -2337,6 +2359,10 @@ export component Desktop inherits Window {
                                 }
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
+                                // Room kept over the message when more went from above it than
+                                // the pane was scrolled. It is inside this layout, and is no
+                                // part of what stands above it.
+                                padding-top: root.held-room;
                                 // How much stands above the message in the pane: its heading and
                                 // its bars, with the gaps between them. When that changes while the
                                 // pane is scrolled at all, the pane scrolls by as much, so that a
@@ -2345,11 +2371,23 @@ export component Desktop inherits Window {
                                 // grows there pushes the message down in plain view.
                                 property <length> above: self.absolute-position.y - reading.absolute-position.y - reading.content-y;
                                 property <length> was-above;
+                                property <length> wanted;
                                 init => { self.was-above = self.above; }
                                 changed above => {
                                     if (abs((self.above - self.was-above) / 1px) > 0.5) {
-                                        if (reading.content-y < 0px) {
-                                            reading.content-y = min(0px, reading.content-y - (self.above - self.was-above));
+                                        if (reading.content-y < 0px || root.held-room > 0px) {
+                                            // Where the message stands in the pane is what stands above it,
+                                            // the room kept over it, and how far the pane is scrolled. The
+                                            // last two make up for the first. When more went than the pane
+                                            // is scrolled, the pane stops at its top and the rest is room.
+                                            self.wanted = root.held-room + reading.content-y - (self.above - self.was-above);
+                                            if (self.wanted > 0px) {
+                                                root.held-room = self.wanted;
+                                                reading.content-y = 0px;
+                                            } else {
+                                                root.held-room = 0px;
+                                                reading.content-y = self.wanted;
+                                            }
                                         }
                                         self.was-above = self.above;
                                     }

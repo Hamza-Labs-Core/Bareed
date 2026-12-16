@@ -323,6 +323,27 @@ impl Run {
     }
 }
 
+/// Where the words of every link are drawn on a laid out page: which item
+/// of the page they are in, where the link leads as the run names it, and
+/// the box around the words.
+pub(crate) fn links_drawn(page: &Page, leaves: &[Leaf], shaped: &mut HashMap<usize, Shaped>) -> Vec<(usize, String, [f32; 4])> {
+    let mut links = Links::default();
+    let mut drawn = Vec::new();
+    for (at, item) in page.items.iter().enumerate() {
+        if item.kind != Kind::Text {
+            continue;
+        }
+        let (Some(shaped), Some(leaf)) = (shaped.get_mut(&item.leaf), item.leaf.checked_sub(1).and_then(|k| leaves.get(k))) else { continue };
+        let run = Run::new(item, leaf, shaped, &mut links);
+        for (link, from, to) in run.linked() {
+            if let Some(rect) = run.bounds(from, to) {
+                drawn.push((at, links.get(link).to_owned(), rect));
+            }
+        }
+    }
+    drawn
+}
+
 impl Map {
     /// The runs of a laid out page with the place of every character.
     pub(crate) fn new(page: &Page, leaves: &[Leaf], shaped: &mut HashMap<usize, Shaped>) -> Self {

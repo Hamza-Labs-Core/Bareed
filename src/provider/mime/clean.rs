@@ -14,6 +14,9 @@ pub fn outgoing(html: &str) -> String {
 
 /// The reading pane treats sources as data. Never give this copy to an HTML viewer.
 pub fn picture_html(html: &str) -> String {
+    // A message is long by what is left of it once its crowded tags are cut down.
+    let bounded = crate::pictures::uncrowded(html);
+    let html: &str = &bounded;
     if html.len() > crate::pictures::HTML_LIMIT {
         return String::new();
     }
@@ -121,8 +124,8 @@ pub(crate) fn document_dir(html: &str) -> Option<&'static str> {
 
 pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
     // A tag of very many attributes costs every reader of tags the square
-    // of their number. Such a tag is made into text here, once, before
-    // anything reads the copy: what is stored has no such tag in it.
+    // of their number. Such a tag is cut down to its name here, once,
+    // before anything reads the copy: what is stored has no such tag in it.
     let bounded = crate::pictures::uncrowded(html);
     let html: &str = &bounded;
     let doc_dir = document_dir(html);

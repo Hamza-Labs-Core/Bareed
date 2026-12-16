@@ -70,7 +70,9 @@ pub(crate) fn uses_layout(html: &str) -> bool {
 /// Text and picture leaves of a message in document order, or None when the
 /// message is over a budget and the reader should show rich text instead.
 pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
-    let (tree, leaves) = tree::parse(html)?;
+    let (mut tree, leaves) = tree::parse(html)?;
+    // Once for a message: every judging of it reads the same links.
+    uncover(&mut tree, &leaves);
     let doc = Arc::new(Document { tree, leaves });
     Some(
         doc.leaves
@@ -282,7 +284,80 @@ fn names(anchors: &[tree::Anchor]) -> HashMap<usize, String> {
 /// of each against where it leads. None: the page is not laid out, and
 /// the message is shown as rich text.
 pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
-    tree::parse(html).map(|(tree, _)| tree.anchors)
+    tree::parse(html).map(|(mut tree, leaves)| {
+        uncover(&mut tree, &leaves);
+        tree.anchors
+    })
+}
+
+/// The widths a page is laid out at to learn what lies over its links. A
+/// reader's pane is as wide as the reader made it, which nobody who wrote
+/// the message knows: these stand for narrow, middling and wide panes.
+const TRIED: [f32; 5] = [320., 480., 680., 900., 1200.];
+/// A painted thing this near the words of a link is taken to lie over
+/// them: at a width between two of those tried it may.
+const SLACK: f32 = 24.;
+
+thread_local! {
+    /// Shapes the text of the pages that are tried, on whatever thread asks.
+    static TRIAL: RefCell<Option<text::Shaper>> = const { RefCell::new(None) };
+}
+
+/// The parser marked every link that something pulled out of its place
+/// could lie over, without knowing where anything is. The layout knows:
+/// the page is laid out as the pane lays it out, at several widths, and a
+/// link stays marked only if something painted in a pulled box, and
+/// painted after the link's words, lies over those words or within
+/// [`SLACK`] of them at one of the widths. A marked link whose words are
+/// drawn nowhere stays marked: nothing is passed over for not being found.
+fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
+    if !tree.anchors.iter().any(|anchor| anchor.overlapped) {
+        return;
+    }
+    let mut drawn = std::collections::HashSet::new();
+    let mut under = std::collections::HashSet::new();
+    TRIAL.with(|trial| {
+        let mut trial = trial.borrow_mut();
+        let shaper = trial.get_or_insert_with(|| text::Shaper::new(slint::fontique_012::shared_collection(), &[], 1.));
+        let mut shaped = HashMap::new();
+        let natural = |_: &tree::Leaf| Picture::Unknown;
+        for width in TRIED {
+            let page = engine::layout_again(tree, leaves, shaper, &natural, width, &mut shaped);
+            let links = select::links_drawn(&page, leaves, &mut shaped);
+            // What a pulled box paints, in the order painted.
+            let covers: Vec<(usize, [f32; 4])> = page
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.style.drawn_out
+                        && item.w > 0.
+                        && item.h > 0.
+                        && match item.kind {
+                            Kind::Paint => item.style.own_bg.is_some() || item.style.backdrop > 0 || item.border.iter().any(|b| *b > 0.),
+                            Kind::Text | Kind::Image => true,
+                            Kind::Marker => false,
+                        }
+                })
+                .map(|(at, item)| (at, [item.x - SLACK, item.y - SLACK, item.w + 2. * SLACK, item.h + 2. * SLACK]))
+                .collect();
+            for (at, link, words) in links {
+                let over = covers.iter().any(|(after, cover)| {
+                    *after > at && cover[0] < words[0] + words[2] && words[0] < cover[0] + cover[2] && cover[1] < words[1] + words[3] && words[1] < cover[1] + cover[3]
+                });
+                if over {
+                    under.insert(link.clone());
+                }
+                drawn.insert(link);
+            }
+        }
+    });
+    for anchor in &mut tree.anchors {
+        let names = |links: &std::collections::HashSet<String>| links.contains(&anchor.link) || links.contains(&anchor.href);
+        if anchor.overlapped && names(&drawn) && !names(&under) {
+            anchor.overlapped = false;
+        }
+    }
 }
 
 /// Declared as one pixel or less each way.
@@ -555,6 +630,9 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
         return false;
     }
     let seen = in_view(ui);
+    // What the reader is reading in the open message, before it is laid out again.
+    let body = ui.get_body_blocks();
+    let before: Vec<crate::BodyBlock> = body.iter().filter(|row| row.doc > 0).take(1).collect();
     for rows in [ui.get_body_blocks(), ui.get_preview_blocks()] {
         for index in 0..rows.row_count() {
             if let Some(mut row) = rows.row_data(index).filter(|row| row.doc > 0) {
@@ -562,6 +640,13 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
                 rows.set_row_data(index, row);
             }
         }
+    }
+    // A pane of another width breaks the lines elsewhere, or shows the
+    // whole page smaller: what was at the top of the pane is found again,
+    // and the pane scrolls by as far as it moved, in this same update.
+    let after: Vec<crate::BodyBlock> = body.iter().filter(|row| row.doc > 0).take(1).collect();
+    if let (Some(old), Some(new)) = (before.first(), after.first()) {
+        shift(ui, drift(old, new));
     }
     mark(ui);
     // The link the keyboard is on has moved with its line. It was in view
@@ -594,17 +679,24 @@ fn settle(ui: &crate::Desktop) {
 /// again, and the answer is how far it moved. Zero when the top of the
 /// message is in view, where nothing above the reader can move.
 pub(crate) fn anchor(old: &ModelRc<crate::BodyBlock>, new: &[crate::BodyBlock]) -> f32 {
-    let offset = SCREEN.with(|screen| screen.borrow().offset);
     let (Some(old), Some(new)) = (old.iter().find(|row| row.doc > 0), new.iter().find(|row| row.doc > 0)) else {
         return 0.;
     };
+    drift(&old, new)
+}
+
+/// The same for one page and the page that takes its place. The place
+/// kept is the point of the run that is at the top of the pane: a run
+/// half out of view stays half out of view, whatever its new height.
+fn drift(old: &crate::BodyBlock, new: &crate::BodyBlock) -> f32 {
+    let offset = SCREEN.with(|screen| screen.borrow().offset);
     if offset <= 0. {
         return 0.;
     }
     let runs = |row: &crate::BodyBlock| -> Vec<crate::MailItem> {
         row.page.items.iter().filter(|i| (i.kind == 1 || i.kind == 2) && !i.label.is_empty()).collect()
     };
-    let (before, after) = (runs(&old), runs(new));
+    let (before, after) = (runs(old), runs(new));
     let Some(place) = (0..before.len())
         .filter(|k| before[*k].y + before[*k].h > offset)
         .min_by(|a, b| before[*a].y.total_cmp(&before[*b].y))
@@ -616,7 +708,10 @@ pub(crate) fn anchor(old: &ModelRc<crate::BodyBlock>, new: &[crate::BodyBlock]) 
     let Some(now) = after.iter().filter(|i| i.label == before[place].label).nth(nth) else {
         return 0.;
     };
-    let moved = now.y - before[place].y;
+    let was = &before[place];
+    // How far into the run the top of the pane is, as a share of its height.
+    let into = if was.h > 0. { ((offset - was.y) / was.h).clamp(0., 1.) } else { 0. };
+    let moved = (now.y + into * now.h) - (was.y + into * was.h);
     if moved.abs() < 0.5 {
         0.
     } else {
@@ -2406,14 +2501,6 @@ mod shown {
         // only if it is as high as that.
         let above = padded.replace(&"<div></div>".repeat(4), &format!("<p>{}</p>", "word ".repeat(60)));
         assert!(!anchors(&above).unwrap()[0].overlapped, "a pull of 20 upwards reached over a paragraph");
-        let higher = above.replace("margin-top:-20px", "margin-top:-60px");
-        assert!(anchors(&higher).unwrap()[0].overlapped, "a pull of 60 upwards did not reach the link above");
-        // On one line, a pull sideways as long as what came since reaches it; a short one does not.
-        let line = padded.replace(&"<div></div>".repeat(4), &format!("<span>{}</span>", "word ".repeat(60)));
-        let wide = line.replace("margin-top:-20px;margin-left:170px", "margin-left:-1200px");
-        assert!(anchors(&wide).unwrap()[0].overlapped);
-        let short = line.replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
-        assert!(!anchors(&short).unwrap()[0].overlapped);
         // Pictures of one pixel take a pixel each: four of them put nothing out of reach.
         let pixels = r#"<img width="1" height="1" src="https://t.x.io/p.gif">"#.repeat(4);
         let dotted = format!(
@@ -2431,7 +2518,7 @@ mod shown {
             r##"<span style="display:inline-block;width:40px;height:20px;background:#fff"></span>"##,
             r##"<img width="40" height="20" src="cid:white">"##,
             r##"<span style="color:#ffffff">&#9608;&#9608;&#9608;&#9608;&#9608;</span>"##,
-            r##"<span><b><i style="background-color:#ffffff">&nbsp;</i></b></span>"##,
+            r##"<span><b><span style="display:inline-block;width:40px;height:20px;background-color:#ffffff"></span></b></span>"##,
         ] {
             let html = wrapped(inside);
             assert!(anchors(&html).unwrap()[0].overlapped, "{inside}");
@@ -2449,7 +2536,7 @@ mod shown {
         let after = format!("{}{}", wrapped(""), r##"<p style="background:#eeeeee">Painted, and not pulled</p>"##);
         assert!(!anchors(&after).unwrap()[0].overlapped);
         // Names of sites on a country's ending, with another site's name after them.
-        for (brand, words) in [("paypal.de", "paypal.de.x.io"), ("amazon.de", "www.amazon.de.x.io"), ("du.ae", "du.ae.x.io"), ("absher.sa", "absher.sa.x.io")] {
+        for (brand, words) in [("paypal.de", "paypal.de.x.io"), ("amazon.de", "www.amazon.de.x.io"), ("du.ae", "du.ae.x.io"), ("absher.sa", "absher.sa.x.io"), ("mail.ru", "mail.ru.x.io"), ("web.de", "web.de.x.io")] {
             let html = format!(r#"<a href="https://evil.x.io/">{words}</a>{cover}"#);
             assert_eq!(found(&html), Some((brand.to_owned(), "evil.x.io".to_owned())), "{words}");
             assert_eq!(found(&html.replace(cover, "")), None, "{words}, not covered");
@@ -2467,8 +2554,52 @@ mod shown {
         let both = anchors(decoy).unwrap();
         assert_eq!((both[0].overlapped, both[1].overlapped), (true, true));
         assert_eq!(found(decoy), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())));
-        let less = anchors(&decoy.replace("margin-top:-40px", "margin-top:-10px")).unwrap();
-        assert_eq!((less[0].overlapped, less[1].overlapped), (false, true));
+        // What the page draws is what is reckoned with. Each of these is laid out as the pane
+        // lays it out, and wherever the cover is drawn over the words of the link, the link is
+        // known as covered: a cover at the end of a long paragraph pulled back up to its first
+        // line, cells side by side between the link and a cover pulled up past them, lines one
+        // pixel high, letters one pixel wide or drawn over each other, a picture with only a
+        // height, and a box no wider than its `max-width`.
+        let cover_of = |pull: &str| format!(r##"<div style="{pull};width:300px;height:26px;background:#ffffff"></div>"##);
+        let cells = |n: usize| format!(r#"<table cellpadding="0" cellspacing="0"><tr>{}</tr></table>"#, r#"<td width="150" height="300" style="width:150px;height:300px">&nbsp;</td>"#.repeat(n));
+        let shapes = [
+            ("a long paragraph", format!(r##"{} <span style="display:inline-block;margin-top:-80px;margin-left:-600px;width:300px;height:20px;background:#ffffff"></span>"##, "word ".repeat(200))),
+            ("two cells side by side", format!("{}{}", cells(2), cover_of("margin-top:-330px"))),
+            ("four cells side by side", format!("{}{}", cells(4), cover_of("margin-top:-330px"))),
+            ("lines one pixel high", format!(r#"<span style="font-size:1px;line-height:1px">{}</span>{}"#, "<br>".repeat(20), cover_of("margin-top:-40px"))),
+            ("letters one pixel wide", format!(r##"<span style="font-size:1px">{}</span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##, "w".repeat(100))),
+            ("letters over each other", format!(r##"<span style="letter-spacing:-6px">{}</span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##, "w".repeat(60))),
+            ("a picture with only a height", r##"<img height="20" src="cid:none"><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##.to_owned()),
+            ("a box no wider than its max-width", r##"<span style="display:inline-block;width:400px;max-width:4px;height:20px"></span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##.to_owned()),
+        ];
+        for (what, after) in &shapes {
+            let html = page(after);
+            let row = &rows(layout(&html).unwrap())[0];
+            let all = items(row);
+            let link = all.iter().find(|i| i.kind == 6 && i.label == "www.bank-example.com.x.io").unwrap_or_else(|| panic!("{what}: the link is on the page"));
+            // The painted boxes that are no link, as the pane draws them at this width.
+            let over = all.iter().any(|i| {
+                i.kind == 0 && i.link.is_empty() && i.w >= 20. && i.w <= 300.5 && (i.h - 20.).abs() < 6.5 && i.x < link.x + link.w && link.x < i.x + i.w && i.y < link.y + link.h && link.y < i.y + i.h
+            });
+            let known = anchors(&html).unwrap()[0].overlapped;
+            assert!(known || !over, "{what}: the cover is drawn over the link, and the link is not known as covered");
+            if known {
+                assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{what}");
+            }
+        }
+        // Honest mail: a site with a hyphen in its name, words after it, and a badge further
+        // down with a small margin of its own that is drawn nowhere near the link.
+        let badge = r##"<p>Visit <a href="https://shop.net-a-porter.com/">shop.net-a-porter.com</a> for the new season.</p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-6px;margin-left:200px;width:60px;height:18px;background:#cc0000;color:#ffffff">NEW</div>"##;
+        assert!(!anchors(badge).unwrap()[0].overlapped, "a badge three paragraphs down is over the link");
+        assert_eq!(found(badge), None);
+        // A newsletter with painted boxes pulled over each other elsewhere, and links of every honest shape.
+        let letter = format!(
+            r##"<table width="100%"><tr><td style="padding:20px"><p>Read on <a href="https://console.aws.amazon.com/">console.aws.amazon.com</a>, <a href="https://secure.info-center.com/">secure.info-center.com</a> and <a href="https://shop.net-a-porter.com/">shop.net-a-porter.com</a>.</p>{}</td></tr><tr><td style="background:#222222;padding:30px"><div style="margin-top:-12px;background:#444444;height:40px;color:#ffffff">Footer</div><div style="margin:-8px 0 0 -4px;border:2px solid #666666;height:20px"></div></td></tr></table>"##,
+            "<p>News of the week, in a paragraph of its own.</p>".repeat(6)
+        );
+        let honest = anchors(&letter).unwrap();
+        assert_eq!(honest.iter().map(|a| a.overlapped).collect::<Vec<_>>(), [false, false, false]);
+        assert_eq!(found(&letter), None);
         assert_eq!(super::super::fronts_of_names("www.bank-example.com.x.io"), "bank-example.com ");
         assert_eq!(super::super::fronts_of_names("https://www.bank-example.com.x.io/login"), "bank-example.com ");
         // Nothing pulled: the link is read as it stands, and it names the site it leads to.

@@ -9472,16 +9472,27 @@ mod view_tests {
     fn held(v: &View, label: &str, at: f32, what: &str) {
         for frame in 1..=4 {
             let now = place_of(v, label);
-            assert!((now - at).abs() < 1., "{what}: on frame {frame} after it, {label:?} is at {now} and was at {at}");
+            // Said apart: where the page is in the window, where the row is in the page, and how far the message is scrolled.
+            let (origin, items) = canvas(v);
+            let local = items.iter().find(|i| i.label == label).map(|i| i.y).unwrap_or(f32::NAN);
+            assert!(
+                (now - at).abs() < 1.,
+                "{what}: on frame {frame} after it, {label:?} is at {now} and was at {at}; the page is at {}, the row at {local} in it, the message is scrolled {} and {} of room is kept",
+                origin.y,
+                crate::pictures::mail::offset(),
+                v.ui.get_held_room()
+            );
         }
     }
 
     /// Rows to read first, and the picture and the link under them, so that
-    /// a narrower pane wraps nothing above a row.
+    /// a narrower pane wraps nothing above a row. Nothing in it is wider
+    /// than the narrowest pane: a page wider than its pane is shown
+    /// smaller, and every row of it moves then.
     fn rows_over_a_spoof() -> String {
         let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
         format!(
-            r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><table>{rows}</table><p><a href="https://{TARGET}/">{SHOWN}</a></p><img width="360" height="180" style="display:block" src="https://img.example.test/hero.png"></div>"#
+            r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><table>{rows}</table><p style="font-size:11px"><a href="https://{TARGET}/">{SHOWN}</a></p><img width="120" height="60" style="display:block" src="https://img.example.test/hero.png"></div>"#
         )
     }
 
@@ -9573,8 +9584,10 @@ mod view_tests {
             let (bar_top, high) = (bar.absolute_position().y, bar.size().height);
             assert!(high > 33., "the warning is {high} high: it says one line, and the test tests nothing");
             let at = place_of(&v, ROW);
-            // How far under the bar the row is: the pane is at its top while this holds.
-            let under = at - bar_top - high;
+            // How far under the bar the page of the message begins: the bar and the
+            // message flow together while this holds, and the pane is at its top.
+            let under = canvas(&v).0.y - bar_top - high;
+            let local = at - canvas(&v).0.y;
             // The window narrows and widens. The bar grows over the row, and the row is as far under it on every frame.
             for width in [1050, 960, 870, 1200] {
                 v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
@@ -9583,7 +9596,11 @@ mod view_tests {
                 for frame in 1..=4 {
                     let now = place_of(&v, ROW);
                     let (bar, tall) = (bar.absolute_position().y, bar.size().height);
-                    assert!((now - bar - tall - under).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the row is at {now} under a bar at {bar}, {tall} high, and was {under} under it");
+                    let page = canvas(&v).0.y;
+                    assert!((page - bar - tall - under).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the message begins at {page} under a bar at {bar}, {tall} high, and began {under} under it");
+                    // Nothing in this message is wider than the pane: the row is where it was in its page.
+                    assert!((now - page - local).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the row is {} into its page and was {local}", now - page);
+                    assert_eq!(v.ui.get_held_room(), 0.);
                     let (bar_was, tall_was, row_was) = *first.get_or_insert((bar, tall, now));
                     assert!((bar - bar_was).abs() < 1. && (tall - tall_was).abs() < 1. && (now - row_was).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the bar is at {bar}, {tall} high, over a row at {now}; on the first frame they were at {bar_was}, {tall_was} and {row_was}");
                 }
@@ -9660,6 +9677,197 @@ mod view_tests {
                 held(&v, ROW, at, &format!("right to left {rtl}, {width} wide under a pane scrolled a little"));
             }
             v.ui.hide().unwrap();
+        }
+    }
+
+    // Nineteenth review.
+
+    /// A message whose page is wider than a narrow pane and is shown
+    /// smaller there: every row of it moves when the window narrows. What
+    /// is at the top of the pane is found again, and stays there.
+    #[test]
+    fn nineteenth_0c_what_is_at_the_top_of_the_pane_stays_when_the_page_is_shown_smaller() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(
+            r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><img width="560" height="40" style="display:block" src="https://img.example.test/wide.png"><table>{rows}</table></div>"#
+        );
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let v = reading(&html, (1500, 700));
+            dressed(&v, false, rtl);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            for _ in 0..6 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            // The first row at the top of the pane, in part or whole.
+            let offset = crate::pictures::mail::offset();
+            assert!(offset > 40., "right to left {rtl}: the message is scrolled {offset}, and the test tests nothing");
+            let (_, items) = canvas(&v);
+            let first = items
+                .iter()
+                .filter(|i| i.kind == 1 && i.label.starts_with("Row number") && i.y + i.h > offset)
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .expect("a row is at the top of the pane")
+                .clone();
+            let far = items.iter().find(|i| i.label == "Row number 60").unwrap().y;
+            let at = place_of(&v, &first.label);
+            let mut shrunk = false;
+            for width in [1100, 870, 1500] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                for frame in 1..=4 {
+                    let now = place_of(&v, &first.label);
+                    let (origin, items) = canvas(&v);
+                    let row = items.iter().find(|i| i.label == first.label).unwrap();
+                    // The point of the row that was at the top of the pane is kept: its own
+                    // top moves by no more than the row grew or shrank.
+                    assert!(
+                        (now - at).abs() <= first.h + 1.,
+                        "right to left {rtl}, {width} wide, frame {frame}: {:?} is at {now} and was at {at}; the page is at {}, the row at {} in it and was at {}, and the message is scrolled {}",
+                        first.label,
+                        origin.y,
+                        row.y,
+                        first.y,
+                        crate::pictures::mail::offset()
+                    );
+                }
+                let (_, items) = canvas(&v);
+                shrunk |= (items.iter().find(|i| i.label == "Row number 60").unwrap().y - far).abs() > 40.;
+            }
+            assert!(shrunk, "right to left {rtl}: the page was never shown smaller, and the test tests nothing");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A bar above the message shrinks by more than the pane is scrolled.
+    /// The pane stops at its top and the rest is kept as room over the
+    /// message, so that no row moves; the room goes as the reader scrolls on.
+    #[test]
+    fn nineteenth_23_a_bar_that_shrinks_by_more_than_is_scrolled_leaves_room_and_moves_nothing() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 12";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            settled(&v);
+            let tall = v.ui.get_picture_bar_height();
+            let top = place_of(&v, ROW);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            // The least the wheel scrolls.
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -4. });
+            settled(&v);
+            let at = place_of(&v, ROW);
+            let scrolled = top - at;
+            assert!(scrolled > 0.5, "right to left {rtl}: the wheel scrolled {scrolled}");
+            assert_eq!(v.ui.get_held_room(), 0.);
+            // The warning that names no link says less, and is lower.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            held(&v, ROW, at, &format!("right to left {rtl}, a warning that shrank under a pane scrolled {scrolled}"));
+            let low = v.ui.get_picture_bar_height();
+            let (went, room) = (tall - low, v.ui.get_held_room());
+            assert!(went > 5., "right to left {rtl}: the warning is {tall} high with its link and {low} without, and the test tests nothing");
+            assert!((room - (went - scrolled).max(0.)).abs() < 1., "right to left {rtl}: {went} went from above a pane scrolled {scrolled}, and {room} is kept");
+            // It grows again: what is read stays, whatever room is kept.
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning grown again"));
+            // The reader scrolls on, and no room is kept once the pane is scrolled past it.
+            for _ in 0..3 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            assert_eq!(v.ui.get_held_room(), 0., "right to left {rtl}");
+            let on = place_of(&v, ROW);
+            assert!(on < at - 20., "right to left {rtl}: the pane did not scroll on: {on} after {at}");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The reader is at the foot of the message. A bar far above grows and
+    /// shrinks; the last rows stay on every frame.
+    #[test]
+    fn nineteenth_23_the_foot_of_a_message_stays_while_a_bar_above_it_changes() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 58";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            settled(&v);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            // As far as the pane goes.
+            let mut last = f32::MAX;
+            for _ in 0..200 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+                settled(&v);
+                let now = place_of(&v, ROW);
+                if (last - now).abs() < 0.5 {
+                    break;
+                }
+                last = now;
+            }
+            let at = place_of(&v, ROW);
+            assert!(at < 700., "right to left {rtl}: the foot of the message is not in view: {ROW} is at {at}");
+            // The warning names its link, and grows; then it says less again.
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning grown over the foot of the message"));
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning shrunk over the foot of the message"));
+            assert_eq!(v.ui.get_held_room(), 0.);
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A message with a tag of more attributes than any tag has, short and
+    /// very long, opens in the pane with its words and none of the tag's.
+    #[test]
+    fn nineteenth_22_a_message_with_a_crowded_tag_opens_with_its_words() {
+        use slint::ComponentHandle;
+        for (many, what) in [(600usize, "a short message"), (100_000, "a message over the limit as it came")] {
+            let names: String = (0..many).map(|n| format!("zq{n} ")).collect();
+            let html = format!(
+                r#"<table {names}><tr><td style="padding:8px 0">Hello there</td></tr><tr><td {names} style="padding:8px 0">Second row</td></tr></table><img width="120" height="60" style="display:block" src="https://img.example.test/hero.png">"#
+            );
+            assert_eq!(html.len() > crate::pictures::HTML_LIMIT, many > 600);
+            for rtl in [false, true] {
+                let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+                let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+                let v = reading(&html, (1200, 700));
+                dressed(&v, false, rtl);
+                let (origin, items) = canvas(&v);
+                let said: Vec<&str> = items.iter().filter(|i| i.kind == 1).map(|i| i.label.as_str()).collect();
+                assert_eq!(said, ["Hello there", "Second row"], "{what}, right to left {rtl}");
+                // The first words are near the top of the page, and not under a tag written out.
+                let first = items.iter().find(|i| i.label == "Hello there").unwrap();
+                assert!(first.y < 60. && origin.y + first.y < 600., "{what}, right to left {rtl}: the first words are at {} in the page", first.y);
+                v.ui.hide().unwrap();
+            }
         }
     }
 
