@@ -2104,16 +2104,20 @@ impl AutocompleteWorker {
                     .unwrap_or_default();
 
                 let still_current = {
-                    let (lock, cv) = &*w_shared;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active = false;
-                    let ok = !st.shutdown && st.gen == job.gen;
-                    cv.notify_all();
-                    ok
+                    let (lock, _) = &*w_shared;
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    !st.shutdown && st.gen == job.gen
                 };
 
                 if still_current {
                     on_results(job.gen, job.account, job.field, job.query, items);
+                }
+
+                {
+                    let (lock, cv) = &*w_shared;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = false;
+                    cv.notify_all();
                 }
             }
         });

@@ -13806,6 +13806,7 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
             "/core/v4/events/latest" => json!({"EventID": "f-ev-1"}),
             "/mail/v4/messages" => json!({"Messages": []}),
             "/core/v4/events/f-ev-1" => json!({"EventID": "f-ev-2", "More": 0}),
+            "/core/v4/events/f-ev-2" => json!({"EventID": "f-ev-3", "More": 0}),
             "/core/v4/addresses" => {
                 fh.fetch_add(1, Ordering::SeqCst);
                 json!({"Addresses": []})
