@@ -174,9 +174,10 @@ impl Client {
                 && !addr_email.is_empty()
                 && crate::avatar::address_photo_eligible(&addr_email)
             {
-                let norm = crate::avatar::normalize_email(&addr_email);
-                if !norm.is_empty() && !keys.all_emails.contains(&norm) {
-                    keys.all_emails.push(norm);
+                if let Some(norm) = crate::junk::normalize_address(&addr_email) {
+                    if !keys.all_emails.contains(&norm) {
+                        keys.all_emails.push(norm);
+                    }
                 }
             }
             for k in list(address, "Keys")? {

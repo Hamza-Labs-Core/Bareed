@@ -519,9 +519,11 @@ pub struct Account {
     pub categories: Vec<crate::categories::Category>,
     /// Whether Microsoft org-directory photos need interactive `User.ReadBasic.All` consent.
     pub directory_consent_missing: bool,
+    /// Whether this IMAP account is a Google/Gmail account (`"google": true` in config).
+    pub google: bool,
 }
 impl Account {
-    /// True when an IMAP account has a Sent or Drafts folder whose role was inferred only from
+    /// True when an IMAP account has a Sent folder whose role was inferred only from
     /// its display name (`RoleSource::NameInferred`) instead of server `SPECIAL-USE` flags.
     pub fn has_unverified_sent_role(&self) -> bool {
         if matches!(
@@ -531,15 +533,13 @@ impl Account {
             return false;
         }
         self.folders.iter().any(|(fid, _, role, _)| {
-            matches!(
-                role.to_ascii_lowercase().as_str(),
-                "sent" | "sentitems" | "drafts"
-            ) && !self
-                .folder_role_sources
-                .get(fid)
-                .copied()
-                .unwrap_or(crate::pictures::RoleSource::NameInferred)
-                .is_trusted_for_own_mail()
+            matches!(role.to_ascii_lowercase().as_str(), "sent" | "sentitems")
+                && !self
+                    .folder_role_sources
+                    .get(fid)
+                    .copied()
+                    .unwrap_or(crate::pictures::RoleSource::NameInferred)
+                    .is_trusted_for_own_mail()
         })
     }
 }
@@ -2416,9 +2416,10 @@ impl Store {
                         };
                         if let Some(s) = raw {
                             if crate::avatar::address_photo_eligible(s) {
-                                let norm = crate::avatar::normalize_email(s);
-                                if !norm.is_empty() && norm != primary_norm && !list.contains(&norm) {
-                                    list.push(norm);
+                                if let Some(norm) = crate::junk::normalize_address(s) {
+                                    if norm != primary_norm && !list.contains(&norm) {
+                                        list.push(norm);
+                                    }
                                 }
                             }
                         }
@@ -2450,6 +2451,7 @@ impl Store {
                 junk_version,
                 categories,
                 directory_consent_missing: v["directoryConsentMissing"] == true,
+                google: v["google"] == true,
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 id,
                 email: email_str,
@@ -7115,8 +7117,10 @@ impl Store {
                 if !crate::avatar::address_photo_eligible(raw_a) {
                     continue;
                 }
-                let norm = crate::avatar::normalize_email(raw_a);
-                if !norm.is_empty() && norm != primary && !clean.contains(&norm) {
+                let Some(norm) = crate::junk::normalize_address(raw_a) else {
+                    continue;
+                };
+                if norm != primary && !clean.contains(&norm) {
                     clean.push(norm);
                 }
             }
@@ -7139,6 +7143,24 @@ impl Store {
             Ok(())
         })?;
         Ok(out)
+    }
+    /// Records the timestamp of a failed provider-alias refresh attempt so subsequent syncs
+    /// back off instead of retrying every minute, without disturbing existing `providerAliases`.
+    pub fn note_provider_aliases_attempt(&self, account: &str, attempted_at: i64) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Ok(());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            if cfg["providerAliasesFetchedAt"].as_i64() != Some(attempted_at) {
+                cfg["providerAliasesFetchedAt"] = json!(attempted_at);
+                tx.put(&ak, self.pack(&cfg))?;
+                self.commit(tx)?;
+            }
+            Ok(())
+        })
     }
     /// Returns `Ok(Some(role))` when `folder` is found in `account`'s folder
     /// metadata (with `role` normalized to lowercase, inheriting `"junk"` for

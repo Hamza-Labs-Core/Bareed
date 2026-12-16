@@ -154,9 +154,12 @@ impl Client {
     }
     /// Refreshes Proton active mailbox addresses from `/core/v4/addresses` and emits a
     /// replacement `providerAliases` snapshot (never touching manual user `aliases`).
+    /// On error, emits `providerAliasesAttemptedAt` so subsequent syncs back off for 24h
+    /// without clearing existing `providerAliases`.
     fn emit_provider_aliases(&self, io: &mut Io) -> Result<()> {
+        let now_ts = chrono::Utc::now().timestamp();
         let Ok(all) = self.get("/core/v4/addresses") else {
-            return Ok(());
+            return io.emit(&json!({"providerAliasesAttemptedAt": now_ts}));
         };
         let mut aliases: Vec<String> = Vec::new();
         for a in all["Addresses"].as_array().into_iter().flatten() {
@@ -165,15 +168,16 @@ impl Client {
                 && !addr.is_empty()
                 && crate::avatar::address_photo_eligible(&addr)
             {
-                let norm = crate::avatar::normalize_email(&addr);
-                if !norm.is_empty() && !aliases.contains(&norm) {
-                    aliases.push(norm);
+                if let Some(norm) = crate::junk::normalize_address(&addr) {
+                    if !aliases.contains(&norm) {
+                        aliases.push(norm);
+                    }
                 }
             }
         }
         io.emit(&json!({
             "providerAliases": aliases,
-            "providerAliasesFetchedAt": chrono::Utc::now().timestamp(),
+            "providerAliasesFetchedAt": now_ts,
         }))
     }
     fn describe(
@@ -201,10 +205,7 @@ impl Client {
         let last_aliases_at = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
         let now_ts = chrono::Utc::now().timestamp();
         let mut aliases_refreshed = false;
-        if cursor.is_empty()
-            || last_aliases_at <= 0
-            || now_ts.saturating_sub(last_aliases_at) >= 86_400
-        {
+        if last_aliases_at <= 0 || now_ts.saturating_sub(last_aliases_at) >= 86_400 {
             let _ = self.emit_provider_aliases(io);
             aliases_refreshed = true;
         }

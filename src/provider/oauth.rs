@@ -509,10 +509,11 @@ pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> 
     let mut out: Vec<String> = Vec::new();
     let mut push_addr = |raw: &str| {
         let trimmed = raw.trim();
-        if trimmed.contains('@') && crate::avatar::address_photo_eligible(trimmed) {
-            let norm = crate::avatar::normalize_email(trimmed);
-            if !norm.is_empty() && norm != primary_norm && !out.contains(&norm) {
-                out.push(norm);
+        if crate::avatar::address_photo_eligible(trimmed) {
+            if let Some(norm) = crate::junk::normalize_address(trimmed) {
+                if norm != primary_norm && !out.contains(&norm) {
+                    out.push(norm);
+                }
             }
         }
     };
@@ -618,6 +619,10 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.insert("email".into(), json!(email));
     if let Some(aliases) = provider_aliases {
         o.insert("providerAliases".into(), json!(aliases));
+        o.insert(
+            "providerAliasesFetchedAt".into(),
+            json!(chrono::Utc::now().timestamp()),
+        );
     }
     o.insert("homeId".into(), json!(home));
     o.insert("oauth".into(), creds);

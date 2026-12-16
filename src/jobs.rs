@@ -2195,6 +2195,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let fetched_at = event["providerAliasesFetchedAt"].as_i64();
             let _ = s.set_provider_aliases(account, &aliases, fetched_at);
             meta = s.sync_meta(account);
+        } else if let Some(attempted_at) = event["providerAliasesAttemptedAt"].as_i64() {
+            let _ = s.note_provider_aliases_attempt(account, attempted_at);
         } else if let Some(list) = event["masterCategories"].as_array() {
             let cats: Vec<crate::categories::Category> = list
                 .iter()

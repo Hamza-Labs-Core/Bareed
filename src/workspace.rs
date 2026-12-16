@@ -2458,7 +2458,7 @@ impl Workspace {
     /// Validates and adds an alias email address to the open Aliases dialog.
     /// Returns `true` when the alias was added cleanly, or `false` after setting a status error.
     pub fn add_alias(&mut self, raw: &str, ui: &Desktop) -> bool {
-        if ui.get_form() != "Aliases" {
+        if ui.get_form() != "Aliases" || ui.get_busy() {
             return false;
         }
         let trimmed = raw.trim();
@@ -2508,7 +2508,7 @@ impl Workspace {
     }
     /// Removes an alias chip from the open Aliases dialog.
     pub fn remove_alias(&mut self, address: &str, ui: &Desktop) {
-        if ui.get_form() != "Aliases" {
+        if ui.get_form() != "Aliases" || ui.get_busy() {
             return;
         }
         let target = avatar::normalize_email(address);
@@ -6763,11 +6763,14 @@ impl Workspace {
                     .map(|s| s.as_str().into())
                     .collect(),
             ));
-            let prov_heading = match acc.provider.as_str() {
-                "outlook" => crate::i18n::tr("From Outlook"),
-                "proton-native" | "proton" => crate::i18n::tr("From Proton"),
-                "google" => crate::i18n::tr("From Google"),
-                _ => crate::i18n::tr("From your mail provider"),
+            let prov_heading = if acc.google {
+                crate::i18n::tr("From Google")
+            } else {
+                match acc.provider.as_str() {
+                    "outlook" => crate::i18n::tr("From Outlook"),
+                    "proton-native" | "proton" => crate::i18n::tr("From Proton"),
+                    _ => crate::i18n::tr("From your mail provider"),
+                }
             };
             ui.set_provider_alias_heading(prov_heading.into());
             let sent_unverified = acc.has_unverified_sent_role();

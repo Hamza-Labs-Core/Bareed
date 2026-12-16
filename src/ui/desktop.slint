@@ -282,13 +282,17 @@ component Avatar inherits Rectangle {
 }
 component ChipRemoveButton inherits FocusScope {
     in property <string> label;
+    in property <bool> enabled: true;
     callback trigger;
     width: 24px;
     height: 24px;
+    opacity: root.enabled ? 1.0 : 0.45;
     accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.trigger(); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.trigger(); } }
     key-pressed(e) => {
+        if (!root.enabled) { return reject; }
         if (e.text == Key.Return || e.text == " ") {
             root.trigger();
             return accept;
@@ -301,12 +305,18 @@ component ChipRemoveButton inherits FocusScope {
         width: 18px;
         height: 18px;
         border-radius: 9px;
-        border-width: root.has-focus ? 2px : 0px;
-        border-color: root.has-focus ? Colors.accent : transparent;
-        background: rc-rm.has-hover || root.has-focus ? Colors.hover : transparent;
-        Text { text: "×"; color: root.has-focus ? Colors.ink : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+        border-width: root.enabled && root.has-focus ? 2px : 0px;
+        border-color: root.enabled && root.has-focus ? Colors.accent : transparent;
+        background: root.enabled && (rc-rm.has-hover || root.has-focus) ? Colors.hover : transparent;
+        Text { text: "×"; color: root.enabled && root.has-focus ? Colors.ink : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
     }
-    rc-rm := TouchArea { width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.trigger(); } }
+    rc-rm := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.trigger(); } }
+    }
 }
 component RecipientChipBar inherits FlexboxLayout {
     in property <[RecipientChip]> chips;
@@ -2869,9 +2879,12 @@ export component Desktop inherits Window {
                                         }
                                         ChipRemoveButton {
                                             label: @tr("Remove {}", addr);
+                                            enabled: !root.busy;
                                             trigger => {
-                                                root.remove-alias(addr);
-                                                alias-panel.focus-edit-seq += 1;
+                                                if (!root.busy) {
+                                                    root.remove-alias(addr);
+                                                    alias-panel.focus-edit-seq += 1;
+                                                }
                                             }
                                         }
                                     }
@@ -2885,17 +2898,20 @@ export component Desktop inherits Window {
                                 height: 34px;
                                 alias-input-edit := LineEdit {
                                     property <int> focus-seq: alias-panel.focus-edit-seq;
+                                    init => { self.focus(); }
                                     changed focus-seq => { self.focus(); }
+                                    enabled: !root.busy;
                                     text <=> root.alias-input;
                                     placeholder-text: @tr("alias@example.com");
                                     horizontal-alignment: left;
                                     accessible-label: @tr("Alias email address");
                                     horizontal-stretch: 1;
-                                    accepted(s) => { root.add-alias(s); }
+                                    accepted(s) => { if (!root.busy) { root.add-alias(s); } }
                                 }
                                 Action {
                                     text: @tr("Add");
-                                    trigger => { root.add-alias(root.alias-input); }
+                                    enabled: !root.busy;
+                                    trigger => { if (!root.busy) { root.add-alias(root.alias-input); } }
                                 }
                             }
                         }

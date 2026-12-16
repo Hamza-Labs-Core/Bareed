@@ -1900,9 +1900,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |addr| {
             if let Some(ui) = weak.upgrade() {
-                with_state(|w| {
-                    w.add_alias(&addr, &ui);
-                });
+                if !ui.get_busy() {
+                    with_state(|w| {
+                        w.add_alias(&addr, &ui);
+                    });
+                }
             }
         }
     });
@@ -1910,7 +1912,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |addr| {
             if let Some(ui) = weak.upgrade() {
-                with_state(|w| w.remove_alias(&addr, &ui));
+                if !ui.get_busy() {
+                    with_state(|w| w.remove_alias(&addr, &ui));
+                }
             }
         }
     });

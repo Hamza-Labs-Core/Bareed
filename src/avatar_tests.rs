@@ -13201,10 +13201,23 @@ fn r11_04_aliases_editor_and_provider_alias_population() {
             "R12 P2-2 ({lang:?}): Accounts toolbar must render Aliases button with accessible label"
         );
 
-        // 4. Open Aliases dialog: provider alias shown read-only with localized heading, no remove button.
+        // 4. Open Aliases dialog: input MUST receive keyboard focus immediately without clicking (R13 P2-1),
+        //    and provider alias is shown read-only with localized heading and no remove button.
         let _ = ws.borrow_mut().command("Aliases", &ui).unwrap();
         assert_eq!(ui.get_form().as_str(), "Aliases");
         assert_eq!(ui.get_alias_chips().row_count(), 0);
+        // Type immediately after opening — WITHOUT clicking the LineEdit — in both EN and AR!
+        for ch in "onopen@example.test".chars() {
+            let t: slint::SharedString = ch.to_string().into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+        }
+        assert_eq!(
+            ui.get_alias_input().as_str(),
+            "onopen@example.test",
+            "R13 P2-1 ({lang:?}): opening Aliases dialog must focus alias input immediately without clicking"
+        );
+        ui.set_alias_input("".into());
         assert_eq!(ui.get_provider_alias_chips().row_count(), 1);
         assert_eq!(
             ui.get_provider_alias_chips().row_data(0).unwrap().as_str(),
@@ -13330,7 +13343,56 @@ fn r11_04_aliases_editor_and_provider_alias_population() {
             "R12 P2-3 ({lang:?}): typing immediately after removing the ONLY alias must land in alias input"
         );
 
-        // Save commits the typed alias cleanly into manual `aliases` without touching `providerAliases`.
+        // R13 P2-3: While Save is in flight (`busy == true`), alias input, Add, and chip remove
+        // buttons must be disabled and their callbacks guarded so queued edits cannot be lost.
+        assert!(ws.borrow_mut().add_alias("keep@example.test", &ui));
+        assert_eq!(ui.get_alias_chips().row_count(), 1);
+        ui.set_busy(true);
+        let input_el = ElementHandle::find_by_accessible_label(
+            &ui,
+            crate::i18n::tr("Alias email address"),
+        )
+        .next()
+        .expect("Alias input");
+        assert_eq!(
+            input_el.accessible_enabled(),
+            Some(false),
+            "R13 P2-3 ({lang:?}): alias LineEdit must be disabled while Save is busy"
+        );
+        let add_el = ElementHandle::find_by_accessible_label(&ui, crate::i18n::tr("Add"))
+            .next()
+            .expect("Add button");
+        assert_eq!(
+            add_el.accessible_enabled(),
+            Some(false),
+            "R13 P2-3 ({lang:?}): Add button must be disabled while Save is busy"
+        );
+        let rm_keep_lbl = crate::i18n::tr1("Remove {}", &"keep@example.test");
+        let rm_el = ElementHandle::find_by_accessible_label(&ui, &rm_keep_lbl)
+            .next()
+            .expect("Remove keep button");
+        assert_eq!(
+            rm_el.accessible_enabled(),
+            Some(false),
+            "R13 P2-3 ({lang:?}): alias ChipRemoveButton must be disabled while Save is busy"
+        );
+        // Guarded callbacks and UI actions must ignore edits while busy.
+        assert!(!ws.borrow_mut().add_alias("lost-during-save@example.test", &ui));
+        ws.borrow_mut().remove_alias("keep@example.test", &ui);
+        rm_el.invoke_accessible_default_action();
+        add_el.invoke_accessible_default_action();
+        assert_eq!(
+            ui.get_alias_chips().row_count(),
+            1,
+            "R13 P2-3 ({lang:?}): edits while busy must not mutate alias chips"
+        );
+        assert_eq!(
+            ui.get_alias_chips().row_data(0).unwrap().as_str(),
+            "keep@example.test"
+        );
+        ui.set_busy(false);
+
+        // Save commits the alias cleanly into manual `aliases` without touching `providerAliases`.
         let job = ws.borrow_mut().submit("Save", &ui).unwrap().expect("aliases save job");
         assert_eq!(job["op"], "aliases");
         let res = crate::jobs::execute(&store, acct, job).unwrap();
@@ -13592,13 +13654,15 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
                     json!({"Addresses": [
                         {"Email": "me@proton.test", "Status": 1, "Order": 1},
                         {"Email": "active@proton.test", "Status": 1, "Order": 2},
-                        {"Email": "disabled-later@proton.test", "Status": 1, "Order": 3}
+                        {"Email": "disabled-later@proton.test", "Status": 1, "Order": 3},
+                        {"Email": "corp.test", "Status": 1, "Order": 4}
                     ]})
                 } else {
                     json!({"Addresses": [
                         {"Email": "me@proton.test", "Status": 1, "Order": 1},
                         {"Email": "active@proton.test", "Status": 1, "Order": 2},
-                        {"Email": "disabled-later@proton.test", "Status": 0, "Order": 3}
+                        {"Email": "disabled-later@proton.test", "Status": 0, "Order": 3},
+                        {"Email": "corp.test", "Status": 1, "Order": 4}
                     ]})
                 }
             }
@@ -13649,6 +13713,110 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
         !store.is_own_address(&p_id, "disabled-later@proton.test").unwrap(),
         "R12 P2-1: Proton sync must remove disabled address from providerAliases"
     );
+    // R13 P3-1: Non-address entry `{"Email": "corp.test"}` must be rejected by both Proton collector
+    // and `Store::set_provider_aliases` (via `junk::normalize_address`).
+    assert!(
+        !store.is_own_address(&p_id, "corp.test").unwrap(),
+        "R13 P3-1: Proton non-address 'corp.test' must be rejected"
+    );
+    let sanitized = store
+        .set_provider_aliases(
+            &ms_id,
+            &["corp.test".to_owned(), "valid-ms@corp.test".to_owned()],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        sanitized,
+        vec!["valid-ms@corp.test".to_owned()],
+        "R13 P3-1: set_provider_aliases must normalize via junk::normalize_address and reject 'corp.test'"
+    );
+
+    // R13 P3-2(a): Sign-in populates `providerAliasesFetchedAt = now`; first sync (empty cursor)
+    // must NOT refetch `/core/v4/addresses` immediately!
+    let fresh_hits = Arc::new(AtomicUsize::new(0));
+    let fh = fresh_hits.clone();
+    let (fresh_base, _) = crate::provider::fixtures::http(move |r| {
+        let mut body = match r.path.as_str() {
+            "/core/v4/users" => json!({"User": {"ID": "u-p13-fresh"}}),
+            "/core/v4/labels?Type=3" => json!({"Labels": []}),
+            "/core/v4/labels?Type=1" => json!({"Labels": []}),
+            "/core/v4/events/latest" => json!({"EventID": "f-ev-1"}),
+            "/mail/v4/messages" => json!({"Messages": []}),
+            "/core/v4/events/f-ev-1" => json!({"EventID": "f-ev-2", "More": 0}),
+            "/core/v4/addresses" => {
+                fh.fetch_add(1, Ordering::SeqCst);
+                json!({"Addresses": []})
+            }
+            _ => json!({}),
+        };
+        body["Code"] = json!(1000);
+        (200, body.to_string())
+    });
+    let p_fresh = store
+        .connect_account(json!({
+            "provider": "proton-native",
+            "homeId": "u-p13-fresh",
+            "email": "fresh@proton.test",
+            "providerAliases": ["from-signin@proton.test"],
+            "providerAliasesFetchedAt": chrono::Utc::now().timestamp(),
+            "testEnv": {"proton": fresh_base},
+            "oauth": {"uid": "uid", "accessToken": "tok", "refreshToken": "ref", "keyPass": "kp"}
+        }))
+        .unwrap();
+    crate::jobs::execute(&store, &p_fresh, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        fresh_hits.load(Ordering::SeqCst),
+        0,
+        "R13 P3-2: first sync after sign-in with recent providerAliasesFetchedAt must skip /core/v4/addresses"
+    );
+    assert!(store.is_own_address(&p_fresh, "from-signin@proton.test").unwrap());
+
+    // R13 P3-2(b): When `/core/v4/addresses` fails (HTTP 500), Proton records the attempt timestamp
+    // (preserving existing `providerAliases`) and backs off on the next sync instead of retrying every sync.
+    let fail_hits = Arc::new(AtomicUsize::new(0));
+    let flh = fail_hits.clone();
+    let (fail_base, _) = crate::provider::fixtures::http(move |r| {
+        if r.path == "/core/v4/addresses" {
+            flh.fetch_add(1, Ordering::SeqCst);
+            return (500, json!({"Code": 500, "Error": "temporary"}).to_string());
+        }
+        let mut body = match r.path.as_str() {
+            "/core/v4/users" => json!({"User": {"ID": "u-p13-fail"}}),
+            "/core/v4/labels?Type=3" => json!({"Labels": []}),
+            "/core/v4/labels?Type=1" => json!({"Labels": []}),
+            "/core/v4/events/latest" => json!({"EventID": "e-1"}),
+            "/mail/v4/messages" => json!({"Messages": []}),
+            "/core/v4/events/e-1" => json!({"EventID": "e-2", "More": 0}),
+            "/core/v4/events/e-2" => json!({"EventID": "e-3", "More": 0}),
+            _ => json!({}),
+        };
+        body["Code"] = json!(1000);
+        (200, body.to_string())
+    });
+    let p_fail = store
+        .connect_account(json!({
+            "provider": "proton-native",
+            "homeId": "u-p13-fail",
+            "email": "fail@proton.test",
+            "providerAliases": ["kept-on-error@proton.test"],
+            "testEnv": {"proton": fail_base},
+            "oauth": {"uid": "uid", "accessToken": "tok", "refreshToken": "ref", "keyPass": "kp"}
+        }))
+        .unwrap();
+    crate::jobs::execute(&store, &p_fail, json!({"op": "sync"})).unwrap();
+    assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        store.is_own_address(&p_fail, "kept-on-error@proton.test").unwrap(),
+        "R13 P3-2: failed /core/v4/addresses fetch must preserve existing providerAliases"
+    );
+    // Second sync immediately after must back off (0 additional /core/v4/addresses requests).
+    crate::jobs::execute(&store, &p_fail, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        fail_hits.load(Ordering::SeqCst),
+        1,
+        "R13 P3-2: failed /core/v4/addresses fetch must record attempt timestamp and back off on next sync"
+    );
 }
 
 /// Round-12 P2-5: When an IMAP account's Sent/Drafts role is name-inferred (server without
@@ -13666,6 +13834,7 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let imap_acct = "r12-imap-nosu";
+        let imap_mixed = "r13-imap-mixed";
         let outlook_acct = "r12-outlook-ok";
         store
             .save_config(
@@ -13681,6 +13850,23 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
                 }),
             )
             .unwrap();
+        // R13 P2-2: Mixed provenance — Sent IS server-verified (\Sent), only Drafts is name-inferred.
+        // Must NOT trigger the Sent warning!
+        store
+            .save_config(
+                imap_mixed,
+                &json!({
+                    "id": imap_mixed,
+                    "provider": "imap",
+                    "email": "mixed-user@imap.test",
+                    "folders": [
+                        {"id": "INBOX", "name": "INBOX", "role": "inbox", "roleSource": "server"},
+                        {"id": "Sent Items", "name": "Sent Items", "role": "sent", "roleSource": "server"},
+                        {"id": "Drafts", "name": "Drafts", "role": "drafts", "roleSource": "name"}
+                    ]
+                }),
+            )
+            .unwrap();
         store
             .save_config(
                 outlook_acct,
@@ -13690,8 +13876,13 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
 
         let accounts = store.accounts().unwrap();
         let imap_idx = accounts.iter().position(|a| a.id == imap_acct).unwrap();
+        let mixed_idx = accounts.iter().position(|a| a.id == imap_mixed).unwrap();
         let outlook_idx = accounts.iter().position(|a| a.id == outlook_acct).unwrap();
         assert!(accounts[imap_idx].has_unverified_sent_role());
+        assert!(
+            !accounts[mixed_idx].has_unverified_sent_role(),
+            "R13 P2-2 ({lang:?}): server-verified Sent + name-inferred Drafts must NOT trigger Sent warning"
+        );
         assert!(!accounts[outlook_idx].has_unverified_sent_role());
 
         let ui = crate::Desktop::new().unwrap();
@@ -13704,13 +13895,18 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
             "Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.",
         );
 
-        // 1. Settings → Accounts shows the InfoBar hint ONLY for the name-inferred IMAP account.
+        // 1. Settings → Accounts shows the InfoBar hint ONLY for the name-inferred Sent IMAP account.
         w.section = "Settings".into();
         w.refresh(&ui).unwrap();
         assert_eq!(
             ui.get_account_sent_unverified().row_data(imap_idx),
             Some(true),
             "R12 P2-5 ({lang:?}): Settings must flag IMAP name-inferred Sent account"
+        );
+        assert_eq!(
+            ui.get_account_sent_unverified().row_data(mixed_idx),
+            Some(false),
+            "R13 P2-2 ({lang:?}): Settings must NOT flag mixed-provenance IMAP (server Sent + inferred Drafts)"
         );
         assert_eq!(
             ui.get_account_sent_unverified().row_data(outlook_idx),
@@ -13723,13 +13919,24 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
             "R12 P2-5 ({lang:?}): Settings → Accounts must render the localized fail-closed InfoBar hint"
         );
 
-        // 2. Aliases dialog for IMAP name-inferred Sent shows a second InfoBar hint; Outlook hides it.
+        // 2. Aliases dialog for IMAP name-inferred Sent shows a second InfoBar hint; mixed & Outlook hide it.
         let _ = w.account_setting("Aliases", imap_idx, &ui).unwrap();
         assert!(ui.get_alias_sent_unverified());
         assert_eq!(
             ElementHandle::find_by_accessible_label(&ui, hint).count(),
             settings_hint_nodes * 2,
             "R12 P2-5 ({lang:?}): Aliases dialog for name-inferred IMAP must render localized InfoBar hint"
+        );
+        w.close_form(&ui);
+
+        let _ = w.account_setting("Aliases", mixed_idx, &ui).unwrap();
+        assert!(
+            !ui.get_alias_sent_unverified(),
+            "R13 P2-2 ({lang:?}): Aliases dialog for server-verified Sent + inferred Drafts must NOT show Sent warning"
+        );
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, hint).count(),
+            settings_hint_nodes
         );
         w.close_form(&ui);
 
@@ -13744,9 +13951,10 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
     }
 }
 
-/// Round-12 Astra P3: RecipientChipBar keeps the original `+ 60px` outer width allowance
-/// (matching the pre-24px-button wrapping boundary) while keeping 24x24px remove hit targets,
-/// 26px chip height, and zero horizontal overflow in both EN (LTR) and AR (RTL).
+/// Round-12/13 Astra P3-4: RecipientChipBar keeps the original `+ 60px` outer width allowance
+/// using 3 **uncapped** chips (`width < 220px`, below the 240px cap) tuned right up to the
+/// container's wrapping boundary so `+2px` per chip (`+62px` allowance) would overflow and wrap,
+/// while keeping 24x24px remove targets, 26px height, and zero horizontal overflow in EN & AR.
 #[test]
 fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
     use i_slint_backend_testing::ElementHandle;
@@ -13770,68 +13978,272 @@ fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
             crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
         let _ = w.command("Compose", &ui).unwrap();
 
-        // Two max-width (240px) chips + 5px gap = 485px, fitting side-by-side inside the 540px
-        // dialog scroll width without wrapping; adding a 3rd short chip wraps cleanly onto row 2.
-        let boundary_addrs = [
-            "alice-boundary-max-width-label-one@example.test",
-            "bob-boundary-max-width-label-two@example.test",
-        ];
-        w.edit_field(0, boundary_addrs.join(", ").into(), &ui);
-        ui.get_fields().set_row_data(0, w.fields[0].clone());
-        w.refresh_recipient_chips(&ui);
-        assert_eq!(ui.get_to_chips().row_count(), 2);
-
-        let b0 = ElementHandle::find_by_accessible_label(
-            &ui,
-            &crate::i18n::tr1("Remove {}", &boundary_addrs[0]),
-        )
-        .next()
-        .unwrap();
-        let b1 = ElementHandle::find_by_accessible_label(
-            &ui,
-            &crate::i18n::tr1("Remove {}", &boundary_addrs[1]),
-        )
-        .next()
-        .unwrap();
-        assert!(
-            (b0.absolute_position().y - b1.absolute_position().y).abs() < 1.0,
-            "R12 Astra P3 ({lang:?}): two boundary chips must stay on 1 row with +60px outer width"
-        );
-        assert!(b0.size().width >= 24.0 && b0.size().height >= 24.0);
-        assert!(b1.size().width >= 24.0 && b1.size().height >= 24.0);
-
-        // Adding a 3rd chip pushes it onto row 2 with 0 horizontal overflow.
-        let three_addrs = [boundary_addrs[0], boundary_addrs[1], "carol@example.test"];
-        w.edit_field(0, three_addrs.join(", ").into(), &ui);
-        ui.get_fields().set_row_data(0, w.fields[0].clone());
-        w.refresh_recipient_chips(&ui);
-        let b2 = ElementHandle::find_by_accessible_label(
-            &ui,
-            &crate::i18n::tr1("Remove {}", &three_addrs[2]),
-        )
-        .next()
-        .unwrap();
-        assert!(
-            b2.absolute_position().y > b0.absolute_position().y + 20.0,
-            "R12 Astra P3 ({lang:?}): 3rd chip beyond two 240px boundary chips must wrap cleanly to row 2"
-        );
         let sv = ElementHandle::find_by_element_id(&ui, "Desktop::form-scroll")
             .next()
             .unwrap();
         let sv_left = sv.absolute_position().x;
-        let sv_right = sv_left + sv.size().width;
-        for addr in three_addrs {
+        let sv_w = sv.size().width;
+        let sv_right = sv_left + sv_w;
+
+        let measure_three = |w: &mut crate::workspace::Workspace, addrs: &[String; 3]| -> (bool, [f32; 3]) {
+            w.edit_field(0, addrs.join(", ").into(), &ui);
+            ui.get_fields().set_row_data(0, w.fields[0].clone());
+            w.refresh_recipient_chips(&ui);
+            assert_eq!(ui.get_to_chips().row_count(), 3);
+            let mut ys = [0.0f32; 3];
+            let mut ws = [0.0f32; 3];
+            for (idx, addr) in addrs.iter().enumerate() {
+                let btn = ElementHandle::find_by_accessible_label(
+                    &ui,
+                    &crate::i18n::tr1("Remove {}", addr),
+                )
+                .next()
+                .unwrap();
+                let av = ElementHandle::find_by_accessible_label(
+                    &ui,
+                    &crate::i18n::tr1("Initials for {}", addr),
+                )
+                .next()
+                .unwrap();
+                ys[idx] = btn.absolute_position().y;
+                let left = av.absolute_position().x.min(btn.absolute_position().x);
+                let right = (av.absolute_position().x + av.size().width)
+                    .max(btn.absolute_position().x + btn.size().width);
+                // 2px border + 3px avatar-side padding + 2px button-side padding = 7px outside [av..btn].
+                ws[idx] = (right - left) + 7.0;
+            }
+            let same_row = (ys[0] - ys[1]).abs() < 1.0 && (ys[0] - ys[2]).abs() < 1.0;
+            (same_row, ws)
+        };
+
+        // Start with 3 clearly uncapped addresses (~130px each) and grow them using narrow 'i'
+        // characters until 1 more 'i' forces chip 2 onto row 2.
+        let mut addrs = [
+            "a0@x.test".to_owned(),
+            "b1@x.test".to_owned(),
+            "c2@x.test".to_owned(),
+        ];
+        // Coarse grow across all 3 evenly so every chip stays well below the 240px cap (<210px).
+        let mut turn = 0usize;
+        loop {
+            let mut next = addrs.clone();
+            next[turn].insert(1, 'm');
+            let (fits, _) = measure_three(&mut w, &next);
+            if !fits {
+                break;
+            }
+            addrs = next;
+            turn = (turn + 1) % 3;
+        }
+        // Fine grow with narrow 'i' (~2.5-3.5px) until remaining slack on the row is < 6px
+        // (i.e. +2px per chip = +6px total would exceed the row width and force a wrap!).
+        for slot in 0..3 {
+            loop {
+                let mut next = addrs.clone();
+                next[slot].insert(1, 'i');
+                let (fits, _) = measure_three(&mut w, &next);
+                if !fits {
+                    break;
+                }
+                addrs = next;
+            }
+        }
+
+        let (fits_at_60, widths) = measure_three(&mut w, &addrs);
+        assert!(
+            fits_at_60,
+            "R13 P3-4 ({lang:?}): 3 uncapped boundary chips must stay on 1 row at +60px allowance"
+        );
+        for (idx, &cw) in widths.iter().enumerate() {
+            assert!(
+                cw < 225.0,
+                "R13 P3-4 ({lang:?}): chip {idx} must be strictly UNCAPPED (<225px, below 240px cap), got {cw}"
+            );
+        }
+
+        // Verify 24x24px hit targets and zero horizontal overflow on the tight boundary row.
+        for addr in &addrs {
             let btn = ElementHandle::find_by_accessible_label(
                 &ui,
-                &crate::i18n::tr1("Remove {}", &addr),
+                &crate::i18n::tr1("Remove {}", addr),
             )
             .next()
             .unwrap();
+            assert!(btn.size().width >= 24.0 && btn.size().height >= 24.0);
             assert!(
                 btn.absolute_position().x >= sv_left - 0.5
                     && btn.absolute_position().x + btn.size().width <= sv_right + 0.5,
-                "R12 Astra P3 ({lang:?}): chip remove button for {addr} overflowed form-scroll"
+                "R13 P3-4 ({lang:?}): chip remove button for {addr} overflowed form-scroll"
             );
         }
+
+        // Adding one more narrow 'i' (still uncapped) crosses the boundary and wraps onto row 2.
+        // Because the single narrow 'i' adds < 6px (3 chips * 2px = +6px for +62px vs +60px),
+        // this proves a +62px allowance would have forced these 3 uncapped chips to wrap!
+        let mut wrapped = addrs.clone();
+        wrapped[2].insert(1, 'i');
+        let (fits_wrapped, wrapped_ws) = measure_three(&mut w, &wrapped);
+        assert!(
+            !fits_wrapped,
+            "R13 P3-4 ({lang:?}): adding one narrow char past boundary must wrap chip 2 onto row 2"
+        );
+        assert!(
+            wrapped_ws[2] < 230.0,
+            "R13 P3-4 ({lang:?}): wrapped chip 2 must still be uncapped (<230px), got {}",
+            wrapped_ws[2]
+        );
+        let one_char_delta = wrapped_ws[2] - widths[2];
+        assert!(
+            one_char_delta > 0.5 && one_char_delta < 6.0,
+            "R13 P3-4 ({lang:?}): single narrow 'i' delta must be < 6px (got {one_char_delta}px), distinguishing +60px from +62px"
+        );
     }
+}
+
+/// Round-13 P3-3 + P3-5:
+/// - Google IMAP accounts (`provider: "imap", google: true`) display localized `"From Google"`
+///   as the read-only provider aliases heading in both EN and AR.
+/// - Outlook sync refreshes `/me` mailbox aliases at most once per 24h using existing `User.Read`
+///   (no new OAuth scopes) and backs off for 24h on error without wiping existing `providerAliases`.
+#[test]
+fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
+    use slint::Model;
+    ensure_headless_slint();
+
+    // 1. P3-3: `provider: "imap", google: true` produces localized "From Google" in EN and AR.
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let g_acct = "r13-google-imap";
+        store
+            .save_config(
+                g_acct,
+                &json!({
+                    "id": g_acct,
+                    "provider": "imap",
+                    "google": true,
+                    "email": "me@gmail.test",
+                    "providerAliases": ["me+work@gmail.test"],
+                    "folders": [
+                        {"id": "INBOX", "name": "INBOX", "role": "inbox", "roleSource": "server"},
+                        {"id": "[Gmail]/Sent Mail", "name": "Sent Mail", "role": "sent", "roleSource": "server"}
+                    ]
+                }),
+            )
+            .unwrap();
+        let accounts = store.accounts().unwrap();
+        assert!(accounts[0].google);
+
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        let mut w =
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+        let _ = w.account_setting("Aliases", 0, &ui).unwrap();
+        assert_eq!(
+            ui.get_provider_alias_heading().as_str(),
+            crate::i18n::tr("From Google"),
+            "R13 P3-3 ({lang:?}): Google IMAP account must display localized 'From Google' heading"
+        );
+        assert_eq!(ui.get_provider_alias_chips().row_count(), 1);
+        w.close_form(&ui);
+    }
+
+    // 2. P3-5: Outlook sync refreshes `/me` mailbox aliases at most once per 24h (using User.Read),
+    //    preserves manual aliases, and backs off on error without wiping existing `providerAliases`.
+    let me_mode = Arc::new(AtomicUsize::new(0));
+    let mm = me_mode.clone();
+    let me_hits = Arc::new(AtomicUsize::new(0));
+    let mh = me_hits.clone();
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let bh = base_holder.clone();
+    let (graph_base, _) = crate::provider::fixtures::http(move |r| {
+        let path = r.path.split('?').next().unwrap_or(&r.path);
+        if path == "/v1.0/me" {
+            mh.fetch_add(1, Ordering::SeqCst);
+            return match mm.load(Ordering::SeqCst) {
+                0 => (
+                    200,
+                    json!({
+                        "mail": "me@corp.test",
+                        "proxyAddresses": ["SMTP:me@corp.test", "smtp:fresh-ms@corp.test", "sip:no@corp.test"]
+                    })
+                    .to_string(),
+                ),
+                _ => (500, json!({"error": {"code": "InternalServerError"}}).to_string()),
+            };
+        }
+        if path.starts_with("/v1.0/me/mailFolders/inbox") {
+            if path.ends_with("/messages/delta") {
+                let b = bh.lock().unwrap().clone();
+                return (
+                    200,
+                    json!({"value": [], "@odata.deltaLink": format!("{b}/v1.0/me/mailFolders/inbox/messages/delta?tok=1")})
+                        .to_string(),
+                );
+            }
+            return (200, json!({"id": "inbox", "displayName": "Inbox"}).to_string());
+        }
+        if path == "/v1.0/me/mailFolders" {
+            return (
+                200,
+                json!({"value": [{"id": "inbox", "displayName": "Inbox"}]}).to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+    *base_holder.lock().unwrap() = graph_base.clone();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ms_id = store
+        .connect_account(json!({
+            "provider": "outlook",
+            "clientId": "5182090e-0573-4349-9975-bb5106527f51",
+            "homeId": "u-r13.9188040d-6c67-4c5b-b112-36a304b66dad",
+            "email": "me@corp.test",
+            "categoryConsentMissing": true,
+            "oauth": {"accessToken": "tok", "refreshToken": "ref", "expiresAt": chrono::Utc::now().timestamp() + 3600},
+            "testEnv": {"graph": format!("{graph_base}/v1.0"), "authority": graph_base},
+            "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox", "roleSource": "provider"}]
+        }))
+        .unwrap();
+    store
+        .set_aliases(&ms_id, &["manual-ms@corp.test".to_owned()])
+        .unwrap();
+
+    // Sync 1 (no providerAliasesFetchedAt): calls `/me` once, populates `fresh-ms@corp.test`, keeps manual.
+    crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(me_hits.load(Ordering::SeqCst), 1);
+    assert!(store.is_own_address(&ms_id, "fresh-ms@corp.test").unwrap());
+    assert!(store.is_own_address(&ms_id, "manual-ms@corp.test").unwrap());
+    assert!(!store.is_own_address(&ms_id, "no@corp.test").unwrap());
+
+    // Sync 2 (within 24h): 0 additional `/me` calls.
+    crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        me_hits.load(Ordering::SeqCst),
+        1,
+        "R13 P3-5: Outlook sync within 24h must not refetch /me aliases"
+    );
+
+    // Backdate `providerAliasesFetchedAt` by 25h and make `/me` fail (HTTP 500):
+    // Sync 3 attempts once, preserves `fresh-ms@corp.test`, records attempt time; Sync 4 backs off!
+    let mut cfg = store.config(&ms_id).unwrap();
+    cfg["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() - 90_000);
+    store.save_config(&ms_id, &cfg).unwrap();
+    me_mode.store(1, Ordering::SeqCst);
+
+    crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(me_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        store.is_own_address(&ms_id, "fresh-ms@corp.test").unwrap(),
+        "R13 P3-5: failed Outlook /me refresh must preserve existing providerAliases"
+    );
+    crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        me_hits.load(Ordering::SeqCst),
+        2,
+        "R13 P3-5: failed Outlook /me refresh must record attempt time and back off on next sync"
+    );
 }

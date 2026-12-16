@@ -570,6 +570,37 @@ fn learn_tenant(io: &mut Io, config: &mut Value, g: &graph::Graph) -> Result<()>
     }
 }
 
+/// Refreshes Microsoft Graph mailbox aliases from `/me` at most once per 24h using the
+/// already-granted `User.Read` scope (no new OAuth scopes). Records the attempt timestamp
+/// on failure so a transient error backs off instead of retrying every sync.
+fn refresh_outlook_aliases(io: &mut Io, config: &mut Value, g: &graph::Graph) -> Result<()> {
+    let last = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
+    let now_ts = chrono::Utc::now().timestamp();
+    if last > 0 && now_ts.saturating_sub(last) < 86_400 {
+        return Ok(());
+    }
+    match g.req(
+        "GET",
+        "/me",
+        &[("$select", "mail,userPrincipalName,proxyAddresses")],
+        None,
+    ) {
+        Ok(me) => {
+            let aliases = oauth::extract_graph_mailbox_aliases(&me, &val(config, "/email"));
+            config["providerAliases"] = json!(aliases);
+            config["providerAliasesFetchedAt"] = json!(now_ts);
+            io.emit(&json!({
+                "providerAliases": aliases,
+                "providerAliasesFetchedAt": now_ts,
+            }))
+        }
+        Err(_) => {
+            config["providerAliasesFetchedAt"] = json!(now_ts);
+            io.emit(&json!({"providerAliasesAttemptedAt": now_ts}))
+        }
+    }
+}
+
 fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env) -> Result<()> {
     let mut refreshed = false;
     io.emit(&json!({"ready":true}))?;
@@ -795,6 +826,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
                     learn_tenant(io, &mut config, &g)?;
+                    refresh_outlook_aliases(io, &mut config, &g)?;
                     if config["categoryConsentMissing"] != true {
                         match with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
                             Ok(json!(g.master_categories()?))
