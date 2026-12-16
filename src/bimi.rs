@@ -20970,11 +20970,14 @@ mod tests {
             "verified reader sender header must be scrolled offscreen before Tab"
         );
 
-        // Tab until focus reaches `reader-hdr-keys` (which starts Slint's smooth scroll-into-view).
+        // Tab until focus reaches `reader-hdr-keys` (which starts Slint's smooth scroll-into-view;
+        // once the header enters the viewport, `in-view` becomes true and schedules badge kind 2).
         let mut focused_hdr = false;
         for _ in 0..80 {
             press(Key::Tab);
             mock_elapsed_time(Duration::from_millis(1));
+            update_timers_and_animations();
+            mock_elapsed_time(Duration::from_millis(120));
             update_timers_and_animations();
             if ui.global::<Tips>().get_badge_kind() == 2 {
                 focused_hdr = true;
@@ -21003,17 +21006,81 @@ mod tests {
             "reader verified badge tooltip must appear after focus-driven auto-scroll finishes"
         );
 
-        // Subsequent user wheel scroll must still dismiss the tooltip immediately.
+        // 1. Wheel over Fluent scrollbar (`rpos.x + rsz.width - 7`) must dismiss and stay dismissed
+        //    even after >= 350ms (Fluent scrollbar wheel moves content-y without emitting `scrolled`).
+        let scrollbar_pt = LogicalPosition::new(rpos.x + rsz.width - 7.0, rpos.y + rsz.height / 2.0);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: scrollbar_pt,
+            delta_x: 0.0,
+            delta_y: -120.0,
+        });
+        update_timers_and_animations();
+        mock_elapsed_time(Duration::from_millis(400));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "wheel over scrollbar must dismiss reader badge tooltip and NOT re-show after 400ms"
+        );
+
+        // 2. Scroll the still-focused header completely offscreen via scrollbar wheel:
+        //    offscreen focused header MUST NOT show a clamped tooltip.
+        for _ in 0..8 {
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: scrollbar_pt,
+                delta_x: 0.0,
+                delta_y: -120.0,
+            });
+        }
+        update_timers_and_animations();
+        mock_elapsed_time(Duration::from_millis(400));
+        update_timers_and_animations();
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, sender_lbl)
+                .next()
+                .is_none(),
+            "focused reader header must be offscreen after scrolling down"
+        );
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "offscreen focused reader header must never show a clamped tooltip"
+        );
+
+        // 3. Scroll back to top, re-focus reader header to show tooltip, then wheel over content ->
+        //    dismisses immediately and stays dismissed after >= 350ms.
+        for _ in 0..10 {
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: reader_center,
+                delta_x: 0.0,
+                delta_y: 120.0,
+            });
+        }
+        update_timers_and_animations();
+        let mut re_shown = false;
+        for _ in 0..80 {
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            if ui.global::<Tips>().get_message().as_str() == "Verified brand: Offscreen Corp" {
+                re_shown = true;
+                break;
+            }
+        }
+        assert!(re_shown, "Tab must re-show reader badge tooltip once back at top");
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: reader_center,
             delta_x: 0.0,
             delta_y: -40.0,
         });
         update_timers_and_animations();
+        mock_elapsed_time(Duration::from_millis(400));
+        update_timers_and_animations();
         assert_eq!(
             ui.global::<Tips>().get_message().as_str(),
             "",
-            "subsequent user wheel scroll must dismiss reader badge tooltip immediately"
+            "subsequent user wheel scroll over content must dismiss reader badge tooltip and keep it dismissed"
         );
 
         ui.hide().unwrap();
@@ -21334,6 +21401,319 @@ mod tests {
             ui.global::<Tips>().get_message().as_str(),
             "علامة تجارية موثّقة: شركة النهاية",
             "End reveal() must preserve its own newly picked offscreen last row's pending badge tooltip"
+        );
+
+        ui.hide().unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 19 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r19_2_row_a11y_action_blocked_while_modal_or_help_open() {
+        use crate::{Desktop, Row, Tips};
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{platform::update_timers_and_animations, ComponentHandle, ModelRc};
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("Inbox".into());
+        ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+
+        let mk = |title: &str, sub: &str| Row {
+            title: title.into(),
+            subtitle: sub.into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "Preview".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "AB".into(),
+            avatar_hue: 0,
+            logo: slint::Image::default(),
+            has_logo: false,
+            verified: false,
+            verified_org: "".into(),
+        };
+        ui.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
+            mk("Msg 0", "Alice"),
+            mk("Msg 1", "Bob"),
+        ]))));
+        ui.set_picked(0);
+
+        let selected = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+        let sel_cb = selected.clone();
+        ui.on_select_row(move |i| sel_cb.borrow_mut().push(i));
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let row1 = ElementHandle::find_by_accessible_label(&ui, "Bob Msg 1")
+            .next()
+            .expect("Row 1 accessible button must exist");
+
+        // 1. Blocked while Help overlay is open.
+        ui.set_help_open(true);
+        update_timers_and_animations();
+        row1.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert!(
+            selected.borrow().is_empty(),
+            "row accessible-action-default must not select or steal focus while Help is open"
+        );
+
+        // 2. Blocked while a modal form is open.
+        ui.set_help_open(false);
+        ui.set_form("New message".into());
+        update_timers_and_animations();
+        row1.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert!(
+            selected.borrow().is_empty(),
+            "row accessible-action-default must not select or steal focus while a modal form is open"
+        );
+
+        // 3. Works once modals are closed.
+        ui.set_form("".into());
+        update_timers_and_animations();
+        row1.invoke_accessible_default_action();
+        update_timers_and_animations();
+        assert_eq!(
+            *selected.borrow(),
+            vec![1],
+            "row accessible-action-default must select row once modals close"
+        );
+
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn tdd_r19_3_window_resize_reanchors_or_dismisses_reader_badge_tooltip() {
+        use crate::{Desktop, Tips};
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("Inbox".into());
+        ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+        ui.set_show_sender_logos(true);
+        ui.set_thread_focus(0);
+        ui.set_focus_open(true);
+        ui.set_subject(
+            "Quarterly security audit report and certificate verification summary for all domains"
+                .into(),
+        );
+        ui.set_sender("Resize Corp".into());
+        ui.set_info("r@resize.example".into());
+        ui.set_sender_initials("RC".into());
+        ui.set_sender_logo(img);
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ui.set_sender_verified_org("Resize Corp".into());
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1400., 740.));
+        update_timers_and_animations();
+
+        let press = |key: Key| {
+            let text: slint::SharedString = key.into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+
+        let mut reached = false;
+        for _ in 0..80 {
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            if ui.global::<Tips>().get_message().as_str() == "Verified brand: Resize Corp" {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must reveal reader badge tooltip at wide window size");
+        let top_wide = ui.global::<Tips>().get_top();
+
+        // Narrow the window so the long subject wraps onto multiple lines, shifting readerhdrbox down.
+        ui.window().set_size(slint::LogicalSize::new(760., 740.));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "resizing window to wrap subject must immediately clear stale reader badge tooltip coordinates"
+        );
+
+        // After 300ms while still focused, tooltip re-anchors cleanly at the new lower header position.
+        mock_elapsed_time(Duration::from_millis(1));
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Resize Corp"
+        );
+        let top_narrow = ui.global::<Tips>().get_top();
+        assert!(
+            top_narrow > top_wide + 15.0,
+            "re-anchored tooltip after subject wrap (top={top_narrow}) must shift below wide position (top={top_wide})"
+        );
+
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn tdd_r19_4_closing_help_restores_shortcuts_focus_after_thread_disappears() {
+        use crate::{Desktop, Row, Tips};
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle, ModelRc,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("Inbox".into());
+        ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+        ui.set_show_sender_logos(true);
+        let mk = |title: &str| Row {
+            title: title.into(),
+            subtitle: "Sender".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "Preview".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "SE".into(),
+            avatar_hue: 0,
+            logo: slint::Image::default(),
+            has_logo: false,
+            verified: false,
+            verified_org: "".into(),
+        };
+        ui.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
+            mk("R0"),
+            mk("R1"),
+        ]))));
+        ui.set_picked(0);
+        ui.set_thread_focus(1);
+        ui.set_focus_open(true);
+        ui.set_subject("Thread".into());
+        ui.set_sender("Acme".into());
+        ui.set_info("a@acme.example".into());
+        ui.set_sender_initials("AC".into());
+        ui.set_sender_logo(img);
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ui.set_sender_verified_org("Acme Corp".into());
+
+        let weak = ui.as_weak();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let ui = weak.unwrap();
+            let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+            let ctx = crate::shortcuts::Context {
+                mode: &mode,
+                form: &form,
+                typing,
+                searching: !search.is_empty(),
+                help: ui.get_help_open(),
+                mac: false,
+            };
+            let Some(cmd) = crate::shortcuts::command(
+                crate::shortcuts::Press {
+                    text: &text,
+                    ctrl,
+                    shift,
+                    alt,
+                },
+                &ctx,
+            ) else {
+                return "".into();
+            };
+            if cmd == "Next item" {
+                ui.set_picked((ui.get_picked() + 1).min(1));
+            }
+            cmd.into()
+        });
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let press = |key: Key| {
+            let text: slint::SharedString = key.into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+
+        // 1. Tab focus onto conversation header.
+        let mut reached = false;
+        for _ in 0..80 {
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            if ui.global::<Tips>().get_message().as_str() == "Verified brand: Acme Corp" {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must focus conversation header");
+
+        // 2. Open Help, drop `thread_focus` to -1 during sync while Help is open, then close Help.
+        ui.set_help_open(true);
+        update_timers_and_animations();
+        ui.set_thread_focus(-1);
+        update_timers_and_animations();
+        ui.set_help_open(false);
+        update_timers_and_animations();
+
+        // 3. Closing Help must have restored focus to `shortcuts`, so DownArrow advances `picked`.
+        press(Key::DownArrow);
+        update_timers_and_animations();
+        assert_eq!(
+            ui.get_picked(),
+            1,
+            "closing Help after focused conversation header disappeared must restore shortcuts focus"
         );
 
         ui.hide().unwrap();

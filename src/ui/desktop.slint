@@ -86,6 +86,7 @@ component VerifiedBadge inherits Rectangle {
     in property <length> badge-size: 14px;
     in property <color> ring-color: Colors.paper;
     callback clicked;
+    callback tip-shown;
     property <int> tip-req: -1;
     property <bool> tip-active: badge-hit.has-hover || root.focused;
     property <string> tip-text: root.org != "" ? @tr("Verified brand: {}", root.org) : @tr("Verified sender");
@@ -145,6 +146,7 @@ component VerifiedBadge inherits Rectangle {
                 Tips.center = root.absolute-position.x + root.width / 2;
                 Tips.top = root.absolute-position.y;
                 Tips.bottom = root.absolute-position.y + root.height;
+                root.tip-shown();
             }
         }
     }
@@ -854,7 +856,15 @@ export component Desktop inherits Window {
     changed mode => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed help-open => { root.kb-nav = false; Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
+    changed help-open => {
+        root.kb-nav = false;
+        Tips.dismiss();
+        if (root.help-open) {
+            root.cat-menu-open = false;
+        } else if (!root.modal-open) {
+            shortcuts.focus();
+        }
+    }
     changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
     changed form => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
@@ -1375,7 +1385,13 @@ export component Desktop inherits Window {
                                 ) : (
                                     r.count > 1 ? @tr("{} {}, {} messages", r.subtitle, r.title, r.count) : r.subtitle + " " + r.title
                                 );
-                                accessible-action-default=>{root.kb-nav = false; shortcuts.focus(); root.select-row(i);}
+                                accessible-action-default => {
+                                    if (!root.modal-open) {
+                                        root.kb-nav = false;
+                                        shortcuts.focus();
+                                        root.select-row(i);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1938,7 +1954,7 @@ export component Desktop inherits Window {
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
                         property <bool> focus-scrolling;
                         changed content-y => {
-                            if (self.focus-scrolling && readerhdrbox.hdr-focused && !root.modal-open) {
+                            if (self.focus-scrolling && readerhdrbox.hdr-focused && readerhdrbox.in-view && !root.modal-open) {
                                 Tips.dismiss-badge(2);
                                 readerhdrbox.tip-rev += 1;
                             } else {
@@ -1968,10 +1984,33 @@ export component Desktop inherits Window {
                             readerhdrbox := Rectangle {
                                 property <bool> hdr-focused;
                                 property <int> tip-rev;
+                                property <bool> in-view: self.y + self.height + readerscroll.content-y > 0px
+                                    && self.y + readerscroll.content-y < readerscroll.visible-height;
+                                property <length> layout-y: self.y;
+                                property <length> layout-w: self.width;
+                                property <length> layout-h: self.height;
+                                changed layout-y => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                changed layout-w => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                changed layout-h => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
                                 property <string> hdr-sender: root.sender;
                                 changed hdr-sender => {
                                     Tips.dismiss-badge(2);
-                                    if (self.hdr-focused && root.thread-focus >= 0 && self.hdr-sender != "" && !root.modal-open) {
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && self.hdr-sender != "" && !root.modal-open) {
                                         self.tip-rev += 1;
                                     }
                                 }
@@ -1984,7 +2023,7 @@ export component Desktop inherits Window {
                                         }
                                         self.hdr-focused = false;
                                         readerscroll.focus-scrolling = false;
-                                    } else if (self.hdr-focused && !root.modal-open) {
+                                    } else if (self.hdr-focused && self.in-view && !root.modal-open) {
                                         self.tip-rev += 1;
                                     }
                                 }
@@ -2022,19 +2061,22 @@ export component Desktop inherits Window {
                                     );
                                     accessible-action-default => {
                                         if (!root.modal-open && root.thread-focus >= 0) {
+                                            readerscroll.focus-scrolling = false;
                                             Tips.dismiss();
                                             root.thread-pick(root.thread-focus);
                                         }
                                     }
                                     accessible-action-expand => {
                                         if (!root.modal-open && root.thread-focus >= 0) {
+                                            readerscroll.focus-scrolling = false;
                                             Tips.dismiss();
                                             root.thread-pick(root.thread-focus);
                                         }
                                     }
                                     key-pressed(e) => {
-                                        if (e.text == Key.Escape) { Tips.dismiss(); }
+                                        if (e.text == Key.Escape) { readerscroll.focus-scrolling = false; Tips.dismiss(); }
                                         if (!root.modal-open && (e.text == Key.Return || e.text == " ") && root.thread-focus >= 0) {
+                                            readerscroll.focus-scrolling = false;
                                             Tips.dismiss();
                                             root.thread-pick(root.thread-focus);
                                             return accept;
@@ -2061,7 +2103,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: root.sender-verified;
-                                            focused: readerhdrbox.hdr-focused && root.thread-focus >= 0 && !root.modal-open;
+                                            focused: readerhdrbox.hdr-focused && readerhdrbox.in-view && root.thread-focus >= 0 && !root.modal-open;
                                             badge-kind: 2;
                                             reanchor: readerhdrbox.tip-rev;
                                             x: parent.width - self.width;
@@ -2070,6 +2112,7 @@ export component Desktop inherits Window {
                                             badge-size: 16px;
                                             ring-color: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : Colors.paper;
                                             clicked => { root.kb-nav = false; Tips.dismiss-badge(1); if (root.thread-focus >= 0) { root.thread-pick(root.thread-focus); } }
+                                            tip-shown => { readerscroll.focus-scrolling = false; }
                                         }
                                     }
                                     VerticalLayout { spacing:6px; horizontal-stretch: 1;
@@ -2114,7 +2157,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: root.sender-verified;
-                                            focused: readerhdrbox.hdr-focused && root.thread-focus >= 0 && !root.modal-open;
+                                            focused: readerhdrbox.hdr-focused && readerhdrbox.in-view && root.thread-focus >= 0 && !root.modal-open;
                                             badge-kind: 2;
                                             reanchor: readerhdrbox.tip-rev;
                                             x: 0px;
@@ -2123,6 +2166,7 @@ export component Desktop inherits Window {
                                             badge-size: 16px;
                                             ring-color: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : Colors.paper;
                                             clicked => { root.kb-nav = false; Tips.dismiss-badge(1); if (root.thread-focus >= 0) { root.thread-pick(root.thread-focus); } }
+                                            tip-shown => { readerscroll.focus-scrolling = false; }
                                         }
                                     }
                                 }
