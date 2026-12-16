@@ -2258,12 +2258,12 @@ mod shown {
             assert_eq!(found, warned, "{look}");
         }
         // Faint on the author's own surface, with no picture: not among the words that can be read.
-        let faint = r#"<table><tr><td bgcolor="#ffffff" style="background-color:#ffffff"><a href="https://evil.x.io/" style="color:#000000">www.bank-example.com<span style="color:#d0d0d0">.x.io</span></a></td></tr></table><img src="https://cdn.x.io/a.png">"#;
+        let faint = r##"<table><tr><td bgcolor="#ffffff" style="background-color:#ffffff"><a href="https://evil.x.io/" style="color:#000000">www.bank-example.com<span style="color:#d0d0d0">.x.io</span></a></td></tr></table><img src="https://cdn.x.io/a.png">"##;
         let said = anchors(&copy(faint)).expect("the page is laid out");
         assert_eq!(said[0].legible, "www.bank-example.com", "faint text is read as if it could be seen");
         assert_eq!(flagged(faint), warned);
         // One look from end to end is one stretch, and an honest name in two colours is no warning.
-        let plain = r#"<table><tr><td bgcolor="#ffffff"><a href="https://www.bank-example.com/" style="color:#000000">www.bank-example.com</a></td></tr></table><img src="https://cdn.x.io/a.png">"#;
+        let plain = r##"<table><tr><td bgcolor="#ffffff"><a href="https://www.bank-example.com/" style="color:#000000">www.bank-example.com</a></td></tr></table><img src="https://cdn.x.io/a.png">"##;
         let said = anchors(&copy(plain)).expect("the page is laid out");
         assert_eq!((said[0].parts.as_str(), said[0].legible.as_str()), ("www.bank-example.com", "www.bank-example.com"));
         assert_eq!(flagged(plain), None);

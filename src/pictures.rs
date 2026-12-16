@@ -4610,6 +4610,7 @@ impl Worker {
                     if stale() {
                         return;
                     }
+                    let page = job.prepared.page();
                     let Layout { mut blocks, structured } = job.prepared;
                     let has_remote = blocks.iter().any(|b| https(&b.src));
                     let mut policy_once = false;
@@ -4698,7 +4699,7 @@ impl Worker {
                         }
                         if policy.picture_html.is_empty() {
                             policy.picture_html = job.html.clone();
-                            policy.page = job.prepared.page();
+                            policy.page = page;
                         }
                         policy.once = false;
                         policy.sender_blocked = sender_blocked;
