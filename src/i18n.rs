@@ -7,7 +7,7 @@ use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Weekday};
 use std::fmt::Display;
 #[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Once;
 
 mod catalog {
     include!(concat!(env!("OUT_DIR"), "/i18n_catalog.rs"));
@@ -262,19 +262,7 @@ pub fn resolve_lang(cli_arg: Option<&str>) -> Lang {
 pub fn register_bundled_fonts() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        use slint::fontique_012::fontique;
-        static NOTO_ARABIC: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-Variable.ttf");
-        let blob = fontique::Blob::new(Arc::new(NOTO_ARABIC));
-        let mut collection = slint::fontique_012::shared_collection();
-        let fonts = collection.register_fonts(blob, None);
-        if fonts.is_empty() {
-            return;
-        }
-        let arabic = fontique::Script::from_bytes(*b"Arab");
-        collection.append_fallbacks(
-            fontique::FallbackKey::new(arabic, None),
-            fonts.iter().map(|(id, _)| *id),
-        );
+        crate::window_theme::register_arabic();
     });
 }
 

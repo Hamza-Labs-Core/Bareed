@@ -1155,6 +1155,15 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_profile(root, true)
     }
+    /// A synchronous WAL write also commits all preceding writes. TransactionDB
+    /// does not expose flush_wal, so use a tombstone outside the record keys.
+    pub fn sync_for_update(&self) -> Result<()> {
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        self.db.delete_opt(b"bareed-update-barrier", &opts)?;
+        Ok(())
+    }
+
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
         Self::open_profile_with_pool(root, custom, &FD_POOL, effective_nofile_limit())
     }
@@ -3559,7 +3568,7 @@ impl Store {
     }
     /// `index_conversations` in batches of `size`, stopping after `batches`.
     pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
-        self.index_mail_in("conversation-index", size, batches, &|| false)
+        self.index_mail_in("conversation-index", size, batches, &crate::updating)
     }
     /// Returns true once the v2 search index migration has finished with no
     /// deferred `reindex` messages remaining.
@@ -3913,6 +3922,7 @@ impl Store {
             let mut last: Option<Box<[u8]>> = None;
             let mut rows = self.db.iterator_opt(mode, bounds);
             loop {
+                if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
                 let row = rows.next().transpose()?;
                 let end = row.is_none();
                 if let Some((k, _)) = row {
@@ -4025,6 +4035,7 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
+                    if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
                     if chunks_done >= max_chunks {
                         return Ok(false);
                     }
@@ -4103,6 +4114,7 @@ impl Store {
         let mut indexed = false;
         let mut first_error = None;
         for k in keys {
+            if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 self.db.delete(&k)?;

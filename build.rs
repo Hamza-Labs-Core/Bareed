@@ -6,6 +6,15 @@ use std::{
 };
 
 fn main() {
+    // Release manifests are signed after packaging. An older publication
+    // cannot describe an update to this build, even on a fresh profile.
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let floor = env::var("SOURCE_DATE_EPOCH").map_or_else(
+        |_| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        |value| value.parse::<u64>().expect("invalid SOURCE_DATE_EPOCH"),
+    );
+    println!("cargo:rustc-env=BAREED_RELEASE_FLOOR={floor}");
+
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
@@ -45,7 +54,9 @@ fn main() {
     let icon = manifest_dir.join("website/bareed.ico");
     let script = out_dir.join("bareed.rc");
     let quoted = icon.display().to_string().replace('\\', "\\\\");
-    fs::write(&script, format!("101 ICON \"{quoted}\"\n")).unwrap();
+    println!("cargo:rerun-if-changed=packaging/bareed.manifest");
+    let manifest = manifest_dir.join("packaging/bareed.manifest").display().to_string().replace('\\', "\\\\");
+    fs::write(&script, format!("101 ICON \"{quoted}\"\n1 24 \"{manifest}\"\n")).unwrap();
     embed_resource::compile(&script, embed_resource::NONE)
         .manifest_required()
         .expect("Unable to compile the Windows icon resource");

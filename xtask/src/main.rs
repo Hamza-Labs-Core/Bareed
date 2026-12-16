@@ -331,7 +331,201 @@ fn test_setup(target: &str) -> Result {
             return Err(format!("{} is not executable", app.display()).into());
         }
     }
+    #[cfg(unix)]
+    {
+        // Exercise supervisor and worker without opening a real mailbox.
+        use std::os::unix::fs::PermissionsExt;
+        fs::remove_file(&app)?;
+        fs::write(&app, br#"#!/bin/sh
+if [ $# = 0 ]; then
+    echo launched >> "$HOME/recoveries"
+    printf no-args > "$HOME/relaunched"
+else
+    printf '%s' "$1" > "$HOME/relaunched"
+fi
+"#)?;
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700))?;
+        fs::write(assets.join(".bareed-version"), "999.0.0")?;
+        #[cfg(target_os = "linux")]
+        {
+            let base = h.join(".local/opt/Bareed");
+            // The second quiet install retained a backup. Move it aside in
+            // this disposable home before simulating the next rename gap.
+            let previous = base.join(".bareed-previous");
+            if previous.try_exists()? {
+                fs::rename(&previous, h.join("earlier-install"))?;
+            }
+            fs::rename(base.join("current"), &previous)?;
+            let launcher = base.join(".bareed-recover");
+            let launch = || Command::new(&launcher).arg("--launch")
+                .env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share")).spawn();
+            let mut first = launch()?;
+            let mut second = launch()?;
+            if !first.wait()?.success() || !second.wait()?.success() || !app.is_file()
+                || base.join(".bareed-previous").exists() {
+                return Err("Concurrent Linux launch failed to restore current".into());
+            }
+            let start = Instant::now();
+            while fs::read_to_string(h.join("recoveries")).unwrap_or_default().lines().count() < 2 {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err("Recovered app did not receive both launch requests".into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let expected = format!("{}:{}", sha256(&setup)?, fs::metadata(&setup)?.len());
+        let base = if target == "macos-arm64" { h.join("Applications") } else { h.join(".local/opt/Bareed") };
+        let reason = base.join(".bareed-update-failed");
+        let relaunched = h.join("relaunched");
+        for legacy in [false, true] {
+            let staged = h.join("BareedSetup");
+            fs::copy(&setup, &staged)?;
+            let log = h.join("setup-stderr");
+            let mut command = Command::new(&staged);
+            command.arg("--update").env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share"))
+                .stderr(fs::File::create(&log)?);
+            if legacy {
+                fs::remove_file(&reason)?;
+                fs::remove_file(&relaunched)?;
+            } else {
+                command.args(["ar", "Dark", &expected]);
+            }
+            let mut child = command.spawn()?;
+            if legacy {
+                // 0.6.33 drops the staged TempPath immediately after spawn.
+                fs::remove_file(&staged)?;
+            }
+            let start = Instant::now();
+            loop {
+                if start.elapsed() > Duration::from_secs(20) {
+                    return Err(format!("Automatic setup did not exit and relaunch (legacy={legacy})").into());
+                }
+                if let Some(status) = child.try_wait()? {
+                    if status.code() != Some(1) { return Err(format!("Unexpected setup status {status}").into()); }
+                    let expected_arg = "--update-failed";
+                    if fs::read_to_string(&relaunched).as_deref().ok() == Some(expected_arg) {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            // A missing executable also returns failure. Require evidence that
+            // the unlinked image actually reached the installer version check.
+            if !fs::read_to_string(&log)?.contains("A newer version is already installed.") {
+                return Err(format!("Setup stopped before downgrade validation (legacy={legacy})").into());
+            }
+            if fs::read_to_string(&reason)? != "A newer version is already installed." {
+                return Err("Automatic setup did not reach the version check".into());
+            }
+        }
+        legacy_upgrade(&setup, target, &version, "0.6.33", "BAREED_LEGACY_SETUP")?;
+        if env::var_os("BAREED_LEGACY_SETUP_34").is_some() {
+            legacy_upgrade(&setup, target, &version, "0.6.34", "BAREED_LEGACY_SETUP_34")?;
+        }
+    }
     println!("setup installed {version} twice");
+    Ok(())
+}
+
+/// origin/main (c2f6a2a) src/update.rs:184 drops the staged setup immediately after
+/// spawn. CI supplies the official release installer for the initial install.
+#[cfg(unix)]
+fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture: &str) -> Result {
+    let home = tempfile::tempdir()?;
+    // Match the HOME used by security(1) to configure the CI keychain.
+    let resolved = match env::var_os("BAREED_TEST_MAC_HOME") {
+        Some(parent) if cfg!(target_os = "macos") => Path::new(&parent).join(old).canonicalize()?,
+        _ => home.path().canonicalize()?,
+    };
+    let h = resolved.as_path();
+    let data = h.join(".local/share");
+    let mac = target == "macos-arm64";
+    let base = if mac { h.join("Applications") } else { h.join(".local/opt/Bareed") };
+    let current = base.join(if mac { "Bareed.app" } else { "current" });
+    let marker = current.join(if mac { "Contents/Resources/.bareed-version" } else { ".bareed-version" });
+    let profile = if mac { h.join("Library/Application Support") } else { data.clone() };
+    if base.try_exists()? || profile.join("Bareed").try_exists()? {
+        return Err("Expected a fresh legacy test home".into());
+    }
+    fs::create_dir_all(&profile)?;
+    let legacy = env::var_os(fixture);
+    let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
+    install.arg("--quiet").env("HOME", h).env("XDG_DATA_HOME", &data);
+    status(install)?;
+    if legacy.is_none() {
+        fs::write(&marker, old)?;
+    }
+    if fs::read_to_string(&marker)?.trim() != old {
+        return Err(format!("Expected a {old} installation").into());
+    }
+    let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
+    let original = sha256(&current.join(relative))?;
+    let staged = h.join("BareedSetup");
+    fs::copy(setup, &staged)?;
+    let mut update = Command::new(&staged).arg("--update")
+        .env("HOME", h).env("XDG_DATA_HOME", &data).spawn()?;
+    fs::remove_file(staged)?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = update.try_wait()? {
+            if !status.success() { return Err(format!("Legacy setup failed with {status}").into()); }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err("Legacy setup did not exit".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // The released and branch builds can share a version number. Verify both
+    // sides of the swap against their actual payloads.
+    let packaged = Path::new("dist").join(format!("Bareed-{version}-{target}"));
+    let payload = if mac { packaged.join("Bareed.app") } else { packaged };
+    if fs::read_to_string(&marker)?.trim() != version
+        || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
+        || sha256(&base.join(".bareed-previous").join(relative))? != original
+    {
+        return Err("Legacy setup did not replace the installation".into());
+    }
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
+    let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
+    // A fresh profile cannot contain CURRENT until the relaunched desktop
+    // has acquired its shared install lock. An earlier exclusive probe could
+    // win the race and make installed_lock() fail during startup.
+    let launched = Instant::now();
+    while !database.is_file() {
+        if launched.elapsed() > Duration::from_secs(60) {
+            let root = profile.join("Bareed/Desktop");
+            return Err(format!("No mailbox after {old} upgrade (profile={}, vault lock={}, vault={}, database={})",
+                root.is_dir(), root.join("vault.lock").exists(), root.join("vault").exists(),
+                root.join("mail.rocks").is_dir()).into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let held_since = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => {
+                if held_since.elapsed() >= Duration::from_secs(3) { break; }
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Ok(()) => return Err("Relaunched desktop released its install lock".into()),
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Close only this isolated installation through its normal setup request.
+    let request = fs::OpenOptions::new().create(true).truncate(false)
+        .read(true).write(true).open(base.join(".bareed-quit"))?;
+    request.try_lock()?;
+    let closing = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if closing.elapsed() < Duration::from_secs(20) =>
+                thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    println!("legacy {old} -> {version} verified swap and responsive desktop after unlink (mailbox={})", database.is_file());
     Ok(())
 }
 
@@ -519,7 +713,8 @@ fn manifest(dir: &Path, version: &str) -> Result<String> {
         }
         assets.insert(t.into(), serde_json::json!({"sha256": sha256(&file)?, "size": size}));
     }
-    Ok(serde_json::json!({"version": version, "assets": assets}).to_string())
+    let published = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    Ok(serde_json::json!({"version": version, "published": published, "assets": assets}).to_string())
 }
 
 fn public_key(path: &str) -> Result<VerifyingKey> {
@@ -531,21 +726,43 @@ fn sign(key: &SigningKey, public: &str, dir: &Path, feed: &str) -> Result {
         return Err(format!("The signing key does not match {public}").into());
     }
     let body = manifest(dir, &version()?)?;
+    if feed == FEED {
+        // The release job checks out main. Authenticate its live feed before
+        // replacing it, even when deliberately publishing an older version.
+        let live = signed_manifest(feed, public)?;
+        check_publication(&live, &serde_json::from_str(&body)?)?;
+    }
     let signature = hex(&key.sign(body.as_bytes()).to_bytes());
     fs::write(feed, serde_json::json!({"body": body, "signature": signature}).to_string() + "\n")?;
     println!("signed {feed}");
     Ok(())
 }
 
-/// Check a feed's signature and manifest; returns its version.
-fn check_feed(feed: &str, public: &str) -> Result<String> {
+fn check_publication(live: &serde_json::Value, next: &serde_json::Value) -> Result {
+    let published = next["published"].as_u64().ok_or("Missing publication time")?;
+    // A pre-timestamp release is the only valid undated predecessor.
+    if let Some(value) = live.get("published") {
+        let previous = value.as_u64().ok_or("Invalid live publication time")?;
+        if published < previous || (published == previous && live["version"] != next["version"]) {
+            return Err("Publication time conflicts with the live release feed".into());
+        }
+    }
+    Ok(())
+}
+
+fn signed_manifest(feed: &str, public: &str) -> Result<serde_json::Value> {
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(feed)?)?;
     let body = envelope["body"].as_str().ok_or_else(|| format!("{feed} has no body"))?;
     let signature = Signature::from_bytes(&unhex::<64>(envelope["signature"].as_str().ok_or("No signature")?)?);
     public_key(public)?
         .verify_strict(body.as_bytes(), &signature)
         .map_err(|_| format!("{feed} is not signed by {public}"))?;
-    let manifest: serde_json::Value = serde_json::from_str(body)?;
+    Ok(serde_json::from_str(body)?)
+}
+
+/// Check a feed's signature and manifest; returns its version.
+fn check_feed(feed: &str, public: &str) -> Result<String> {
+    let manifest = signed_manifest(feed, public)?;
     let version = manifest["version"].as_str().filter(|v| is_version(v)).ok_or("Unexpected release version")?;
     for t in TARGETS {
         let asset = &manifest["assets"][t];
@@ -743,6 +960,17 @@ mod tests {
     }
 
     #[test]
+    fn signing_refuses_publication_before_live_feed() {
+        let live = serde_json::json!({"version":"1.2.0", "published":200});
+        let rollback = |published: u64| serde_json::json!({"version":"1.1.0", "published":published});
+        assert!(check_publication(&live, &rollback(199)).is_err());
+        assert!(check_publication(&live, &rollback(200)).is_err());
+        check_publication(&live, &live).unwrap();
+        check_publication(&live, &rollback(201)).unwrap();
+        check_publication(&serde_json::json!({"version":"0.6.33"}), &live).unwrap();
+    }
+
+    #[test]
     fn signed_feed_verifies_and_tampering_fails() {
         let dir = tempfile::tempdir().unwrap();
         let key = SigningKey::from_bytes(&[7; 32]);
@@ -753,6 +981,7 @@ mod tests {
             fs::write(dir.path().join(format!("BareedSetup-{v}-{t}{}", exe(t))), t).unwrap();
         }
         let body = manifest(dir.path(), v).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["published"].as_u64().unwrap() > 0);
         let feed = dir.path().join("feed.json");
         let sig = hex(&key.sign(body.as_bytes()).to_bytes());
         fs::write(&feed, serde_json::json!({"body": body, "signature": sig}).to_string()).unwrap();

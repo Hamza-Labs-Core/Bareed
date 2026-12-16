@@ -1185,6 +1185,7 @@ impl Workspace {
     }
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
+        ui.set_profile_loaded(true);
         let acc = self.current();
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
@@ -8886,7 +8887,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     #[test]
     fn r6_main_rules_view_shows_expandable_details_on_connection_error() {
         let slint = include_str!("ui/desktop.slint");
-        let bar_start = slint.find(r#"if root.status!="" && root.form=="" && !root.cat-manage-open:"#).unwrap();
+        let bar_start = slint.find(r#"if root.profile-loaded && root.status!="" && root.form=="" && !root.cat-manage-open:"#).unwrap();
         let bar_end = slint[bar_start..].find("if root.flyout.length").unwrap() + bar_start;
         let main_bar = &slint[bar_start..bar_end];
         assert!(
