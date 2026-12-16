@@ -13880,18 +13880,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
 
+        let name_idx = v.w.fields.iter().position(|f| f.label.trim() == "Rule name").unwrap();
         let num_idx = v.w.fields.iter().position(|f| f.label.trim() == "Interval").unwrap();
-        let other_idx = v
-            .w
-            .fields
-            .iter()
-            .position(|f| f.multiline && !f.advanced)
-            .unwrap();
-        let other_label = v.w.fields[other_idx].label.to_string();
+        let name_label = v.w.fields[name_idx].label.to_string();
 
-        // 1. Trigger an earlier explicit Save error -> consumes one-shot focus flag and focuses Interval.
-        v.w.edit_field(num_idx, "abc".into(), &v.ui);
-        let rev = v.w.rule_edited(num_idx as i32, &v.ui).unwrap();
+        // 1. Trigger an earlier explicit Save error on Rule name (y=0, stays scrolled at top) ->
+        // consumes one-shot focus flag while leaving rule_error_focus > 0.
+        v.w.edit_field(name_idx, "".into(), &v.ui);
         assert!(v.w.submit_server("Save", &v.ui).is_err());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
@@ -13901,18 +13896,20 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "one-shot focus flag must clear after focusing offending field"
         );
 
-        // 2. Move focus to the visible Message field below Interval, then trigger a passive error on Interval.
-        let other_el = ElementHandle::find_by_accessible_label(&v.ui, &other_label)
+        // 2. Keep focus on Rule name, enter an invalid number in Interval, and trigger passive check.
+        let name_el = ElementHandle::find_by_accessible_label(&v.ui, &name_label)
             .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::TextInput))
-            .expect("Message TextEdit must remain visible after Save scrolls to Interval");
-        other_el.mock_single_click(PointerEventButton::Left);
+            .expect("Rule name LineEdit must remain visible at top of ScrollView");
+        name_el.mock_single_click(PointerEventButton::Left);
         update_timers_and_animations();
         edited_field.set(-1);
         v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "A".into() });
         v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "A".into() });
         update_timers_and_animations();
-        assert_eq!(edited_field.get(), other_idx as i32, "Message field must hold focus before rebuild");
+        assert_eq!(edited_field.get(), name_idx as i32, "Rule name must hold focus before rebuild");
 
+        v.w.edit_field(num_idx, "abc".into(), &v.ui);
+        let rev = v.w.rule_edited(num_idx as i32, &v.ui).unwrap();
         let _ = v.w.rule_check(rev, &v.ui);
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
