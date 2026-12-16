@@ -5863,6 +5863,8 @@ mod tests {
             .expect("PixelPlatform must create MinimalSoftwareWindow");
         win.set_size(slint::PhysicalSize::new(w, h));
 
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
         ui.set_has_account(true);
         ui.set_mode("Mail".into());
         ui.set_heading("Inbox".into());
@@ -9299,6 +9301,8 @@ mod tests {
             let _guard = crate::i18n::test_support::ScopedLang::new(lang);
             let ui = Desktop::new().unwrap();
             crate::i18n::apply_ui_lang(&ui);
+            ui.set_profile_loaded(true);
+            ui.set_show_folders(true);
             ui.set_has_account(true);
             ui.set_mode("Mail".into());
             ui.set_heading("Inbox".into());
@@ -9540,7 +9544,7 @@ mod tests {
         {
             let mut mc = worker.message_cache.lock().unwrap();
             for (id, org, addr) in [
-                ("m-acme", "Acme Corp", "news@acme.example"),
+                ("m-acme", "Acme Corp", "billing@acme.example"),
                 ("m-beta", "Beta Inc", "team@beta.example"),
             ] {
                 mc.insert(
@@ -9563,7 +9567,7 @@ mod tests {
                 UiLogoUpdate {
                     account: acct.into(),
                     message_id: "m-acme".into(),
-                    sender_address: "news@acme.example".into(),
+                    sender_address: "billing@acme.example".into(),
                     rgba_png: Some(png.clone()),
                     verified: true,
                     verified_org: "Acme Corp".into(),
@@ -11760,7 +11764,7 @@ mod tests {
         dns_raw.insert("_dmarc.beta.example", "v=DMARC1; p=reject; pct=100", 86400);
         dns_raw.insert(
             "default._bimi.beta.example",
-            &format!("v=BIMI1; a={}", server.url("/beta.pem")),
+            &format!("v=BIMI1; l=https://cdn.beta.example/l.svg; a={}", server.url("/beta.pem")),
             86400,
         );
         let dns = Arc::new(dns_raw);
@@ -11948,7 +11952,7 @@ mod tests {
         dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
         dns.insert(
             "default._bimi.acme.example",
-            &format!("v=BIMI1; a={}", server.url("/acme.pem")),
+            &format!("v=BIMI1; l=https://cdn.acme.example/l.svg; a={}", server.url("/acme.pem")),
             86400,
         );
         let batches: Arc<Mutex<Vec<(Vec<UiLogoUpdate>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -12371,6 +12375,8 @@ mod tests {
         crate::i18n::apply_ui_lang(&ui);
         ui.set_rtl(true);
         ui.global::<crate::Dir>().set_rtl(true);
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
         ui.set_has_account(true);
         ui.set_mode("Mail".into());
         ui.set_heading("البريد الوارد".into());
