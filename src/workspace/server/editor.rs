@@ -32,6 +32,7 @@ pub(super) enum ReenableState {
     },
     Unconfirmed {
         id: String,
+        activating: bool,
         details: String,
     },
 }
@@ -51,6 +52,11 @@ pub(in crate::workspace) struct Editor {
     deactivate_name: Option<String>,
     inactive_notice: Option<String>,
     reenable: Option<ReenableState>,
+}
+impl Editor {
+    pub(super) fn is_confirmation(&self) -> bool {
+        !matches!(self.kind.as_str(), "create" | "update")
+    }
 }
 #[derive(Clone)]
 enum Binding {
@@ -1527,6 +1533,28 @@ fn translate_sieve_diagnostic(reason: &str, ui: &Desktop) -> Option<String> {
     };
     Some(tr(ui, key))
 }
+pub(super) fn is_transport_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("10060")
+        || lower.contains("actively refused")
+        || lower.contains("connection refused")
+        || lower.contains("10061")
+        || lower.contains("os error")
+        || lower.contains("could not find")
+        || lower.contains("failed to lookup")
+        || lower.contains("network is unreachable")
+        || lower.contains("host unreachable")
+        || lower.contains("connection reset")
+        || lower.contains("connection dropped")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete managesieve")
+        || lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("handshake")
+}
 pub(super) fn friendly_server_error(raw: &str, ui: &Desktop) -> (String, Option<String>) {
     let lower = raw.to_ascii_lowercase();
     let clean = strip_sieve_response(raw);
@@ -2556,20 +2584,39 @@ impl Workspace {
                     details_text = details.clone();
                     (tr(ui, "Filtering may be off"), &["Cancel", "Refresh"])
                 }
-                ReenableState::Unconfirmed { id, details } => {
-                    form_message = if id.is_empty() {
-                        tr(
-                            ui,
-                            "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
-                        )
-                    } else {
-                        crate::i18n::tr_fmt(
-                            "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
-                            &[&crate::bidi::isolate_auto(id)],
-                        )
-                    };
+                ReenableState::Unconfirmed {
+                    id,
+                    activating,
+                    details,
+                } => {
                     details_text = details.clone();
-                    (tr(ui, "Filtering may be off"), &["Cancel", "Refresh"])
+                    if *activating {
+                        form_message = if id.is_empty() {
+                            tr(
+                                ui,
+                                "Filtering state unconfirmed. The server state couldn't be confirmed. Reconnect or refresh Server rules to check.",
+                            )
+                        } else {
+                            crate::i18n::tr_fmt(
+                                "Filtering state unconfirmed. \"{}\" may now be active, but the server state couldn't be confirmed. Reconnect or refresh Server rules to check.",
+                                &[&crate::bidi::isolate_auto(id)],
+                            )
+                        };
+                        (tr(ui, "Filtering state unconfirmed"), &["Cancel", "Refresh"])
+                    } else {
+                        form_message = if id.is_empty() {
+                            tr(
+                                ui,
+                                "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                            )
+                        } else {
+                            crate::i18n::tr_fmt(
+                                "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                                &[&crate::bidi::isolate_auto(id)],
+                            )
+                        };
+                        (tr(ui, "Filtering may be off"), &["Cancel", "Refresh"])
+                    }
                 }
             };
             self.dialog(ui, &title, fields, None, actions);

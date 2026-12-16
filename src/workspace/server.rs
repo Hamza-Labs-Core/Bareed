@@ -15,6 +15,7 @@ pub(crate) struct ServerRuleOp {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) single_active: bool,
+    pub(crate) background: bool,
     pub(crate) token: Option<u64>,
 }
 #[derive(Clone, Debug)]
@@ -34,6 +35,7 @@ pub(super) struct State {
     pending_activate: Option<(String, String, u64)>,
     in_flight_op: HashMap<String, ServerRuleOp>,
     filtering_off_warning: HashMap<String, FilteringWarning>,
+    unconfirmed_rules: std::collections::HashSet<(String, String)>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
 }
@@ -162,13 +164,19 @@ impl Workspace {
                 ..Default::default()
             });
             for r in data["rules"].as_array().into_iter().flatten() {
+                let is_unconfirmed = self
+                    .server
+                    .unconfirmed_rules
+                    .contains(&(a.id.clone(), rid(r).to_owned()));
                 rows.push(Entry {
                     id: format!("{}/{}", header(&a.id), rid(r)),
                     folder: a.id.clone(),
                     title: crate::bidi::strip_bidi_controls(&label(r)),
                     subtitle: tr(
                         ui,
-                        if locked(r) {
+                        if is_unconfirmed {
+                            "Unconfirmed — refresh to check"
+                        } else if locked(r) {
                             "Edit in Outlook on the web"
                         } else if single_active {
                             if enabled(r) {
@@ -258,7 +266,11 @@ impl Workspace {
                 }
             } else if let Some(warn) = self.server.filtering_off_warning.get(&row.folder) {
                 ui.set_body(warn.detail.as_str().into());
+            } else {
+                ui.set_body("".into());
             }
+        } else {
+            ui.set_body("".into());
         }
         sync_tools(ui, &tools);
         Ok(())
@@ -300,6 +312,7 @@ impl Workspace {
                     id: rid(&change["before"]).to_owned(),
                     label: rule_label,
                     single_active,
+                    background: false,
                     token,
                 },
             );
@@ -462,7 +475,7 @@ impl Workspace {
         result: std::result::Result<Value, String>,
         ui: &Desktop,
     ) {
-        self.finish_server_rule(account, None, true, result, ui);
+        let _ = self.finish_server_rule(account, None, true, result, ui);
     }
     pub(crate) fn finish_server_rule(
         &mut self,
@@ -471,7 +484,7 @@ impl Workspace {
         same_context: bool,
         result: std::result::Result<Value, String>,
         ui: &Desktop,
-    ) {
+    ) -> Option<Value> {
         if same_context {
             ui.set_form_lock_dismiss(false);
         } else {
@@ -495,6 +508,9 @@ impl Workspace {
         let op_ref = op.or(tracked.as_ref());
         let data = match result {
             Err(e) => {
+                if op_ref.is_some_and(|o| o.background) {
+                    return None;
+                }
                 if self
                     .server
                     .seed
@@ -521,31 +537,49 @@ impl Workspace {
                         .cache
                         .get(account)
                         .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
-                let explicit_no = e.starts_with("NO ") || e == "NO";
-                let is_turn_off_op = op_ref.is_some_and(|o| {
+                let is_state_op = op_ref.is_some_and(|o| {
                     o.kind == "deactivate-and-delete"
-                        || (o.kind == "toggle" && o.enabled == Some(false))
+                        || (o.kind == "toggle" && o.enabled.is_some())
                 });
-                if is_single_active && is_turn_off_op && !explicit_no {
+                if is_single_active && is_state_op {
+                    let activating = op_ref
+                        .is_some_and(|o| o.kind == "toggle" && o.enabled == Some(true));
                     let name = op_ref.map(|o| o.id.clone()).unwrap_or_default();
-                    let short = tr(ui, "Filtering may be off");
-                    let detail = if name.is_empty() {
-                        tr(
-                            ui,
-                            "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
-                        )
+                    let (short, detail) = if activating {
+                        let s = tr(ui, "Filtering state unconfirmed");
+                        let d = if name.is_empty() {
+                            tr(
+                                ui,
+                                "Filtering state unconfirmed. The server state couldn't be confirmed. Reconnect or refresh Server rules to check.",
+                            )
+                        } else {
+                            crate::i18n::tr_fmt(
+                                "Filtering state unconfirmed. \"{}\" may now be active, but the server state couldn't be confirmed. Reconnect or refresh Server rules to check.",
+                                &[&crate::bidi::isolate_auto(&name)],
+                            )
+                        };
+                        (s, d)
                     } else {
-                        crate::i18n::tr_fmt(
-                            "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
-                            &[&crate::bidi::isolate_auto(&name)],
-                        )
+                        let s = tr(ui, "Filtering may be off");
+                        let d = if name.is_empty() {
+                            tr(
+                                ui,
+                                "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                            )
+                        } else {
+                            crate::i18n::tr_fmt(
+                                "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                                &[&crate::bidi::isolate_auto(&name)],
+                            )
+                        };
+                        (s, d)
                     };
                     self.server.cache.remove(account);
                     self.server.filtering_off_warning.insert(
                         account.into(),
                         FilteringWarning {
                             short: short.clone(),
-                            detail: detail.clone(),
+                            detail,
                         },
                     );
                     if same_context && self.server.editor.is_some() {
@@ -557,6 +591,7 @@ impl Workspace {
                             account,
                             editor::ReenableState::Unconfirmed {
                                 id: name,
+                                activating,
                                 details: e.clone(),
                             },
                             ui,
@@ -568,35 +603,43 @@ impl Workspace {
                         ui.set_status_details(e.into());
                         ui.set_status_details_open(false);
                     }
-                    return;
+                    return None;
                 }
-                if !is_single_active
-                    && op_ref.is_some_and(|o| matches!(o.kind.as_str(), "toggle" | "delete"))
-                {
-                    let rule_name = op_ref
-                        .map(|o| {
-                            if !o.label.is_empty() {
-                                o.label.as_str()
-                            } else {
-                                o.id.as_str()
-                            }
-                        })
-                        .unwrap_or("");
-                    if !rule_name.is_empty() {
+                let per_rule_op = !is_single_active
+                    && op_ref.is_some_and(|o| matches!(o.kind.as_str(), "toggle" | "delete"));
+                let rule_name = op_ref
+                    .map(|o| {
+                        if !o.label.is_empty() {
+                            o.label.as_str()
+                        } else {
+                            o.id.as_str()
+                        }
+                    })
+                    .unwrap_or("");
+                if per_rule_op && e != CONSENT && editor::is_transport_error(&e) {
+                    if let Some(o) = op_ref {
+                        if !o.id.is_empty() {
+                            self.server
+                                .unconfirmed_rules
+                                .insert((account.to_owned(), o.id.clone()));
+                            let _ = self.refresh(ui);
+                        }
+                    }
+                    if !rule_name.is_empty() && (same_context || ui.get_form().is_empty()) {
                         let msg = crate::i18n::tr_fmt(
                             "Couldn't update rule \"{}\". Check your connection and refresh Server rules.",
                             &[&crate::bidi::isolate_auto(rule_name)],
                         );
-                        if same_context || ui.get_form().is_empty() {
-                            ui.set_status(msg.into());
-                            ui.set_status_details(e.into());
-                            ui.set_status_details_open(false);
-                        }
-                        return;
+                        ui.set_status(msg.into());
+                        ui.set_status_details(e.into());
+                        ui.set_status_details_open(false);
                     }
+                    let mut req = job(account, json!({"kind": "list"}));
+                    req["backgroundRefresh"] = json!(true);
+                    return Some(req);
                 }
                 if !same_context {
-                    return;
+                    return None;
                 }
                 if e == CONSENT && ui.get_form().is_empty() {
                     if let Some(a) = self
@@ -622,10 +665,15 @@ impl Workspace {
                     ui.set_rule_error_rule_index(-1);
                 }
                 let (friendly, details) = editor::friendly_server_error(&e, ui);
-                ui.set_status(friendly.into());
+                let status = if per_rule_op && !rule_name.is_empty() && e != CONSENT {
+                    format!("{}: {friendly}", crate::bidi::isolate_auto(rule_name))
+                } else {
+                    friendly
+                };
+                ui.set_status(status.into());
                 ui.set_status_details(details.unwrap_or_default().into());
                 ui.set_status_details_open(false);
-                return;
+                return None;
             }
             Ok(v) => v,
         };
@@ -635,12 +683,12 @@ impl Workspace {
         }
         if let Some(list) = data["preview"].as_array() {
             if !same_context {
-                return;
+                return None;
             }
             if !ui.get_form().is_empty() {
                 if let Some(rev) = data["revision"].as_u64() {
                     if rev != self.server.revision {
-                        return;
+                        return None;
                     }
                 }
             }
@@ -744,17 +792,17 @@ impl Workspace {
                 ui.set_rule_preview_open(true);
                 ui.set_status("".into());
             }
-            return;
+            return None;
         }
         if data["checked"] == true {
             if !same_context {
-                return;
+                return None;
             }
             ui.set_rule_error("".into());
             ui.set_rule_error_index(-1);
             ui.set_rule_error_rule_index(-1);
             ui.set_status(tr(ui, "Script is valid").into());
-            return;
+            return None;
         }
         let reply_kind = op_ref
             .map(|o| o.kind.as_str())
@@ -774,20 +822,74 @@ impl Workspace {
         } else {
             None
         };
+        if data["notApplied"] == true {
+            if self
+                .server
+                .seed
+                .as_ref()
+                .is_some_and(|(id, _)| id == account)
+            {
+                self.server.seed = None;
+            }
+            if !same_context {
+                return None;
+            }
+            if self
+                .server
+                .editor
+                .as_ref()
+                .is_some_and(Editor::is_confirmation)
+            {
+                self.close_form(ui);
+            }
+            let raw = val(&data, "/error");
+            if !self.show_rule_line_error(&raw, ui) {
+                ui.set_rule_error("".into());
+                ui.set_rule_error_index(-1);
+                ui.set_rule_error_rule_index(-1);
+            }
+            let (friendly, details) = editor::friendly_server_error(&raw, ui);
+            ui.set_status(friendly.into());
+            ui.set_status_details(details.unwrap_or_default().into());
+            ui.set_status_details_open(false);
+            return None;
+        }
         if data["outcomeUnknown"] == true {
-            let name = val(&data, "/deactivatedId");
+            let activating = data["outcomeAction"] == "activate";
+            let name = data["scriptId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| val(&data, "/deactivatedId"));
             let details = val(&data, "/error");
-            let short = tr(ui, "Filtering may be off");
-            let detail = if name.is_empty() {
-                tr(
-                    ui,
-                    "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
-                )
+            let (short, detail) = if activating {
+                let s = tr(ui, "Filtering state unconfirmed");
+                let d = if name.is_empty() {
+                    tr(
+                        ui,
+                        "Filtering state unconfirmed. The server state couldn't be confirmed. Reconnect or refresh Server rules to check.",
+                    )
+                } else {
+                    crate::i18n::tr_fmt(
+                        "Filtering state unconfirmed. \"{}\" may now be active, but the server state couldn't be confirmed. Reconnect or refresh Server rules to check.",
+                        &[&crate::bidi::isolate_auto(&name)],
+                    )
+                };
+                (s, d)
             } else {
-                crate::i18n::tr_fmt(
-                    "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
-                    &[&crate::bidi::isolate_auto(&name)],
-                )
+                let s = tr(ui, "Filtering may be off");
+                let d = if name.is_empty() {
+                    tr(
+                        ui,
+                        "Filtering may be off. The server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                    )
+                } else {
+                    crate::i18n::tr_fmt(
+                        "Filtering may be off. \"{}\" may have been turned off and the server state couldn't be confirmed. Reconnect or refresh Server rules to recover.",
+                        &[&crate::bidi::isolate_auto(&name)],
+                    )
+                };
+                (s, d)
             };
             self.server.cache.remove(account);
             self.server.filtering_off_warning.insert(
@@ -804,7 +906,11 @@ impl Workspace {
             if same_context || ui.get_form().is_empty() {
                 if let Err(err) = self.confirm_server_reenable(
                     account,
-                    editor::ReenableState::Unconfirmed { id: name, details },
+                    editor::ReenableState::Unconfirmed {
+                        id: name,
+                        activating,
+                        details,
+                    },
                     ui,
                 ) {
                     ui.set_status(err.to_string().into());
@@ -814,11 +920,14 @@ impl Workspace {
                 ui.set_status_details(details.into());
                 ui.set_status_details_open(false);
             }
-            return;
+            return None;
         }
-        // Reconcile the persistent warning on every authoritative rules list.
+        // Reconcile the persistent warning and unconfirmed rows on every authoritative rules list.
         if data["reloadFailed"] != true {
             if let Some(rs) = data["rules"].as_array() {
+                self.server
+                    .unconfirmed_rules
+                    .retain(|(acc, _)| acc != account);
                 if rs.iter().any(enabled) || data["capabilities"]["singleActive"] != true {
                     self.server.filtering_off_warning.remove(account);
                 } else if self.server.filtering_off_warning.contains_key(account) {
@@ -930,7 +1039,7 @@ impl Workspace {
             } else if let Some(warn) = self.server.filtering_off_warning.get(account) {
                 ui.set_status(warn.short.as_str().into());
             }
-            return;
+            return None;
         }
         if !same_context {
             if data["rules"].is_array() {
@@ -941,14 +1050,14 @@ impl Workspace {
                     let _ = self.refresh(ui);
                 }
             }
-            return;
+            return None;
         }
         let conflict = data["conflict"] == true;
         if conflict && self.show_rule_conflict(account, &data, ui) {
             self.server
                 .cache
                 .insert(account.into(), (std::time::Instant::now(), data));
-            return;
+            return None;
         }
         if conflict {
             if let Some(target_id) = pending_act {
@@ -971,11 +1080,11 @@ impl Workspace {
                             .confirm_server_toggle(account, target, true, Some(other), ui)
                             .is_ok()
                     {
-                        return;
+                        return None;
                     }
                 }
                 ui.set_status(tr(ui, "Changed elsewhere, reloaded").into());
-                return;
+                return None;
             }
         }
         if self.server.editor.is_some() {
@@ -1020,5 +1129,6 @@ impl Workspace {
                 ui.set_status(e.to_string().into())
             }
         }
+        None
     }
 }

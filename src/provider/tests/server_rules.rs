@@ -1032,10 +1032,20 @@ fn r9_managesieve_turn_off_unknown_outcome_cases() {
         let res = request(config, change);
         match fault {
             Fault::ExplicitNo => {
-                let err = res.expect_err("explicit NO must remain an Err, not outcomeUnknown");
+                let val = res.unwrap_or_else(|e| {
+                    panic!("{label}: explicit NO must return typed notApplied JSON, got Err({e})")
+                });
+                assert_eq!(
+                    val["notApplied"], true,
+                    "{label}: expected notApplied=true, got: {val}"
+                );
+                assert_ne!(
+                    val["outcomeUnknown"], true,
+                    "{label}: explicit NO must not set outcomeUnknown: {val}"
+                );
                 assert!(
-                    err.to_string().contains("NO"),
-                    "{label}: expected NO error, got: {err}"
+                    val["error"].as_str().unwrap_or("").contains("NO"),
+                    "{label}: expected NO in error detail, got: {val}"
                 );
             }
             _ => {
@@ -1058,6 +1068,115 @@ fn r9_managesieve_turn_off_unknown_outcome_cases() {
                     !val["error"].as_str().unwrap_or("").is_empty(),
                     "{label}: expected non-empty error detail, got: {val}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn r10_managesieve_activation_unknown_outcome_and_prewrite_not_applied() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ActivateDropAck,
+        ActivateEofAck,
+        ActivateReloadFail,
+        ActivateExplicitNo,
+        PrewriteAuthFail,
+        PrewriteListFail,
+    }
+    let cases = [
+        ("activate_drop_ack", Mode::ActivateDropAck),
+        ("activate_eof_ack", Mode::ActivateEofAck),
+        ("activate_reload_fail", Mode::ActivateReloadFail),
+        ("activate_explicit_no", Mode::ActivateExplicitNo),
+        ("prewrite_auth_fail", Mode::PrewriteAuthFail),
+        ("prewrite_list_fail", Mode::PrewriteListFail),
+    ];
+    for (label, mode) in cases {
+        let cert = cert();
+        let activated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let activated_s = activated.clone();
+        let port = serve(cert.server.clone(), false, move |mut c| {
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"STARTTLS\"");
+            c.say("OK");
+            if c.line().is_none() {
+                return;
+            }
+            c.say("OK");
+            c.secure();
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"SASL\" \"PLAIN\"");
+            c.say("OK");
+            while let Some(line) = c.line() {
+                let cmd = line.split_whitespace().next().unwrap_or("");
+                match cmd {
+                    "AUTHENTICATE" => {
+                        if matches!(mode, Mode::PrewriteAuthFail) {
+                            c.say("NO \"Authentication failed\"");
+                            return;
+                        }
+                        c.say("OK");
+                    }
+                    "LISTSCRIPTS" => {
+                        if matches!(mode, Mode::PrewriteListFail) {
+                            c.say("BYE \"connection lost before write\"");
+                            return;
+                        }
+                        if activated_s.load(std::sync::atomic::Ordering::SeqCst)
+                            && matches!(mode, Mode::ActivateReloadFail)
+                        {
+                            c.say("BYE \"reload failed after SETACTIVE\"");
+                            return;
+                        }
+                        c.say("\"main\"");
+                        c.say("OK");
+                    }
+                    "GETSCRIPT" => {
+                        let script = "keep;";
+                        c.say(&format!("{{{}}}", script.len()));
+                        c.say(script);
+                        c.say("OK");
+                    }
+                    "SETACTIVE" => {
+                        activated_s.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match mode {
+                            Mode::ActivateDropAck => {
+                                c.drop_connection();
+                                return;
+                            }
+                            Mode::ActivateEofAck => {
+                                c.close_tls();
+                                return;
+                            }
+                            Mode::ActivateReloadFail => c.say("OK"),
+                            Mode::ActivateExplicitNo => c.say("NO \"Refused activation\""),
+                            _ => c.say("OK"),
+                        }
+                    }
+                    _ => c.say("OK"),
+                }
+            }
+        });
+        let mut config = proton(&cert, port, port);
+        config["testEnv"] = json!({"sievePort": port});
+        let before = json!({"id": "main", "enabled": false, "script": "keep;"});
+        let change = json!({"kind": "toggle", "before": before, "enabled": true});
+        let val = request(config, change)
+            .unwrap_or_else(|e| panic!("{label}: expected typed JSON result, got Err({e})"));
+        match mode {
+            Mode::ActivateDropAck | Mode::ActivateEofAck | Mode::ActivateReloadFail => {
+                assert_eq!(val["outcomeUnknown"], true, "{label}: {val}");
+                assert_eq!(val["outcomeAction"], "activate", "{label}: {val}");
+                assert_eq!(val["scriptId"], "main", "{label}: {val}");
+                assert!(!val["error"].as_str().unwrap_or("").is_empty(), "{label}: {val}");
+            }
+            Mode::ActivateExplicitNo | Mode::PrewriteAuthFail | Mode::PrewriteListFail => {
+                assert_eq!(val["notApplied"], true, "{label}: {val}");
+                assert_ne!(val["outcomeUnknown"], true, "{label}: {val}");
+                assert!(!val["error"].as_str().unwrap_or("").is_empty(), "{label}: {val}");
             }
         }
     }

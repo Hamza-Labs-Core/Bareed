@@ -406,6 +406,29 @@ fn schedule_rule_check(
         }
     });
 }
+fn dispatch_server_refresh(
+    account: String,
+    provider: String,
+    view: u64,
+    form: u64,
+    request: Value,
+) {
+    if let Some((_, queue)) = RULE_CHECKER.with(|c| c.borrow().clone()) {
+        let _ = queue.submit(
+            Work {
+                pending: None,
+                sign_in: None,
+                account,
+                view,
+                form,
+                request,
+                category_toggle: None,
+                _files: vec![],
+            },
+            &provider,
+        );
+    }
+}
 fn reschedule_rule_check(ui: &Desktop, form: u64, delay: Duration) {
     let checker = RULE_CHECKER.with(|c| c.borrow().clone());
     if let Some((timer, queue)) = checker {
@@ -721,6 +744,7 @@ fn workers(
                         .to_owned(),
                     label,
                     single_active: work.request["singleActive"] == true,
+                    background: work.request["backgroundRefresh"] == true,
                     token: work.request["token"].as_u64(),
                 }
             });
@@ -776,6 +800,7 @@ fn workers(
                     due_finished(&account);
                 }
                 let mut resume_check: Option<(u64, Duration)> = None;
+                let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
                     if op == "rule-check" {
                         if w.form_version == form && w.view_version == view {
@@ -883,7 +908,27 @@ fn workers(
                         if same_context && !ui.get_cat_manage_open() {
                             ui.set_busy(false);
                         }
-                        w.finish_server_rule(&account, server_op.as_ref(), same_context, result, &ui);
+                        if let Some(refresh_req) = w.finish_server_rule(
+                            &account,
+                            server_op.as_ref(),
+                            same_context,
+                            result,
+                            &ui,
+                        ) {
+                            let provider = w
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == account)
+                                .map(|a| a.provider.clone())
+                                .unwrap_or_default();
+                            follow_up_refresh = Some((
+                                account.clone(),
+                                provider,
+                                w.view_version,
+                                w.form_version,
+                                refresh_req,
+                            ));
+                        }
                         if !ui.get_busy() {
                             if let Some((_, f)) = w.take_pending_live_check() {
                                 resume_check = Some((f, Duration::from_millis(250)));
@@ -1062,6 +1107,9 @@ fn workers(
                 });
                 if let Some((f, delay)) = resume_check {
                     reschedule_rule_check(&ui, f, delay);
+                }
+                if let Some((acc, prov, v, f, req)) = follow_up_refresh {
+                    dispatch_server_refresh(acc, prov, v, f, req);
                 }
             });
             if let Some(resume_account) = resume_account {

@@ -89,6 +89,25 @@ pub(in crate::provider) fn run(
     io: &mut super::super::Io,
     env: &super::super::Env,
 ) -> Result<Value> {
+    let kind = val(change, "/kind");
+    let mut s = match open_session(c, io, env) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(json!({"unsupported":true})),
+        Err(e) if matches!(kind.as_str(), "toggle" | "deactivate-and-delete") => {
+            return Ok(not_applied_json(
+                json!({"singleActive": true}),
+                &e.to_string(),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    execute(&mut s, change)
+}
+fn open_session(
+    c: &mut Value,
+    io: &mut super::super::Io,
+    env: &super::super::Env,
+) -> Result<Option<Session>> {
     use super::super::oauth;
     let host = val(c, "/imapHost");
     if c["google"] == true
@@ -97,7 +116,7 @@ pub(in crate::provider) fn run(
             "imap.gmail.com" | "imap.googlemail.com"
         )
     {
-        return Ok(json!({"unsupported":true}));
+        return Ok(None);
     }
     if (c["oauth"]["expiresAt"].is_number() || c["oauth"]["refreshToken"].is_string())
         && !oauth::usable(&c["oauth"])
@@ -167,7 +186,7 @@ pub(in crate::provider) fn run(
         .iter()
         .any(|l| l.eq_ignore_ascii_case("\"STARTTLS\""))
     {
-        return Ok(json!({"unsupported":true}));
+        return Ok(None);
     }
     if !s.io.buffer().is_empty() {
         return Err("Unexpected data before STARTTLS".into());
@@ -233,7 +252,7 @@ pub(in crate::provider) fn run(
         w.flush()?;
     }
     s.responses(true)?;
-    execute(&mut s, change)
+    Ok(Some(s))
 }
 impl Session {
     fn line(&mut self) -> Result<String> {
@@ -426,32 +445,35 @@ impl ServerRules for Session {
         Err("Only one Sieve script can be active.".into())
     }
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
-        if !on {
+        let cmd = if !on {
             // Never send SETACTIVE "" unless `id` is actually the currently active script.
             let is_active = self.names()?.into_iter().any(|(n, a)| n == id && a);
             if !is_active {
                 return Ok(());
             }
-            let w = self.io.get_mut();
-            if let Err(e) = write!(w, "SETACTIVE \"\"\r\n").and_then(|_| w.flush()) {
-                return Err(OutcomeUnknown {
-                    id: id.to_owned(),
-                    error: e.to_string(),
-                }
-                .into());
+            "SETACTIVE \"\"".to_owned()
+        } else {
+            format!("SETACTIVE {}", quoted(id)?)
+        };
+        let w = self.io.get_mut();
+        if let Err(e) = write!(w, "{cmd}\r\n").and_then(|_| w.flush()) {
+            return Err(OutcomeUnknown {
+                id: id.to_owned(),
+                activating: on,
+                error: e.to_string(),
             }
-            return match self.responses_capped(false, LIMIT) {
-                Ok(_) => Ok(()),
-                Err(e) if e.is::<ExplicitNo>() => Err(e),
-                Err(e) => Err(OutcomeUnknown {
-                    id: id.to_owned(),
-                    error: e.to_string(),
-                }
-                .into()),
-            };
+            .into());
         }
-        self.command(&format!("SETACTIVE {}", quoted(id)?))?;
-        Ok(())
+        match self.responses_capped(false, LIMIT) {
+            Ok(_) => Ok(()),
+            Err(e) if e.is::<ExplicitNo>() => Err(e),
+            Err(e) => Err(OutcomeUnknown {
+                id: id.to_owned(),
+                activating: on,
+                error: e.to_string(),
+            }
+            .into()),
+        }
     }
     fn active_id(&mut self) -> Result<Option<String>> {
         Ok(self

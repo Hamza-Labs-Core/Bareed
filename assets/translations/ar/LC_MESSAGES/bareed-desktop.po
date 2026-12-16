@@ -4739,6 +4739,18 @@ msgstr "قد تكون التصفية متوقفة. تم إيقاف «{}»، لك
 msgid "Couldn't update rule \"{}\". Check your connection and refresh Server rules."
 msgstr "تعذّر تحديث القاعدة «{}». تحقق من اتصالك وحدّث قواعد الخادم."
 
+msgid "Filtering state unconfirmed"
+msgstr "حالة التصفية غير مؤكدة"
+
+msgid "Filtering state unconfirmed. The server state couldn't be confirmed. Reconnect or refresh Server rules to check."
+msgstr "حالة التصفية غير مؤكدة. تعذّر التحقق من حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق."
+
+msgid "Filtering state unconfirmed. \"{}\" may now be active, but the server state couldn't be confirmed. Reconnect or refresh Server rules to check."
+msgstr "حالة التصفية غير مؤكدة. قد يكون «{}» نشطًا الآن، لكن تعذّر التحقق من حالة الخادم. أعد الاتصال أو حدّث قواعد الخادم للتحقق."
+
+msgid "Unconfirmed — refresh to check"
+msgstr "غير مؤكد — حدّث للتحقق"
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 

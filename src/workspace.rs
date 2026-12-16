@@ -9841,6 +9841,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             id: "main".into(),
             label: "main".into(),
             single_active: true,
+            background: false,
             token: None,
         };
         v.w.finish_server_rule(
@@ -10449,6 +10450,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             id: String::new(),
             label: String::new(),
             single_active: true,
+            background: false,
             token: None,
         };
         v.w.finish_server_rule(
@@ -10472,6 +10474,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             id: "extra".into(),
             label: "extra".into(),
             single_active: true,
+            background: false,
             token: Some(tok),
         };
         v.w.finish_server_rule(
@@ -10732,7 +10735,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 crate::i18n::tr_str("No server script is active. Filtering is off until you activate one.")
             );
 
-            // Reconcile on authoritative list WITH an active script -> clears warning completely.
+            // Reconcile on authoritative list WITH an active script while the account header stays selected ->
+            // clears BOTH the list row warning AND the selected header's visible + accessible detail body.
             v.w.server_result(
                 "a",
                 Ok(json!({
@@ -10754,7 +10758,270 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                     && sub3 != crate::i18n::tr_str("Filtering may be off"),
                 "rtl={rtl} active script list must clear persistent warning: {sub3}"
             );
+            assert!(
+                v.ui.get_body().is_empty(),
+                "rtl={rtl} selected account header body must clear when warning clears: {}",
+                v.ui.get_body()
+            );
+            v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
+            v.ui.show().unwrap();
+            update_timers_and_animations();
+            let cleared_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::detailbody")
+                .next()
+                .expect("detail body element must remain present");
+            assert_eq!(
+                cleared_el.accessible_label().as_deref(),
+                Some(""),
+                "rtl={rtl} accessible label of selected account header body must clear"
+            );
+            v.ui.hide().unwrap();
         }
+    }
+    #[test]
+    fn r10_activation_outcome_unknown_replaces_confirmed_off_clears_cache_and_offers_refresh() {
+        for (label, err_detail) in [
+            ("dropped_ack", "Incomplete ManageSieve response"),
+            ("failed_reload", "BYE \"reload failed after SETACTIVE\""),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            // Start in confirmed-off state after partial delete failure.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "deactivatedButDeleteFailed": true,
+                    "deactivatedId": "main",
+                    "deleteError": r#"NO "Delete denied""#,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "rules": [{"id": "main", "enabled": false, "script": "keep;", "structured": true}]
+                })),
+                &v.ui,
+            );
+            let req = v.w.submit_server("Turn back on", &v.ui).unwrap().unwrap();
+            assert_eq!(req["change"]["kind"], "toggle");
+            assert_eq!(req["change"]["enabled"], true);
+
+            // Activation loses ack or fails post-activation reload -> typed outcomeUnknown.
+            v.w.server_result(
+                "a",
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "outcomeAction": "activate",
+                    "singleActive": true,
+                    "deactivatedId": "main",
+                    "scriptId": "main",
+                    "error": err_detail,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            );
+            assert!(!v.ui.get_form().is_empty(), "{label}: must open unconfirmed recovery dialog");
+            let msg = v.ui.get_form_message().to_string();
+            assert!(
+                msg.starts_with("Filtering state unconfirmed.") && msg.contains("main"),
+                "{label}: must replace confirmed-off with unconfirmed activation notice: {msg}"
+            );
+            let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+            assert!(actions.iter().any(|a| a == "Refresh"), "{label}: must offer Refresh: {actions:?}");
+            assert!(!actions.iter().any(|a| a == "Turn back on"), "{label}: must not offer Turn back on: {actions:?}");
+            assert!(v.ui.get_status_details().contains(err_detail));
+
+            // Dismiss dialog: stale inactive cache is invalidated and header shows unconfirmed warning.
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.run(Lane::List);
+            assert!(
+                !v.ui.get_rows().iter().any(|r| r.title == "main"),
+                "{label}: stale inactive script cache must be invalidated"
+            );
+            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            assert_eq!(
+                v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.as_str(),
+                "Filtering state unconfirmed",
+                "{label}: definite Filtering is off warning must be replaced with unconfirmed status"
+            );
+        }
+    }
+    #[test]
+    fn r10_per_rule_failures_preserve_consent_friendly_errors_and_mark_unconfirmed_with_refresh() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        // Part A: Outlook toggle returning CONSENT opens Reconnect dialog (not "check your connection").
+        let mut v = View::new(false, &[]);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let follow_consent = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err(crate::server_rules::CONSENT.into()),
+            &v.ui,
+        );
+        assert!(follow_consent.is_none(), "CONSENT must not queue blind refresh");
+        assert_eq!(v.ui.get_form().as_str(), "Server rules", "CONSENT must open Reconnect dialog");
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(actions.iter().any(|a| a == "Reconnect"), "must offer Reconnect: {actions:?}");
+        assert!(
+            !v.ui.get_status().to_lowercase().contains("check your connection"),
+            "CONSENT must not be masked as connection error: {}",
+            v.ui.get_status()
+        );
+        v.w.submit("Cancel", &v.ui).unwrap();
+
+        // Part B: Outlook read-only error shows friendly read-only message prefixed with isolated rule name.
+        v.w.pick(idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let follow_ro = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err("This rule is read-only. Edit in Outlook on the web.".into()),
+            &v.ui,
+        );
+        assert!(follow_ro.is_none(), "read-only error must not queue blind refresh");
+        let ro_status = v.ui.get_status().to_string();
+        let isolated = format!("{}VIP Invoices{}", crate::bidi::FSI, crate::bidi::PDI);
+        assert!(
+            ro_status.contains(&isolated) && ro_status.contains("read-only"),
+            "read-only error must keep friendly message prefixed with isolated rule name: {ro_status:?}"
+        );
+        assert!(!ro_status.to_lowercase().contains("check your connection"));
+
+        // Part C: Transport timeout marks row unconfirmed AND returns background list refresh request,
+        // failed background refresh preserves status, and successful refresh reconciles row state.
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let follow_refresh = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err("Connection timed out".into()),
+            &v.ui,
+        );
+        let req = follow_refresh.expect("transport failure on per-rule toggle must trigger background list refresh");
+        assert_eq!(req["op"], "server-rules");
+        assert_eq!(req["backgroundRefresh"], true);
+        assert_eq!(req["change"]["kind"], "list");
+        v.run(Lane::List);
+        let row_unconfirmed = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(
+            row_unconfirmed.subtitle.as_str(),
+            "Unconfirmed — refresh to check",
+            "timed-out per-rule toggle must mark row unconfirmed"
+        );
+        let saved_status = v.ui.get_status().to_string();
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+        };
+        assert!(v.w.finish_server_rule("a", Some(&bg_op), true, Err("still offline".into()), &v.ui).is_none());
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            saved_status,
+            "failed background refresh must not clobber the user's status message"
+        );
+        // Authoritative list response clears the unconfirmed marker and reflects actual server state.
+        v.w.finish_server_rule(
+            "a",
+            Some(&bg_op),
+            true,
+            Ok(json!({
+                "capabilities": {"reorder": true, "singleActive": false},
+                "rules": [{
+                    "id": "r1",
+                    "displayName": "VIP Invoices",
+                    "isEnabled": false,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["invoice"]},
+                    "actions": {"markAsRead": true}
+                }]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let row_reconciled = v.ui.get_rows().iter().find(|r| r.title == "VIP Invoices").unwrap();
+        assert_eq!(row_reconciled.subtitle.as_str(), "Disabled");
+    }
+    #[test]
+    fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": "keep;", "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        let _ = v.w.submit_server("Turn off", &v.ui).unwrap().unwrap();
+        // Deliver typed notApplied for NO "Refused" while the Turn off confirmation dialog is still open.
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "notApplied": true,
+                "error": r#"NO "Refused""#,
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        assert!(v.ui.get_form().is_empty(), "explicit NO refusal must keep form empty");
+        assert!(
+            v.ui.get_rows().iter().any(|r| r.title == "main"),
+            "explicit NO refusal must keep cached rule intact"
+        );
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        let hdr_sub = v.ui.get_rows().row_data(hdr_idx).unwrap().subtitle.to_string();
+        assert!(
+            !hdr_sub.to_lowercase().contains("filtering is off")
+                && !hdr_sub.to_lowercase().contains("filtering may be off")
+                && !hdr_sub.to_lowercase().contains("unconfirmed"),
+            "explicit NO refusal must not set any filtering warning: {hdr_sub}"
+        );
+        assert!(
+            v.ui.get_status().contains("rejected"),
+            "explicit NO refusal must show friendly rejection status: {}",
+            v.ui.get_status()
+        );
+        assert!(v.ui.get_status_details().contains("Refused"));
     }
     #[test]
     fn r9_non_single_active_failure_warns_only_about_named_rule() {

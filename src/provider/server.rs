@@ -48,12 +48,13 @@ impl std::fmt::Display for ExplicitNo {
     }
 }
 impl std::error::Error for ExplicitNo {}
-/// Returned when a single-active turn-off (`SETACTIVE ""`) has been written to
-/// the connection and the outcome could not be confirmed (EOF, BYE, reset, TLS
+/// Returned when a single-active `SETACTIVE` command has been written to the
+/// connection and the outcome could not be confirmed (EOF, BYE, reset, TLS
 /// close_notify, timeout, or post-write reload failure).
 #[derive(Debug)]
 pub(super) struct OutcomeUnknown {
     pub(super) id: String,
+    pub(super) activating: bool,
     pub(super) error: String,
 }
 impl std::fmt::Display for OutcomeUnknown {
@@ -62,13 +63,28 @@ impl std::fmt::Display for OutcomeUnknown {
     }
 }
 impl std::error::Error for OutcomeUnknown {}
-fn outcome_unknown_json(p: &dyn ServerRules, id: &str, error: &str) -> Value {
+fn outcome_unknown_json(
+    p: &dyn ServerRules,
+    id: &str,
+    activating: bool,
+    error: &str,
+) -> Value {
     let caps = p.capabilities();
     let single_active = caps["singleActive"] == true;
     json!({
         "outcomeUnknown": true,
+        "outcomeAction": if activating { "activate" } else { "deactivate" },
         "singleActive": single_active,
         "deactivatedId": id,
+        "scriptId": id,
+        "error": error,
+        "capabilities": caps,
+        "conflict": false,
+    })
+}
+pub(super) fn not_applied_json(caps: Value, error: &str) -> Value {
+    json!({
+        "notApplied": true,
         "error": error,
         "capabilities": caps,
         "conflict": false,
@@ -119,7 +135,10 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
             Ok(_) => {
                 if let Err(e) = p.set_enabled(id, false) {
                     if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
-                        return Ok(outcome_unknown_json(p, &unk.id, &unk.error));
+                        return Ok(outcome_unknown_json(p, &unk.id, unk.activating, &unk.error));
+                    }
+                    if p.capabilities()["singleActive"] == true {
+                        return Ok(not_applied_json(p.capabilities(), &e.to_string()));
                     }
                     return Err(e);
                 }
@@ -141,12 +160,15 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
                 return match reload(p, false) {
                     Ok(v) => Ok(v),
                     Err(reload_err) if p.capabilities()["singleActive"] == true => {
-                        Ok(outcome_unknown_json(p, id, &reload_err.to_string()))
+                        Ok(outcome_unknown_json(p, id, false, &reload_err.to_string()))
                     }
                     Err(e) => Err(e),
                 };
             }
             Err(e) if is_conflict_err(e.as_ref(), &kind) => return reload(p, true),
+            Err(e) if p.capabilities()["singleActive"] == true => {
+                return Ok(not_applied_json(p.capabilities(), &e.to_string()));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -154,7 +176,10 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
         Ok(conflict) => conflict,
         Err(e) => {
             if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
-                return Ok(outcome_unknown_json(p, &unk.id, &unk.error));
+                return Ok(outcome_unknown_json(p, &unk.id, unk.activating, &unk.error));
+            }
+            if kind == "toggle" && p.capabilities()["singleActive"] == true {
+                return Ok(not_applied_json(p.capabilities(), &e.to_string()));
             }
             return Err(e);
         }
@@ -163,13 +188,14 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
         Ok(v) => Ok(v),
         Err(reload_err)
             if kind == "toggle"
-                && c["enabled"] == false
+                && c["enabled"].is_boolean()
                 && !conflict
                 && p.capabilities()["singleActive"] == true =>
         {
             Ok(outcome_unknown_json(
                 p,
                 identity(&c["before"]),
+                c["enabled"] == true,
                 &reload_err.to_string(),
             ))
         }
