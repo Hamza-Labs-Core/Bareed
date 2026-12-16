@@ -14634,9 +14634,16 @@ mod tests {
         assert!(!ui.get_rows().row_data(0).unwrap().has_logo);
         assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
 
-        // First test unchanged-detail fast-path restoration directly (without `present`).
+        // First test unchanged-detail fast-path restoration directly (without `present`),
+        // proving `show_detail` actually took the `same_mail` fast path.
+        let fast_before_restore = ws.bimi_detail_fast_path_count();
         ui.set_show_sender_logos(true);
         ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert_eq!(
+            ws.bimi_detail_fast_path_count(),
+            fast_before_restore + 1,
+            "unchanged-detail restore must execute through the same_mail fast path"
+        );
         assert!(
             ui.get_sender_has_logo()
                 && ui.get_sender_verified()
@@ -14645,7 +14652,7 @@ mod tests {
         );
 
         // Now run `present` to restore list row too, then verify repeated refreshes
-        // perform zero redundant reader writes.
+        // take the same_mail fast path and perform zero redundant reader writes.
         ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
             .unwrap();
         ws.show_detail(0, msg_json.clone(), &ui).unwrap();
@@ -14664,11 +14671,17 @@ mod tests {
         assert!(ws.bimi_shown_contains(acct, "m-ren"));
 
         let writes_before = ws.bimi_detail_write_count();
+        let fast_before_repeat = ws.bimi_detail_fast_path_count();
         for _ in 0..2 {
             ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
                 .unwrap();
             ws.show_detail(0, msg_json.clone(), &ui).unwrap();
         }
+        assert_eq!(
+            ws.bimi_detail_fast_path_count(),
+            fast_before_repeat + 2,
+            "repeated unchanged refreshes must hit the same_mail fast path each time"
+        );
         assert_eq!(
             ws.bimi_detail_write_count(),
             writes_before,
@@ -15232,5 +15245,334 @@ mod tests {
             assert!(c.rgba_png.is_none());
             assert!(c.folder_junk, "waiter-2 cache entry must record folder_junk=true");
         }
+    }
+
+    #[test]
+    fn tdd_r11_1() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r11-1";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+
+        let svg_a = br##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><rect width="64" height="64" fill="#d92b2b"/></svg>"##;
+        let svg_b = br##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><rect width="64" height="64" fill="#1d4ed8"/></svg>"##;
+        let svg_c = br##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><rect width="64" height="64" fill="#15803d"/></svg>"##;
+        let png_a = encode_rendered_png(&render_svg_circle(svg_a, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let png_b = encode_rendered_png(&render_svg_circle(svg_b, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let png_c = encode_rendered_png(&render_svg_circle(svg_c, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let px_a = decode_png_to_slint_image(&png_a)
+            .unwrap()
+            .to_rgba8()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let px_b = decode_png_to_slint_image(&png_b)
+            .unwrap()
+            .to_rgba8()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let px_c = decode_png_to_slint_image(&png_c)
+            .unwrap()
+            .to_rgba8()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert_ne!(px_a, px_b);
+        assert_ne!(px_b, px_c);
+
+        let seed_cache_id = |id: &str, png_bytes: Vec<u8>| {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), id.into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png_bytes),
+                    rgba_png: Some(png_bytes),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, id, "a@acme.example"),
+                },
+            );
+        };
+        let seed_cache = |png_bytes: Vec<u8>| seed_cache_id("m-art", png_bytes);
+        seed_cache(png_a.clone());
+        seed_cache_id("m-corrupt", png_a.clone());
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        // Duplicate summary (`child: false`) and expanded child (`child: true`) rows
+        // referencing the same message ID, plus a non-open row `m-corrupt` for P3-2.
+        let entries = vec![
+            crate::store::Entry {
+                id: "m-art".into(),
+                title: "Statement".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                conversation: "conv-art".into(),
+                count: 2,
+                child: false,
+                mixed_senders: false,
+                ..Default::default()
+            },
+            crate::store::Entry {
+                id: "m-art".into(),
+                title: "Statement".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                conversation: "conv-art".into(),
+                count: 1,
+                child: true,
+                mixed_senders: false,
+                ..Default::default()
+            },
+            crate::store::Entry {
+                id: "m-corrupt".into(),
+                title: "Receipt".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                ..Default::default()
+            },
+        ];
+        let msg_json = serde_json::json!({
+            "id": "m-art",
+            "folder": "INBOX",
+            "subject": "Statement",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        // 1. Show artwork A in BOTH matching list rows and the reader.
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert_eq!(ui.get_rows().row_data(0).unwrap().logo.to_rgba8().unwrap().as_bytes(), px_a.as_slice());
+        assert_eq!(ui.get_rows().row_data(1).unwrap().logo.to_rgba8().unwrap().as_bytes(), px_a.as_slice());
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_a.as_slice());
+
+        // 2. Replace cache entry with artwork B (same verified=true and verified_org="Acme Corp").
+        //    Run reader sync FIRST, then unchanged-list `present`. Every matching row
+        //    AND the reader MUST end up with artwork B.
+        seed_cache(png_b);
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert_eq!(
+            ui.get_sender_logo().to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "reader must update to artwork B first"
+        );
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert_eq!(
+            ui.get_rows().row_data(0).unwrap().logo.to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "summary row must update to artwork B even after reader sync ran first"
+        );
+        assert_eq!(
+            ui.get_rows().row_data(1).unwrap().logo.to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "duplicate child row must also update to artwork B (not masked by summary row or reader)"
+        );
+        assert_eq!(
+            ui.get_sender_logo().to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "reader must keep artwork B"
+        );
+
+        // 3. Replace cache with artwork C, sync reader FIRST, then deliver C via async
+        //    `apply_bimi_updates`. Every matching row AND the reader MUST update to C.
+        seed_cache(png_c.clone());
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_c.as_slice());
+        ws.apply_bimi_updates(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-art".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png_c),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-art", "a@acme.example"),
+                expires_at: now_unix_secs() + 3600,
+            }],
+            worker.invalidation_generation(),
+            &ui,
+        );
+        assert_eq!(
+            ui.get_rows().row_data(0).unwrap().logo.to_rgba8().unwrap().as_bytes(),
+            px_c.as_slice(),
+            "async delivery must update summary row to artwork C even after reader sync wrote C"
+        );
+        assert_eq!(
+            ui.get_rows().row_data(1).unwrap().logo.to_rgba8().unwrap().as_bytes(),
+            px_c.as_slice(),
+            "async delivery must update child row to artwork C too"
+        );
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_c.as_slice());
+
+        // 4. Opus P3-2: corrupt cached PNG bytes on a non-open row during
+        //    unchanged-list refresh must clear the stale badge rather than
+        //    keeping old artwork or retrying decode forever.
+        assert!(ui.get_rows().row_data(2).unwrap().has_logo && ui.get_rows().row_data(2).unwrap().verified);
+        seed_cache_id("m-corrupt", b"corrupt-png-bytes".to_vec());
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_rows().row_data(2).unwrap().has_logo && !ui.get_rows().row_data(2).unwrap().verified,
+            "corrupt cached PNG on unchanged-list refresh must clear stale list row badge"
+        );
+        assert!(!ws.bimi_shown_contains(acct, "m-corrupt"));
+    }
+
+    #[test]
+    fn tdd_r11_2() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r11-2";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-conv".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: now + 60,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-conv", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker);
+
+        let entries = vec![crate::store::Entry {
+            id: "m-conv".into(),
+            title: "Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-toggle".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-conv",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json, &ui).unwrap();
+        assert!(ui.get_rows().row_data(0).unwrap().has_logo && ui.get_rows().row_data(0).unwrap().verified);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        assert!(ws.bimi_shown_contains(acct, "m-conv"));
+
+        // Click the already-selected conversation row to expand/toggle it.
+        // This clears `selected_id` without blinking the visible reader badge.
+        ws.pick(0, &ui).unwrap();
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "conversation toggle must not blink the reader badge before reload/expiry"
+        );
+
+        // Fire expiry BEFORE the async list/detail reload finishes: expiry MUST
+        // identify the displayed reader badge via `bimi_detail_shown` and clear it.
+        ws.check_bimi_expiry_at(now + 120, &ui);
+        assert!(
+            !ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified,
+            "expired conversation row must be cleared"
+        );
+        assert!(
+            !ui.get_sender_has_logo()
+                && !ui.get_sender_verified()
+                && ui.get_sender_verified_org().is_empty(),
+            "expired reader badge must be cleared even after conversation toggle cleared selected_id"
+        );
+        assert!(!ws.bimi_shown_contains(acct, "m-conv"));
     }
 }
