@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.35"
+version = "0.6.36"
 dependencies = [
  "ammonia",
  "arboard",
