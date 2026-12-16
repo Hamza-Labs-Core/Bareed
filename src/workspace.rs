@@ -11074,11 +11074,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "jobs::checked_reply must preserve typed outcomeUnknown: {decoded:?}"
         );
         v.w.finish_server_rule("a", None, true, decoded, &v.ui);
-        v.run(Lane::List);
         assert!(
             !v.ui.get_form().is_empty(),
             "outcomeUnknown must open recovery dialog"
         );
+        // Dismiss the recovery dialog so Lane::List renders the refreshed Rules list.
+        v.w.submit("Cancel", &v.ui).unwrap();
+        v.run(Lane::List);
         assert!(
             !v.ui.get_rows().iter().any(|r| r.title == "main"),
             "outcomeUnknown on singleActive must clear stale cached script"
