@@ -9034,7 +9034,17 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             } else {
                 crate::i18n::Lang::En
             });
-            v.w.server_result("a", Err(r#"NO (ACTIVE) "Cannot delete active script""#.into()), &v.ui);
+            let reply = if !rtl {
+                Ok(json!({
+                    "notApplied": true,
+                    "error": r#"NO (ACTIVE) "Cannot delete active script""#,
+                    "capabilities": {"sieve": "fileinto", "singleActive": true},
+                    "conflict": false
+                }))
+            } else {
+                Err(r#"NO (ACTIVE) "Cannot delete active script""#.into())
+            };
+            v.w.server_result("a", reply, &v.ui);
             let st = v.ui.get_status().to_string();
             assert!(!st.starts_with("NO "), "raw NO (ACTIVE) leaked: {st}");
             if rtl {
