@@ -5152,6 +5152,14 @@ impl Workspace {
     pub fn test_apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
         self.apply_detail_sender_avatar(sender_display, ui);
     }
+    #[cfg(test)]
+    pub fn set_test_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+    }
+    #[cfg(test)]
+    pub fn set_test_folder(&mut self, folder: &str) {
+        self.folder = folder.to_owned();
+    }
     pub fn set_show_sender_logos(&mut self, on: bool, ui: &Desktop) {
         self.bimi_invalidation_gen = self.bimi_invalidation_gen.saturating_add(1);
         if let Some(worker) = &self.bimi {
@@ -5385,6 +5393,54 @@ impl Workspace {
             ui,
         );
     }
+    /// Resolves `(live_sender, live_folder)` when `(account, message_id)` has a
+    /// matching row in `entries`. Shared by `present()` (`reconcile_detail_bimi_with_entries`)
+    /// and async delivery (`apply_bimi_updates_at`) so virtual views (e.g. Starred
+    /// where `entry.folder` is empty and falls back to `self.folder`) apply the
+    /// exact same live-folder / sender rules on both paths without blinking.
+    fn live_detail_entry_context(
+        &self,
+        entries: &[Entry],
+        account: &str,
+        message_id: &str,
+        expected_sender: &str,
+    ) -> Option<std::result::Result<(String, String), ()>> {
+        if account != self.current().id {
+            return None;
+        }
+        let entry = entries.iter().find(|e| e.id == message_id)?;
+        let live_sender = entry.address.trim().to_ascii_lowercase();
+        let expected = expected_sender.trim().to_ascii_lowercase();
+        if live_sender.is_empty() || live_sender != expected {
+            return Some(Err(()));
+        }
+        let live_folder = if entry.folder.is_empty() {
+            self.folder.as_str()
+        } else {
+            entry.folder.as_str()
+        };
+        Some(Ok((entry.address.clone(), live_folder.to_owned())))
+    }
+    /// True only when `self.selected_id` is an intentionally off-list non-row
+    /// member of an active conversation whose conversation is still represented
+    /// in `entries` (e.g. opened via `thread_pick` from a collapsed thread).
+    /// Returns `false` for a standalone or head message that was removed from `entries`.
+    fn is_offlist_conversation_detail(&self, acct: &str, entries: &[Entry]) -> bool {
+        if acct != self.current().id
+            || self.selected_id.is_empty()
+            || self.thread_tag.is_empty()
+            || self.row_id == self.selected_id
+            || self.thread.len() <= 1
+        {
+            return false;
+        }
+        self.thread.iter().any(|m| val(m, "/id") == self.selected_id)
+            && entries.iter().any(|e| {
+                !e.conversation.is_empty()
+                    && e.conversation == self.thread_tag
+                    && e.id != self.selected_id
+            })
+    }
     /// Reconciles the displayed reading-pane badge against live `entries`
     /// metadata (folder, sender, presence) and the worker cache during
     /// `present()`, covering BOTH active selections and the conversation-toggle
@@ -5402,71 +5458,58 @@ impl Workspace {
             };
             let stored_addr = val(&self.selected, "/from/emailAddress/address");
             let stored_folder = val(&self.selected, "/folder");
-            let live_entry = (acct == current_acct)
-                .then(|| entries.iter().find(|e| e.id == self.selected_id))
-                .flatten();
-            if let Some(entry) = live_entry {
-                let live_folder = if entry.folder.is_empty() {
-                    self.folder.as_str()
-                } else {
-                    entry.folder.as_str()
-                };
-                if entry.address.trim().to_ascii_lowercase()
-                    != stored_addr.trim().to_ascii_lowercase()
-                {
-                    self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
-                    return;
+            if acct != current_acct {
+                self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                return;
+            }
+            match self.live_detail_entry_context(entries, acct, &self.selected_id, &stored_addr) {
+                Some(Ok((live_addr, live_folder))) => {
+                    self.sync_detail_bimi_from_cache_for(
+                        acct,
+                        &self.selected_id,
+                        &live_folder,
+                        &live_addr,
+                        false,
+                        ui,
+                    );
                 }
-                self.sync_detail_bimi_from_cache_for(
-                    acct,
-                    &self.selected_id,
-                    live_folder,
-                    &entry.address,
-                    false,
-                    ui,
-                );
-            } else {
-                self.sync_detail_bimi_from_cache_for(
-                    acct,
-                    &self.selected_id,
-                    &stored_folder,
-                    &stored_addr,
-                    false,
-                    ui,
-                );
+                Some(Err(())) => {
+                    self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                }
+                None if self.is_offlist_conversation_detail(acct, entries) => {
+                    self.sync_detail_bimi_from_cache_for(
+                        acct,
+                        &self.selected_id,
+                        &stored_folder,
+                        &stored_addr,
+                        false,
+                        ui,
+                    );
+                }
+                None => {
+                    self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                }
             }
             return;
         }
         let Some(d) = self.bimi_detail_shown.borrow().clone() else {
             return;
         };
-        if d.account != current_acct {
-            self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
-            return;
+        match self.live_detail_entry_context(entries, &d.account, &d.message_id, &d.sender_address) {
+            Some(Ok((live_addr, live_folder))) => {
+                self.sync_detail_bimi_from_cache_for(
+                    &d.account,
+                    &d.message_id,
+                    &live_folder,
+                    &live_addr,
+                    false,
+                    ui,
+                );
+            }
+            Some(Err(())) | None => {
+                self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
+            }
         }
-        let Some(entry) = entries.iter().find(|e| e.id == d.message_id) else {
-            self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
-            return;
-        };
-        let live_folder = if entry.folder.is_empty() {
-            self.folder.as_str()
-        } else {
-            entry.folder.as_str()
-        };
-        let live_sender = entry.address.trim().to_ascii_lowercase();
-        let stored_sender = d.sender_address.trim().to_ascii_lowercase();
-        if live_sender.is_empty() || live_sender != stored_sender {
-            self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
-            return;
-        }
-        self.sync_detail_bimi_from_cache_for(
-            &d.account,
-            &d.message_id,
-            live_folder,
-            &entry.address,
-            false,
-            ui,
-        );
     }
     /// Revalidates the currently open reading-pane sender avatar/badge against
     /// `bimi_ui_allows_message` and worker cache freshness, clearing stale
@@ -5892,10 +5935,14 @@ impl Workspace {
                 crate::bimi::decode_png_to_slint_image(bytes)
                     .map(|img| (img, crate::bimi::png_digest(bytes)))
             });
-            // If `rgba_png` was `Some` but failed PNG decoding, ignore the corrupt payload.
-            if upd.rgba_png.is_some() && decoded_img.is_none() {
-                continue;
-            }
+            // If `rgba_png` was `Some` but failed PNG decoding, record its digest so
+            // we validate the message stamp, clear matching surfaces, and evict the
+            // corrupt payload across caches instead of silently leaving stale art.
+            let corrupt_digest = upd
+                .rgba_png
+                .as_deref()
+                .filter(|_| decoded_img.is_none())
+                .map(crate::bimi::png_digest);
             let key = (upd.account.clone(), upd.message_id.clone());
 
             // Stage list and reading-pane transitions first (all-or-nothing per delivery)
@@ -5974,14 +6021,41 @@ impl Workspace {
             }
 
             let mut staged_detail = StagedDetailAction::None;
+            let mut used_toggle_fallback = false;
             let detail_ctx: Option<(String, String)> = if upd.account == detail_acct
                 && upd.message_id == self.selected_id
                 && !self.selected_id.is_empty()
             {
-                Some((
-                    val(&self.selected, "/from/emailAddress/address"),
-                    val(&self.selected, "/folder"),
-                ))
+                let stored_addr = val(&self.selected, "/from/emailAddress/address");
+                let stored_folder = val(&self.selected, "/folder");
+                if self.row_model.is_some() {
+                    if upd.account != current_acct {
+                        staged_detail = StagedDetailAction::Clear;
+                        None
+                    } else {
+                        match self.live_detail_entry_context(
+                            &self.entries,
+                            &upd.account,
+                            &self.selected_id,
+                            &stored_addr,
+                        ) {
+                            Some(Ok((live_addr, live_folder))) => Some((live_addr, live_folder)),
+                            Some(Err(())) => {
+                                staged_detail = StagedDetailAction::Clear;
+                                None
+                            }
+                            None if self.is_offlist_conversation_detail(&upd.account, &self.entries) => {
+                                Some((stored_addr, stored_folder))
+                            }
+                            None => {
+                                staged_detail = StagedDetailAction::Clear;
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    Some((stored_addr, stored_folder))
+                }
             } else if let Some(d) = self
                 .bimi_detail_shown
                 .borrow()
@@ -5989,32 +6063,22 @@ impl Workspace {
                 .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
                 .cloned()
             {
-                // Fallback during conversation toggle (`selected_id` empty): require
-                // the live entry in `self.entries` with `live_folder == d.folder` and
-                // matching sender; otherwise refuse to apply and clear the reader.
-                let live_entry = (upd.account == current_acct)
-                    .then(|| self.entries.iter().find(|e| e.id == upd.message_id))
-                    .flatten();
-                if let Some(entry) = live_entry {
-                    let live_folder = if entry.folder.is_empty() {
-                        default_folder.as_str()
-                    } else {
-                        entry.folder.as_str()
-                    };
-                    let live_sender = entry.address.trim().to_ascii_lowercase();
-                    let stored_sender = d.sender_address.trim().to_ascii_lowercase();
-                    if live_folder == d.folder
-                        && !live_sender.is_empty()
-                        && live_sender == stored_sender
-                    {
-                        Some((entry.address.clone(), live_folder.to_owned()))
-                    } else {
+                used_toggle_fallback = true;
+                // Fallback during conversation toggle (`selected_id` empty): apply
+                // the same live-entry sender/folder rule used by `present()`, letting
+                // `bimi_ui_allows_message` enforce Junk/blocked gates without blinking
+                // in virtual views (e.g. Starred).
+                match self.live_detail_entry_context(
+                    &self.entries,
+                    &upd.account,
+                    &upd.message_id,
+                    &d.sender_address,
+                ) {
+                    Some(Ok((live_addr, live_folder))) => Some((live_addr, live_folder)),
+                    Some(Err(())) | None => {
                         staged_detail = StagedDetailAction::Clear;
                         None
                     }
-                } else {
-                    staged_detail = StagedDetailAction::Clear;
-                    None
                 }
             } else {
                 None
@@ -6042,6 +6106,11 @@ impl Workspace {
             }
 
             if row_indices.is_empty() && matches!(staged_detail, StagedDetailAction::None) {
+                if let Some(bad_digest) = corrupt_digest {
+                    if let Some(worker) = &self.bimi {
+                        worker.evict_corrupt_digest_only(bad_digest);
+                    }
+                }
                 continue;
             }
 
@@ -6062,6 +6131,11 @@ impl Workspace {
                 })
             });
             if !stamp_ok {
+                if let Some(bad_digest) = corrupt_digest {
+                    if let Some(worker) = &self.bimi {
+                        worker.evict_corrupt_digest_only(bad_digest);
+                    }
+                }
                 // If the message is mid-commit or no longer has a valid cached logo
                 // for its current stamp, clear matching badges and expiry tracking
                 // together so list and reader stay in sync with nothing untracked.
@@ -6075,6 +6149,13 @@ impl Workspace {
                 });
                 if clear_stale {
                     self.clear_bimi_surfaces_and_tracking(&upd.account, &upd.message_id, ui);
+                }
+                continue;
+            }
+            if let Some(bad_digest) = corrupt_digest {
+                self.clear_bimi_surfaces_and_tracking(&upd.account, &upd.message_id, ui);
+                if let Some(worker) = &self.bimi {
+                    worker.evict_corrupt(&upd.account, &upd.message_id, bad_digest);
                 }
                 continue;
             }
@@ -6139,7 +6220,6 @@ impl Workspace {
                 }
             }
 
-            let detail_was_none = matches!(staged_detail, StagedDetailAction::None);
             match staged_detail {
                 StagedDetailAction::Apply {
                     sender_address,
@@ -6147,16 +6227,49 @@ impl Workspace {
                 } => {
                     if let Some((img, digest)) = decoded_img {
                         applied_positive = true;
-                        let visual_matches =
-                            self.bimi_detail_shown.borrow().as_ref().is_some_and(|d| {
-                                d.same_visual(
-                                    &upd.account,
-                                    &upd.message_id,
-                                    digest,
-                                    upd.verified,
-                                    &upd.verified_org,
-                                )
+                        let prev_detail = self.bimi_detail_shown.borrow().clone();
+                        let visual_matches = prev_detail.as_ref().is_some_and(|d| {
+                            d.same_visual(
+                                &upd.account,
+                                &upd.message_id,
+                                digest,
+                                upd.verified,
+                                &upd.verified_org,
+                            )
+                        });
+                        // During a conversation toggle (`selected_id` empty), an identical-artwork
+                        // positive delivery must not extend the displayed reader's expiry unless
+                        // backed by a fresh authoritative cache renewal; genuinely new artwork
+                        // adopts the new expiry normally.
+                        let detail_expires_at = if used_toggle_fallback && visual_matches {
+                            let prev_exp = prev_detail.as_ref().map(|d| d.expires_at).unwrap_or(0);
+                            let renewed_in_cache = self.bimi.as_ref().is_some_and(|worker| {
+                                worker
+                                    .cached_meta_for_message_with_sender(
+                                        &upd.account,
+                                        &upd.message_id,
+                                        &sender_address,
+                                    )
+                                    .is_some_and(|m| {
+                                        m.png_digest == digest
+                                            && m.verified == upd.verified
+                                            && m.verified_org == upd.verified_org
+                                            && m.expires_at > now
+                                            && (upd.expires_at <= 0 || m.expires_at >= upd.expires_at)
+                                    })
                             });
+                            if renewed_in_cache {
+                                upd.expires_at
+                            } else if prev_exp > 0
+                                && (upd.expires_at <= 0 || prev_exp < upd.expires_at)
+                            {
+                                prev_exp
+                            } else {
+                                upd.expires_at
+                            }
+                        } else {
+                            upd.expires_at
+                        };
                         let next_detail = DisplayedDetailBimi {
                             account: upd.account.clone(),
                             message_id: upd.message_id.clone(),
@@ -6165,7 +6278,7 @@ impl Workspace {
                             png_digest: digest,
                             verified: upd.verified,
                             verified_org: upd.verified_org.clone(),
-                            expires_at: upd.expires_at,
+                            expires_at: detail_expires_at,
                         };
                         if !visual_matches
                             || !ui.get_sender_has_logo()
@@ -6202,16 +6315,14 @@ impl Workspace {
 
             if applied_positive {
                 let mut eff_exp = upd.expires_at;
-                if detail_was_none {
-                    if let Some(d) = self
-                        .bimi_detail_shown
-                        .borrow()
-                        .as_ref()
-                        .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
-                    {
-                        if d.expires_at > 0 && (eff_exp <= 0 || d.expires_at < eff_exp) {
-                            eff_exp = d.expires_at;
-                        }
+                if let Some(d) = self
+                    .bimi_detail_shown
+                    .borrow()
+                    .as_ref()
+                    .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
+                {
+                    if d.expires_at > 0 && (eff_exp <= 0 || d.expires_at < eff_exp) {
+                        eff_exp = d.expires_at;
                     }
                 }
                 self.bimi_shown.borrow_mut().insert(key, eff_exp);

@@ -2614,6 +2614,13 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .forget(account);
+        if let Ok(mut stamps) = self.bimi_message_stamps.write() {
+            stamps.retain(|(acc, _), _| acc != account);
+        }
+        if let Ok(mut stamps) = self.bimi_sender_stamps.write() {
+            stamps.retain(|(acc, _), _| acc != account);
+        }
+        self.bump_bimi_policy_epoch();
         // Purge generated print files when a mailbox is removed so deleted mail never lingers on disk.
         crate::print::sweep_root(&self.root, Duration::ZERO);
         let kept = crate::security::handoff::remove_account(&self.root, account);
@@ -8824,6 +8831,9 @@ impl Store {
                 return Err(crate::i18n::tr("Submission is in progress").into());
             }
             tx.delete(k)?;
+            if kind == "Mail" {
+                tx.queue_bimi_stamp(account, id);
+            }
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, id, Some(&stored), None)?;
             }
@@ -9562,6 +9572,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.queue_bimi_stamp(account, &id);
         tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(key(&["focused-reindex", account, &id]))?;
@@ -10737,6 +10748,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(Self::record_key(account, "Mail", id))?;
+        tx.queue_bimi_stamp(account, id);
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["recheck", account, id]))?;
@@ -11480,6 +11492,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.queue_bimi_stamp(account, id);
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
@@ -13940,6 +13953,7 @@ impl Store {
         for kind in ["Mail", "wake"] {
             tx.delete(Self::record_key(a, kind, id))?
         }
+        tx.queue_bimi_stamp(a, id);
         tx.delete(key(&["brief", a, id]))?;
         tx.delete(key(&["recheck", a, id]))?;
         tx.delete(key(&["focused-reindex", a, id]))?;

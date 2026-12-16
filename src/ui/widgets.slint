@@ -112,7 +112,8 @@ export global Tips {
     in-out property <length> center;
     in-out property <length> top;
     in-out property <length> bottom;
-    public function dismiss() { generation += 1; message = ""; }
+    in-out property <int> badge-kind;
+    public function dismiss() { generation += 1; message = ""; badge-kind = 0; }
 }
 export component Action inherits Rectangle {
     in property <string> text;

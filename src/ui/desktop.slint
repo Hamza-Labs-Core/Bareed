@@ -78,27 +78,41 @@ component SenderAvatar inherits Rectangle {
     }
 }
 component VerifiedBadge inherits Rectangle {
+    in property <bool> shown: true;
+    in property <int> badge-kind: 1;
     in property <string> org;
     in property <length> badge-size: 14px;
     in property <color> ring-color: Colors.paper;
     callback clicked;
     property <int> tip-req: -1;
     property <string> tip-text: root.org != "" ? @tr("Verified brand: {}", root.org) : @tr("Verified sender");
+    visible: root.shown;
     width: badge-size;
     height: badge-size;
     border-radius: self.width / 2;
     background: root.ring-color;
     accessible-role: none;
     function schedule-tip() {
-        Tips.generation += 1;
+        if (!root.shown) { return; }
+        Tips.dismiss();
         root.tip-req = Tips.generation;
         tip-delay.restart();
     }
     function cancel-tip() {
         tip-delay.stop();
         if (root.tip-req == Tips.generation) {
-            Tips.message = "";
+            Tips.dismiss();
             root.tip-req = -1;
+        }
+    }
+    changed shown => {
+        if (!root.shown) {
+            root.cancel-tip();
+        }
+    }
+    changed tip-text => {
+        if (root.shown && root.tip-req == Tips.generation && Tips.message != "" && badge-hit.has-hover) {
+            Tips.message = root.tip-text;
         }
     }
     tip-delay := Timer {
@@ -106,7 +120,8 @@ component VerifiedBadge inherits Rectangle {
         running: false;
         triggered => {
             self.stop();
-            if (root.tip-req == Tips.generation && badge-hit.has-hover) {
+            if (root.shown && root.tip-req == Tips.generation && badge-hit.has-hover) {
+                Tips.badge-kind = root.badge-kind;
                 Tips.message = root.tip-text;
                 Tips.center = root.absolute-position.x + root.width / 2;
                 Tips.top = root.absolute-position.y;
@@ -114,7 +129,7 @@ component VerifiedBadge inherits Rectangle {
             }
         }
     }
-    Image {
+    if root.shown: Image {
         x: 1px;
         y: 1px;
         width: max(0px, parent.width - 2px);
@@ -124,10 +139,11 @@ component VerifiedBadge inherits Rectangle {
         accessible-role: none;
     }
     badge-hit := TouchArea {
+        enabled: root.shown;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => { Tips.dismiss(); root.clicked(); }
         changed has-hover => {
-            if (self.has-hover) { root.schedule-tip(); } else { root.cancel-tip(); }
+            if (self.has-hover && root.shown) { root.schedule-tip(); } else { root.cancel-tip(); }
         }
     }
 }
@@ -354,7 +370,7 @@ export component Desktop inherits Window {
     in-out property <bool> dark;
     in-out property <bool> rtl;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
-    changed rtl => { Dir.rtl = rtl; }
+    changed rtl => { Dir.rtl = rtl; if (Tips.badge-kind == 2) { Tips.dismiss(); } }
     init => { Colors.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     in property <bool> subject-rtl;
     in property <bool> body-rtl;
@@ -805,6 +821,8 @@ export component Desktop inherits Window {
     forward-focus: shortcuts;
     in-out property <bool> show-undo;
     changed account-name => { show-undo = false; flyout = []; }
+    changed rows => { if (Tips.badge-kind == 1) { Tips.dismiss(); } }
+    changed sender => { if (root.sender == "" && Tips.badge-kind == 2) { Tips.dismiss(); } }
     changed tools => { Tips.dismiss(); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
     changed mode => { flyout = []; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
@@ -1252,7 +1270,9 @@ export component Desktop inherits Window {
                                             logo: r.logo;
                                             has-logo: r.has-logo;
                                         }
-                                        if r.verified: VerifiedBadge {
+                                        VerifiedBadge {
+                                            shown: r.verified;
+                                            badge-kind: 1;
                                             x: Dir.rtl ? 0px : parent.width - self.width;
                                             y: (r.child ? 28px : 34px) - self.height;
                                             org: r.verified-org;
@@ -1884,7 +1904,9 @@ export component Desktop inherits Window {
                                             has-logo: root.sender-has-logo;
                                             logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
                                         }
-                                        if root.sender-verified: VerifiedBadge {
+                                        VerifiedBadge {
+                                            shown: root.sender-verified;
+                                            badge-kind: 2;
                                             x: parent.width - self.width;
                                             y: parent.height - self.height;
                                             org: root.sender-verified-org;
@@ -1933,7 +1955,9 @@ export component Desktop inherits Window {
                                             has-logo: root.sender-has-logo;
                                             logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
                                         }
-                                        if root.sender-verified: VerifiedBadge {
+                                        VerifiedBadge {
+                                            shown: root.sender-verified;
+                                            badge-kind: 2;
                                             x: 0px;
                                             y: parent.height - self.height;
                                             org: root.sender-verified-org;

@@ -3774,6 +3774,10 @@ pub struct Worker {
     /// `domain_cache` or stored `bimi_cache` are never repeatedly re-copied or
     /// re-decoded.
     undecodable_digests: Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
+    /// Bounded reverse index mapping positive PNG digests to the `bimi_cache`
+    /// keys that produced them, so `evict_corrupt` deletes persisted RocksDB
+    /// `bimi_cache` entries even after `domain_cache` has evicted them.
+    digest_cache_keys: Arc<Mutex<BoundedMap<[u8; 32], Vec<String>>>>,
     /// Monotonic generation bumped ONLY on invalidation / toggle / cancellation
     /// (not per delivery), so out-of-order batches within the same generation
     /// are all applied while stale post-invalidation batches are dropped.
@@ -3835,6 +3839,7 @@ impl Worker {
         let message_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
         let domain_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let undecodable_digests = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
+        let digest_cache_keys = Arc::new(Mutex::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
         let invalidation_gen = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3856,6 +3861,7 @@ impl Worker {
             let message_cache = message_cache.clone();
             let domain_cache = domain_cache.clone();
             let undecodable_digests = undecodable_digests.clone();
+            let digest_cache_keys = digest_cache_keys.clone();
             let invalidation_gen = invalidation_gen.clone();
             let enabled = enabled.clone();
             let shutdown = shutdown.clone();
@@ -3874,6 +3880,7 @@ impl Worker {
                     message_cache,
                     domain_cache,
                     undecodable_digests,
+                    digest_cache_keys,
                     invalidation_gen,
                     enabled,
                     shutdown,
@@ -3892,6 +3899,7 @@ impl Worker {
             message_cache,
             domain_cache,
             undecodable_digests,
+            digest_cache_keys,
             invalidation_gen,
             enabled,
             shutdown,
@@ -4195,35 +4203,69 @@ impl Worker {
         }
     }
 
-    /// Evicts a corrupt/undecodable PNG payload across `domain_cache`, stored
-    /// `bimi_cache`, and `message_cache`, records its digest in the bounded
-    /// `undecodable_digests` set, and replaces the message cache entry with a
-    /// negative entry so subsequent refreshes neither decode nor re-enqueue the
-    /// same bad payload. Never nests locks.
-    pub fn evict_corrupt(&self, account: &str, message_id: &str, corrupt_digest: [u8; 32]) {
-        if corrupt_digest != [0u8; 32] {
-            if let Ok(mut ud) = self.undecodable_digests.lock() {
-                ud.insert(corrupt_digest, ());
-            }
-            let evicted_domain_keys = self
-                .domain_cache
-                .lock()
-                .ok()
-                .map(|mut dc| {
-                    dc.remove_where(|_, r| {
-                        r.rgba_png.as_deref().map(png_digest) == Some(corrupt_digest)
-                    })
-                })
-                .unwrap_or_default();
-            for cache_key in evicted_domain_keys {
-                let _ = self.store.delete_bimi_cache(&cache_key);
+    fn record_digest_cache_key(
+        digest_cache_keys: &Mutex<BoundedMap<[u8; 32], Vec<String>>>,
+        digest: [u8; 32],
+        cache_key: &str,
+    ) {
+        if digest == [0u8; 32] || cache_key.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = digest_cache_keys.lock() {
+            let mut keys = map.get(&digest).cloned().unwrap_or_default();
+            if !keys.iter().any(|k| k == cache_key) {
+                if keys.len() >= 16 {
+                    keys.remove(0);
+                }
+                keys.push(cache_key.to_owned());
+                map.insert(digest, keys);
             }
         }
+    }
+
+    /// Evicts a corrupt/undecodable PNG digest across `undecodable_digests`,
+    /// `domain_cache`, `digest_cache_keys` + persisted `bimi_cache`, and any
+    /// `message_cache` entries carrying that exact digest, without touching
+    /// unrelated queued probes or newer valid entries. Never nests locks.
+    pub fn evict_corrupt_digest_only(&self, corrupt_digest: [u8; 32]) {
+        if corrupt_digest == [0u8; 32] {
+            return;
+        }
+        if let Ok(mut ud) = self.undecodable_digests.lock() {
+            ud.insert(corrupt_digest, ());
+        }
+        let mut evicted_keys = self
+            .domain_cache
+            .lock()
+            .ok()
+            .map(|mut dc| {
+                dc.remove_where(|_, r| {
+                    r.rgba_png.as_deref().map(png_digest) == Some(corrupt_digest)
+                })
+            })
+            .unwrap_or_default();
+        if let Ok(mut dck) = self.digest_cache_keys.lock() {
+            if let Some(tracked) = dck.remove(&corrupt_digest) {
+                for k in tracked {
+                    if !evicted_keys.iter().any(|existing| existing == &k) {
+                        evicted_keys.push(k);
+                    }
+                }
+            }
+        }
+        for cache_key in evicted_keys {
+            let _ = self.store.delete_bimi_cache(&cache_key);
+        }
         if let Ok(mut mc) = self.message_cache.lock() {
-            let key = (account.to_owned(), message_id.to_owned());
-            if let Some(prev) = mc.get(&key).cloned() {
+            let matching: Vec<((String, String), CachedUiLogo)> = mc
+                .map
+                .iter()
+                .filter(|(_, v)| v.rgba_png.is_some() && v.png_digest == corrupt_digest)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (k, prev) in matching {
                 mc.insert(
-                    key,
+                    k,
                     CachedUiLogo {
                         rgba_png: None,
                         png_digest: [0u8; 32],
@@ -4238,16 +4280,24 @@ impl Worker {
                     },
                 );
             }
-            if corrupt_digest != [0u8; 32] {
-                let matching: Vec<((String, String), CachedUiLogo)> = mc
-                    .map
-                    .iter()
-                    .filter(|(_, v)| v.rgba_png.is_some() && v.png_digest == corrupt_digest)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                for (k, prev) in matching {
+        }
+    }
+
+    /// Evicts a corrupt/undecodable PNG payload across `domain_cache`, stored
+    /// `bimi_cache` (even after `domain_cache` eviction), and `message_cache`,
+    /// records its digest in the bounded `undecodable_digests` set, and
+    /// replaces the message cache entry with a negative entry so subsequent
+    /// refreshes neither decode nor re-enqueue the same bad payload. Never nests locks.
+    pub fn evict_corrupt(&self, account: &str, message_id: &str, corrupt_digest: [u8; 32]) {
+        self.evict_corrupt_digest_only(corrupt_digest);
+        if let Ok(mut mc) = self.message_cache.lock() {
+            let key = (account.to_owned(), message_id.to_owned());
+            if let Some(prev) = mc.get(&key).cloned() {
+                if prev.rgba_png.is_some()
+                    && (corrupt_digest == [0u8; 32] || prev.png_digest == corrupt_digest)
+                {
                     mc.insert(
-                        k,
+                        key,
                         CachedUiLogo {
                             rgba_png: None,
                             png_digest: [0u8; 32],
@@ -4444,6 +4494,7 @@ impl Worker {
         message_cache: Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
         domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
         undecodable_digests: Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
+        digest_cache_keys: Arc<Mutex<BoundedMap<[u8; 32], Vec<String>>>>,
         invalidation_gen: Arc<AtomicU64>,
         enabled: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -4609,6 +4660,17 @@ impl Worker {
                 .and_then(|mut dc| dc.get(&target.cache_key).cloned())
                 .filter(|r| r.expires_at > now);
             if let Some(resolved) = mem_hit {
+                if let Some(d) = resolved.rgba_png.as_deref().map(png_digest) {
+                    let is_bad = undecodable_digests
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut ud| ud.get(&d).is_some());
+                    if is_bad {
+                        let _ = store.delete_bimi_cache(&target.cache_key);
+                    } else {
+                        Self::record_digest_cache_key(&digest_cache_keys, d, &target.cache_key);
+                    }
+                }
                 if !is_probe_cancelled()
                     && matches!(resolved.status, BimiStatus::Ok | BimiStatus::None)
                 {
@@ -4663,8 +4725,23 @@ impl Worker {
                 allow_network,
                 &is_network_cancelled,
             );
-            // Store non-cancelled results (including short-backoff Transient) in bounded domain_cache.
-            if !is_network_cancelled() && (resolved.status != BimiStatus::Transient || allow_network) {
+            let resolved_digest = resolved.rgba_png.as_deref().map(png_digest);
+            let resolved_corrupt = resolved_digest.is_some_and(|d| {
+                undecodable_digests
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut ud| ud.get(&d).is_some())
+            });
+            // Never re-insert a payload whose digest was already marked undecodable
+            // into `domain_cache`, and purge any stored `bimi_cache` entry as well.
+            if resolved_corrupt {
+                let _ = store.delete_bimi_cache(&target.cache_key);
+            } else if !is_network_cancelled()
+                && (resolved.status != BimiStatus::Transient || allow_network)
+            {
+                if let Some(d) = resolved_digest {
+                    Self::record_digest_cache_key(&digest_cache_keys, d, &target.cache_key);
+                }
                 if let Ok(mut dc) = domain_cache.lock() {
                     dc.insert(target.cache_key.clone(), resolved.clone());
                 }
@@ -16374,5 +16451,1189 @@ mod tests {
         );
         assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
         assert!(!ws.bimi_shown_contains(acct, "m-gone-tog"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 14 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r14_1_removed_selected_message_clears_and_offlist_conversation_retains() {
+        use crate::Desktop;
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r14-1";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [
+                        ["INBOX", "Inbox", "inbox", false],
+                        ["JUNK", "Junk", "junk", false]
+                    ]
+                }),
+            )
+            .unwrap();
+        let mk_store_msg = |id: &str, remote: &str| {
+            serde_json::json!({
+                "id": id,
+                "remote": remote,
+                "folder": "INBOX",
+                "subject": "Notice",
+                "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                "receivedDateTime": "2026-12-10T10:00:00Z",
+                "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                "authHeaders": [{
+                    "kind": "auth",
+                    "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                    "aboveBoundary": true
+                }]
+            })
+        };
+
+        // Part A: Deleting a Mail record via remove_remote, prune, or remove MUST
+        // bump its BIMI message stamp so surviving cache/deliveries invalidate immediately.
+        store.ingest(acct, "m-rem", mk_store_msg("m-rem", "rem-1"), &[]).unwrap();
+        store.bind_remote_for_test(acct, "rem-1", "m-rem").unwrap();
+        let stamp_rem_before = store.bimi_effective_stamp(acct, "m-rem", "a@acme.example");
+        store.remove_remote(acct, "INBOX", "rem-1").unwrap();
+        assert!(
+            store.bimi_effective_stamp(acct, "m-rem", "a@acme.example") > stamp_rem_before,
+            "remove_remote must bump BIMI message stamp on deletion"
+        );
+
+        store.ingest(acct, "m-prune", mk_store_msg("m-prune", "rem-2"), &[]).unwrap();
+        store.bind_remote_for_test(acct, "rem-2", "m-prune").unwrap();
+        let stamp_prune_before = store.bimi_effective_stamp(acct, "m-prune", "a@acme.example");
+        store.prune(acct, "INBOX", &HashSet::new()).unwrap();
+        assert!(
+            store.bimi_effective_stamp(acct, "m-prune", "a@acme.example") > stamp_prune_before,
+            "prune must bump BIMI message stamp on deletion"
+        );
+
+        store.ingest(acct, "m-rm", mk_store_msg("m-rm", "rem-3"), &[]).unwrap();
+        let stamp_rm_before = store.bimi_effective_stamp(acct, "m-rm", "a@acme.example");
+        store.remove(acct, "Mail", "m-rm").unwrap();
+        assert!(
+            store.bimi_effective_stamp(acct, "m-rm", "a@acme.example") > stamp_rm_before,
+            "remove(Mail) must bump BIMI message stamp on deletion"
+        );
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        let exp = now + 3600;
+        let seed_cache = |msg_id: &str| {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), msg_id.into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, msg_id, "a@acme.example"),
+                },
+            );
+        };
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("JUNK".into(), "Junk".into(), "junk".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        // Part B: Removed message while `selected_id` is STILL set (even with a surviving
+        // valid cache entry) MUST clear immediately on `present` AND on active-selection delivery.
+        seed_cache("m-del");
+        let del_entry = crate::store::Entry {
+            id: "m-del".into(),
+            title: "Bill".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-del".into(),
+            count: 1,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        };
+        let del_json = serde_json::json!({
+            "id": "m-del",
+            "folder": "INBOX",
+            "subject": "Bill",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+        ws.present(vec![del_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, del_json.clone(), &ui).unwrap();
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // Message leaves the refreshed list while `selected_id == "m-del"` and cache still holds it.
+        ws.present(vec![], vec![mk_acct()], vec![], (0, 0), &ui).unwrap();
+        assert!(
+            !ui.get_sender_has_logo()
+                && !ui.get_sender_verified()
+                && ui.get_sender_verified_org().is_empty(),
+            "removed message while selected must clear reader badge immediately on present"
+        );
+        assert!(!ws.bimi_shown_contains(acct, "m-del"));
+
+        // Active-selection delivery path must also validate live entries (removal, Junk, sender change).
+        for case in ["removed", "junk", "sender"] {
+            ws.present(vec![del_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+                .unwrap();
+            ws.show_detail(0, del_json.clone(), &ui).unwrap();
+            assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+            match case {
+                "removed" => ws.set_test_entries(vec![]),
+                "junk" => {
+                    let mut e = del_entry.clone();
+                    e.folder = "JUNK".into();
+                    ws.set_test_entries(vec![e]);
+                }
+                "sender" => {
+                    let mut e = del_entry.clone();
+                    e.address = "spoof@evil.example".into();
+                    ws.set_test_entries(vec![e]);
+                }
+                _ => unreachable!(),
+            }
+            ws.apply_bimi_updates_at(
+                vec![UiLogoUpdate {
+                    account: acct.into(),
+                    message_id: "m-del".into(),
+                    sender_address: "a@acme.example".into(),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-del", "a@acme.example"),
+                    expires_at: exp,
+                }],
+                worker.invalidation_generation(),
+                now,
+                &ui,
+            );
+            assert!(
+                !ui.get_sender_has_logo()
+                    && !ui.get_sender_verified()
+                    && ui.get_sender_verified_org().is_empty(),
+                "active-selection delivery must clear reader badge on live {case} change"
+            );
+            assert!(!ws.bimi_shown_contains(acct, "m-del"));
+        }
+
+        // Part C: Intentionally off-list conversation detail (`m-older` opened via
+        // `thread_pick` under collapsed conversation row `m-head`) MUST retain its
+        // valid verified badge across refreshes and deliveries, until `m-older` is
+        // actually deleted in Store.
+        store.ingest(acct, "m-older", mk_store_msg("m-older", "rem-older"), &[]).unwrap();
+        store.bind_remote_for_test(acct, "rem-older", "m-older").unwrap();
+        seed_cache("m-head");
+        seed_cache("m-older");
+
+        let head_entry = crate::store::Entry {
+            id: "m-head".into(),
+            title: "Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-thread".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        };
+        let thread_items = serde_json::json!([
+            { "id": "m-head", "sender": "Acme", "date": "2026-12-10T11:00:00Z", "folder": "INBOX", "text": "Latest", "read": true },
+            { "id": "m-older", "sender": "Acme", "date": "2026-12-10T10:00:00Z", "folder": "INBOX", "text": "Earlier", "read": true }
+        ]);
+        let head_json = serde_json::json!({
+            "id": "m-head",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Latest",
+            "receivedDateTime": "2026-12-10T11:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+        let older_json = serde_json::json!({
+            "id": "m-older",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Earlier",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": [],
+            "thread": thread_items
+        });
+        ws.present(vec![head_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, head_json, &ui).unwrap();
+        ws.thread_pick(1, &ui).unwrap();
+        ws.show_detail(0, older_json, &ui).unwrap();
+        assert_eq!(ws.selected_id(), "m-older");
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // List refresh still showing collapsed conversation row `m-head`: `m-older`
+        // is legitimately off-list and MUST retain its verified badge.
+        ws.present(vec![head_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "legit off-list conversation detail must retain its verified badge on list refresh"
+        );
+        assert!(ui.get_rows().row_data(0).unwrap().verified);
+
+        // Positive delivery for `m-older` also succeeds cleanly.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-older".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-older", "a@acme.example"),
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // Once `m-older` is deleted in Store, its bumped stamp invalidates the cache
+        // and the very next refresh clears the off-list reader badge immediately.
+        store.remove_remote(acct, "INBOX", "rem-older").unwrap();
+        ws.present(vec![head_entry], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "deleting off-list conversation detail in Store must invalidate its reader badge"
+        );
+    }
+
+    #[test]
+    fn tdd_r14_2_toggle_identical_delivery_does_not_extend_expiry_without_cache_renewal() {
+        use crate::Desktop;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r14-2";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png_a = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let png_b = encode_rendered_png(&render_svg_circle(ALT_CERT_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let px_b = decode_png_to_slint_image(&png_b)
+            .unwrap()
+            .to_rgba8()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let now = now_unix_secs();
+        let exp_a = now + 60;
+        let exp_b = now + 3600;
+        let seed_cache = |png: Vec<u8>, exp: i64| {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-exp-tog".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-exp-tog", "a@acme.example"),
+                },
+            );
+        };
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let entries = vec![crate::store::Entry {
+            id: "m-exp-tog".into(),
+            title: "Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-exp-tog".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-exp-tog",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        // 1. Toggle while artwork A (exp_a) is displayed, cache still at exp_a.
+        //    Deliver identical artwork A with later exp_b -> must NOT extend expiry.
+        seed_cache(png_a.clone(), exp_a);
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        ws.pick(0, &ui).unwrap();
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-exp-tog".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png_a.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-exp-tog", "a@acme.example"),
+                expires_at: exp_b,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        ws.check_bimi_expiry_at(exp_a + 30, &ui);
+        assert!(
+            !ui.get_sender_has_logo()
+                && !ui.get_sender_verified()
+                && ui.get_sender_verified_org().is_empty(),
+            "identical positive delivery during toggle must not extend expiry without cache renewal"
+        );
+
+        // 2. When a fresh authoritative cache entry DOES renew A to exp_b, identical
+        //    delivery during toggle keeps the renewed expiry.
+        seed_cache(png_a.clone(), exp_a);
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        ws.pick(0, &ui).unwrap();
+        seed_cache(png_a.clone(), exp_b);
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-exp-tog".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png_a.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-exp-tog", "a@acme.example"),
+                expires_at: exp_b,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        ws.check_bimi_expiry_at(exp_a + 30, &ui);
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "authoritative cache renewal during toggle must keep renewed expiry"
+        );
+
+        // 3. Genuinely new artwork B (!visual_matches) adopts exp_b normally.
+        seed_cache(png_a, exp_a);
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json, &ui).unwrap();
+        ws.pick(0, &ui).unwrap();
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-exp-tog".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png_b),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-exp-tog", "a@acme.example"),
+                expires_at: exp_b,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        ws.check_bimi_expiry_at(exp_a + 30, &ui);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        assert_eq!(
+            ui.get_sender_logo().to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "new artwork B during toggle must adopt its new expiry"
+        );
+    }
+
+    #[test]
+    fn tdd_r14_3_delivery_fallback_rejects_junk_removal_and_sender_change_before_present() {
+        use crate::Desktop;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r14-3";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        let exp = now + 3600;
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-fb".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-fb", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("JUNK".into(), "Junk".into(), "junk".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let base_entry = crate::store::Entry {
+            id: "m-fb".into(),
+            title: "Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-fb".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        };
+        let msg_json = serde_json::json!({
+            "id": "m-fb",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        for case in ["junk", "removed", "sender"] {
+            ws.present(vec![base_entry.clone()], vec![mk_acct()], vec![], (0, 0), &ui)
+                .unwrap();
+            ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+            assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+            // Toggle conversation so `selected_id` is empty while `bimi_detail_shown` is STILL set.
+            ws.pick(0, &ui).unwrap();
+            assert!(ws.selected_id().is_empty());
+            assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+            // Mutate `self.entries` directly WITHOUT calling `present()`, so the
+            // delivery-fallback branch in `apply_bimi_updates_at` itself runs.
+            match case {
+                "junk" => {
+                    let mut e = base_entry.clone();
+                    e.folder = "JUNK".into();
+                    ws.set_test_entries(vec![e]);
+                }
+                "removed" => ws.set_test_entries(vec![]),
+                "sender" => {
+                    let mut e = base_entry.clone();
+                    e.address = "other@spoof.example".into();
+                    ws.set_test_entries(vec![e]);
+                }
+                _ => unreachable!(),
+            }
+            ws.apply_bimi_updates_at(
+                vec![UiLogoUpdate {
+                    account: acct.into(),
+                    message_id: "m-fb".into(),
+                    sender_address: "a@acme.example".into(),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-fb", "a@acme.example"),
+                    expires_at: exp,
+                }],
+                worker.invalidation_generation(),
+                now,
+                &ui,
+            );
+            assert!(
+                !ui.get_sender_has_logo()
+                    && !ui.get_sender_verified()
+                    && ui.get_sender_verified_org().is_empty(),
+                "delivery fallback must clear reader badge immediately on {case} without prior present"
+            );
+            assert!(!ws.bimi_shown_contains(acct, "m-fb"));
+        }
+    }
+
+    #[test]
+    fn tdd_r14_4_virtual_view_starred_delivery_matches_present_with_zero_blink() {
+        use crate::Desktop;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r14-4";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png_a = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let png_b = encode_rendered_png(&render_svg_circle(ALT_CERT_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let px_b = decode_png_to_slint_image(&png_b)
+            .unwrap()
+            .to_rgba8()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let now = now_unix_secs();
+        let exp = now + 3600;
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-star".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png_a),
+                    rgba_png: Some(png_a.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-star", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("STARRED".into(), "Starred".into(), "starred".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+        ws.set_test_folder("STARRED");
+
+        // In Starred virtual view, `entry.folder` is empty -> `live_folder` resolves to
+        // `"STARRED"`, while `selected["folder"]` (`d.folder`) is `"INBOX"`.
+        let entries = vec![crate::store::Entry {
+            id: "m-star".into(),
+            title: "Starred Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: String::new(),
+            conversation: "conv-star".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-star",
+            "folder": "INBOX",
+            "subject": "Starred Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json, &ui).unwrap();
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // Toggle conversation and deliver identical positive update: must NOT clear/blink!
+        ws.pick(0, &ui).unwrap();
+        let writes_before = ws.bimi_detail_write_count();
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-star".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png_a),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-star", "a@acme.example"),
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(
+            ui.get_sender_has_logo() && ui.get_sender_verified(),
+            "virtual view Starred delivery during toggle must not clear reader badge"
+        );
+        assert_eq!(
+            ws.bimi_detail_write_count(),
+            writes_before,
+            "virtual view Starred delivery must cause zero clear/restore blink"
+        );
+
+        // Subsequent `present` also keeps reader badged with zero writes.
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        assert_eq!(ws.bimi_detail_write_count(), writes_before);
+
+        // New artwork B updates cleanly in the same virtual view.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-star".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png_b),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-star", "a@acme.example"),
+                expires_at: exp + 60,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_b.as_slice());
+    }
+
+    #[test]
+    fn tdd_r14_5_corrupt_entry_domain_reinsert_async_delivery_and_store_eviction() {
+        use crate::Desktop;
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r14-5";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        let ingest_eligible = |id: &str, domain: &str| {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id,
+                        "remote": format!("rem-{id}"),
+                        "folder": "INBOX",
+                        "subject": "Order",
+                        "from": { "emailAddress": { "name": "Brand", "address": format!("a@{domain}") } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                        "authHeaders": [{
+                            "kind": "auth",
+                            "value": format!("mx.google.com; dkim=pass header.d={domain}; dmarc=pass header.from={domain}"),
+                            "aboveBoundary": true
+                        }]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        };
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let now = now_unix_secs();
+        let exp = now + 3600;
+
+        // Gap 1: Worker MUST NOT re-insert an already-evicted undecodable digest
+        // back into `domain_cache`, and must delete its persisted `bimi_cache` entry.
+        ingest_eligible("m-corrupt-1", "acme.example");
+        let corrupt1 = b"not-a-valid-png-gap1".to_vec();
+        let digest1 = png_digest(&corrupt1);
+        let cache_key1 = "acme.example|default|org";
+        let bad_resolved1 = ResolvedBimi {
+            status: BimiStatus::Ok,
+            rgba_png: Some(corrupt1),
+            verified: true,
+            mark_kind: MarkKind::Vmc,
+            verified_org: "Acme Corp".into(),
+            expires_at: exp,
+        };
+        worker.evict_corrupt(acct, "m-corrupt-1", digest1);
+        // Simulate a corrupt disk/resolver entry returning the same already-poisoned payload.
+        store
+            .put_bimi_cache(cache_key1, &serde_json::to_value(&bad_resolved1).unwrap())
+            .unwrap();
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-corrupt-1".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+        assert!(worker.wait_processed_at_least(1, Duration::from_secs(3)));
+        assert!(
+            worker
+                .domain_cache
+                .lock()
+                .unwrap()
+                .get(&cache_key1.to_owned())
+                .is_none(),
+            "worker must never re-insert a corrupt undecodable digest into domain_cache"
+        );
+        assert!(
+            store.get_bimi_cache(cache_key1).unwrap().is_none(),
+            "worker must purge persisted bimi_cache entry for an undecodable digest"
+        );
+
+        // Gap 3: `evict_corrupt` MUST delete persisted `store.get_bimi_cache(&cache_key)`
+        // even AFTER `domain_cache` has evicted the entry from memory.
+        ingest_eligible("m-corrupt-3", "beta.example");
+        let corrupt3 = b"not-a-valid-png-gap3".to_vec();
+        let digest3 = png_digest(&corrupt3);
+        let cache_key3 = "beta.example|default|org";
+        let bad_resolved3 = ResolvedBimi {
+            status: BimiStatus::Ok,
+            rgba_png: Some(corrupt3),
+            verified: true,
+            mark_kind: MarkKind::Vmc,
+            verified_org: "Beta Corp".into(),
+            expires_at: exp,
+        };
+        store
+            .put_bimi_cache(cache_key3, &serde_json::to_value(&bad_resolved3).unwrap())
+            .unwrap();
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-corrupt-3".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@beta.example".into(),
+        }]);
+        assert!(worker.wait_processed_at_least(2, Duration::from_secs(3)));
+        // Evict everything from in-memory `domain_cache` BEFORE `evict_corrupt` runs.
+        worker.domain_cache.lock().unwrap().clear();
+        assert!(store.get_bimi_cache(cache_key3).unwrap().is_some());
+        worker.evict_corrupt(acct, "m-corrupt-3", digest3);
+        assert!(
+            store.get_bimi_cache(cache_key3).unwrap().is_none(),
+            "evict_corrupt must delete persisted bimi_cache even after domain_cache eviction"
+        );
+
+        // Gap 2: Undecodable positive async `UiLogoUpdate` with valid stamp MUST clear
+        // matching row + reader AND call `evict_corrupt`; a stale-stamp corrupt delivery
+        // must NOT clear a newer valid logo.
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let valid_png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let entries = vec![crate::store::Entry {
+            id: "m-corrupt-2".into(),
+            title: "Invoice".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-corrupt-2",
+            "folder": "INBOX",
+            "subject": "Invoice",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui).unwrap();
+        ws.show_detail(0, msg_json, &ui).unwrap();
+        let stamp_v1 = store.bimi_effective_stamp(acct, "m-corrupt-2", "a@acme.example");
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-corrupt-2".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(valid_png.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: stamp_v1,
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(ui.get_rows().row_data(0).unwrap().verified);
+        assert!(ui.get_sender_verified());
+
+        // Deliver undecodable positive update with valid stamp -> clears BOTH surfaces & evicts digest.
+        let corrupt2 = b"corrupt-async-delivery-bytes".to_vec();
+        let digest2 = png_digest(&corrupt2);
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-corrupt-2".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(corrupt2),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: stamp_v1,
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(
+            !ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified,
+            "undecodable positive delivery with valid stamp must clear row badge"
+        );
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "undecodable positive delivery with valid stamp must clear reader badge"
+        );
+        assert!(!ws.bimi_shown_contains(acct, "m-corrupt-2"));
+        assert!(
+            worker.undecodable_digests.lock().unwrap().get(&digest2).is_some(),
+            "undecodable positive delivery must record digest in worker undecodable_digests"
+        );
+
+        // Stale-stamp corrupt delivery MUST NOT clobber a newer valid logo.
+        store.bump_bimi_message_stamp(acct, "m-corrupt-2");
+        let stamp_v2 = store.bimi_effective_stamp(acct, "m-corrupt-2", "a@acme.example");
+        assert!(stamp_v2 > stamp_v1);
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-corrupt-2".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&valid_png),
+                    rgba_png: Some(valid_png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: stamp_v2,
+                },
+            );
+        }
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-corrupt-2".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(valid_png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: stamp_v2,
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(ui.get_rows().row_data(0).unwrap().verified && ui.get_sender_verified());
+
+        let stale_corrupt = b"stale-stamp-corrupt-bytes".to_vec();
+        let stale_digest = png_digest(&stale_corrupt);
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-corrupt-2".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(stale_corrupt),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: stamp_v1,
+                expires_at: exp,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(
+            ui.get_rows().row_data(0).unwrap().verified && ui.get_sender_verified(),
+            "stale-stamp corrupt delivery must not clobber a newer valid logo"
+        );
+        assert!(worker.undecodable_digests.lock().unwrap().get(&stale_digest).is_some());
+    }
+
+    #[test]
+    fn tdd_r14_6_verified_tooltip_refreshes_on_org_change_and_dismisses_when_unverified() {
+        use crate::{Desktop, Row, Tips};
+        use i_slint_backend_testing::{mock_elapsed_time, ElementHandle};
+        use slint::{
+            platform::{update_timers_and_animations, WindowEvent},
+            ComponentHandle, LogicalPosition, Model, ModelRc,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let _guard = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.global::<Tips>().invoke_dismiss();
+        ui.set_rtl(false);
+        ui.global::<crate::Dir>().set_rtl(false);
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_heading("Inbox".into());
+        ui.set_show_sender_logos(true);
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+        let rm = std::rc::Rc::new(slint::VecModel::from(vec![Row {
+            title: "Statement".into(),
+            subtitle: "Acme".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "Preview".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "AC".into(),
+            avatar_hue: 0,
+            logo: img.clone(),
+            has_logo: true,
+            verified: true,
+            verified_org: "Acme Corp".into(),
+        }]));
+        ui.set_rows(ModelRc::from(rm.clone()));
+        ui.set_picked(0);
+        ui.set_subject("Statement".into());
+        ui.set_sender("Acme".into());
+        ui.set_info("a@acme.example".into());
+        ui.set_sender_initials("AC".into());
+        ui.set_sender_logo(img);
+        ui.set_sender_has_logo(true);
+        ui.set_sender_verified(true);
+        ui.set_sender_verified_org("Acme Corp".into());
+
+        ui.show().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+        update_timers_and_animations();
+
+        let badges: Vec<_> = ElementHandle::find_by_element_type_name(&ui, "VerifiedBadge")
+            .filter(|el| el.size().width > 0.0 && el.size().height > 0.0)
+            .collect();
+        let list_badge = badges
+            .iter()
+            .find(|el| {
+                let x = el.absolute_position().x;
+                x > 200.0 && x < 605.0
+            })
+            .expect("visible list-row VerifiedBadge");
+        let reader_badge = badges
+            .iter()
+            .find(|el| el.absolute_position().x > 610.0)
+            .expect("visible reading-pane VerifiedBadge");
+
+        let center_of = |el: &ElementHandle| {
+            let p = el.absolute_position();
+            let s = el.size();
+            LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0)
+        };
+        let reader_pt = center_of(reader_badge);
+        let list_pt = center_of(list_badge);
+
+        // 1. Reader VerifiedBadge: hover -> tip shows org -> org changes without pointer motion ->
+        //    tip refreshes -> org clears -> generic tip -> verification disappears -> tip dismisses.
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: reader_pt });
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Acme Corp"
+        );
+
+        ui.set_sender_verified_org("Beta Corp".into());
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Beta Corp",
+            "reader verified tooltip must refresh immediately when org changes while hovered"
+        );
+
+        ui.set_sender_verified_org("".into());
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified sender",
+            "reader verified tooltip must fall back when org becomes empty while hovered"
+        );
+
+        ui.set_sender_verified(false);
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "reader verified tooltip must dismiss immediately when verification disappears"
+        );
+
+        // 2. List-row VerifiedBadge: hover -> org updates -> tip refreshes -> unverified -> dismisses.
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: list_pt });
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Acme Corp"
+        );
+
+        let mut row0 = rm.row_data(0).unwrap();
+        row0.verified_org = "Delta LLC".into();
+        rm.set_row_data(0, row0);
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Delta LLC",
+            "list-row verified tooltip must refresh immediately when row org changes while hovered"
+        );
+
+        let mut row0 = rm.row_data(0).unwrap();
+        row0.verified = false;
+        rm.set_row_data(0, row0);
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "list-row verified tooltip must dismiss immediately when row verification disappears"
+        );
+
+        // 3. Re-verify row, re-hover, then replace `rows` model (row removed) -> tip dismisses.
+        let mut row0 = rm.row_data(0).unwrap();
+        row0.verified = true;
+        row0.verified_org = "Echo Inc".into();
+        rm.set_row_data(0, row0);
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: list_pt });
+        mock_elapsed_time(Duration::from_millis(300));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "Verified brand: Echo Inc"
+        );
+
+        ui.set_rows(crate::workspace::model(vec![]));
+        update_timers_and_animations();
+        assert_eq!(
+            ui.global::<Tips>().get_message().as_str(),
+            "",
+            "list-row verified tooltip must dismiss when rows model is replaced"
+        );
+
+        ui.hide().unwrap();
     }
 }
