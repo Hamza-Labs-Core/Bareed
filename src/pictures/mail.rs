@@ -2345,6 +2345,9 @@ mod shown {
         assert_eq!((said[0].overlapped, said[1].overlapped), (false, true));
         // Only the front of a name that belongs to another domain is a name of its own. Names
         // that are all one domain, and addresses written out, are read as they stand.
+        // A spacer that paints nothing hides nothing, wherever it is pulled.
+        let spacer = r##"<span style="display:inline-block;margin-left:-40px;width:40px;height:20px"></span>"##;
+        assert!(!anchors(&page(spacer)).unwrap()[0].overlapped);
         for (href, words) in [
             ("https://www.amazon.co.uk/", "www.amazon.co.uk"),
             ("https://shop.example.co.uk/", "shop.example.co.uk"),
@@ -2354,13 +2357,55 @@ mod shown {
             ("https://info.bank.com/", "info.bank.com"),
             ("https://www.example.com/", "https://www.example.com"),
             ("https://www.example.com/", "https://www.example.com/a.b.c/d.e.f?x=1.2.3"),
-            ("https://example.com/", "Version 1.2.3.4 at example.com"),
+            ("https://example.com/", "Version 1.2.3 at example.com"),
+            // A part of the name that is itself an ending of newer names.
+            ("https://console.aws.amazon.com/", "console.aws.amazon.com"),
+            ("https://console.cloud.google.com/", "console.cloud.google.com"),
+            ("https://docs.dev.example.com/", "docs.dev.example.com"),
+            ("https://en.support.example.com/", "en.support.example.com"),
+            ("https://us.store.example.com/", "us.store.example.com"),
+            ("https://view.email.example.com/", "view.email.example.com"),
+            // A country's ending with one part before it is as likely a part of a longer name.
+            ("https://shop.us.example.com/", "shop.us.example.com"),
+            // A hyphen in the name of the site itself.
+            ("https://shop.store-locator.com/", "shop.store-locator.com"),
+            ("https://www.t-mobile.com/", "www.t-mobile.com"),
         ] {
-            let html = format!(r#"<a href="{href}">{words}</a>{cover}"#);
-            assert!(anchors(&html).unwrap()[0].overlapped, "{words}");
-            assert_eq!(found(&html), None, "{words}");
+            for (pulled, paints) in [(spacer, false), (cover, true)] {
+                let html = format!(r#"<a href="{href}">{words}</a>{pulled}"#);
+                assert_eq!(anchors(&html).unwrap()[0].overlapped, paints, "{words}");
+                assert_eq!(found(&html), None, "{words}, under a box that paints: {paints}");
+            }
             assert_eq!(super::super::fronts_of_names(words), "", "{words}");
         }
+        // An address of numbers that is not where the link leads is warned of as ever.
+        assert!(found(r#"<a href="https://example.com/">Version 1.2.3.4 at example.com</a>"#).is_some());
+        // A cover that ends inside a part of the name, at a hyphen: what is left is a name too.
+        // The link leads where its words say, to a site named to be read as the end of another's name.
+        let hyphen = format!(r#"<a href="https://login.com-x.io/">www.bank-example.com-x.io</a>{cover}"#);
+        assert!(anchors(&hyphen).unwrap()[0].overlapped);
+        assert_eq!(found(&hyphen), Some(("bank-example.com".to_owned(), "login.com-x.io".to_owned())));
+        assert_eq!(super::super::fronts_of_names("www.bank-example.com-x.io"), "bank-example.com ");
+        assert_eq!(super::super::fronts_of_names("bank-example.co.uk-x.io"), "bank-example.co.uk ");
+        // Not covered, the same words name the site they lead to and nothing else.
+        assert_eq!(found(&hyphen.replace(cover, "")), None);
+        // Empty boxes between the link and the cover put nothing between them, and a pull
+        // upwards reaches a line already set however much came since.
+        let padded = format!(
+            r##"<a href="https://evil.x.io/">www.bank-example.com.x.io</a>{}<span style="display:inline-block;margin-top:-20px;margin-left:170px;width:40px;height:20px;background:#fff"></span>"##,
+            "<div></div>".repeat(4)
+        );
+        assert!(anchors(&padded).unwrap()[0].overlapped, "empty boxes hid the link from the cover");
+        assert_eq!(found(&padded), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())));
+        let many = padded.replace(&"<div></div>".repeat(4), &"<div></div>".repeat(40)).replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
+        assert!(anchors(&many).unwrap()[0].overlapped, "forty empty boxes hid the link from the cover");
+        let above = padded.replace(&"<div></div>".repeat(4), &format!("<p>{}</p>", "word ".repeat(60)));
+        assert!(anchors(&above).unwrap()[0].overlapped, "a pull upwards did not reach the link above");
+        // A pull sideways as long as what came since reaches it too; a short one does not.
+        let wide = above.replace("margin-top:-20px;margin-left:170px", "margin-left:-1200px");
+        assert!(anchors(&wide).unwrap()[0].overlapped);
+        let short = above.replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
+        assert!(!anchors(&short).unwrap()[0].overlapped);
         assert_eq!(super::super::fronts_of_names("www.bank-example.com.x.io"), "bank-example.com ");
         assert_eq!(super::super::fronts_of_names("https://www.bank-example.com.x.io/login"), "bank-example.com ");
         // Nothing pulled: the link is read as it stands, and it names the site it leads to.

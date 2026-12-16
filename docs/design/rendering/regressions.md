@@ -6,6 +6,31 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Seventeenth review
+
+Both reviewers said FIX on `1f4cc85`. Its CI run, 49715863288, failed with two tests on each system: the `Version 1.2.3.4` case of item 1, and `sixteenth_09`, whose narrow page (420) moved the link by only 60, less than its own width, so the test could not tell the two places apart. The narrow page is now 300. What changed, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| 1 | A test took `1.2.3.4` in link text for no name, and it is an address | The honest case is `Version 1.2.3`. An address of numbers that is not where the link leads is still warned of, and the test says so | `mail::shown::fifteenth_08_*` |
+| 2a | A front that ends in a part which is also a newer ending (`console.aws`, `docs.dev`, `view.email`) was read as a name, and honest mail was warned of | A front counts only if it ends as a reader expects a site to end (`site_ending`): com, net, org, edu, gov, mil, int, info, biz, or a two-letter country ending with at least two parts before it (`bank.co.uk`, `www.bank.io`). `shop.us` and the like, a country ending with one part before it, are dropped | `fifteenth_08`: every name of the review, under a pulled box that paints and under one that does not |
+| 2b | A transparent spacer with a negative margin counted as a cover | A pulled box counts only if it paints: a background colour or picture of its own, or it is a picture | `fifteenth_08`: the same names under a transparent spacer are not marked at all |
+| 3 | Empty boxes between a link and its cover counted 40 letters each, and four of them put the link out of reach | Only letters that are shown count (not space), and a box counts only if it declares a width or height. The last link is reached whatever came since when the pull is upwards, or when the pull sideways is at least 4 px for each letter since | `fifteenth_08`: the review's example with 4 and with 40 empty boxes, a pull upwards past 60 words, a pull of 1200 px sideways past them, and one of 40 px that does not reach |
+| 4 | A cover that ends inside a part of the name left a name nobody read | Under a pulled box the first part of the registrable domain is also cut at each hyphen: `www.bank-example.com-x.io` gives `bank-example.com`, which goes through the same rule as item 2a | `fifteenth_08`: that name is warned of under a cover and not without one; `shop.store-locator.com` and `www.t-mobile.com` are quiet |
+| 5 | The scroll tests painted three frames before they looked | `held` paints one frame at a time and holds the row on each, the first too. Far down the message: the window narrows through 1050, 960 and 870 and widens again, one bar is put for another, the bar goes, the bar to retry comes, grows and shrinks with the window, and goes. At the top, separately: the row stays as far under the bar while the bar grows, the room of a bar that went is kept, and the bar to retry stands where the warning stood. Both in English and Arabic | `view_tests::seventeenth_05_*` (two tests) |
+| 6 | Finding a link read the whole copy, twice for equal copies, and a tag of very many attributes cost the square of their number | The copy is fed to the tokenizer 64 KiB at a time, and no further than the first link. The picture copy is not read when it equals the other. A tag with more than 512 parts (`crowded_tag`, one pass) is not handed to the tokenizer at all: the copy is taken to have a link, is not read for mismatches, and is told as unchecked, whatever its length | `pictures::tests::sixteenth_02_*`: a tag of 100,000 attribute names in four shapes, a short copy with 513, 200 tags of 511 that are read, and four copies that only look crowded |
+| 7 | The Garay digits were already a break | Already covered by `is_strong_rtl` (`bidi.rs`). The range added in round 16 was redundant and is removed | `fifteenth_01` as before |
+| 8 | The Arabic check of the buttons accepted any two labels | Each button on the bar is asked what it tells a screen reader, in the order read (down, then from where a line starts), and that is compared with the translated hints. The probe's hints can be set, and are set from the catalog | `warning_bar_holds` (`fourteenth_09`, `fifteenth_04`), `tests::sixteenth_05_*` |
+
+Limits, said plainly:
+
+- **Still open (item 4).** A cover that ends in the middle of a part with no hyphen in it (`www.bank-example.comx.io` under a box over `x.io`) is not read as `bank-example.com`. What a box really covers is still not measured.
+- Item 4 can warn of honest mail when a pulled, painted box follows a link whose site's own name has a hyphen after a word that is an old ending, with a part before it: `secure.info-center.com` gives `secure.info`. No such case is in the tests.
+- Item 2a drops fronts that end in a bare country ending with one part before them, so `bank.io.evil.example` under a cover is not read as `bank.io`. With `www.` before it, it is.
+- Item 3: a letter is taken to be at least 4 px wide. Text set smaller than that between a link and a sideways cover is out of reach of the rule; text under 9 px is already not readable to the check.
+- Item 5: nothing was run here. Whether the first frame holds is for CI to say; if it does not, the test names the frame.
+- Item 6: `unchecked` is computed once for each judging, not once for a message. The page itself is still parsed by the layout, which has no such limit on attributes.
+
 ## Sixteenth review
 
 Both reviewers said FIX on `68be9bf`. Its CI run, 49713768625, was not hung: it ended with two failing tests, both wrong tests (a link that is a whole run is not told as an item of kind 6; two buttons one over the other have no order from left to right). What changed, and the test that fails without it:

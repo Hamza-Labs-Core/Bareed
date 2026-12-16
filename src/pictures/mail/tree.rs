@@ -1014,9 +1014,12 @@ const SMALL: f32 = 9.;
 /// A margin pulls a box this far out of its place before it counts.
 const PULL: f32 = -3.;
 /// What a pulled box can reach: a link that said its last word this many
-/// letters ago at the most, a box counting as `BOX` letters.
+/// letters ago at the most. Only letters that are shown count, and a box
+/// that takes room counts as `BOX` of them. A letter is taken to be at
+/// least `LETTER` wide.
 const NEAR: usize = 120;
 const BOX: usize = 40;
+const LETTER: f32 = 4.;
 
 impl Style {
     /// Fonts of signs: their letters are not drawn as letters. Only the
@@ -1044,6 +1047,19 @@ impl Style {
     /// A margin pulls this box over what is beside it.
     fn pulled(&self) -> bool {
         self.margin.iter().any(|m| matches!(m, Len::Px(n) if *n < PULL))
+    }
+
+    /// The box paints something of its own that can hide what it lies
+    /// over: a colour or a picture behind it. A spacer with nothing
+    /// painted hides nothing, wherever a margin pulls it.
+    fn paints(&self) -> bool {
+        self.own_bg.is_some() || self.backdrop > 0
+    }
+
+    /// The box takes room where it stands.
+    fn roomy(&self) -> bool {
+        let (w, h) = self.declared();
+        w > 0. || h > 0.
     }
 }
 
@@ -1408,9 +1424,11 @@ impl Flow {
                         return Some(());
                     }
                     if image.pulled() {
-                        self.pull();
+                        self.pull(&image);
                     }
-                    self.since = self.since.saturating_add(BOX);
+                    if image.roomy() {
+                        self.since = self.since.saturating_add(BOX);
+                    }
                     // What the picture says is checked whether or not it is
                     // one of the pictures the page has room for.
                     if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
@@ -1559,10 +1577,12 @@ impl Flow {
                     } else if !boxed && INLINE.contains(&name) {
                         open = format!("<{name}>");
                     }
-                    if !style.hidden && style.pulled() {
-                        self.pull();
+                    if !style.hidden && style.pulled() && style.paints() {
+                        self.pull(&style);
                     }
-                    if boxed && !style.hidden {
+                    // A box with no room of its own puts nothing between
+                    // a link and what is pulled over it.
+                    if boxed && !style.hidden && style.roomy() {
                         self.since = self.since.saturating_add(BOX);
                     }
                     self.html.push_str(&open);
@@ -1596,7 +1616,7 @@ impl Flow {
 
     /// Shown text is among the words of the link it is in.
     fn tell(&mut self, text: &str, style: &Style) {
-        self.since = self.since.saturating_add(text.len());
+        self.since = self.since.saturating_add(text.chars().filter(|c| !c.is_whitespace()).count());
         if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
             say(&mut anchor.words, text);
             if style.legible() {
@@ -1622,13 +1642,19 @@ impl Flow {
         }
     }
 
-    /// Something is pulled out of its place by a margin below nothing: it
-    /// may lie over the words of the link it is in, or of the last link
-    /// that said anything, if that was near. It is painted after them. A
-    /// link that comes later is painted after it, and is not under it.
-    fn pull(&mut self) {
-        let near = if self.since <= NEAR { self.told } else { 0 };
-        for at in [self.anchor, near] {
+    /// Something that paints is pulled out of its place by a margin below
+    /// nothing: it may lie over the words of the link it is in, or of the
+    /// last link that said anything. It is painted after them. A link that
+    /// comes later is painted after it, and is not under it. The last link
+    /// is reached when it is near, when the pull is upwards, to a line
+    /// already set, or when the pull sideways is as long as what has come
+    /// since is likely to be wide.
+    fn pull(&mut self, style: &Style) {
+        let side = |m: Len| if let Len::Px(n) = m { -n } else { 0. };
+        let up = side(style.margin[0]) > -PULL;
+        let across = side(style.margin[3]).max(side(style.margin[1]));
+        let reached = self.since <= NEAR || up || across >= self.since as f32 * LETTER;
+        for at in [self.anchor, if reached { self.told } else { 0 }] {
             if let Some(anchor) = at.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
                 anchor.overlapped = true;
             }

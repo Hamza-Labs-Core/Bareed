@@ -3154,9 +3154,6 @@ fn is_arabic_number(c: char) -> bool {
             | 0x0890..=0x0891
             | 0x08E2
             | 0x10D30..=0x10D39
-            // The Garay digits of Unicode 16. Their script runs from right
-            // to left, so whichever class they are given, they are a break.
-            | 0x10D40..=0x10D49
             | 0x10E60..=0x10E7E
     )
 }
@@ -3181,31 +3178,61 @@ fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
     hosts
 }
 
+/// An ending a reader takes for the end of a site's name: the old general
+/// ones, and those of countries with what stands under them (`co.uk`,
+/// `com.sa`). The newer endings (`aws`, `cloud`, `dev`, `support`,
+/// `store`, `email`) are also words that sites put in front of their own
+/// name, and a front that ends in one is no name to a reader. A bare
+/// country ending with one part before it (`shop.us`, `go.to`) is as
+/// likely a part of a longer name as a name, and is left out too.
+fn site_ending(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    let last = parts.last().copied().unwrap_or("");
+    if matches!(last, "com" | "net" | "org" | "edu" | "gov" | "mil" | "int" | "info" | "biz") {
+        return parts.len() >= 2;
+    }
+    last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()) && parts.len() >= 3
+}
+
 /// What is left of each name in these words when its end is covered: the
 /// front of the name, cut at or before the place where the domain it
 /// really belongs to begins. `www.bank-example.com.x.io` belongs to
-/// `x.io`, and with that covered reads `www.bank-example.com`. A name
-/// that is all one domain and what stands under it (`www.amazon.co.uk`,
-/// `mail.google.com`, `news.bbc.com`) has no such front, whatever endings
-/// happen to be domains too. The name is taken out of the word first, so
-/// an address is cut as its host and not as written, and every front has
-/// to be a name by the same rules as any other word.
+/// `x.io`, and with that covered reads `www.bank-example.com`. The first
+/// part of that domain is also cut at each hyphen, for a cover that ends
+/// inside it: `www.bank-example.com-x.io` reads `www.bank-example.com`.
+/// A front counts only if it ends as a reader expects a site to end
+/// ([`site_ending`]): `console.aws.amazon.com` and `shop.store-locator.com`
+/// have none. The name is taken out of the word first, so an address is
+/// cut as its host and not as written, and every front has to be a name
+/// by the same rules as any other word.
 fn fronts_of_names(words: &str) -> String {
     let mut fronts = String::new();
+    let mut add = |front: String| {
+        if !site_ending(&front) {
+            return;
+        }
+        // A leading `www.` makes a name of anything: without it the
+        // front is a name only if it ends as names do.
+        let front = front.strip_prefix("www.").unwrap_or(&front);
+        if fronts.len() + front.len() < 2 * LINK_TEXT_LIMIT && !hosts_written(front).is_empty() {
+            fronts.push_str(front);
+            fronts.push(' ');
+        }
+    };
     for host in hosts_written(words) {
         let parts: Vec<&str> = host.split('.').collect();
         let own = registrable_domain(&host).split('.').count();
-        if parts.len() > 16 || own >= parts.len() {
+        if parts.len() > 16 || own > parts.len() {
             continue;
         }
-        for cut in 2..=parts.len() - own {
-            let front = parts[..cut].join(".");
-            // A leading `www.` makes a name of anything: without it the
-            // front is a name only if it ends as names do.
-            let front = front.strip_prefix("www.").unwrap_or(&front);
-            if fronts.len() + front.len() < 2 * LINK_TEXT_LIMIT && !hosts_written(front).is_empty() {
-                fronts.push_str(front);
-                fronts.push(' ');
+        let before = parts.len() - own;
+        for cut in 2..=before {
+            add(parts[..cut].join("."));
+        }
+        if before >= 1 {
+            let first = parts[before];
+            for (at, _) in first.match_indices('-').filter(|(at, _)| *at > 0) {
+                add(format!("{}.{}", parts[..before].join("."), &first[..at]));
             }
         }
     }
@@ -3452,32 +3479,150 @@ fn linked(html: &str) -> Option<&str> {
     } else {
         html
     };
-    has_anchor(bounded).then_some(bounded)
+    // A copy with a tag too crowded to read is not read: it is told as unchecked.
+    (has_anchor(bounded) && !crowded_tag(bounded)).then_some(bounded)
+}
+
+/// A tag with more parts than this is not read for a link: the reader of
+/// tags compares every attribute of a tag with every other.
+const TAG_PARTS: usize = 512;
+
+/// Some tag of this copy has more than [`TAG_PARTS`] attributes. One pass,
+/// with the quotes of attribute values and the ends of comments kept in
+/// step with the reader of tags as far as counting needs.
+fn crowded_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut at = 0;
+    while let Some(lt) = bytes[at..].iter().position(|&b| b == b'<') {
+        at += lt + 1;
+        let rest = &bytes[at..];
+        if rest.starts_with(b"!--") {
+            // A comment runs to `-->` or `--!>`; `<!-->` and `<!--->` are whole.
+            let body = &rest[3..];
+            let end = if body.starts_with(b">") {
+                1
+            } else if body.starts_with(b"->") {
+                2
+            } else {
+                // The first of the two ends, found in one pass. With none, the rest is all comment.
+                let mut j = 0;
+                loop {
+                    if j + 2 >= body.len() {
+                        return false;
+                    }
+                    if body[j] == b'-' && body[j + 1] == b'-' {
+                        if body[j + 2] == b'>' {
+                            break j + 3;
+                        }
+                        if body[j + 2] == b'!' && body.get(j + 3) == Some(&b'>') {
+                            break j + 4;
+                        }
+                    }
+                    j += 1;
+                }
+            };
+            at += 3 + end;
+            continue;
+        }
+        let letter = |at: usize| rest.get(at).is_some_and(|b| b.is_ascii_alphabetic());
+        let named = letter(0) || (rest.first() == Some(&b'/') && letter(1));
+        if !named {
+            continue;
+        }
+        // Inside a tag: a part begins after space or a slash, or after a
+        // quoted value. A value is quoted only right after `=`.
+        let (mut parts, mut quote, mut apart, mut valued) = (0usize, 0u8, false, false);
+        let mut k = 0;
+        while k < rest.len() {
+            let b = rest[k];
+            k += 1;
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                    apart = true;
+                }
+                continue;
+            }
+            match b {
+                b'>' => break,
+                b'=' => valued = true,
+                b'"' | b'\'' if valued => {
+                    quote = b;
+                    valued = false;
+                }
+                _ if b.is_ascii_whitespace() || b == b'/' => apart = true,
+                _ => {
+                    if apart && !valued {
+                        parts += 1;
+                        if parts > TAG_PARTS {
+                            return true;
+                        }
+                    }
+                    apart = false;
+                    valued = false;
+                }
+            }
+        }
+        at += k;
+    }
+    false
 }
 
 /// A copy has a link in it: the start of an anchor with an address. It is
-/// read as the page reads it, once from end to end: `<article>` and
-/// `<address>` are no anchors, an anchor with a `name` or a `data-href`
-/// leads nowhere, and one inside a comment is not there. A copy with no
-/// `<a` in it at all is not read.
+/// read as the page reads it: `<article>` and `<address>` are no anchors,
+/// an anchor with a `name` or a `data-href` leads nowhere, and one inside
+/// a comment is not there. A copy with no `<a` in it at all is not read.
+/// The rest is read a stretch at a time, and no further than the first
+/// link. A copy with a tag too crowded to read cheaply is taken to have
+/// one: nothing is passed over because it was made hard to read.
 fn has_anchor(html: &str) -> bool {
     let near = html.as_bytes().windows(3).any(|w| w[0] == b'<' && matches!(w[1], b'a' | b'A') && (w[2].is_ascii_whitespace() || w[2] == b'/'));
     if !near {
         return false;
     }
-    let mut found = false;
-    tokens(html, |token| {
-        if let Token::TagToken(tag) = token {
-            found |= tag.kind == StartTag && &*tag.name == "a" && tag.attrs.iter().any(|a| &*a.name.local == "href");
+    if crowded_tag(html) {
+        return true;
+    }
+    struct Found(std::rc::Rc<std::cell::Cell<bool>>);
+    impl TokenSink for Found {
+        type Handle = ();
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            if let Token::TagToken(tag) = token {
+                if tag.kind == StartTag && &*tag.name == "a" && tag.attrs.iter().any(|a| &*a.name.local == "href") {
+                    self.0.set(true);
+                }
+            }
+            TokenSinkResult::Continue
         }
-    });
-    found
+    }
+    let found = std::rc::Rc::new(std::cell::Cell::new(false));
+    let input = BufferQueue::default();
+    let parser = Tokenizer::new(Found(found.clone()), Default::default());
+    let mut rest = html;
+    while !rest.is_empty() && !found.get() {
+        let mut cut = rest.len().min(64 * 1024);
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let (stretch, after) = rest.split_at(cut);
+        input.push_back(stretch.into());
+        let _ = parser.feed(&input);
+        rest = after;
+    }
+    if !found.get() {
+        parser.end();
+    }
+    found.get()
 }
 
-/// A copy too long to be read to its end, with links in it: some of them
-/// nobody checked.
+/// A copy with links in it that nobody checked: it is too long to be read
+/// to its end, or, whatever its length, a tag of it is too crowded to read.
 fn links_unchecked(html: &str) -> bool {
-    html.len() > HTML_LIMIT && has_anchor(html)
+    if html.len() > HTML_LIMIT {
+        has_anchor(html)
+    } else {
+        html.len() > TAG_PARTS && has_anchor(html) && crowded_tag(html)
+    }
 }
 
 /// The first deceptive link of a message, by both of its copies. The page
@@ -3816,7 +3961,7 @@ fn decide_pictures_with_authorship(
     //   are allowed.
     // Links nobody read are not taken on trust, unless the mail is the
     // reader's own or from a sender the reader trusts.
-    let unchecked = links_unchecked(&input.html) || links_unchecked(&input.picture_html);
+    let unchecked = links_unchecked(&input.html) || (input.picture_html != input.html && links_unchecked(&input.picture_html));
     if input.ask_before_downloading || unchecked {
         if is_own_mail_folder(&input.folder, &input.folder_role) {
             return (Decision::Allow, None);
@@ -6424,16 +6569,38 @@ mod tests {
             assert!(!has_anchor(none), "{none}");
         }
         assert!(has_anchor("<!-- gone --><a data-href=\"no\" href=\"https://x.test/\">x</a>"));
-        // Megabytes of anchors that never end, each with a quote that never closes.
+        // Megabytes of anchors that never end, each with a quote that never closes. Such a
+        // copy is one tag with more parts than any tag has: it is taken to have a link, at once.
         let started = std::time::Instant::now();
         for unit in ["<a \"", "<a '", "<a ", "<a href=\"", "<a title=\">\" "] {
             let long = unit.repeat(4 * 1024 * 1024 / unit.len());
-            let found = has_anchor(&long);
-            assert!(!found, "{unit}");
-            assert!(!links_unchecked(&long) && linked(&long).is_none(), "{unit}");
+            assert!(crowded_tag(&long) && has_anchor(&long), "{unit}");
+            assert!(links_unchecked(&long), "{unit}");
+        }
+        // A tag with a hundred thousand attributes of different names, which costs the reader
+        // of tags the square of that: not read, and taken to have a link.
+        let names: String = (0..100_000).map(|n| format!("a{n} ")).collect();
+        for bomb in [format!("<a {names}"), format!("<a {names}>x</a>"), format!("<p>Hello</p><i {names}><a x>"), format!("<a q=\">\" {}", names.replace(' ', "=\">\" "))] {
+            assert!(crowded_tag(&bomb) && has_anchor(&bomb), "{}", &bomb[..40]);
+            assert!(links_unchecked(&bomb) && linked(&bomb).is_none(), "{}", &bomb[..40]);
+        }
+        // A short copy with one such tag is not read either, and says so.
+        let crowd: String = (0..TAG_PARTS + 1).map(|n| format!("a{n} ")).collect();
+        let short = format!("<p>Hello</p><a {crowd}href=\"https://x.test/\">x</a>");
+        assert!(short.len() < HTML_LIMIT && crowded_tag(&short) && links_unchecked(&short) && linked(&short).is_none());
+        let honest = "<p>Hello</p><a href=\"https://x.test/\">x</a>";
+        assert!(!links_unchecked(honest) && linked(honest).is_some());
+        // As many attributes as a tag may have, in hundreds of tags, and no link: read, and none found.
+        let full: String = (0..TAG_PARTS - 1).map(|n| format!("a{n} ")).collect();
+        let tags = format!("<a {full}>x</a>").repeat(200);
+        assert!(!crowded_tag(&tags) && !has_anchor(&tags));
+        // What only looks crowded is not: words between tags, a comment, and a value with spaces in it.
+        let words = "word ".repeat(5000);
+        for plain in [format!("<p>{words}</p><a name=x>y</a>"), format!("<!-- <i {names}> --><a name=x>y</a>"), format!("<a title=\"{words}\" name=x>y</a>"), format!("a < b {words}<a name=x>y</a>")] {
+            assert!(!crowded_tag(&plain) && !has_anchor(&plain), "{}", &plain[..40]);
         }
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(20), "reading twenty megabytes for a link took {took:?}");
+        assert!(took < std::time::Duration::from_secs(20), "reading these copies for a link took {took:?}");
         // And as many that do lead somewhere are found.
         assert!(has_anchor(&"<a href=x>y</a>".repeat(200_000)));
     }

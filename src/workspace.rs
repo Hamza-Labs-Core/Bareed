@@ -9128,7 +9128,7 @@ mod view_tests {
             (origin, link.x, link.y, link.w, link.h)
         };
         // Where the link is on a narrow page, and on the page as it is now.
-        assert!(crate::pictures::mail::resize(&v.ui, 420.));
+        assert!(crate::pictures::mail::resize(&v.ui, 300.));
         settled(&v);
         let (_, x, y, w, h) = place(&v);
         assert!(crate::pictures::mail::resize(&v.ui, wide));
@@ -9142,7 +9142,7 @@ mod view_tests {
         settled(&v);
         assert_eq!((tips.get_owner(), tips.get_message().as_str()), (0, ""));
         // The narrow page comes under it. The pointer has not moved.
-        assert!(crate::pictures::mail::resize(&v.ui, 420.));
+        assert!(crate::pictures::mail::resize(&v.ui, 300.));
         settled(&v);
         let (_, again, ..) = place(&v);
         assert!((again - x).abs() < 1., "the link is at {again} and was at {x}");
@@ -9296,12 +9296,19 @@ mod view_tests {
                 assert!((last - (at.x + size.width - 8.)).abs() < 1.5, "{what}: the buttons end at {last} on a bar to {}", at.x + size.width);
             }
             let labels: Vec<String> = links.iter().map(|l| l.accessible_label().unwrap_or_default().to_string()).collect();
-            assert!(labels.iter().all(|l| !l.is_empty()) && labels[0] != labels[1], "{what}: {labels:?}");
-            if !rtl {
-                // In the order they are read when side by side; one over the other they are at one place across.
-                let mut said = labels.clone();
-                said.sort();
-                assert_eq!(said, [format!("Always allow pictures from {}", v.ui.get_picture_sender()), "Download pictures for this message".to_owned()]);
+            // Each button says what it does, in this language, in the order they are read:
+            // down the bar, and across it from where a line starts.
+            let mut read: Vec<(f32, f32, &String)> = links.iter().zip(&labels).map(|(l, label)| (l.absolute_position().y.round(), l.absolute_position().x, label)).collect();
+            read.sort_by(|a, b| a.0.total_cmp(&b.0).then(if rtl { b.1.total_cmp(&a.1) } else { a.1.total_cmp(&b.1) }));
+            let sender = v.ui.get_picture_sender();
+            assert!(!sender.is_empty());
+            let hints = [crate::i18n::tr("Download pictures for this message").to_owned(), crate::i18n::tr1("Always allow pictures from {}", &sender)];
+            assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}");
+            assert!(hints[1].contains(sender.as_str()), "{what}: {hints:?}");
+            if rtl {
+                assert!(hints.iter().all(|h| !h.starts_with("Download") && !h.starts_with("Always")), "{what}: the hints are not translated: {hints:?}");
+            } else {
+                assert_eq!(hints, ["Download pictures for this message".to_owned(), format!("Always allow pictures from {sender}")]);
             }
             // The words are beside the buttons and not under them.
             let words = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &said)
@@ -9454,6 +9461,148 @@ mod view_tests {
                 let retried = place_of(&v, "Row number 20");
                 assert!((retried - fourth).abs() < 1., "right to left {rtl}, failing {fails}: the text was at {fourth} and is at {retried} when the pictures came after all");
             }
+            v.ui.hide().unwrap();
+        }
+    }
+
+    // Seventeenth review.
+
+    /// Paints four frames, one at a time, and holds a row to where it was on
+    /// each of them: the first frame after a change is one the reader sees.
+    fn held(v: &View, label: &str, at: f32, what: &str) {
+        for frame in 1..=4 {
+            let now = place_of(v, label);
+            assert!((now - at).abs() < 1., "{what}: on frame {frame} after it, {label:?} is at {now} and was at {at}");
+        }
+    }
+
+    /// Rows to read first, and the picture and the link under them, so that
+    /// a narrower pane wraps nothing above a row.
+    fn rows_over_a_spoof() -> String {
+        let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        format!(
+            r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><table>{rows}</table><p><a href="https://{TARGET}/">{SHOWN}</a></p><img width="360" height="180" style="display:block" src="https://img.example.test/hero.png"></div>"#
+        )
+    }
+
+    /// The reader is far down the message. Bars above it come, go, change
+    /// for another and grow as the window narrows; the row being read is
+    /// where it was on every frame painted, the first one too.
+    #[test]
+    fn seventeenth_05_what_is_read_stays_on_every_frame_while_the_bars_above_it_change() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 30";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            // The sender's pictures are blocked and a link is warned of: a bar of several lines and two buttons.
+            v.store.picture_permission("a", &job.sender, Some(false)).unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked));
+            settled(&v);
+            let top = place_of(&v, ROW);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            for _ in 0..6 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            let at = place_of(&v, ROW);
+            assert!(top - at > 110., "right to left {rtl}: six notches scrolled {}", top - at);
+            let wide = v.ui.get_picture_bar_height();
+            // The window narrows past where the buttons go under the words, and widens again.
+            for (width, what) in [(1050, "narrowed to 1050"), (960, "narrowed to 960"), (870, "narrowed to 870"), (1200, "widened to 1200")] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                held(&v, ROW, at, &format!("right to left {rtl}, {what}"));
+                if width == 870 {
+                    let narrow = v.ui.get_picture_bar_height();
+                    assert!((narrow - wide).abs() > 1., "right to left {rtl}: the bar is {narrow} high at 870 and {wide} at 1200, and the test tests nothing");
+                }
+            }
+            // Another bar takes its place: the warning alone, which says less.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+            held(&v, ROW, at, &format!("right to left {rtl}, one bar for another"));
+            // The pictures are allowed and the bar goes.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (0, 0));
+            assert!(!v.ui.get_blocked_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar gone"));
+            // They cannot be fetched, and a bar comes to say so.
+            crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+            assert!(v.ui.get_failed_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, a bar come"));
+            // That bar too grows and shrinks with the window.
+            for width in [870, 1200] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide under the bar to retry"));
+            }
+            // A second try brings them, and it goes.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+            assert!(!v.ui.get_failed_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry gone"));
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The same at the top of the message, where the bars are in view and
+    /// nothing is scrolled to make up for them: the room of a bar is kept
+    /// when it goes, and the pane stays at its top, on every frame.
+    #[test]
+    fn seventeenth_05_the_top_of_a_message_stays_on_every_frame_while_its_bars_change() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 3";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            let said = v.ui.get_suspicious_picture_message().to_string();
+            let (bar, _) = bar_saying(&v, &said);
+            let (bar_top, high) = (bar.absolute_position().y, bar.size().height);
+            assert!(high > 33., "the warning is {high} high: it says one line, and the test tests nothing");
+            let at = place_of(&v, ROW);
+            // How far under the bar the row is: the pane is at its top while this holds.
+            let under = at - bar_top - high;
+            // The window narrows and widens. The bar grows over the row, and the row is as far under it on every frame.
+            for width in [1050, 960, 870, 1200] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                for frame in 1..=4 {
+                    let now = place_of(&v, ROW);
+                    let (bar, tall) = (bar.absolute_position().y, bar.size().height);
+                    if frame == 4 {
+                        assert!((now - bar - tall - under).abs() < 1., "right to left {rtl}, {width} wide: the row is at {now} under a bar at {bar}, {tall} high, and was {under} under it");
+                    }
+                    assert!((bar - bar_top).abs() < 60., "right to left {rtl}, {width} wide, frame {frame}: the bar is at {bar} and was at {bar_top}");
+                    assert!(now > bar, "right to left {rtl}, {width} wide, frame {frame}: the row at {now} is over the bar at {bar}");
+                }
+            }
+            let at = place_of(&v, ROW);
+            // The pictures are allowed: the bar goes and its room is kept.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (0, 0));
+            assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning gone at the top"));
+            // They fail: the bar to retry stands in that room.
+            crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+            assert!(v.ui.get_failed_pictures() && v.ui.get_picture_room());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry come at the top"));
+            let retry = bar_saying(&v, crate::i18n::tr("Some pictures couldn't be downloaded")).0.absolute_position().y;
+            assert!((retry - bar_top).abs() < 1., "right to left {rtl}: the bar to retry is at {retry} and the warning was at {bar_top}");
+            // A second try brings them.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+            assert!(!v.ui.get_failed_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry gone at the top"));
             v.ui.hide().unwrap();
         }
     }

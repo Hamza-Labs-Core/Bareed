@@ -15120,6 +15120,8 @@ mod toolbar {
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
+            in property <string> a1-hint: @tr("Download pictures for this message");
+            in property <string> a2-hint: @tr("Always allow pictures from {}", root.sender);
             in property <bool> wrap;
             in property <bool> stack;
             out property <bool> stacked: bar.stacked;
@@ -15156,9 +15158,9 @@ mod toolbar {
                 action2 => { root.hits2 += 1; }
                 message: root.warning;
                 action1-text: @tr("Download pictures");
-                action1-hint: @tr("Download pictures for this message");
+                action1-hint: root.a1-hint;
                 action2-text: root.a2-text;
-                action2-hint: @tr("Always allow pictures from {}", root.sender);
+                action2-hint: root.a2-hint;
             }
         }
     }
@@ -15460,8 +15462,12 @@ mod toolbar {
             // The words of the app in this language, as far as the probe is given them.
             ui.set_warning(crate::i18n::tr("This sender is blocked. Pictures were blocked to help protect your privacy.").into());
             ui.set_a2_text(crate::i18n::tr("Always allow sender").into());
+            let hints = [crate::i18n::tr("Download pictures for this message").to_owned(), crate::i18n::tr1("Always allow pictures from {}", &"alice@example.test")];
+            ui.set_a1_hint(hints[0].as_str().into());
+            ui.set_a2_hint(hints[1].as_str().into());
             if rtl {
                 assert!(!ui.get_bar_label().is_ascii(), "the words are not translated: {:?}", ui.get_bar_label());
+                assert!(hints.iter().all(|h| !h.starts_with("Download") && !h.starts_with("Always")) && hints[1].contains("alice@example.test"), "the hints are not translated: {hints:?}");
             }
             // How wide each action is where there is room for everything.
             ui.set_bar_w(900.);
@@ -15510,6 +15516,14 @@ mod toolbar {
                         assert!(if rtl { a2.0 + a2.2 <= a1.0 - 3. } else { a1.0 + a1.2 <= a2.0 - 3. }, "{what}: {a1:?} and {a2:?}");
                     }
                 }
+                // Each button tells a screen reader what it does, in this language, in the order they are read.
+                let mut read: Vec<(f32, f32, String)> = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&ui, "InfoLink")
+                    .filter(|e| e.size().width > 1.)
+                    .map(|e| (e.absolute_position().y.round(), e.absolute_position().x, e.accessible_label().unwrap_or_default().to_string()))
+                    .collect();
+                read.sort_by(|a, b| a.0.total_cmp(&b.0).then(if rtl { b.1.total_cmp(&a.1) } else { a.1.total_cmp(&b.1) }));
+                assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}");
+                assert_eq!([ui.get_a1_label().to_string(), ui.get_a2_label().to_string()], hints, "{what}");
                 // Tab goes to the first action and then the second, Shift+Tab back, and Enter and Space take them.
                 let (h1, h2) = (ui.get_hits1(), ui.get_hits2());
                 let key = |text: slint::SharedString| {
