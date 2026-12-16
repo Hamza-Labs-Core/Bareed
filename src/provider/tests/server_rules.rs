@@ -511,14 +511,16 @@ fn review_graph_no_replay() {
         if r.method == "GET" {
             return (403, "{}".into());
         }
-        (200, "{}".into())
+        (200, r#"{"id":"r-created-1"}"#.into())
     });
     let val = request(
         outlook(&url, &url),
         json!({"kind":"create","patch":{"displayName":"a"}}),
     )
-    .expect("post-write reload 403 must return typed outcomeUnknown JSON");
-    assert_eq!(val["outcomeUnknown"], true, "{val}");
+    .expect("post-write reload 403 must return typed createConfirmed JSON");
+    assert_eq!(val["createConfirmed"], true, "{val}");
+    assert_eq!(val["createdId"], "r-created-1", "{val}");
+    assert!(val.get("outcomeUnknown").is_none(), "{val}");
     assert_eq!(val["needsConsent"], true, "{val}");
     assert!(val.get("error").is_none(), "{val}");
     assert!(val["detail"].as_str().unwrap_or("").contains("Reconnect"), "{val}");

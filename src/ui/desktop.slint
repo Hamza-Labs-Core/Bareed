@@ -2607,8 +2607,15 @@ export component Desktop inherits Window {
             return reject;
         }
         Rectangle {background:#0006; TouchArea {}
-        formcard := Rectangle { width:min(root.rule-conflict-server != "" ? 760px : 580px,parent.width - 60px);height:min(root.form-height + (root.status-details != "" && root.status-details-open ? 84px : 0px),parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
-            VerticalLayout{padding:20px;spacing:10px;
+        formcard := Rectangle {
+            property <bool> rule-editor-form: root.mode == "Rules" && root.fields.length > 0;
+            width: min(root.rule-conflict-server != "" ? 760px : 580px, parent.width - 60px);
+            height: min(root.form-height + (self.rule-editor-form ? 24px : 0px) + (root.status-details != "" && root.status-details-open ? 84px : 0px), parent.height - (self.rule-editor-form ? 40px : 60px));
+            y: self.rule-editor-form
+                ? min(max(12px, (parent.height - min(root.form-height, parent.height - 60px)) / 2), parent.height - self.height - 12px)
+                : (parent.height - self.height) / 2;
+            background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            VerticalLayout{padding-left:20px;padding-right:20px;padding-top:20px;padding-bottom:formcard.rule-editor-form ? 14px : 20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
@@ -2933,8 +2940,10 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.mode == "Rules" && root.fields.length > 0: rule-status-slot := Rectangle {
-                    height: 84px;
+                VerticalLayout {
+                    spacing: formcard.rule-editor-form ? 6px : 10px;
+                if formcard.rule-editor-form: rule-status-slot := Rectangle {
+                    height: 72px;
                     background: root.rule-reconcile-kind == ""
                         ? transparent
                         : root.rule-reconcile-kind == "error"
@@ -2952,8 +2961,8 @@ export component Desktop inherits Window {
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
-                        padding-top: 6px;
-                        padding-bottom: 6px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
                         spacing: 8px;
                         if root.rtl && root.status-details != "": VerticalLayout {
                             alignment: center;
@@ -3048,7 +3057,7 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if !(root.mode == "Rules" && root.fields.length > 0) && (root.sign-in-status!="" || root.status!="" || root.status-details!=""): VerticalLayout {
+                if !formcard.rule-editor-form && (root.sign-in-status!="" || root.status!="" || root.status-details!=""): VerticalLayout {
                     spacing: 4px;
                     if root.sign-in-status!="" || root.status!="": Label {
                         text: root.sign-in-status!="" ? root.sign-in-status : root.status;
@@ -3078,6 +3087,7 @@ export component Desktop inherits Window {
                     accessible-label: @tr("Details");
                 }
                 if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                }
             }
         }
     } }
