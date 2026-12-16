@@ -528,7 +528,7 @@ fn collect_string_consts(files: &[PathBuf]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for file in files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "fixtures.rs" {
+        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "avatar_tests.rs" || name == "fixtures.rs" {
             continue;
         }
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -1231,7 +1231,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     let mut jobs_keys_count = 0usize;
     for file in &rs_files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" {
+        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "avatar_tests.rs" {
             continue;
         }
         let src = std::fs::read_to_string(file).unwrap();
@@ -1459,7 +1459,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     // UI fallbacks (such as "(No title)") and user-facing `format!` notices/errors.
     for file in &rs_files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "fixtures.rs" {
+        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "avatar_tests.rs" || name == "fixtures.rs" {
             continue;
         }
         let rel = file.strip_prefix(root).unwrap_or(file).display().to_string();

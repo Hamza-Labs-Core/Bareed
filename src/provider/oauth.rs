@@ -16,11 +16,51 @@ use std::{
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
-/// What a new sign-in asks for: everything above, plus managing automatic
-/// replies. Everyday jobs keep asking for `SCOPES` only, so mailboxes signed
-/// in before Bareed managed automatic replies keep working unchanged.
-pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
-Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+/// Incremental scope set requested only when fetching an organisation
+/// directory photo on a Microsoft work/school account.
+pub const DIRECTORY_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
+pub const DIRECTORY_NEEDS_CONSENT: &str =
+    "Reconnect this Microsoft account to show organisation directory photos.";
+/// What a normal new sign-in asks for: everything in `SCOPES`, plus managing
+/// automatic replies and Outlook categories. Deliberately omits
+/// `User.ReadBasic.All` so admin-consent tenants and existing accounts are never
+/// blocked; directory consent is requested via explicit interactive reconnect.
+pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+/// Dedicated scope set for automatic replies and category settings refreshes
+/// (explicitly excludes `User.ReadBasic.All` so existing accounts keep working).
+pub const SETTINGS_SCOPES: &str = "offline_access openid profile User.Read \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+/// Interactive directory-consent reconnect scopes (requested ONLY when the user
+/// explicitly opts in via "Enable directory photos" in Accounts settings).
+pub const DIRECTORY_SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+
+/// Whether the account's current OAuth token already grants `User.ReadBasic.All`.
+pub fn has_directory_scope(config: &Value) -> bool {
+    let in_scope_str = config["oauth"]["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .any(|s| s.eq_ignore_ascii_case("User.ReadBasic.All") || s.eq_ignore_ascii_case("User.Read.All"));
+    if in_scope_str {
+        return true;
+    }
+    let jwt = config["oauth"]["accessToken"].as_str().unwrap_or_default();
+    if let Some(payload) = jwt.split('.').nth(1) {
+        let c = claims(payload);
+        if c["scp"]
+            .as_str()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .any(|s| s.eq_ignore_ascii_case("User.ReadBasic.All") || s.eq_ignore_ascii_case("User.Read.All"))
+        {
+            return true;
+        }
+    }
+    false
+}
 /// How long Bareed waits for the person to finish signing in: long enough
 /// for two-step verification, a new password or an unverified-app notice.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
@@ -310,7 +350,15 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
     }
     Ok(body)
 }
+#[cfg(test)]
 pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Result<Value> {
+    credentials_with_scope(token, previous_refresh, None)
+}
+pub(crate) fn credentials_with_scope(
+    token: &Value,
+    previous_refresh: Option<&str>,
+    previous_scope: Option<&str>,
+) -> Result<Value> {
     let access = token["access_token"].as_str().filter(|t| !t.is_empty()).ok_or("The provider returned no access token.")?;
     let refresh = token["refresh_token"]
         .as_str()
@@ -318,8 +366,17 @@ pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Resu
         .or(previous_refresh.filter(|t| !t.is_empty()))
         .ok_or("The provider did not allow Bareed to stay signed in.")?;
     let expires = token["expires_in"].as_i64().unwrap_or(3600);
-    Ok(json!({"refreshToken":refresh,"accessToken":access,
-              "expiresAt":chrono::Utc::now().timestamp() + expires}))
+    let mut out = json!({"refreshToken":refresh,"accessToken":access,
+              "expiresAt":chrono::Utc::now().timestamp() + expires});
+    let scope = token["scope"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| previous_scope.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(scope) = scope {
+        out["scope"] = json!(scope);
+    }
+    Ok(out)
 }
 fn client_id(config: &Value) -> Result<String> {
     let id = val(config, "/clientId");
@@ -340,8 +397,18 @@ pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) ->
     if config["google"] == true {
         return super::google::authorize(env, &hint, cancelled);
     }
+    let scopes = if config["directoryConsent"] == true {
+        DIRECTORY_SIGN_IN_SCOPES
+    } else {
+        SIGN_IN_SCOPES
+    };
+    let options = if config["directoryConsent"] == true {
+        "response_mode=query&prompt=consent"
+    } else {
+        "response_mode=query&prompt=select_account"
+    };
     authorize(env, "Microsoft", &format!("{}/authorize", env.authority),
-        &client_id(config)?, SIGN_IN_SCOPES, "response_mode=query&prompt=select_account", &hint, cancelled)
+        &client_id(config)?, scopes, options, &hint, cancelled)
 }
 
 fn loopback(microsoft: bool, mut bind_v6: impl FnMut(u16) -> std::io::Result<TcpListener>) -> Result<Vec<TcpListener>> {
@@ -434,11 +501,94 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
     })?;
     Ok(Grant { code: Zeroizing::new(code), redirect, verifier })
 }
+/// Extracts mailbox-owned SMTP aliases from a Microsoft Graph `/me` payload.
+/// Collects only `mail`, `userPrincipalName`, and `proxyAddresses` entries carrying a
+/// case-insensitive `smtp:` prefix (ignoring `otherMails` and non-SMTP proxies like `sip:`).
+pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> Vec<String> {
+    let primary_norm = crate::junk::normalize_address(primary_email)
+        .unwrap_or_else(|| crate::avatar::normalize_email(primary_email));
+    let mut out: Vec<String> = Vec::new();
+    let mut push_addr = |raw: &str| {
+        let trimmed = raw.trim();
+        if crate::avatar::address_photo_eligible(trimmed) {
+            if let Some(norm) = crate::junk::normalize_address(trimmed) {
+                if norm != primary_norm && !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+    };
+    push_addr(&val(me, "/mail"));
+    push_addr(&val(me, "/userPrincipalName"));
+    for entry in me["proxyAddresses"].as_array().into_iter().flatten() {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("smtp:")) {
+            push_addr(&trimmed[5..]);
+        }
+    }
+    out
+}
+/// Controls when `fetch_graph_me` falls back from `$select=mail,userPrincipalName,proxyAddresses`
+/// to the reduced `$select=mail,userPrincipalName` query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphMeFallback {
+    /// Fall back only on HTTP 400 (`proxyAddresses` unsupported), preserving existing aliases on
+    /// transient 5xx/429/timeout errors.
+    OnlyOn400,
+    /// Used solely when the sign-in ID token has no `@` address and `/me` must be read to recover
+    /// the account email: retry reduced `/me` on any non-401 error while marking the result partial.
+    AnyExcept401,
+}
+/// Reads Microsoft Graph `/me` for mailbox aliases. Returns `(payload, complete)`:
+/// - `(me, true)` ONLY when `$select=mail,userPrincipalName,proxyAddresses` returns 200 AND
+///   `me["proxyAddresses"].is_array()` (including explicitly empty `[]`, which replaces stored
+///   proxies). A 200 response with omitted or `null` `proxyAddresses` returns `(me, false)` so
+///   callers merge rather than wiping known proxy aliases.
+/// - `(me, false)` when `fallback` permits retrying `$select=mail,userPrincipalName` and the
+///   reduced call succeeds (partial snapshot; callers must merge into existing `providerAliases`
+///   rather than replacing them).
+/// - `Err(e)` otherwise without falling back.
+pub(crate) fn fetch_graph_me(
+    g: &super::graph::Graph,
+    fallback: GraphMeFallback,
+) -> Result<(Value, bool)> {
+    match g.req(
+        "GET",
+        "/me",
+        &[("$select", "mail,userPrincipalName,proxyAddresses")],
+        None,
+    ) {
+        Ok(me) => {
+            let complete = me["proxyAddresses"].is_array();
+            Ok((me, complete))
+        }
+        Err(e) => {
+            let allow_fallback = match fallback {
+                GraphMeFallback::OnlyOn400 => super::graph::status_of(e.as_ref()) == Some(400),
+                GraphMeFallback::AnyExcept401 => super::graph::status_of(e.as_ref()) != Some(401),
+            };
+            if allow_fallback {
+                let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
+                Ok((me, false))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
 /// Runs the browser sign-in and returns the account config with the
 /// address, a stable identity and the tokens filled in.
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let client = client_id(config)?;
     let Grant { code, redirect, verifier } = grant;
+    let req_scopes = if config["directoryConsent"] == true {
+        DIRECTORY_SIGN_IN_SCOPES
+    } else {
+        SIGN_IN_SCOPES
+    };
     let token = token_request(
         env,
         &[
@@ -447,7 +597,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
             ("code", &code),
             ("redirect_uri", &redirect),
             ("code_verifier", &verifier),
-            ("scope", SIGN_IN_SCOPES),
+            ("scope", req_scopes),
             ("client_info", "1"),
         ],
     )?;
@@ -462,23 +612,82 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
         },
     };
     let mut email = val(&id, "/preferred_username");
-    if !email.contains('@') {
-        let me = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env)
-            .req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
+    let me_opt = if !email.contains('@') {
+        let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
+        let (me, complete) = fetch_graph_me(&g, GraphMeFallback::AnyExcept401)?;
         email = [val(&me, "/mail"), val(&me, "/userPrincipalName")]
             .into_iter()
             .find(|e| e.contains('@'))
             .unwrap_or_default();
-    }
+        Some((me, complete))
+    } else {
+        // Best-effort read of own mailbox aliases from `/me` (covered by existing `User.Read`
+        // scope; never requests new scopes and never fails sign-in if unavailable).
+        let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
+        fetch_graph_me(&g, GraphMeFallback::OnlyOn400).ok()
+    };
     if email.is_empty() {
         return Err(crate::i18n::tr("Microsoft did not share this account's address.").into());
     }
+    let provider_aliases = me_opt
+        .as_ref()
+        .map(|(me, complete)| (extract_graph_mailbox_aliases(me, &email), *complete));
+    let requested_dir = config["directoryConsent"] == true;
+    let expected_home = val(config, "/expectedHomeId");
+    if requested_dir && expected_home.trim().is_empty() {
+        return Err(crate::i18n::tr(
+            "Cannot verify account identity for directory photos. Reconnect this account first.",
+        )
+        .into());
+    }
+    if !expected_home.trim().is_empty() && !home.eq_ignore_ascii_case(expected_home.trim()) {
+        return Err(crate::i18n::tr(
+            "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos.",
+        )
+        .into());
+    }
+    let creds = credentials_with_scope(&token, None, None)?;
     let mut out = config.clone();
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;
     o.remove("loginHint");
+    o.remove("directoryConsent");
+    o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
+    if let Some((aliases, complete)) = provider_aliases {
+        o.insert("providerAliases".into(), json!(aliases));
+        o.insert(
+            "providerAliasesFetchedAt".into(),
+            json!(chrono::Utc::now().timestamp()),
+        );
+        if !complete {
+            o.insert("providerAliasesPartial".into(), json!(true));
+        }
+    }
     o.insert("homeId".into(), json!(home));
-    o.insert("oauth".into(), credentials(&token, None)?);
+    o.insert("oauth".into(), creds);
+    // Best-effort fetch of verified tenant domains from `/organization` (covered by User.Read)
+    // during work/school setup or reconnect so multi-domain tenants resolve directory photos
+    // immediately without waiting for a mail sync. Never fails sign-in if unavailable.
+    if crate::avatar::is_microsoft_work_account(&out) && !out["tenant"].is_object() {
+        if let Ok(org) = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env)
+            .organization()
+        {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("tenant".into(), org);
+            }
+        }
+    }
+    let granted_dir = has_directory_scope(&out);
+    if granted_dir {
+        if let Some(map) = out.as_object_mut() {
+            map.remove("directoryConsentMissing");
+        }
+    } else if requested_dir {
+        return Err(crate::i18n::tr(
+            "Microsoft did not grant organisation directory permission (User.ReadBasic.All).",
+        )
+        .into());
+    }
     Ok(out)
 }
 pub(super) fn usable(oauth: &Value) -> bool {
@@ -489,6 +698,7 @@ pub(super) fn usable(oauth: &Value) -> bool {
 pub fn access(config: &Value, env: &Env) -> Result<Value> {
     let oauth = &config["oauth"];
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = oauth["scope"].as_str();
     let client = client_id(config)?;
     let token = token_request(
         env,
@@ -499,7 +709,28 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
             ("scope", SCOPES),
         ],
     )?;
-    credentials(&token, Some(refresh))
+    credentials_with_scope(&token, Some(refresh), prev_scope)
+}
+
+/// Incrementally requests `User.ReadBasic.All` when fetching an organisation
+/// directory photo. Mailboxes signed in without directory consent receive
+/// `DIRECTORY_NEEDS_CONSENT` without affecting normal mail sync.
+pub fn directory_access(config: &Value, env: &Env) -> Result<Value> {
+    let oauth = &config["oauth"];
+    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = oauth["scope"].as_str();
+    let client = client_id(config)?;
+    let token = token_request(
+        env,
+        &[
+            ("client_id", &client),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("scope", DIRECTORY_SCOPES),
+        ],
+    )
+    .map_err(|e| if e.to_string() == EXPIRED { DIRECTORY_NEEDS_CONSENT.into() } else { e })?;
+    credentials_with_scope(&token, Some(refresh), prev_scope)
 }
 
 /// Typed error indicating that an OAuth permission/consent prompt (reconnect) is required.
@@ -521,7 +752,9 @@ pub fn is_consent_required(e: &(dyn std::error::Error + 'static)) -> bool {
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.
 pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
-    let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let oauth = &config["oauth"];
+    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = oauth["scope"].as_str();
     let client = client_id(config)?;
     let token = token_request(
         env,
@@ -529,7 +762,7 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
             ("client_id", &client),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh),
-            ("scope", SIGN_IN_SCOPES),
+            ("scope", SETTINGS_SCOPES),
         ],
     )
     .map_err(|e| {
@@ -539,7 +772,7 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
             e
         }
     })?;
-    credentials(&token, Some(refresh))
+    credentials_with_scope(&token, Some(refresh), prev_scope)
 }
 
 #[cfg(test)]

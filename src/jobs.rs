@@ -76,6 +76,8 @@ const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(660);
 const IPC_GRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Short IPC deadline for reading-pane inline picture fetches.
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Short IPC deadline for background contact/directory photo fetches.
+const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum IpcLine {
     Line(zeroize::Zeroizing<Vec<u8>>),
@@ -119,6 +121,7 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     }
     let _ = config;
     match val(request, "/op").as_str() {
+        "contact-photo" => IPC_AVATAR_TIMEOUT,
         "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
         "send" | "attachments" | "message-source" => IPC_TRANSFER_TIMEOUT,
         "connect" if request["grant"].is_object() => IPC_GRANT_CONNECT_TIMEOUT,
@@ -788,6 +791,17 @@ pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, pat
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
+}
+
+/// Executes a single contact/directory photo fetch through the provider transport
+/// under the account lifecycle lock so concurrent account removal never races.
+pub(crate) fn provider_contact_photo(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let lock = account_lock(&s.root, account);
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    let Some(config) = s.try_config(account)? else {
+        return Ok(json!({"noPhoto":true}));
+    };
+    call(s, &config, req)
 }
 fn required(v: &Value, path: &str) -> Result<String> {
     let s = val(v, path);
@@ -2205,6 +2219,26 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             s.change_folders(account, Some(&event["folders"]), None)?;
             junk = s.junk_folder(account)?;
             meta = s.sync_meta(account);
+        } else if let Some(list) = event["providerAliases"].as_array() {
+            let aliases: Vec<String> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let fetched_at = event["providerAliasesFetchedAt"].as_i64();
+            let _ = s.set_provider_aliases(account, &aliases, fetched_at);
+            meta = s.sync_meta(account);
+        } else if let Some(list) = event["providerAliasesMerge"].as_array() {
+            let aliases: Vec<String> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let fetched_at = event["providerAliasesFetchedAt"].as_i64();
+            let _ = s.merge_provider_aliases(account, &aliases, fetched_at);
+            meta = s.sync_meta(account);
+        } else if let Some(attempted_at) = event["providerAliasesAttemptedAt"].as_i64() {
+            let _ = s.note_provider_aliases_attempt(account, attempted_at);
         } else if let Some(list) = event["masterCategories"].as_array() {
             let cats: Vec<crate::categories::Category> = list
                 .iter()
@@ -3996,6 +4030,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             s.set_signature(account, &signature)?;
             return Ok(json!({"ok":true,"signature":signature}));
         }
+        "aliases" => {
+            let aliases: Vec<String> = b["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let (saved, version) = s.set_aliases_versioned(account, &aliases)?;
+            return Ok(json!({"ok":true,"aliases":saved,"version":version}));
+        }
         // The blocked and safe senders lists, from the account's settings.
         "junk-senders" => {
             let senders = if b["blocked"].is_array() || b["safe"].is_array() {
@@ -4256,6 +4301,25 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if op == "remove-item" {
                 s.remove(account, &kind, &id)?;
             } else {
+                if kind == "people" {
+                    // Preserve or apply local contact photo without altering Graph payloads.
+                    if let Some(photo) = b.get("photoPng") {
+                        if let Some(s_val) = photo.as_str().filter(|p| !p.is_empty()) {
+                            v["photoPng"] = json!(s_val);
+                        } else if let Some(obj) = v.as_object_mut() {
+                            obj.remove("photoPng");
+                        }
+                    } else if let Some(cid) = b["id"].as_str().filter(|s| !s.is_empty()) {
+                        if let Ok(existing) = s.record(account, "people", cid) {
+                            if let Some(p) = existing["photoPng"].as_str().filter(|p| !p.is_empty()) {
+                                v["photoPng"] = json!(p);
+                            }
+                            if let Some(vc) = existing["vcard"].as_str().filter(|p| !p.is_empty()) {
+                                v["vcard"] = json!(vc);
+                            }
+                        }
+                    }
+                }
                 s.save_item(account, &kind, v)?;
             }
         }
@@ -4389,7 +4453,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let revision = draft["revision"].clone();
             if op == "draft" {
                 if config["provider"] == "proton-native" {
-                    let saved = match call(s, &config, json!({"op":"draft","body":draft})) {
+                    let mut outbound = draft.clone();
+                    if let Some(obj) = outbound.as_object_mut() {
+                        obj.remove("avatarProvenance");
+                    }
+                    let saved = match call(s, &config, json!({"op":"draft","body":outbound})) {
                         Ok(v) => v,
                         Err(e) => {
                             return Ok(
@@ -4408,10 +4476,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let result = if local {
                 json!({"ok":true})
             } else {
+                let mut outbound = draft.clone();
+                if let Some(obj) = outbound.as_object_mut() {
+                    obj.remove("avatarProvenance");
+                }
                 match Transport::open(
                     s,
                     &config,
-                    json!({"op":"send","body":draft,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
+                    json!({"op":"send","body":outbound,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
                 ) {
                     Ok(mut t) => t
                         .read()

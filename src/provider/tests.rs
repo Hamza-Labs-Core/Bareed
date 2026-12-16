@@ -830,8 +830,8 @@ fn imap_connect_lists_folders_with_roles() {
     let folders = &events[0]["account"]["folders"];
     assert_eq!(
         folders,
-        &json!([{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"},
-                {"id":"Junk","name":"Junk","role":"junk","synthetic":true}])
+        &json!([{"id":"INBOX","name":"INBOX","role":"inbox","roleSource":"server"},{"id":"Archive","name":"Archive","role":"archive","roleSource":"server"},
+                {"id":"Junk","name":"Junk","role":"junk","roleSource":"name","synthetic":true}])
     );
 }
 
@@ -1561,17 +1561,17 @@ fn imap_junk_folder_is_the_special_use_one_else_a_top_level_one_named_junk_or_sp
     let named = connect(&[r#"(\HasNoChildren) "/" "Projects/Spam""#, r#"(\HasNoChildren) "/" "INBOX/Spam""#, r#"(\HasNoChildren) "/" "Junk""#], None);
     assert_eq!(role(&named, "Projects/Spam"), "");
     assert_eq!(role(&named, "INBOX/Spam"), "");
-    assert_eq!(junk(&named), [json!({"id":"Junk","name":"Junk","role":"junk"})]);
+    assert_eq!(junk(&named), [json!({"id":"Junk","name":"Junk","role":"junk","roleSource":"name"})]);
     // Only nested ones: none is Junk; Bareed names one to create when needed.
     let nested = connect(&[r#"(\HasNoChildren) "/" "Projects/Spam""#], None);
     assert_eq!(role(&nested, "Projects/Spam"), "");
-    assert_eq!(junk(&nested), [json!({"id":"Junk","name":"Junk","role":"junk","synthetic":true})]);
+    assert_eq!(junk(&nested), [json!({"id":"Junk","name":"Junk","role":"junk","roleSource":"name","synthetic":true})]);
     // Where the personal namespace is "INBOX.", Junk sits right under it.
     let dotted = connect(&[r#"(\HasNoChildren) "." "INBOX.Projects.Spam""#, r#"(\HasNoChildren) "." "INBOX.Spam""#], Some(("INBOX.", ".")));
     assert_eq!(role(&dotted, "INBOX.Projects.Spam"), "");
     assert_eq!(role(&dotted, "INBOX.Spam"), "junk");
     let missing = connect(&[r#"(\HasNoChildren) "." "INBOX.Projects.Spam""#], Some(("INBOX.", ".")));
-    assert_eq!(junk(&missing), [json!({"id":"INBOX.Junk","name":"INBOX.Junk","role":"junk","synthetic":true})]);
+    assert_eq!(junk(&missing), [json!({"id":"INBOX.Junk","name":"INBOX.Junk","role":"junk","roleSource":"name","synthetic":true})]);
 }
 
 #[test]
@@ -2035,7 +2035,7 @@ fn graph_maps_junkemail_and_junk_actions_move_then_report() {
     });
     let g = graph::Graph::new("live", &test_env(&url));
     let folders = g.folders().unwrap();
-    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk","verified":true}));
+    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk","roleSource":"provider","verified":true}));
     log.lock().unwrap().clear();
     let (events, result) = run_with(
         json!({"op":"queue","config":outlook(&url, &url)}),
