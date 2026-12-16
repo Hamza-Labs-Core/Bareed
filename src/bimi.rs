@@ -13568,7 +13568,7 @@ mod tests {
             "reading pane must clear logo when folder becomes Junk"
         );
         {
-            let mc = worker.message_cache.lock().unwrap();
+            let mut mc = worker.message_cache.lock().unwrap();
             let neg = mc
                 .get(&(acct.into(), "m-rec".into()))
                 .expect("junk probe must cache negative entry");
