@@ -388,7 +388,7 @@ impl Workspace {
         if !before.is_object() || locked(&before) {
             return Ok(None);
         }
-        let change = match action {
+        match action {
             "Toggle" => {
                 let single_active = self
                     .server
@@ -424,23 +424,20 @@ impl Workspace {
                         Some(token),
                     )));
                 }
-                return Ok(Some(self.track_server_job(
+                Ok(Some(self.track_server_job(
                     account,
                     json!({"kind":"toggle","enabled":turning_on,"before":before}),
                     None,
-                )));
+                )))
             }
             "Move up" | "Move down" => {
-                return self.move_rule(&row, if action == "Move up" { -1 } else { 1 })
+                self.move_rule(&row, if action == "Move up" { -1 } else { 1 })
             }
-            "Test rule" => {
-                return Ok(Some(
-                    json!({"op":"rule-preview","account":account,"body":before}),
-                ))
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(job(account, change)))
+            "Test rule" => Ok(Some(
+                json!({"op":"rule-preview","account":account,"body":before}),
+            )),
+            _ => Ok(None),
+        }
     }
     fn move_rule(&self, row: &Entry, delta: isize) -> Result<Option<Value>> {
         let Some((_, data)) = self.server.cache.get(&row.folder) else {

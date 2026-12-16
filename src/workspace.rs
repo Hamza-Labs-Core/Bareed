@@ -11704,12 +11704,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         };
         // Background completion must NOT clear busy.
         v.ui.set_busy(true);
+        let (view, form) = (v.w.view_version, v.w.form_version);
         let _ = crate::complete_server_rules_job(
             &mut v.w,
             &v.ui,
             "a",
-            v.w.view_version,
-            v.w.form_version,
+            view,
+            form,
             Some(&bg_op),
             Ok(payload.clone()),
         );
@@ -11718,12 +11719,13 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "complete_server_rules_job must NOT clear busy for background refresh"
         );
         // Foreground completion MUST clear busy.
+        let (view, form) = (v.w.view_version, v.w.form_version);
         let _ = crate::complete_server_rules_job(
             &mut v.w,
             &v.ui,
             "a",
-            v.w.view_version,
-            v.w.form_version,
+            view,
+            form,
             Some(&fg_op),
             Ok(payload),
         );
