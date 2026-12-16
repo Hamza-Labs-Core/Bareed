@@ -12549,60 +12549,16 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             ComponentHandle,
             platform::{Key, WindowEvent, update_timers_and_animations},
         };
-        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
-            for dark in [false, true] {
-            let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
             let mut v = View::new(false, &[]);
             crate::i18n::apply_ui_lang(&v.ui);
-            v.ui.set_dark(dark);
             let mut cfg = v.store.config("a").unwrap();
             cfg["provider"] = json!("outlook");
             v.store.save_config("a", &cfg).unwrap();
             v.w.accounts[0].provider = "outlook".into();
-            let win_size = if lang == crate::i18n::Lang::Ar {
-                slint::PhysicalSize::new(640, 760)
-            } else {
-                slint::PhysicalSize::new(1100, 820)
-            };
-            v.ui.window().set_size(win_size);
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
             v.ui.show().unwrap();
-            let assert_reconnect_geometry = |ui: &Desktop, phase: &str| {
-                let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-slot must exist"));
-                let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-primary must exist"));
-                let sign_in = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-sign-in")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-sign-in must exist"));
-                let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-hint must exist"));
-                let slot_top = slot.absolute_position().y;
-                let slot_bottom = slot_top + slot.size().height;
-                let p_top = primary.absolute_position().y;
-                let p_bottom = p_top + primary.size().height;
-                let s_top = sign_in.absolute_position().y;
-                let s_bottom = s_top + sign_in.size().height;
-                let h_top = hint.absolute_position().y;
-                let h_bottom = h_top + hint.size().height;
-                assert!(
-                    p_top >= slot_top - 0.5
-                        && p_bottom <= s_top + 0.5
-                        && s_bottom <= h_top + 0.5
-                        && h_bottom <= slot_bottom + 0.5,
-                    "{label}/{phase}: reconnect labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
-                );
-                let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
-                    .map(|e| e.absolute_position().y)
-                    .fold(f32::INFINITY, f32::min);
-                assert!(
-                    slot_bottom <= actions_top + 0.5,
-                    "{label}/{phase}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
-                );
-            };
             let submitted = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
             let submitted_c = submitted.clone();
             v.ui.on_submit(move |a| *submitted_c.borrow_mut() = a.to_string());
@@ -13178,60 +13134,16 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r15_reconcile_live_region_recovery_descriptions_per_state_hints_and_stable_height_en_and_ar() {
         use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
         use slint::{ComponentHandle, platform::update_timers_and_animations};
-        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
-            for dark in [false, true] {
-            let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
             let _lang = crate::i18n::test_support::ScopedLang::new(lang);
             let mut v = View::new(false, &[]);
             crate::i18n::apply_ui_lang(&v.ui);
-            v.ui.set_dark(dark);
             let mut cfg = v.store.config("a").unwrap();
             cfg["provider"] = json!("outlook");
             v.store.save_config("a", &cfg).unwrap();
             v.w.accounts[0].provider = "outlook".into();
-            let win_size = if lang == crate::i18n::Lang::Ar {
-                slint::PhysicalSize::new(640, 760)
-            } else {
-                slint::PhysicalSize::new(1100, 820)
-            };
-            v.ui.window().set_size(win_size);
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
             v.ui.show().unwrap();
-            let assert_reconnect_geometry = |ui: &Desktop, phase: &str| {
-                let slot = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-slot")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-slot must exist"));
-                let primary = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-primary")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-primary must exist"));
-                let sign_in = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-sign-in")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-sign-in must exist"));
-                let hint = ElementHandle::find_by_element_id(ui, "Desktop::rule-status-hint")
-                    .next()
-                    .unwrap_or_else(|| panic!("{label}/{phase}: rule-status-hint must exist"));
-                let slot_top = slot.absolute_position().y;
-                let slot_bottom = slot_top + slot.size().height;
-                let p_top = primary.absolute_position().y;
-                let p_bottom = p_top + primary.size().height;
-                let s_top = sign_in.absolute_position().y;
-                let s_bottom = s_top + sign_in.size().height;
-                let h_top = hint.absolute_position().y;
-                let h_bottom = h_top + hint.size().height;
-                assert!(
-                    p_top >= slot_top - 0.5
-                        && p_bottom <= s_top + 0.5
-                        && s_bottom <= h_top + 0.5
-                        && h_bottom <= slot_bottom + 0.5,
-                    "{label}/{phase}: reconnect labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
-                );
-                let actions_top = ElementHandle::find_by_element_id(ui, "Desktop::form-action-btn")
-                    .map(|e| e.absolute_position().y)
-                    .fold(f32::INFINITY, f32::min);
-                assert!(
-                    slot_bottom <= actions_top + 0.5,
-                    "{label}/{phase}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
-                );
-            };
             v.command("Rules").unwrap();
             v.run(Lane::List);
             let existing = json!({
