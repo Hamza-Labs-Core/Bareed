@@ -6,6 +6,21 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twenty-seventh review
+
+Both reviewers said FIX on `9ed0305`, whose run 49836746970 was green on all three systems, with three findings left. Nothing under `website/` and nothing in `src/provider/oauth.rs` differs from `main`.
+
+| Finding | What was wrong | Change | Test |
+|---|---|---|---|
+| 1. A rule that paints | `<hr>` makes a painted box and did not tell the links before it, as a picture and every other element do. Pulled over a link, or moved over one by the margin of the box before it, it left the link unmarked, and neither the widths tried nor the pane looked | The rule tells them when it paints. Its end tag, which closes nothing, is passed over before a style is made for it | `twenty_seventh_1_a_rule_that_is_pulled_or_moved_over_a_link_covers_it`: pulled, moved, and the same rule with nothing pulled |
+| 2. A size the picture may still change | A width as a share with a width in the tag was taken for known, and so was a pulled picture whose tag says both sides while its style leaves one to the picture. The layout puts the picture's own size in the place of what the tag says once it has come | One `known_size` for both: the style says the width and the height in pixels. With both said the layout asks the picture nothing, whatever `max-width` or `min-width` then do, for those are measured against the room and not the picture. A picture in a pulled box, or after a pull, that is not of known size keeps every link marked | `twenty_seventh_2_a_picture_whose_style_leaves_a_side_to_it_is_of_unknown_room`: a share with a width of ten in the tag, a pulled picture with `height:auto`, the same after a pull not its own, and one with both sides said that stays cleared. The control of `twenty_sixth_4` now says both in its style |
+| 3. Letters in a line that does not hold them | With `line-height:0px` the letters of a box are drawn around a line of no height, half of them over the line before, and no margin says so. Nothing was marked, and the box of such text has no height to be held against a link | Text shown in lines under four fifths of its size is taken as a pull: from there on, what paints is held against the links before it. Such text is held by where its letters are drawn and not by the room of its lines. Text of no size, as a spacer and a hidden opening line have it, shows nothing and is passed over before this | `twenty_seventh_3_letters_in_lines_too_close_to_hold_them_cover_the_link_before_them`: a line of no height, a line that holds the letters, and spacers of no size |
+
+### Limits that are known and stay
+
+- A picture with its size in its tag only, or one side in its style, is of unknown room. In a message with a pull anywhere before it, the links before it stay marked.
+- A line height set small on a cell and handed down to larger text in it counts as a pull, and costs the message the five layouts.
+
 ## Twenty-sixth review
 
 Both reviewers said FIX on `1fadce6`, the merge of `main` at v0.6.39, whose run 49821709056 was green on all three systems. Nothing under `website/` and nothing in `src/provider/oauth.rs` differs from `main`.

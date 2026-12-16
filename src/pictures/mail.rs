@@ -354,6 +354,18 @@ pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
     Document::read(html).map(|doc| doc.anchors().to_vec())
 }
 
+/// The picture says in its style how wide and how high it is, in pixels,
+/// so that nothing of its room follows from the picture itself. A height
+/// or a width of nothing is not said: the picture, or the sign that it
+/// failed, takes its own. A width that is a share of the room is no width
+/// where a table, a float or a box in a line asks the picture how wide it
+/// would be. What its tag says is a guess until the picture has come, and
+/// the picture's own size then takes its place wherever the style leaves
+/// one of the two to it.
+fn known_size(style: &Style) -> bool {
+    matches!(style.width, tree::Len::Px(w) if w > 0.) && matches!(style.height, tree::Len::Px(h) if h > 0.)
+}
+
 /// The widths a page is laid out at to learn what lies over its links. A
 /// reader's pane is as wide as the reader made it, which nobody who wrote
 /// the message knows: these stand for narrow, middling and wide panes.
@@ -384,10 +396,9 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
     // A pulled picture that does not say both how wide and how high it
     // is can be any shape once it has come, and nothing laid out here
     // says where it will reach. Every link it could lie over stays marked.
-    let shapeless = leaves.iter().any(|leaf| {
-        let (w, h) = leaf.style.declared();
-        !leaf.src.is_empty() && !leaf.style.is_backdrop && (leaf.style.drawn_out || leaf.style.shifted) && !speck(&leaf.style) && (w <= 0. || h <= 0.)
-    });
+    let shapeless = leaves
+        .iter()
+        .any(|leaf| !leaf.src.is_empty() && !leaf.style.is_backdrop && (leaf.style.drawn_out || leaf.style.shifted) && !speck(&leaf.style) && !known_size(&leaf.style));
     if shapeless || unsettled(tree, leaves) {
         return;
     }
@@ -420,9 +431,8 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
 /// box. Laid out here it takes no room, or the room its attributes guess;
 /// loaded, it pushes the pulled box as far as it is high, which may be
 /// onto the link. Where the box lands is then not known, and the links
-/// stay marked. A picture knows its room when its height is written in
-/// pixels and its width in pixels, or as a share with the width also said
-/// in its tag: nothing of it then follows from the picture itself.
+/// stay marked. A picture knows its room when its style says its width
+/// and its height in pixels: see [`known_size`].
 ///
 /// A picture before the link pushes the link as far as it pushes the
 /// box, and settles nothing, unless the link stands beside it and not
@@ -495,16 +505,7 @@ fn unsettled(tree: &tree::Tree, leaves: &[tree::Leaf]) -> bool {
                     // A picture that only comes after a pull is laid out
                     // where the page puts it, and pushes what is after it.
                     if !s.drawn_out && !leaf.src.is_empty() && !speck(s) {
-                        // A height or a width of nothing is not said: the
-                        // picture, or the sign that it failed, takes its own.
-                        // A width that is a share of the room is a width
-                        // only where the room is known without the picture:
-                        // a table, a float and a box in a line ask the
-                        // picture how wide it would be, and it says what
-                        // its attribute says, or what it is once it has come.
-                        let known = matches!(s.height, tree::Len::Px(h) if h > 0.)
-                            && (matches!(s.width, tree::Len::Px(w) if w > 0.) || (matches!(s.width, tree::Len::Pct(share) if share > 0.) && s.attr_w > 0.));
-                        if !known {
+                        if !known_size(s) {
                             order.loose.push(order.at);
                             // In a line, or floated: beside what is next to it.
                             aside |= s.float != 0 || s.display == tree::Display::Inline;
@@ -612,19 +613,24 @@ fn covered(
         .items
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
-            (item.style.drawn_out || item.style.shifted)
-                && item.w > 0.
-                && item.h > 0.
-                && match item.kind {
-                    Kind::Paint => item.style.own_bg.is_some() || item.style.backdrop > 0 || item.border.iter().any(|b| *b > 0.),
-                    Kind::Text | Kind::Image => true,
-                    Kind::Marker => false,
-                }
-        })
-        .map(|(at, item)| {
+        .filter_map(|(at, item)| {
+            if !(item.style.drawn_out || item.style.shifted) {
+                return None;
+            }
+            // Letters in lines too close to hold them are where they are
+            // drawn, and not in the room of their lines, which may be none.
+            let inked = item.kind == Kind::Text && item.style.cramped() && item.ink[2] > 0. && item.ink[3] > 0.;
+            let [x, y, w, h] = if inked { item.ink } else { [item.x, item.y, item.w, item.h] };
+            let paints = match item.kind {
+                Kind::Paint => item.style.own_bg.is_some() || item.style.backdrop > 0 || item.border.iter().any(|b| *b > 0.),
+                Kind::Text | Kind::Image => true,
+                Kind::Marker => false,
+            };
+            if !(paints && w > 0. && h > 0.) {
+                return None;
+            }
             let slack = if item.style.drawn_out { slack } else { slack.min(-OVER) };
-            (at, [item.x - slack, item.y - slack, item.w + 2. * slack, item.h + 2. * slack])
+            Some((at, [x - slack, y - slack, w + 2. * slack, h + 2. * slack]))
         })
         .collect();
     // Too many to hold against each other: every link drawn is covered.
@@ -5501,10 +5507,11 @@ mod twenty_sixth {
         assert!(links[0].pulled, "the parser marks the link");
         assert!(links[0].overlapped, "a picture that says a share for its width cleared the link");
         assert_eq!(found(&html), warned());
-        // Its width said in the tag, nothing of its room follows from
-        // the picture: the box is from 120 to 220, a hundred above the link.
-        let html = beside(r#"<img src="https://cdn.x.io/wide.png" width="100" style="display:block;width:100%;height:10px">"#);
-        assert!(!anchors(&html).unwrap()[0].overlapped, "a picture that says its width in its tag kept the link marked");
+        // Its width said in pixels in its style, nothing of its room
+        // follows from the picture: the box is from 120 to 220, a hundred
+        // above the link.
+        let html = beside(r#"<img src="https://cdn.x.io/wide.png" style="display:block;width:100px;height:10px">"#);
+        assert!(!anchors(&html).unwrap()[0].overlapped, "a picture that says its width and its height kept the link marked");
     }
 
     /// Space before the first words of a preformatted run gave the run
@@ -5516,5 +5523,114 @@ mod twenty_sixth {
         assert_eq!(leaves.len(), 1);
         assert!(!leaves[0].link.is_empty() && leaves[0].style.undecorated, "{:?}", leaves[0].label);
         assert!(leaves[0].native(), "the link is not one the reader can follow as a whole");
+    }
+}
+
+#[cfg(test)]
+mod twenty_seventh {
+    use super::twentieth::ready;
+    use super::twenty_first::found;
+    use super::*;
+
+    const LINK: &str = r##"href="https://evil.x.io/" style="color:#000000;text-decoration:none""##;
+
+    fn warned() -> Option<(String, String)> {
+        Some(("bank-example.com".to_owned(), "evil.x.io".to_owned()))
+    }
+
+    fn line() -> String {
+        format!(r##"<div style="font-size:16px;line-height:20px"><a {LINK}>www.bank-example.com.x.io</a></div>"##)
+    }
+
+    /// A rule paints as a box does, and was not told to the links before
+    /// it: pulled over one, or moved over one by the margin of the box
+    /// before it, it left the link unmarked.
+    #[test]
+    fn twenty_seventh_1_a_rule_that_is_pulled_or_moved_over_a_link_covers_it() {
+        ready();
+        let line = line();
+        let rule = |margin: &str| format!(r##"<hr style="margin:{margin};height:20px;border:0;background:#ffffff">"##);
+        for (what, html) in [
+            ("a rule pulled up a line", format!("{line}{}", rule("-20px 0 0 0"))),
+            ("a rule after a box with a margin below nothing under it", format!(r##"{line}<div style="margin-bottom:-20px"></div>{}"##, rule("0"))),
+        ] {
+            let links = anchors(&html).unwrap();
+            assert!(links[0].pulled, "{what}: the parser does not mark the link");
+            assert!(links[0].overlapped, "{what}: the link was cleared");
+            assert_eq!(found(&html), warned(), "{what}");
+        }
+        // The same rule under the link, with nothing pulled.
+        let html = format!("{line}{}", rule("0"));
+        let links = anchors(&html).unwrap();
+        assert!(!links[0].pulled && !links[0].overlapped, "a rule under a link marked it");
+        assert_eq!(found(&html), None);
+    }
+
+    /// What the tag of a picture says of its size is a guess until the
+    /// picture has come: wherever the style leaves the width or the
+    /// height to the picture, the picture's own takes the place of it.
+    #[test]
+    fn twenty_seventh_2_a_picture_whose_style_leaves_a_side_to_it_is_of_unknown_room() {
+        ready();
+        let line = line();
+        let cover = r##"<div style="margin-top:-200px;width:400px;height:100px;background:#ffffff"></div>"##;
+        // As wide as its room, in a table, with a width of ten in its
+        // tag: come 5000 wide, it takes the room of the cell beside it.
+        let beside = |picture: &str| {
+            format!(
+                r##"<div style="height:300px"></div><table cellpadding="0" cellspacing="0"><tr><td valign="top">{picture}</td><td valign="top">{line}</td></tr></table>{cover}"##
+            )
+        };
+        let html = beside(r#"<img src="https://cdn.x.io/wide.png" width="10" style="display:block;width:100%;height:10px">"#);
+        let links = anchors(&html).unwrap();
+        assert!(links[0].pulled, "the parser marks the link");
+        assert!(links[0].overlapped, "a picture as wide as its room, with a width in its tag, cleared the link");
+        assert_eq!(found(&html), warned());
+        // A hundred wide and ten high by its tag, a hundred wide and as
+        // high as it likes by its style, and pulled up thirty: come 200
+        // high, it is over what its tag kept it from.
+        let pulled = |how: &str| {
+            format!(
+                r##"{line}<p>One</p><p>Two</p><p>Three</p><img src="https://cdn.x.io/tall.png" width="100" height="10" style="display:block;margin-top:-30px;{how}">"##
+            )
+        };
+        let html = pulled("width:100px;height:auto");
+        assert!(anchors(&html).unwrap()[0].overlapped, "a pulled picture whose height is left to it cleared the link");
+        assert_eq!(found(&html), warned());
+        // The same after a pull that is not its own.
+        let html = format!(
+            r##"{line}<p>One</p><p>Two</p><p>Three</p><div style="margin-bottom:-2px;height:2px"></div><img src="https://cdn.x.io/tall.png" width="100" height="10" style="display:block;width:100px;height:auto">"##
+        );
+        assert!(anchors(&html).unwrap()[0].overlapped, "a picture after a pull whose height is left to it cleared the link");
+        // Both said in its style, it is where it will be: three paragraphs under the link.
+        let html = pulled("width:100px;height:10px");
+        let links = anchors(&html).unwrap();
+        assert!(links[0].pulled, "the parser marks the link");
+        assert!(!links[0].overlapped, "a pulled picture of known room, three paragraphs down, kept the link marked");
+        assert_eq!(found(&html), None);
+    }
+
+    /// Letters in a line of no height are drawn over the line before
+    /// them, with no margin below nothing anywhere in the message.
+    #[test]
+    fn twenty_seventh_3_letters_in_lines_too_close_to_hold_them_cover_the_link_before_them() {
+        ready();
+        let line = line();
+        let over = |leading: &str| format!(r##"{line}<div style="height:1px;font-size:24px;line-height:{leading};color:#ffffff">MMMMMMMMMMMMMMMM</div>"##);
+        let html = over("0px");
+        let links = anchors(&html).unwrap();
+        assert!(links[0].pulled, "the parser does not mark the link");
+        assert!(links[0].overlapped, "letters drawn over the link cleared it");
+        assert_eq!(found(&html), warned());
+        // In a line that holds them they are under the link, and nothing is marked.
+        let html = over("28px");
+        let links = anchors(&html).unwrap();
+        assert!(!links[0].pulled && !links[0].overlapped, "letters in a line of their own marked the link before them");
+        assert_eq!(found(&html), None);
+        // Text of no size in a line of no height, as a spacer or a hidden
+        // opening line has it, is nothing drawn: it marks nothing.
+        let html = format!(r##"<div style="font-size:0;line-height:0">Opening words</div>{line}<table><tr><td style="font-size:0;line-height:0">&nbsp;</td></tr></table><div style="background:#eeeeee;height:20px"></div>"##);
+        let links = anchors(&html).unwrap();
+        assert!(!links[0].pulled && !links[0].overlapped, "a spacer of no size marked the link");
     }
 }

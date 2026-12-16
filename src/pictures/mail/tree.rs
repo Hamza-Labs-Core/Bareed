@@ -1374,6 +1374,8 @@ const SMALL: f32 = 9.;
 /// smaller pull, and the pull of a box on those after it, counts too, by
 /// what the layout then finds lying over a link: see [`Style::shifted`].
 const PULL: f32 = -3.;
+/// A line under this share of the size of its letters does not hold them.
+const CRAMPED: f32 = 0.8;
 impl Style {
     /// Fonts of signs: their letters are not drawn as letters. Only the
     /// font asked for first counts: `Segoe UI Symbol` at the end of a list
@@ -1395,6 +1397,16 @@ impl Style {
             || self.tracking < 0.
             || self.symbols()
             || self.bg.is_some_and(|bg| contrast(self.fg.unwrap_or(0), bg) < FAINT)
+    }
+
+    /// The lines of this text are set closer than its letters are high:
+    /// the letters are drawn out of their line, over the line before.
+    pub(crate) fn cramped(&self) -> bool {
+        match self.leading {
+            Leading::Px(p) => p < self.size * CRAMPED,
+            Leading::Factor(f) => f < CRAMPED,
+            Leading::Normal => false,
+        }
     }
 
     /// A margin pulls this box over what is beside it.
@@ -1713,10 +1725,19 @@ impl Flow {
     fn push(&mut self, token: Token) -> Option<()> {
         match token {
             Token::CharacterTokens(t) => {
-                let style = self.current();
+                let mut style = self.current();
                 // Text of no size shows nothing and takes no room.
                 if style.hidden || style.size <= 0. {
                     return Some(());
+                }
+                // Letters in lines too close to hold them are drawn over
+                // the line before, with no margin that says so: they are
+                // held against the links before them as what comes after
+                // a pull is.
+                if !self.dirs.pulling && style.cramped() && t.chars().any(shows) {
+                    self.dirs.pulling = true;
+                    self.pulled_first();
+                    style.shifted = true;
                 }
                 // Words inside an anchor are that anchor's own.
                 if self.anchor > 0 && t.chars().any(shows) {
@@ -1864,8 +1885,15 @@ impl Flow {
                     self.line_break()?;
                 } else if name == "hr" {
                     // A rule has no end tag and no content.
+                    if tag.kind != StartTag {
+                        return Some(());
+                    }
                     let style = self.styled(&tag);
-                    if tag.kind == StartTag && !style.hidden {
+                    if !style.hidden {
+                        // A rule paints as any box does, wherever it is pulled.
+                        if style.paints() {
+                            self.painted(&style);
+                        }
                         self.flush(None)?;
                         self.boxes += 1;
                         self.spacers += 1;
@@ -2033,19 +2061,29 @@ impl Flow {
         let before = self.dirs.pulling;
         let style = self.current().child(tag, &mut self.dirs);
         if self.dirs.pulling && !before {
-            let mut paints = false;
-            for open in &mut self.stack {
-                open.style.shifted = true;
-                paints |= !open.style.hidden && open.style.paints();
-            }
-            if paints {
-                for anchor in self.said.iter_mut().skip(self.under) {
-                    anchor.overlapped = true;
-                }
-                self.under = self.said.len();
-            }
+            self.pulled_first();
         }
         style
+    }
+
+    /// The first thing of the page that moves what is laid out out of its
+    /// place has been met: every box that is open may be moved by it.
+    fn pulled_first(&mut self) {
+        let mut paints = false;
+        for open in &mut self.stack {
+            open.style.shifted = true;
+            paints |= !open.style.hidden && open.style.paints();
+        }
+        self.body.shifted = true;
+        if let Some(run) = &mut self.run {
+            run.shifted = true;
+        }
+        if paints {
+            for anchor in self.said.iter_mut().skip(self.under) {
+                anchor.overlapped = true;
+            }
+            self.under = self.said.len();
+        }
     }
 
     /// Words of the link that is open are in the run.
