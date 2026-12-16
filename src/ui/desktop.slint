@@ -2247,6 +2247,9 @@ export component Desktop inherits Window {
                                 message: @tr("This message was identified as junk. Pictures and links are disabled.");
                                 stack: true;
                                 init => { root.picture-bar-height = self.height; }
+                                changed height => {
+                                    if (root.junk-message || (root.blocked-pictures && root.picture-block-reason == "junk")) { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: @tr("Not junk");
                                 action1-hint: @tr("Move this message out of Junk to Inbox");
@@ -2258,6 +2261,9 @@ export component Desktop inherits Window {
                                 message: @tr("This sender is blocked. Pictures were blocked to help protect your privacy.");
                                 stack: true;
                                 init => { root.picture-bar-height = self.height; }
+                                changed height => {
+                                    if (!root.junk-message && root.blocked-pictures && root.picture-block-reason == "blocked-sender") { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: root.known-sender ? @tr("Unblock sender") : "";
                                 action1-hint: root.picture-sender != ""
@@ -2331,6 +2337,21 @@ export component Desktop inherits Window {
                                 }
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
+                                // How much stands above the message in the pane: its heading and
+                                // its bars, with the gaps between them. When that changes while the
+                                // reader is in the message, the pane scrolls by as much, so that a
+                                // bar that comes, goes or changes its height moves nothing in view.
+                                property <length> above: self.absolute-position.y - reading.absolute-position.y - reading.content-y;
+                                property <length> was-above;
+                                init => { self.was-above = self.above; }
+                                changed above => {
+                                    if (abs((self.above - self.was-above) / 1px) > 0.5) {
+                                        if (-reading.content-y - self.was-above > 0px) {
+                                            reading.content-y = min(0px, reading.content-y - (self.above - self.was-above));
+                                        }
+                                        self.was-above = self.above;
+                                    }
+                                }
                                 for block in root.body-blocks: VerticalLayout {
                                     if block.doc > 0: MailCanvas {
                                         page:block.page; junk-message:root.junk-message;

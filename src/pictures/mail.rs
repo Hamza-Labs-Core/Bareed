@@ -414,10 +414,6 @@ struct Down {
 const TWICE: std::time::Duration = std::time::Duration::from_millis(500);
 /// The pointer may shake this far during a click.
 const SLOP: f32 = 4.;
-/// The room the picture bar leaves, and the gap under it.
-const STRIP: f32 = 45.;
-/// How high that bar is when it says one line.
-const BAR: f32 = 30.;
 
 /// A layout that takes long is not started again for every pixel of a
 /// drag: the pane rests for a few times what the last one took, and then
@@ -668,18 +664,10 @@ pub(crate) fn wire(ui: &crate::Desktop) {
         // scrolled past it. The pane scrolls by as much in the same
         // update, so nothing in view moves.
         if offset > 0. && ui.get_picture_room() {
+            // The window scrolls the pane by as much as what stands above
+            // the message changes, whatever that is: the room given back
+            // here, or a bar that comes or goes later.
             ui.set_picture_room(false);
-            // The bar may have said more than one line: the room is as
-            // high as the bar was, and so is what the pane gives back.
-            let bar = ui.get_picture_bar_height();
-            let high = if bar > 0. { bar } else { BAR };
-            if ui.get_failed_pictures() && !ui.get_junk_message() {
-                // The bar that offers to retry stands in that room, and
-                // stays: only what it does not fill is given back.
-                shift(&ui, -(high - ui.get_retry_bar_height()).max(0.));
-            } else {
-                shift(&ui, -(STRIP - BAR + high));
-            }
         }
         // A selection is painted for what is in view, and follows the view.
         if selecting {
@@ -2303,6 +2291,9 @@ mod shown {
             "font-family:Webdings",
             "font-family:'Zapf Dingbats', serif",
             "font-family:wingdings",
+            "font-family:'MT Extra'",
+            "font-family:Bookshelf Symbol 7",
+            "font-family:MS Reference Specialty, Arial",
             "color:#f4f4f4;background-color:#ffffff",
         ] {
             let html = format!(r##"<table><tr><td style="font-size:16px"><a href="https://evil.x.io/" style="color:#000000">www.bank-example.com<span style="{look}">.x.io</span></a></td></tr></table>"##);
@@ -2323,7 +2314,7 @@ mod shown {
         i_slint_backend_testing::init_no_event_loop();
         SCREEN.with(|screen| screen.borrow_mut().width = 680.);
         let page = |after: &str| {
-            format!(r##"<table><tr><td style="font-size:16px;line-height:20px"><a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a>{after}</td></tr></table>"##)
+            format!(r##"<table><tr><td style="font-size:16px;line-height:20px">Visit <a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a>{after}</td></tr></table>"##)
         };
         let cover = r##"<span style="display:inline-block;margin-left:-40px;width:40px;height:20px;background-color:#ffffff"></span>"##;
         // The page does what the author asks: the box lies over the last letters of the link.
@@ -2345,9 +2336,33 @@ mod shown {
         let inside = r##"<a href="https://evil.x.io/">www.bank-example.com.x.io<span style="display:inline-block;margin:0 0 0 -3em;width:3em;height:1em;background:#ffffff"></span></a>"##;
         assert!(anchors(inside).unwrap()[0].overlapped);
         assert!(found(inside).is_some());
-        // And for a link that begins after something was pulled back over where it will be.
-        let before = r##"<span style="display:inline-block;margin-right:-60px;width:60px;height:20px;background:#ffffff"></span><a href="https://evil.x.io/">x.io.www.bank-example.com</a>"##;
-        assert!(anchors(before).unwrap()[0].overlapped);
+        // A link that begins after a pulled box is painted after it, and is not under it.
+        let before = r##"<span style="display:inline-block;margin-right:-60px;width:60px;height:20px;background:#ffffff"></span><a href="https://evil.x.io/">www.bank-example.com.x.io</a>"##;
+        assert!(!anchors(before).unwrap()[0].overlapped);
+        // Nor is a link far before it: only the one that said its last word near by.
+        let far = format!(r##"<p><a href="https://one.example.com/">www.one.example.com</a></p><p>{}</p><p><a href="https://two.example.com/">two</a>{cover}</p>"##, "word ".repeat(40));
+        let said = anchors(&far).unwrap();
+        assert_eq!((said[0].overlapped, said[1].overlapped), (false, true));
+        // Only the front of a name that belongs to another domain is a name of its own. Names
+        // that are all one domain, and addresses written out, are read as they stand.
+        for (href, words) in [
+            ("https://www.amazon.co.uk/", "www.amazon.co.uk"),
+            ("https://shop.example.co.uk/", "shop.example.co.uk"),
+            ("https://portal.example.com.sa/", "portal.example.com.sa"),
+            ("https://mail.google.com/", "mail.google.com"),
+            ("https://news.bbc.com/", "news.bbc.com"),
+            ("https://info.bank.com/", "info.bank.com"),
+            ("https://www.example.com/", "https://www.example.com"),
+            ("https://www.example.com/", "https://www.example.com/a.b.c/d.e.f?x=1.2.3"),
+            ("https://example.com/", "Version 1.2.3.4 at example.com"),
+        ] {
+            let html = format!(r#"<a href="{href}">{words}</a>{cover}"#);
+            assert!(anchors(&html).unwrap()[0].overlapped, "{words}");
+            assert_eq!(found(&html), None, "{words}");
+            assert_eq!(super::super::fronts_of_names(words), "", "{words}");
+        }
+        assert_eq!(super::super::fronts_of_names("www.bank-example.com.x.io"), "bank-example.com ");
+        assert_eq!(super::super::fronts_of_names("https://www.bank-example.com.x.io/login"), "bank-example.com ");
         // Nothing pulled: the link is read as it stands, and it names the site it leads to.
         let plain = page(r##"<span style="display:inline-block;width:40px;height:20px;background-color:#ffffff"></span>"##);
         assert!(!anchors(&plain).unwrap()[0].overlapped);

@@ -6,6 +6,30 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Sixteenth review
+
+Both reviewers said FIX on `68be9bf`. Its CI run, 49713768625, was not hung: it ended with two failing tests, both wrong tests (a link that is a whole run is not told as an item of kind 6; two buttons one over the other have no order from left to right). What changed, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| 1 | The ends of names read for a link beside a pulled box warned of honest mail | Only fronts are read, cut at or before where the registrable domain begins, from the host taken out of the word, each a name by the usual rules. A pulled box marks the link it is in and the last link within 120 letters, a box counting as 40; never a later link, which is painted over it | `mail::shown::fifteenth_08_*` (`.co.uk`, `.com.sa`, `news.bbc.com`, `info.bank.com`, written-out addresses, a far link, a later link) |
+| 2 | `has_anchor` was quadratic, and matched `href` anywhere in the tag | One pass of bytes for `<a`, then one pass of the HTML tokenizer for an `a` start tag with an `href` attribute | `pictures::tests::sixteenth_02_*` (negatives, and 20 MB of anchors that never end, within 20 s) |
+| 3 | A bar that came or went after the reader scrolled on moved the page | The window measures what stands above the message in the pane. When that changes while the reader is in the message, the pane scrolls by as much. The fixed give-back in Rust is gone: giving the room back is one such change | `sixteenth_03_*` (failure after scrolling, then a retry that succeeds), and the retry added to `fifteenth_03_*`; English and Arabic |
+| 4 | A box over part of a label (`www.bank-example.com-x.io`) is not read | Not fixed: see the limits | none |
+| 5 | The narrow-pane test did not require stacking | The bar is given its width by the test, 3 px over and under each of its two thresholds; arrangement, sizes, Tab, Shift+Tab, Enter and Space are checked | `tests::sixteenth_05_*` |
+| 6 | The junk and blocked-sender bars told their height once | Both have the `changed height` handler | none of its own |
+| 7 | More fonts of signs | `Bookshelf Symbol 7`, `MT Extra`, `MS Reference Specialty` | added to `mail::shown::fifteenth_02_*` |
+| 8 | Garay digits | U+10D40–10D49 are read as breaks | none of its own |
+| 9 | No test for a resting pointer | A link is brought under a pointer that rests on nothing: its tip is put | `sixteenth_09_a_new_page_under_a_resting_pointer_is_asked_what_is_under_it` |
+
+Limits, said plainly:
+
+- **Known bypass (item 4).** What a pulled box really covers is not measured. The link is read whole, and with the front of each name that belongs to another domain. A box over part of a label is not caught: `www.bank-example.com-x.io` with a box over `-x.io` reads as `www.bank-example.com` on screen and is checked as `bank-example.com-x.io`, which has no front. Catching it needs the glyphs of a link under a later opaque box to be found when the page is laid out, at the width it is shown at.
+- **Accepted trade-off.** Text between 1.6 and 2 to 1 against a known surface is taken as readable and parts nothing. At 2 to 1 an honest name in a pale brand colour (`#1bdbdb` on white, 1.72 to 1) would be parted and warned of.
+- Item 8: whether Unicode 16 gives the Garay digits class AN or R was not looked up. Their script runs from right to left, so they are a break in either case.
+- Item 5: the probe is a window of its own with no translations bundled. Its message and second action are given in Arabic by the test; its first action stays in English.
+- Item 2: a copy over 512 KiB that has `<a` in it is tokenized whole, once for each judging, to learn whether it has a link.
+
 ## Fifteenth review
 
 Both reviewers said FIX on `fed76cb`. What changed, and the test that fails without it:

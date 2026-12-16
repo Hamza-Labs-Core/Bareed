@@ -366,6 +366,14 @@ export component InfoBar inherits Rectangle {
     out property <length> icon-width: glyph.width;
     out property <length> message-x: msg.x;
     out property <length> message-width: msg.width;
+    // The top of each action: half way down the bar beside the message,
+    // or in rows of their own under it.
+    property <length> a2-pos-y: root.stacked ? root.height - 26px : (root.height - 22px) / 2;
+    property <length> a1-pos-y: root.a2-pos-y - (root.split ? 26px : 0px);
+    out property <length> action1-y: root.a1-pos-y;
+    out property <length> action2-y: root.a2-pos-y;
+    out property <bool> split-rows: root.split;
+    out property <length> message-height: msg.height;
     out property <length> action1-x: root.a1-pos-x;
     out property <length> action1-width: root.a1-w;
     out property <length> action2-x: root.a2-pos-x;
@@ -434,7 +442,7 @@ export component InfoBar inherits Rectangle {
         emphasized: root.emphasized;
         max-link-width: root.a1-w;
         width: root.a1-w;
-        y: root.stacked ? root.height - 4px - self.height - (root.split ? 26px : 0px) : (root.height - self.height) / 2;
+        y: root.a1-pos-y;
         x: root.a1-pos-x;
         trigger => { root.action1(); }
     }
@@ -444,7 +452,7 @@ export component InfoBar inherits Rectangle {
         emphasized: root.emphasized;
         max-link-width: root.a2-w;
         width: root.a2-w;
-        y: root.stacked ? root.height - 4px - self.height : (root.height - self.height) / 2;
+        y: root.a2-pos-y;
         x: root.a2-pos-x;
         trigger => { root.action2(); }
     }

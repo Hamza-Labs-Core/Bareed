@@ -8178,10 +8178,12 @@ mod view_tests {
         for _ in 0..3 {
             v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
         }
+        settled(&v);
         let scrolled = place_of(&v, "Row number 20");
         assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
         // What one notch scrolls, measured now that the strip is gone.
         v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        settled(&v);
         let fourth = place_of(&v, "Row number 20");
         let notch = scrolled - fourth;
         assert!(notch > 20., "a notch scrolls {notch}");
@@ -9108,6 +9110,45 @@ mod view_tests {
         assert_ne!(tips.get_message(), "https://other.example.test/terms", "the pointer's tip came back when its menu closed");
     }
 
+    /// A pointer that rests where nothing is, with no tip up, and a new
+    /// page that brings a link under it: what is under the pointer is
+    /// asked again, and the link's tip is put.
+    #[test]
+    fn sixteenth_09_a_new_page_under_a_resting_pointer_is_asked_what_is_under_it() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        // The link is in the middle of the page, wherever that is at the width of the page.
+        let html = r#"<table width="100%"><tr><td align="center" style="padding:12px 0;font-size:14px;line-height:20px">Read <a href="https://other.example.test/terms">the terms</a> now.</td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">No link in this line.</td></tr></table>"#;
+        let v = reading(html, (1200, 800));
+        wired(&v);
+        let wide = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().unwrap().size().width;
+        let place = |v: &View| {
+            let (origin, items) = canvas(v);
+            let link = items.iter().find(|i| i.kind == 6 && i.label == "the terms").expect("the link is on the page");
+            (origin, link.x, link.y, link.w, link.h)
+        };
+        // Where the link is on a narrow page, and on the page as it is now.
+        assert!(crate::pictures::mail::resize(&v.ui, 420.));
+        settled(&v);
+        let (_, x, y, w, h) = place(&v);
+        assert!(crate::pictures::mail::resize(&v.ui, wide));
+        settled(&v);
+        let (origin, now, ..) = place(&v);
+        assert!(now > x + w + 20., "the link is at {now} on the wide page and at {x} on the narrow one: too near, and the test tests nothing");
+        // The pointer rests where the link will be. Nothing is there now, and no tip is up.
+        let position = pointer(&v, origin, x + w / 2., y + h / 2.);
+        let tips = v.ui.global::<crate::Tips>();
+        moved_to(&v, position);
+        settled(&v);
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (0, ""));
+        // The narrow page comes under it. The pointer has not moved.
+        assert!(crate::pictures::mail::resize(&v.ui, 420.));
+        settled(&v);
+        let (_, again, ..) = place(&v);
+        assert!((again - x).abs() < 1., "the link is at {again} and was at {x}");
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (1, "https://other.example.test/terms"), "the new page was not asked what is under the pointer");
+    }
+
     /// The reader lays the message out once, and hands the check the links
     /// of that layout with the copy that has the pictures. The first frame
     /// already says what the check found.
@@ -9257,7 +9298,10 @@ mod view_tests {
             let labels: Vec<String> = links.iter().map(|l| l.accessible_label().unwrap_or_default().to_string()).collect();
             assert!(labels.iter().all(|l| !l.is_empty()) && labels[0] != labels[1], "{what}: {labels:?}");
             if !rtl {
-                assert_eq!(labels, ["Download pictures for this message".to_owned(), format!("Always allow pictures from {}", v.ui.get_picture_sender())]);
+                // In the order they are read when side by side; one over the other they are at one place across.
+                let mut said = labels.clone();
+                said.sort();
+                assert_eq!(said, [format!("Always allow pictures from {}", v.ui.get_picture_sender()), "Download pictures for this message".to_owned()]);
             }
             // The words are beside the buttons and not under them.
             let words = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &said)
@@ -9315,17 +9359,26 @@ mod view_tests {
     /// and what the pane gives back out of sight is as much.
     #[test]
     fn fourteenth_03_a_warning_of_several_lines_leaves_and_gives_back_the_room_it_took() {
-        room_of_a_wrapped_warning(false);
+        room_of_a_wrapped_warning(0);
     }
 
     /// The pictures are allowed and cannot be fetched: the bar that offers
     /// to try again stands in the room the warning left, and nothing moves.
     #[test]
     fn fifteenth_03_a_picture_that_fails_under_a_warning_of_several_lines_moves_nothing() {
-        room_of_a_wrapped_warning(true);
+        room_of_a_wrapped_warning(1);
     }
 
-    fn room_of_a_wrapped_warning(fails: bool) {
+    /// The reader has scrolled past the warning while the pictures were on
+    /// their way. They fail, and a bar comes above what is read; a second
+    /// try brings them, and the bar goes. Nothing in view moves either time.
+    #[test]
+    fn sixteenth_03_a_picture_that_fails_after_the_reader_scrolled_on_moves_nothing() {
+        room_of_a_wrapped_warning(2);
+    }
+
+    /// `fails`: 0 the pictures come, 1 they fail before the reader scrolls, 2 after.
+    fn room_of_a_wrapped_warning(fails: u8) {
         use crate::pictures::{BlockReason, Decision};
         use slint::platform::WindowEvent;
         use slint::ComponentHandle;
@@ -9350,11 +9403,11 @@ mod view_tests {
             assert!((v.ui.get_picture_bar_height() - high).abs() < 0.5);
             // The pictures are allowed: the bar goes, and nothing under it moves.
             let before = place_of(&v, "Row number 3");
-            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, if fails { (0, 0) } else { (360, 180) });
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, if fails > 0 { (0, 0) } else { (360, 180) });
             assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
             let after = place_of(&v, "Row number 3");
             assert!((after - before).abs() < 0.5, "right to left {rtl}: the text was at {before} and is at {after}, under a bar {high} high");
-            if fails {
+            if fails == 1 {
                 // No picture comes: the bar that says so takes the place of the room.
                 crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
                 settled(&v);
@@ -9372,15 +9425,34 @@ mod view_tests {
             for _ in 0..3 {
                 v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
             }
+            settled(&v);
             let scrolled = place_of(&v, "Row number 20");
             assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
             v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            settled(&v);
             let fourth = place_of(&v, "Row number 20");
             let notch = scrolled - fourth;
             assert!(notch > 20., "a notch scrolls {notch}");
             assert!((start - scrolled - 3. * notch).abs() < 1.5, "right to left {rtl}, failing {fails}: {start} then {scrolled}, a notch is {notch}, and the bar was {high} high");
-            if fails {
+            if fails == 1 {
                 assert!(v.ui.get_failed_pictures(), "the bar to retry went with the room");
+            }
+            if fails == 2 {
+                // The pictures fail now, with the reader far below where the bar comes.
+                assert!(!v.ui.get_failed_pictures());
+                crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+                settled(&v);
+                assert!(v.ui.get_failed_pictures() && !v.ui.get_picture_room());
+                let failed = place_of(&v, "Row number 20");
+                assert!((failed - fourth).abs() < 1., "right to left {rtl}: the text was at {fourth} and is at {failed} when the pictures failed above it");
+            }
+            if fails > 0 {
+                // A second try brings them: the bar goes, and what is read stays.
+                crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+                settled(&v);
+                assert!(!v.ui.get_failed_pictures());
+                let retried = place_of(&v, "Row number 20");
+                assert!((retried - fourth).abs() < 1., "right to left {rtl}, failing {fails}: the text was at {fourth} and is at {retried} when the pictures came after all");
             }
             v.ui.hide().unwrap();
         }

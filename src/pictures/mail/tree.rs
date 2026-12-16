@@ -1013,6 +1013,10 @@ const DWARFED: f32 = 0.6;
 const SMALL: f32 = 9.;
 /// A margin pulls a box this far out of its place before it counts.
 const PULL: f32 = -3.;
+/// What a pulled box can reach: a link that said its last word this many
+/// letters ago at the most, a box counting as `BOX` letters.
+const NEAR: usize = 120;
+const BOX: usize = 40;
 
 impl Style {
     /// Fonts of signs: their letters are not drawn as letters. Only the
@@ -1020,7 +1024,10 @@ impl Style {
     /// of ordinary fonts draws letters as letters.
     fn symbols(&self) -> bool {
         let first = self.family().split(',').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase();
-        matches!(first.as_str(), "symbol" | "marlett" | "webdings") || first.starts_with("wingdings") || first.contains("dingbats")
+        matches!(first.as_str(), "symbol" | "marlett" | "webdings" | "mt extra" | "ms reference specialty")
+            || first.starts_with("wingdings")
+            || first.starts_with("bookshelf symbol")
+            || first.contains("dingbats")
     }
 
     /// The look of this text could make it vanish, or be passed over,
@@ -1082,10 +1089,10 @@ struct Flow {
     link: String,
     /// The link the whole run is in, as `link` says where it leads.
     run_anchor: usize,
-    /// The last link that said anything, counted from one.
+    /// The last link that said anything, counted from one, and how much
+    /// has come since: letters, and a line's worth for every box.
     told: usize,
-    /// A box was pulled out of its place: it may lie over the next link too.
-    pulled: bool,
+    since: usize,
     link_fg: Option<u32>,
     /// The run is preformatted: `raw` holds it as written.
     verbatim: bool,
@@ -1401,9 +1408,9 @@ impl Flow {
                         return Some(());
                     }
                     if image.pulled() {
-                        self.pulled = true;
                         self.pull();
                     }
+                    self.since = self.since.saturating_add(BOX);
                     // What the picture says is checked whether or not it is
                     // one of the pictures the page has room for.
                     if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
@@ -1553,10 +1560,10 @@ impl Flow {
                         open = format!("<{name}>");
                     }
                     if !style.hidden && style.pulled() {
-                        self.pulled = true;
                         self.pull();
-                    } else if opened > 0 && std::mem::take(&mut self.pulled) {
-                        self.pull();
+                    }
+                    if boxed && !style.hidden {
+                        self.since = self.since.saturating_add(BOX);
                     }
                     self.html.push_str(&open);
                     self.stack.push(Open {
@@ -1589,6 +1596,7 @@ impl Flow {
 
     /// Shown text is among the words of the link it is in.
     fn tell(&mut self, text: &str, style: &Style) {
+        self.since = self.since.saturating_add(text.len());
         if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
             say(&mut anchor.words, text);
             if style.legible() {
@@ -1608,6 +1616,7 @@ impl Flow {
                     }
                 }
                 self.told = self.anchor;
+                self.since = 0;
             }
             say(&mut anchor.parts, text);
         }
@@ -1615,9 +1624,11 @@ impl Flow {
 
     /// Something is pulled out of its place by a margin below nothing: it
     /// may lie over the words of the link it is in, or of the last link
-    /// that said anything.
+    /// that said anything, if that was near. It is painted after them. A
+    /// link that comes later is painted after it, and is not under it.
     fn pull(&mut self) {
-        for at in [self.anchor, self.told] {
+        let near = if self.since <= NEAR { self.told } else { 0 };
+        for at in [self.anchor, near] {
             if let Some(anchor) = at.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
                 anchor.overlapped = true;
             }
