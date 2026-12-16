@@ -4760,6 +4760,9 @@ msgstr "تعذّر التحقق مما إذا كانت القاعدة قد أُ�
 msgid "The rule wasn't created. You can save again."
 msgstr "لم يتم إنشاء القاعدة. يمكنك الحفظ مرة أخرى."
 
+msgid "Editing is paused while Bareed checks whether the rule was created."
+msgstr "التعديل متوقف مؤقتًا بينما يتحقق بريد مما إذا كانت القاعدة قد أُنشئت."
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 

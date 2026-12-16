@@ -8,7 +8,7 @@ pub(crate) enum LiveCheck {
     RetryAfter(std::time::Duration),
     Skip,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ServerRuleOp {
     pub(crate) kind: String,
     pub(crate) enabled: Option<bool>,
@@ -17,6 +17,8 @@ pub(crate) struct ServerRuleOp {
     pub(crate) single_active: bool,
     pub(crate) background: bool,
     pub(crate) token: Option<u64>,
+    pub(crate) reconcile_token: Option<u64>,
+    pub(crate) reconcile_gen: Option<u64>,
 }
 #[derive(Clone, Debug)]
 struct FilteringWarning {
@@ -321,6 +323,8 @@ impl Workspace {
                     single_active,
                     background: false,
                     token,
+                    reconcile_token: None,
+                    reconcile_gen: None,
                 },
             );
         }
@@ -496,11 +500,95 @@ impl Workspace {
             self.row_id = header(account);
         }
     }
-    pub(crate) fn has_pending_create_reconcile(&self, account: &str) -> bool {
+    pub(super) fn set_reconcile_banner(&self, kind: &str, text: &str, ui: &Desktop) {
+        ui.set_rule_reconcile_kind(kind.into());
+        ui.set_rule_reconcile_text(text.into());
+        let hint = if kind.is_empty() {
+            String::new()
+        } else {
+            tr(
+                ui,
+                "Editing is paused while Bareed checks whether the rule was created.",
+            )
+        };
+        ui.set_rule_reconcile_hint(hint.into());
+    }
+    pub(super) fn focus_form_target(&self, target: &str, ui: &Desktop) {
+        let resolved = if target == "first-field" && self.fields.is_empty() {
+            "Save"
+        } else {
+            target
+        };
+        ui.set_form_focus_target(resolved.into());
+        let next = ui.get_form_focus_tick().wrapping_add(1).max(1);
+        ui.set_form_focus_tick(next);
+    }
+    pub(crate) fn has_pending_create_consent(&self) -> bool {
+        self.server.editor.as_ref().is_some_and(|ed| {
+            ed.pending_create_reconcile.is_some() && ed.pending_create_needs_consent
+        })
+    }
+    pub(crate) fn accepts_pending_create_reconcile(
+        &self,
+        account: &str,
+        op: Option<&ServerRuleOp>,
+    ) -> bool {
         self.server
             .editor
             .as_ref()
-            .is_some_and(|ed| ed.is_pending_create(account) && ed.pending_create_reconcile.is_some())
+            .is_some_and(|ed| ed.accepts_reconcile_op(account, op))
+    }
+    pub(crate) fn pending_create_list_finds_rule(&self, account: &str, data: &Value) -> bool {
+        let Some((pending_name, known_ids)) = self.server.editor.as_ref().and_then(|ed| {
+            ed.is_pending_create(account)
+                .then(|| {
+                    ed.pending_create_reconcile
+                        .as_ref()
+                        .map(|n| (n.clone(), ed.known_ids_clone()))
+                })
+                .flatten()
+        }) else {
+            return false;
+        };
+        let target_name = pending_name.trim();
+        !target_name.is_empty()
+            && data["rules"].as_array().is_some_and(|rs| {
+                rs.iter().any(|r| {
+                    label(r).trim() == target_name
+                        && (!known_ids.contains(rid(r)) || known_ids.is_empty())
+                })
+            })
+    }
+    pub(crate) fn resume_pending_create_after_reconnect(
+        &mut self,
+        ui: &Desktop,
+    ) -> Option<(String, Value)> {
+        let (account, editor_gen) = self.server.editor.as_ref().and_then(|ed| {
+            ed.pending_create_reconcile
+                .as_ref()
+                .map(|_| (ed.account().to_owned(), ed.editor_gen))
+        })?;
+        let token = self.next_server_token();
+        if let Some(ed) = self.server.editor.as_mut() {
+            ed.pending_create_needs_consent = false;
+            ed.reconcile_floor = Some(token);
+            ed.reconcile_token = Some(token);
+            ui.set_form_actions(strings(ed.editor_actions()));
+        }
+        ui.set_sign_in_status("".into());
+        ui.set_rule_conflict_active(true);
+        ui.set_rule_picker_open_index(-1);
+        let text = tr(ui, "This rule may have been created. Refreshing…");
+        self.set_reconcile_banner("progress", &text, ui);
+        ui.set_status(text.into());
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
+        self.focus_form_target("Refresh", ui);
+        let mut req = job(&account, json!({"kind": "list"}));
+        req["backgroundRefresh"] = json!(true);
+        req["reconcileToken"] = json!(token);
+        req["reconcileGen"] = json!(editor_gen);
+        Some((account, req))
     }
     pub(crate) fn fail_pending_create_reconcile(
         &mut self,
@@ -508,26 +596,55 @@ impl Workspace {
         details: &str,
         ui: &Desktop,
     ) -> bool {
-        let Some(ed) = self
+        let Some((needs_consent, actions)) = self
             .server
             .editor
             .as_mut()
             .filter(|ed| ed.is_pending_create(account) && ed.pending_create_reconcile.is_some())
+            .map(|ed| {
+                ed.reconcile_token = None;
+                (ed.pending_create_needs_consent, ed.editor_actions())
+            })
         else {
             return false;
         };
-        ed.reconcile_token = None;
-        ui.set_form_actions(strings(ed.editor_actions()));
-        ui.set_status(
-            tr(
-                ui,
-                "Couldn't check whether the rule was created. Try again.",
-            )
-            .into(),
+        ui.set_form_actions(strings(actions));
+        if needs_consent {
+            let text = tr(ui, CONSENT);
+            self.set_reconcile_banner("warning", &text, ui);
+            ui.set_status(text.into());
+            ui.set_status_details("".into());
+            ui.set_status_details_open(false);
+            self.focus_form_target("Reconnect", ui);
+            return true;
+        }
+        let text = tr(
+            ui,
+            "Couldn't check whether the rule was created. Try again.",
         );
+        self.set_reconcile_banner("error", &text, ui);
+        ui.set_status(text.into());
         ui.set_status_details(details.into());
         ui.set_status_details_open(false);
+        self.focus_form_target("Refresh", ui);
         true
+    }
+    pub(crate) fn fail_pending_create_reconcile_for_token(
+        &mut self,
+        account: &str,
+        token: u64,
+        details: &str,
+        ui: &Desktop,
+    ) -> bool {
+        let matches = self.server.editor.as_ref().is_some_and(|ed| {
+            ed.is_pending_create(account)
+                && ed.pending_create_reconcile.is_some()
+                && ed.reconcile_token == Some(token)
+        });
+        if !matches {
+            return false;
+        }
+        self.fail_pending_create_reconcile(account, details, ui)
     }
     pub(crate) fn timeout_pending_create_reconcile(
         &mut self,
@@ -572,40 +689,61 @@ impl Workspace {
             })
             .unwrap_or_default();
         let token = (!needs_consent).then(|| self.next_server_token());
+        let mut editor_gen = 0;
         if let Some(ed) = self.server.editor.as_mut() {
+            editor_gen = ed.editor_gen;
             ed.pending_create_reconcile = Some(submitted_name);
             ed.pending_create_needs_consent = needs_consent;
+            ed.reconcile_floor = token;
             ed.reconcile_token = token;
             ui.set_form_actions(strings(ed.editor_actions()));
         }
         ui.set_rule_conflict_active(true);
         ui.set_rule_picker_open_index(-1);
         if needs_consent {
-            ui.set_status(tr(ui, CONSENT).into());
+            let text = tr(ui, CONSENT);
+            self.set_reconcile_banner("warning", &text, ui);
+            ui.set_status(text.into());
             ui.set_status_details("".into());
             ui.set_status_details_open(false);
+            self.focus_form_target("Reconnect", ui);
             return None;
         }
-        ui.set_status(tr(ui, "This rule may have been created. Refreshing…").into());
+        let text = tr(ui, "This rule may have been created. Refreshing…");
+        self.set_reconcile_banner("progress", &text, ui);
+        ui.set_status(text.into());
         ui.set_status_details(details.into());
         ui.set_status_details_open(false);
+        self.focus_form_target("Refresh", ui);
         let mut req = job(account, json!({"kind": "list"}));
         req["backgroundRefresh"] = json!(true);
         if let Some(tok) = token {
             req["reconcileToken"] = json!(tok);
+            req["reconcileGen"] = json!(editor_gen);
         }
         Some(req)
     }
-    fn reconcile_pending_create(&mut self, account: &str, ui: &Desktop) -> bool {
-        let Some((pending_name, known_ids)) = self.server.editor.as_ref().and_then(|ed| {
-            ed.is_pending_create(account)
-                .then(|| {
-                    ed.pending_create_reconcile
-                        .as_ref()
-                        .map(|n| (n.clone(), ed.known_ids_clone()))
-                })
-                .flatten()
-        }) else {
+    fn reconcile_pending_create(
+        &mut self,
+        account: &str,
+        op: Option<&ServerRuleOp>,
+        ui: &Desktop,
+    ) -> bool {
+        let Some((pending_name, known_ids, accepts_missing)) =
+            self.server.editor.as_ref().and_then(|ed| {
+                ed.is_pending_create(account)
+                    .then(|| {
+                        ed.pending_create_reconcile.as_ref().map(|n| {
+                            (
+                                n.clone(),
+                                ed.known_ids_clone(),
+                                ed.accepts_reconcile_op(account, op),
+                            )
+                        })
+                    })
+                    .flatten()
+            })
+        else {
             return false;
         };
         let target_name = pending_name.trim();
@@ -630,6 +768,7 @@ impl Workspace {
                     })
                     .map(|r| rid(r).to_owned())
             });
+        // Any list for the same account that contains the created rule may safely resolve "found".
         if let Some(new_id) = matched_id {
             self.close_form(ui);
             self.row_id = format!("{}/{new_id}", header(account));
@@ -641,16 +780,24 @@ impl Workspace {
             }
             return true;
         }
+        // Only a list at or above the reconcile token floor and matching editor generation may
+        // conclude the rule is missing and re-enable Save.
+        if !accepts_missing {
+            return false;
+        }
         if let Some(ed) = self.server.editor.as_mut() {
             ed.pending_create_reconcile = None;
             ed.pending_create_needs_consent = false;
+            ed.reconcile_floor = None;
             ed.reconcile_token = None;
             ui.set_form_actions(strings(ed.editor_actions()));
         }
+        self.set_reconcile_banner("", "", ui);
         ui.set_rule_conflict_active(false);
         ui.set_status(tr(ui, "The rule wasn't created. You can save again.").into());
         ui.set_status_details("".into());
         ui.set_status_details_open(false);
+        self.focus_form_target("first-field", ui);
         true
     }
     fn show_reconnect_dialog(&mut self, account: &str, ui: &Desktop) {
@@ -737,7 +884,9 @@ impl Workspace {
         let data = match result {
             Err(e) => {
                 if is_bg {
-                    self.fail_pending_create_reconcile(account, &e, ui);
+                    if self.accepts_pending_create_reconcile(account, op_ref) {
+                        self.fail_pending_create_reconcile(account, &e, ui);
+                    }
                     return None;
                 }
                 if self
@@ -1064,17 +1213,22 @@ impl Workspace {
                 .unwrap_or("");
             let needs_consent = data["needsConsent"] == true;
             if is_bg {
-                if needs_consent && self.has_pending_create_reconcile(account) {
-                    if let Some(ed) = self.server.editor.as_mut() {
-                        ed.pending_create_needs_consent = true;
-                        ed.reconcile_token = None;
-                        ui.set_form_actions(strings(ed.editor_actions()));
+                if self.accepts_pending_create_reconcile(account, op_ref) {
+                    if needs_consent {
+                        if let Some(ed) = self.server.editor.as_mut() {
+                            ed.pending_create_needs_consent = true;
+                            ed.reconcile_token = None;
+                            ui.set_form_actions(strings(ed.editor_actions()));
+                        }
+                        let text = tr(ui, CONSENT);
+                        self.set_reconcile_banner("warning", &text, ui);
+                        ui.set_status(text.into());
+                        ui.set_status_details("".into());
+                        ui.set_status_details_open(false);
+                        self.focus_form_target("Reconnect", ui);
+                    } else {
+                        self.fail_pending_create_reconcile(account, raw, ui);
                     }
-                    ui.set_status(tr(ui, CONSENT).into());
-                    ui.set_status_details("".into());
-                    ui.set_status_details_open(false);
-                } else {
-                    self.fail_pending_create_reconcile(account, raw, ui);
                 }
                 return None;
             }
@@ -1122,7 +1276,9 @@ impl Workspace {
                 .unwrap_or("")
                 .to_owned();
             if is_bg {
-                self.fail_pending_create_reconcile(account, &details, ui);
+                if self.accepts_pending_create_reconcile(account, op_ref) {
+                    self.fail_pending_create_reconcile(account, &details, ui);
+                }
                 return None;
             }
             let single_active_unknown = data["singleActive"] == true
@@ -1374,7 +1530,7 @@ impl Workspace {
                 self.server
                     .cache
                     .insert(account.into(), (std::time::Instant::now(), data));
-                if self.reconcile_pending_create(account, ui) {
+                if self.reconcile_pending_create(account, op_ref, ui) {
                     return None;
                 }
                 self.repair_deleted_rule_selection(account);

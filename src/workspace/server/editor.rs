@@ -52,8 +52,10 @@ pub(in crate::workspace) struct Editor {
     deactivate_name: Option<String>,
     inactive_notice: Option<String>,
     reenable: Option<ReenableState>,
+    pub(super) editor_gen: u64,
     pub(super) pending_create_reconcile: Option<String>,
     pub(super) pending_create_needs_consent: bool,
+    pub(super) reconcile_floor: Option<u64>,
     pub(super) reconcile_token: Option<u64>,
     known_ids: std::collections::HashSet<String>,
 }
@@ -66,6 +68,22 @@ impl Editor {
     }
     pub(super) fn is_pending_create(&self, account: &str) -> bool {
         self.account == account && self.kind == "create"
+    }
+    pub(super) fn account(&self) -> &str {
+        &self.account
+    }
+    pub(super) fn accepts_reconcile_op(&self, account: &str, op: Option<&ServerRuleOp>) -> bool {
+        if !self.is_pending_create(account) || self.pending_create_reconcile.is_none() {
+            return false;
+        }
+        let Some(floor) = self.reconcile_floor else {
+            return false;
+        };
+        let Some(o) = op else {
+            return false;
+        };
+        o.reconcile_gen == Some(self.editor_gen)
+            && o.reconcile_token.is_some_and(|tok| tok >= floor)
     }
     pub(super) fn submitted_name(&self) -> String {
         label(&self.draft)
@@ -2186,6 +2204,7 @@ impl Workspace {
         } else {
             std::collections::HashSet::new()
         };
+        let editor_gen = self.next_server_token();
         let e = Editor {
             account: id.into(),
             remote: None,
@@ -2195,8 +2214,10 @@ impl Workspace {
             deactivate_name: None,
             inactive_notice,
             reenable: None,
+            editor_gen,
             pending_create_reconcile: None,
             pending_create_needs_consent: false,
+            reconcile_floor: None,
             reconcile_token: None,
             known_ids,
             draft,
@@ -2243,8 +2264,10 @@ impl Workspace {
             deactivate_name: other_active,
             inactive_notice: None,
             reenable: None,
+            editor_gen: 0,
             pending_create_reconcile: None,
             pending_create_needs_consent: false,
+            reconcile_floor: None,
             reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
             draft: before.clone(),
@@ -2285,8 +2308,10 @@ impl Workspace {
             deactivate_name: None,
             inactive_notice: None,
             reenable: Some(state),
+            editor_gen: 0,
             pending_create_reconcile: None,
             pending_create_needs_consent: false,
+            reconcile_floor: None,
             reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
             draft: rule.clone(),
@@ -2707,6 +2732,11 @@ impl Workspace {
         ui.set_rule_preview_items(model(vec![]));
         ui.set_status_details(details_text.into());
         ui.set_status_details_open(false);
+        ui.set_rule_reconcile_kind("".into());
+        ui.set_rule_reconcile_text("".into());
+        ui.set_rule_reconcile_hint("".into());
+        ui.set_form_focus_target("".into());
+        ui.set_form_focus_tick(0);
         self.server.last_live_checked = None;
         self.server.in_flight_live_check = None;
         self.server.pending_live_check = false;
@@ -2786,18 +2816,24 @@ impl Workspace {
                         "body": {"provider": "outlook", "loginHint": a.email}
                     })));
                 }
-                ui.set_status(tr(ui, CONSENT).into());
                 return Ok(None);
             }
-            ui.set_status(tr(ui, "This rule may have been created. Refreshing…").into());
             if action == "Refresh" {
                 let token = self.next_server_token();
                 if let Some(ed) = self.server.editor.as_mut() {
+                    ed.reconcile_floor = Some(token);
                     ed.reconcile_token = Some(token);
                 }
+                let text = tr(ui, "This rule may have been created. Refreshing…");
+                self.set_reconcile_banner("progress", &text, ui);
+                ui.set_status(text.into());
+                ui.set_status_details("".into());
+                ui.set_status_details_open(false);
+                self.focus_form_target("Refresh", ui);
                 let mut req = job(&e.account, json!({"kind": "list"}));
                 req["backgroundRefresh"] = json!(true);
                 req["reconcileToken"] = json!(token);
+                req["reconcileGen"] = json!(e.editor_gen);
                 return Ok(Some(req));
             }
             return Ok(None);

@@ -11,6 +11,8 @@ pub mod net;
 pub mod oauth;
 mod proton;
 mod server;
+#[cfg(test)]
+pub(crate) use server::test_sieve_create_refusal;
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;

@@ -453,9 +453,11 @@ fn dispatch_server_refresh(
         false
     };
     if !submitted {
-        with_state(|w| {
-            w.fail_pending_create_reconcile(&account, "", ui);
-        });
+        if let Some(tok) = reconcile_token {
+            with_state(|w| {
+                w.fail_pending_create_reconcile_for_token(&account, tok, "", ui);
+            });
+        }
     } else if let Some(token) = reconcile_token {
         schedule_reconcile_timeout(ui, account, token);
     }
@@ -541,12 +543,16 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     w.revert_category_toggle(toggle, true, ui);
                 }
                 if browser {
-                    w.finish_sign_in(
+                    let _ = w.finish_sign_in(
                         form,
                         Err(i18n::tr("Could not start sign-in. Try again shortly.").to_owned()),
                         ui,
                     );
-                } else if bg_server_refresh && w.fail_pending_create_reconcile(&account, "", ui) {
+                } else if bg_server_refresh
+                    && reconcile_token.is_some_and(|tok| {
+                        w.fail_pending_create_reconcile_for_token(&account, tok, "", ui)
+                    })
+                {
                 } else {
                     ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
@@ -797,6 +803,8 @@ fn workers(
                     single_active: work.request["singleActive"] == true,
                     background: work.request["backgroundRefresh"] == true,
                     token: work.request["token"].as_u64(),
+                    reconcile_token: work.request["reconcileToken"].as_u64(),
+                    reconcile_gen: work.request["reconcileGen"].as_u64(),
                 }
             });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
@@ -862,7 +870,21 @@ fn workers(
                         return;
                     }
                     if work.sign_in.is_some() {
-                        w.finish_sign_in(form, result, &ui);
+                        if let Some((acc, req)) = w.finish_sign_in(form, result, &ui) {
+                            let provider = w
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == acc)
+                                .map(|a| a.provider.clone())
+                                .unwrap_or_default();
+                            follow_up_refresh = Some((
+                                acc,
+                                provider,
+                                w.view_version,
+                                w.form_version,
+                                req,
+                            ));
+                        }
                         return;
                     }
                     if op == "sync" {
@@ -1178,12 +1200,38 @@ pub(crate) fn complete_server_rules_job(
 ) -> Option<Value> {
     let same_context = w.view_version == view && w.form_version == form;
     let is_bg = server_op.is_some_and(|o| o.background);
-    let clearing_pending_create =
-        is_bg && same_context && w.has_pending_create_reconcile(account);
+    let clearing_pending_create = is_bg
+        && same_context
+        && (w.accepts_pending_create_reconcile(account, server_op)
+            || result
+                .as_ref()
+                .ok()
+                .is_some_and(|v| w.pending_create_list_finds_rule(account, v)));
     if (!is_bg || clearing_pending_create) && same_context && !ui.get_cat_manage_open() {
         ui.set_busy(false);
     }
     w.finish_server_rule(account, server_op, same_context, result, ui)
+}
+#[cfg(test)]
+pub(crate) fn dispatch_for_test(
+    w: &mut Workspace,
+    ui: &Desktop,
+    req: Result<Option<Value>>,
+) -> Option<Value> {
+    let (sign_in_tx, _) = mpsc::sync_channel(4);
+    let (local_tx, _) = mpsc::sync_channel(4);
+    let (provider_tx, provider_rx) = mpsc::sync_channel(4);
+    let (inspect_tx, _) = mpsc::sync_channel(4);
+    let (toggles_tx, _) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        sign_in: sign_in_tx,
+        local: local_tx,
+        provider: provider_tx,
+        inspect: inspect_tx,
+        toggles: toggles_tx,
+    };
+    dispatch(&queues, w, ui, req);
+    provider_rx.try_recv().ok().map(|work| work.request)
 }
 /// Tells the user about new mail when Bareed is not the window they are using.
 fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {

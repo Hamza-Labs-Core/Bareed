@@ -297,6 +297,8 @@ component HeaderPicker inherits VerticalLayout {
     in property <[string]> choices;
     in property <bool> open;
     in property <bool> locked: false;
+    in property <string> error-description;
+    forward-focus: hdr-input;
     callback toggle();
     callback edited(string);
     callback picked(string);
@@ -316,6 +318,7 @@ component HeaderPicker inherits VerticalLayout {
             text: self.shown-value;
             changed shown-value => { self.text = self.shown-value; }
             accessible-label: root.label;
+            accessible-description: root.error-description;
             edited(s) => { if (!root.locked) { root.edited(s); } }
         }
         Action {
@@ -792,6 +795,11 @@ export component Desktop inherits Window {
     in property <[string]> rule-preview-items;
     in property <string> status-details;
     in-out property <bool> status-details-open: false;
+    in property <string> rule-reconcile-kind;
+    in property <string> rule-reconcile-text;
+    in property <string> rule-reconcile-hint;
+    in-out property <string> form-focus-target;
+    in-out property <int> form-focus-tick: 0;
     callback drag-rule(int,int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string); callback language(string); callback toggle-hijri(bool);
@@ -2668,7 +2676,13 @@ export component Desktop inherits Window {
                                 property <string> shown-value: field.value;
                                 text:self.shown-value;
                                 changed shown-value => { self.text = self.shown-value; }
-                                accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
+                                property <int> focus-tick: root.form-focus-tick;
+                                property <int> err-focus-tick: root.rule-error-reveal;
+                                changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                accessible-label:field.label;
+                                accessible-description: is-err ? root.rule-error : "";
+                                input-type:field.secret?InputType.password:InputType.text;edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
                             if field.choices.length==0 && !field.advanced && field.suggestions.length>0: VerticalLayout {
                                 input := LineEdit {horizontal-alignment:Dir.start;
                                     read-only: form-modal.conflict-locked;
@@ -2676,7 +2690,13 @@ export component Desktop inherits Window {
                                     property <string> shown-value:field.value;
                                     text:self.shown-value;
                                     changed shown-value => { self.text = self.shown-value; }
-                                    accessible-label:field.label;edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
+                                    property <int> focus-tick: root.form-focus-tick;
+                                    property <int> err-focus-tick: root.rule-error-reveal;
+                                    changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
+                                    changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                    accessible-label:field.label;
+                                    accessible-description: is-err ? root.rule-error : "";
+                                    edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
                                 if input.has-focus && !form-modal.conflict-locked: HorizontalLayout {alignment:start;
                                     for suggestion[j] in root.rule-suggestions(field.suggestions,input.text): HorizontalLayout {
                                         if j < 4: Action {modal:true;enabled:!form-modal.conflict-locked;text:suggestion; height:24px;trigger=>{if (!form-modal.conflict-locked) { input.text=suggestion;root.change-field(i,suggestion); }}}
@@ -2689,6 +2709,11 @@ export component Desktop inherits Window {
                                 choices: field.choices;
                                 open: root.rule-picker-open-index == i;
                                 locked: form-modal.conflict-locked;
+                                error-description: is-err ? root.rule-error : "";
+                                property <int> focus-tick: root.form-focus-tick;
+                                property <int> err-focus-tick: root.rule-error-reveal;
+                                changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                 toggle => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = root.rule-picker-open-index == i ? -1 : i; } }
                                 edited(s) => { if (!form-modal.conflict-locked) { root.change-field(i, s); } }
                                 picked(s) => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = -1; root.change-field(i, s); } }
@@ -2725,7 +2750,15 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked;accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
+                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{
+                                horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked;accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
+                                accessible-description: is-err ? root.rule-error : "";
+                                property <int> focus-tick: root.form-focus-tick;
+                                property <int> err-focus-tick: root.rule-error-reveal;
+                                changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }
+                            }
                             if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
                             if field.choices.length>0 && !field.editable-choices: Rectangle {
                                 preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
@@ -2734,9 +2767,14 @@ export component Desktop inherits Window {
                                 enabled: !form-modal.conflict-locked;
                                 model: field.choices;
                                 accessible-label: field.label;
+                                accessible-description: is-err ? root.rule-error : "";
                                 property <string> shown-value: field.value;
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
+                                property <int> focus-tick: root.form-focus-tick;
+                                property <int> err-focus-tick: root.rule-error-reveal;
+                                changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                 selected(s) => {
                                     if (!form-modal.conflict-locked) {
                                         root.change-field(i, self.current-index >= 0 && self.current-index < field.choice-keys.length
@@ -2872,9 +2910,71 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.sign-in-status!="" || root.status!="" || root.status-details!="": VerticalLayout {
+                if root.rule-reconcile-kind != "": reconcile-bar := Rectangle {
+                    background: root.rule-reconcile-kind == "error"
+                        ? (Colors.dark ? #3d222c : #fff0f3)
+                        : root.rule-reconcile-kind == "warning"
+                            ? (Colors.dark ? #3c3219 : #fff8e6)
+                            : Colors.list;
+                    border-width: 1px;
+                    border-color: root.rule-reconcile-kind == "error"
+                        ? (Colors.dark ? #7a3b49 : #f5c2c7)
+                        : root.rule-reconcile-kind == "warning"
+                            ? (Colors.dark ? #7c6426 : #f0d78c)
+                            : Colors.edge;
+                    border-radius: 6px;
+                    min-height: 52px;
+                    accessible-role: text;
+                    accessible-label: root.rule-reconcile-hint != ""
+                        ? root.rule-reconcile-text + " " + root.rule-reconcile-hint
+                        : root.rule-reconcile-text;
+                    FlexboxLayout {
+                        flex-direction: Dir.row;
+                        flex-wrap: no-wrap;
+                        alignment: start;
+                        cross-axis-alignment: center;
+                        padding: 8px;
+                        spacing: 8px;
+                        Image {
+                            width: 16px;
+                            height: 16px;
+                            accessible-role: none;
+                            source: root.rule-reconcile-kind == "error"
+                                ? @image-url("icons/cancel.svg")
+                                : root.rule-reconcile-kind == "warning"
+                                    ? @image-url("icons/info.svg")
+                                    : @image-url("icons/refresh.svg");
+                            colorize: root.rule-reconcile-kind == "error"
+                                ? (Colors.dark ? #ff9288 : #b42318)
+                                : root.rule-reconcile-kind == "warning"
+                                    ? (Colors.dark ? #ffd27d : #8a5a00)
+                                    : Colors.accent;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Label {
+                                text: root.rule-reconcile-text;
+                                color: Colors.ink;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                horizontal-alignment: Dir.start;
+                            }
+                            if root.rule-reconcile-hint != "": Label {
+                                text: root.rule-reconcile-hint;
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: Dir.start;
+                            }
+                        }
+                    }
+                }
+                if root.sign-in-status!="" || (root.status!="" && root.rule-reconcile-kind=="") || root.status-details!="" || (root.mode=="Rules" && root.fields.length>0 && root.rule-reconcile-kind==""): VerticalLayout {
                     spacing: 4px;
-                    if root.sign-in-status!="" || root.status!="": Label {
+                    min-height: (root.mode=="Rules" && root.fields.length>0 && root.rule-reconcile-kind=="") ? 22px : 0px;
+                    if root.sign-in-status!="" || (root.status!="" && root.rule-reconcile-kind==""): Label {
                         text: root.sign-in-status!="" ? root.sign-in-status : root.status;
                         color: Colors.muted;
                         wrap: word-wrap;
@@ -2901,7 +3001,7 @@ export component Desktop inherits Window {
                         accessible-label: @tr("Details");
                     }
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

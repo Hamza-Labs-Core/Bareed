@@ -490,6 +490,36 @@ impl ServerRules for Microsoft<'_> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_sieve_create_refusal(raw_no: &str, change: &Value) -> Result<Value> {
+    struct RefusingSieve(String);
+    impl ServerRules for RefusingSieve {
+        fn capabilities(&self) -> Value {
+            json!({"sieve": "fileinto", "singleActive": true, "checkScript": true})
+        }
+        fn list(&mut self) -> Result<Vec<Value>> {
+            Ok(vec![])
+        }
+        fn create(&mut self, _: &Value) -> Result<()> {
+            Err(ExplicitNo(self.0.clone()).into())
+        }
+        fn update(&mut self, _: &Value, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reorder(&mut self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn set_enabled(&mut self, _: &str, _: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut p = RefusingSieve(raw_no.to_owned());
+    execute(&mut p, change)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     struct FakeSingleActive {
