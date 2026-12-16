@@ -829,6 +829,9 @@ pub struct Store {
     /// While > 0, BIMI cache reads miss so the old positive logo is never served
     /// during the window between RocksDB commit and stamp publication.
     bimi_pending_commits: std::sync::RwLock<std::collections::HashMap<(String, String), usize>>,
+    /// Lock-free count of in-flight transactions holding `PendingBimiGuard` entries,
+    /// allowing `is_bimi_message_pending` to skip the RwLock + map lookup when 0.
+    bimi_pending_count: std::sync::atomic::AtomicUsize,
     /// Per-sender/domain BIMI stamps bumped when a single sender or domain is blocked,
     /// unblocked, or has picture permission changed — keeping unrelated senders cached.
     bimi_sender_stamps: std::sync::RwLock<std::collections::HashMap<(String, String), u64>>,
@@ -1132,22 +1135,31 @@ struct ArchiveEdits {
 struct PendingBimiGuard<'a> {
     store: &'a Store,
     stamps: &'a BTreeSet<(String, String)>,
+    active: bool,
 }
 impl<'a> PendingBimiGuard<'a> {
     fn enter(store: &'a Store, stamps: &'a BTreeSet<(String, String)>) -> Self {
-        if !stamps.is_empty() {
+        let active = !stamps.is_empty();
+        if active {
+            // Increment atomic counter BEFORE inserting keys so readers observing
+            // count == 0 are guaranteed no commit has entered the pending window.
+            store.bimi_pending_count.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut m) = store.bimi_pending_commits.write() {
                 for key in stamps {
                     *m.entry(key.clone()).or_insert(0) += 1;
                 }
             }
         }
-        Self { store, stamps }
+        Self {
+            store,
+            stamps,
+            active,
+        }
     }
 }
 impl Drop for PendingBimiGuard<'_> {
     fn drop(&mut self) {
-        if !self.stamps.is_empty() {
+        if self.active {
             if let Ok(mut m) = self.store.bimi_pending_commits.write() {
                 for key in self.stamps {
                     if let Some(count) = m.get_mut(key) {
@@ -1158,6 +1170,9 @@ impl Drop for PendingBimiGuard<'_> {
                     }
                 }
             }
+            // Decrement atomic counter AFTER removing keys so readers see the map
+            // entries for the entire pending window.
+            self.store.bimi_pending_count.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -1384,6 +1399,7 @@ impl Store {
             bimi_policy_epoch: AtomicU64::new(0),
             bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_pending_commits: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bimi_pending_count: std::sync::atomic::AtomicUsize::new(0),
             bimi_sender_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_stamp_seq: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
@@ -1457,6 +1473,7 @@ impl Store {
                 bimi_policy_epoch,
                 bimi_message_stamps,
                 bimi_pending_commits,
+                bimi_pending_count,
                 bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
@@ -1521,6 +1538,7 @@ impl Store {
                 bimi_policy_epoch,
                 bimi_message_stamps,
                 bimi_pending_commits,
+                bimi_pending_count,
                 bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
@@ -6141,6 +6159,9 @@ impl Store {
     /// is mid-commit (between entering `inner.commit()` and finishing the
     /// post-commit stamp bump), forcing cache lookups to miss cleanly.
     pub(crate) fn is_bimi_message_pending(&self, account: &str, id: &str) -> bool {
+        if self.bimi_pending_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.bimi_pending_commits
             .read()
             .ok()

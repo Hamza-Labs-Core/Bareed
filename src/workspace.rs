@@ -480,6 +480,8 @@ pub struct Workspace {
     bimi_detail_shown: std::cell::RefCell<Option<(String, String, [u8; 32], bool, String)>>,
     #[cfg(test)]
     bimi_detail_writes: std::cell::Cell<usize>,
+    #[cfg(test)]
+    bimi_delivery_hook: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
     /// Monotonic selection lifetime incremented on every navigation away from
@@ -645,6 +647,8 @@ impl Workspace {
             bimi_detail_shown: std::cell::RefCell::new(None),
             #[cfg(test)]
             bimi_detail_writes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            bimi_delivery_hook: std::cell::RefCell::new(None),
             detail_account: String::new(),
             picture_version: None,
             selection_id: 1,
@@ -2223,11 +2227,11 @@ impl Workspace {
             self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
         } else if section == "Mail" {
-            // Even when `entries` didn't change (e.g. a folder's role changed to Junk,
-            // a sender became blocked, or a message's cached logo was invalidated/expired),
-            // enforce the shared UI eligibility helper AND treat any row showing a logo
-            // or badge (or tracked in `bimi_shown`) as stale whenever the worker cache
-            // no longer has a fresh valid entry.
+            // Even when `entries` didn't change (e.g. a folder's role or display name
+            // changed to/from Junk, a sender became blocked/unblocked, or a message's
+            // cached logo was invalidated/expired), enforce the shared UI eligibility
+            // helper, clear stale rows, and restore eligible fresh cached positives on
+            // unbadged rows without redundant writes (zero flicker).
             let acct_id = self.current().id.clone();
             let show_logos = ui.get_show_sender_logos();
             if let Some(rm) = &self.row_model {
@@ -2243,12 +2247,7 @@ impl Workspace {
                         .is_some_and(|r| r.has_logo || r.verified || !r.verified_org.is_empty());
                     let allowed = show_logos
                         && self.bimi_ui_allows_message(&acct_id, row_folder, &e.address);
-                    let cache_stale = self.bimi.as_ref().is_some_and(|b| {
-                        (row_has_badge || self.bimi_shown.borrow().contains_key(&key))
-                            && b.cached_for_message_with_sender(&acct_id, &e.id, &e.address)
-                                .is_none()
-                    });
-                    if !allowed || cache_stale {
+                    if !allowed {
                         self.bimi_shown.borrow_mut().remove(&key);
                         if row_has_badge {
                             if let Some(mut row) = rm.row_data(i) {
@@ -2257,6 +2256,56 @@ impl Workspace {
                                 row.verified = false;
                                 row.verified_org = "".into();
                                 rm.set_row_data(i, row);
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(worker) = &self.bimi else { continue };
+                    let cached = worker.cached_for_message_with_sender(&acct_id, &e.id, &e.address);
+                    match cached {
+                        Some(c) => {
+                            if let Some((img, digest)) = c.rgba_png.as_deref().and_then(|bytes| {
+                                crate::bimi::decode_png_to_slint_image(bytes)
+                                    .map(|img| (img, crate::bimi::png_digest(bytes)))
+                            }) {
+                                let show_verified = c.verified && (e.child || !e.mixed_senders);
+                                let verified_org = if show_verified {
+                                    c.verified_org.as_str()
+                                } else {
+                                    ""
+                                };
+                                let prev_digest =
+                                    self.bimi_shown.borrow().get(&key).map(|&(_, d)| d);
+                                self.bimi_shown
+                                    .borrow_mut()
+                                    .insert(key, (c.expires_at, digest));
+                                if let Some(mut row) = rm.row_data(i) {
+                                    if !row.has_logo
+                                        || row.verified != show_verified
+                                        || row.verified_org.as_str() != verified_org
+                                        || prev_digest != Some(digest)
+                                    {
+                                        row.logo = img;
+                                        row.has_logo = true;
+                                        row.verified = show_verified;
+                                        row.verified_org = verified_org.into();
+                                        rm.set_row_data(i, row);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if row_has_badge || self.bimi_shown.borrow().contains_key(&key) {
+                                self.bimi_shown.borrow_mut().remove(&key);
+                                if row_has_badge {
+                                    if let Some(mut row) = rm.row_data(i) {
+                                        row.logo = slint::Image::default();
+                                        row.has_logo = false;
+                                        row.verified = false;
+                                        row.verified_org = "".into();
+                                        rm.set_row_data(i, row);
+                                    }
+                                }
                             }
                         }
                     }
@@ -5081,9 +5130,7 @@ impl Workspace {
                 "provider": acct.provider
             }))
         };
-        if crate::pictures::is_junk_folder(eff_folder, folder_role, provider)
-            || crate::pictures::is_junk_folder_name(folder_name)
-        {
+        if crate::bimi::is_bimi_junk_folder(eff_folder, folder_name, folder_role, provider) {
             return false;
         }
         if acct.junk.is_blocked(norm_addr) {
@@ -5182,6 +5229,10 @@ impl Workspace {
     pub fn bimi_detail_write_count(&self) -> usize {
         self.bimi_detail_writes.get()
     }
+    #[cfg(test)]
+    pub fn set_bimi_delivery_hook(&self, hook: impl FnOnce() + 'static) {
+        *self.bimi_delivery_hook.borrow_mut() = Some(Box::new(hook));
+    }
     fn clear_visible_bimi_badges(&self, ui: &Desktop) {
         self.bimi_shown.borrow_mut().clear();
         *self.bimi_detail_shown.borrow_mut() = None;
@@ -5263,15 +5314,16 @@ impl Workspace {
                     } else {
                         entry.folder.clone()
                     };
-                    let row_role = folders
+                    let (row_name, row_role) = folders
                         .iter()
                         .find(|(fid, _, _, _)| fid == &row_folder)
-                        .map(|(_, _, role, _)| role.clone())
+                        .map(|(_, name, role, _)| (name.clone(), role.clone()))
                         .unwrap_or_default();
                     to_reprobe.push(crate::bimi::RowProbe {
                         account: current_acct.clone(),
                         message_id: entry.id.clone(),
                         folder: row_folder,
+                        folder_name: row_name,
                         folder_role: row_role,
                         provider,
                         sender_address: entry.address.clone(),
@@ -5342,16 +5394,17 @@ impl Workspace {
         } else {
             entry.folder.clone()
         };
-        let folder_role = acct
+        let (folder_name, folder_role) = acct
             .folders
             .iter()
             .find(|(fid, _, _, _)| fid == &folder)
-            .map(|(_, _, role, _)| role.clone())
+            .map(|(_, name, role, _)| (name.clone(), role.clone()))
             .unwrap_or_default();
         worker.enqueue(vec![crate::bimi::RowProbe {
             account: acct.id.clone(),
             message_id: entry.id.clone(),
             folder,
+            folder_name,
             folder_role,
             provider: self.receiving_provider(),
             sender_address: entry.address.clone(),
@@ -5378,16 +5431,17 @@ impl Workspace {
                 } else {
                     e.folder.clone()
                 };
-                let folder_role = acct
+                let (folder_name, folder_role) = acct
                     .folders
                     .iter()
                     .find(|(fid, _, _, _)| fid == &folder)
-                    .map(|(_, _, role, _)| role.clone())
+                    .map(|(_, name, role, _)| (name.clone(), role.clone()))
                     .unwrap_or_default();
                 crate::bimi::RowProbe {
                     account: acct.id.clone(),
                     message_id: e.id.clone(),
                     folder,
+                    folder_name,
                     folder_role,
                     provider,
                     sender_address: e.address.clone(),
@@ -5539,39 +5593,38 @@ impl Workspace {
             }
             let key = (upd.account.clone(), upd.message_id.clone());
             let prev_digest = self.bimi_shown.borrow().get(&key).map(|&(_, d)| d);
-            let mut applied_positive_digest: Option<[u8; 32]> = None;
-            let mut cleared_key = false;
-            if upd.account == current_acct {
-                if let Some(rm) = &self.row_model {
-                    for (i, entry) in self.entries.iter().enumerate() {
-                        if entry.id == upd.message_id {
-                            // Validate the per-message/per-sender stamp AND pending-commit
-                            // marker at UI delivery time so stale queued positive updates
-                            // cannot overwrite newer state or slip through a commit window.
-                            if let Some(worker) = &self.bimi {
-                                if !worker.delivery_stamp_matches(
-                                    &upd.account,
-                                    &upd.message_id,
-                                    &entry.address,
-                                    upd.message_stamp,
-                                ) {
-                                    continue;
-                                }
-                            }
-                            let Some((img, digest)) = decoded_img.as_ref() else {
-                                // Explicit removal update: clear any stale logo & checkmark.
-                                cleared_key = true;
-                                if let Some(mut row) = rm.row_data(i) {
-                                    if row.has_logo || row.verified || !row.verified_org.is_empty() {
-                                        row.logo = slint::Image::default();
-                                        row.has_logo = false;
-                                        row.verified = false;
-                                        row.verified_org = "".into();
-                                        rm.set_row_data(i, row);
-                                    }
-                                }
-                                continue;
-                            };
+
+            // Stage list and reading-pane transitions first (all-or-nothing per delivery)
+            // without mutating any UI surface until the single `delivery_stamp_matches`
+            // validation succeeds.
+            enum StagedRowAction {
+                Apply {
+                    index: usize,
+                    show_verified: bool,
+                    verified_org: String,
+                },
+                Clear(usize),
+            }
+            enum StagedDetailAction {
+                None,
+                Apply,
+                Clear,
+            }
+
+            let mut row_indices: Vec<usize> = Vec::new();
+            let mut staged_rows: Vec<StagedRowAction> = Vec::new();
+            let mut check_addrs: Vec<String> = Vec::new();
+
+            if upd.account == current_acct && self.row_model.is_some() {
+                for (i, entry) in self.entries.iter().enumerate() {
+                    if entry.id == upd.message_id {
+                        row_indices.push(i);
+                        if !check_addrs.iter().any(|a| a == &entry.address) {
+                            check_addrs.push(entry.address.clone());
+                        }
+                        if decoded_img.is_none() {
+                            staged_rows.push(StagedRowAction::Clear(i));
+                        } else {
                             let row_folder = if entry.folder.is_empty() {
                                 default_folder.as_str()
                             } else {
@@ -5582,106 +5635,98 @@ impl Workspace {
                                 || row_sender != upd_sender
                                 || !self.bimi_ui_allows_message(&upd.account, row_folder, &entry.address)
                             {
-                                // Sender mismatch or junk/blocked rejection: clear any stale art already shown.
-                                cleared_key = true;
-                                if let Some(mut row) = rm.row_data(i) {
-                                    if row.has_logo || row.verified || !row.verified_org.is_empty() {
-                                        row.logo = slint::Image::default();
-                                        row.has_logo = false;
-                                        row.verified = false;
-                                        row.verified_org = "".into();
-                                        rm.set_row_data(i, row);
-                                    }
-                                }
-                                continue;
-                            }
-                            let show_verified = upd.verified && (entry.child || !entry.mixed_senders);
-                            let verified_org = if show_verified {
-                                upd.verified_org.as_str()
+                                staged_rows.push(StagedRowAction::Clear(i));
                             } else {
-                                ""
-                            };
-                            applied_positive_digest = Some(*digest);
-                            if let Some(mut row) = rm.row_data(i) {
-                                // Compare artwork digest too so changed brand artwork always updates
-                                // while identical re-deliveries skip `set_row_data` (zero flicker).
-                                if !row.has_logo
-                                    || row.verified != show_verified
-                                    || row.verified_org.as_str() != verified_org
-                                    || prev_digest != Some(*digest)
-                                {
-                                    row.logo = img.clone();
-                                    row.has_logo = true;
-                                    row.verified = show_verified;
-                                    row.verified_org = verified_org.into();
-                                    rm.set_row_data(i, row);
-                                }
+                                let show_verified =
+                                    upd.verified && (entry.child || !entry.mixed_senders);
+                                let verified_org = if show_verified {
+                                    upd.verified_org.clone()
+                                } else {
+                                    String::new()
+                                };
+                                staged_rows.push(StagedRowAction::Apply {
+                                    index: i,
+                                    show_verified,
+                                    verified_org,
+                                });
                             }
                         }
                     }
                 }
             }
+
+            let mut staged_detail = StagedDetailAction::None;
             if upd.account == detail_acct
                 && upd.message_id == self.selected_id
                 && !self.selected_id.is_empty()
             {
                 let sel_addr = val(&self.selected, "/from/emailAddress/address");
                 let sel_folder = val(&self.selected, "/folder");
-                let stamp_ok = self.bimi.as_ref().is_none_or(|worker| {
+                if !check_addrs.iter().any(|a| a == &sel_addr) {
+                    check_addrs.push(sel_addr.clone());
+                }
+                if decoded_img.is_none() {
+                    staged_detail = StagedDetailAction::Clear;
+                } else {
+                    let sel_sender = sel_addr.trim().to_ascii_lowercase();
+                    if !upd_sender.is_empty()
+                        && sel_sender == upd_sender
+                        && self.bimi_ui_allows_message(&upd.account, &sel_folder, &sel_addr)
+                    {
+                        staged_detail = StagedDetailAction::Apply;
+                    } else {
+                        staged_detail = StagedDetailAction::Clear;
+                    }
+                }
+            }
+
+            if row_indices.is_empty() && matches!(staged_detail, StagedDetailAction::None) {
+                continue;
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = self.bimi_delivery_hook.borrow_mut().take() {
+                hook();
+            }
+
+            // Validate once with `delivery_stamp_matches` before publishing ANY surface.
+            let stamp_ok = self.bimi.as_ref().is_none_or(|worker| {
+                check_addrs.iter().all(|addr| {
                     worker.delivery_stamp_matches(
                         &upd.account,
                         &upd.message_id,
-                        &sel_addr,
+                        addr,
                         upd.message_stamp,
                     )
+                })
+            });
+            if !stamp_ok {
+                // If the message is mid-commit or no longer has a valid cached logo
+                // for its current stamp, clear matching badges and expiry tracking
+                // together so list and reader stay in sync with nothing untracked.
+                let clear_stale = self.bimi.as_ref().is_some_and(|worker| {
+                    worker.is_message_pending(&upd.account, &upd.message_id)
+                        || check_addrs.iter().all(|addr| {
+                            worker
+                                .cached_for_message_with_sender(&upd.account, &upd.message_id, addr)
+                                .is_none()
+                        })
                 });
-                if !stamp_ok {
-                    continue;
-                }
-                match decoded_img {
-                    Some((img, digest)) => {
-                        let sel_sender = sel_addr.trim().to_ascii_lowercase();
-                        if !upd_sender.is_empty()
-                            && sel_sender == upd_sender
-                            && self.bimi_ui_allows_message(&upd.account, &sel_folder, &sel_addr)
-                        {
-                            applied_positive_digest = Some(digest);
-                            let next_detail = (
-                                upd.account.clone(),
-                                upd.message_id.clone(),
-                                digest,
-                                upd.verified,
-                                upd.verified_org.clone(),
-                            );
-                            if self.bimi_detail_shown.borrow().as_ref() != Some(&next_detail) {
-                                ui.set_sender_logo(img);
-                                ui.set_sender_has_logo(true);
-                                ui.set_sender_verified(upd.verified);
-                                ui.set_sender_verified_org(upd.verified_org.into());
-                                *self.bimi_detail_shown.borrow_mut() = Some(next_detail);
-                                #[cfg(test)]
-                                self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
-                            }
-                        } else {
-                            // Sender mismatch or junk/blocked rejection: clear any stale art already shown.
-                            cleared_key = true;
-                            if self.bimi_detail_shown.borrow_mut().take().is_some()
-                                || ui.get_sender_has_logo()
-                                || ui.get_sender_verified()
-                                || !ui.get_sender_verified_org().is_empty()
-                            {
-                                ui.set_sender_logo(slint::Image::default());
-                                ui.set_sender_has_logo(false);
-                                ui.set_sender_verified(false);
-                                ui.set_sender_verified_org("".into());
-                                #[cfg(test)]
-                                self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                if clear_stale {
+                    if let Some(rm) = &self.row_model {
+                        for &i in &row_indices {
+                            if let Some(mut row) = rm.row_data(i) {
+                                if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                                    row.logo = slint::Image::default();
+                                    row.has_logo = false;
+                                    row.verified = false;
+                                    row.verified_org = "".into();
+                                    rm.set_row_data(i, row);
+                                }
                             }
                         }
                     }
-                    None => {
-                        // Explicit removal update: clear any stale reading-pane logo & badge.
-                        cleared_key = true;
+                    if !matches!(staged_detail, StagedDetailAction::None) {
                         if self.bimi_detail_shown.borrow_mut().take().is_some()
                             || ui.get_sender_has_logo()
                             || ui.get_sender_verified()
@@ -5695,8 +5740,99 @@ impl Workspace {
                             self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
                         }
                     }
+                    self.bimi_shown.borrow_mut().remove(&key);
+                }
+                continue;
+            }
+
+            // Validation succeeded: publish list rows, reading pane, and `bimi_shown`
+            // expiry tracking together with no early `continue` in between.
+            let mut applied_positive_digest: Option<[u8; 32]> = None;
+            let mut cleared_key = false;
+
+            if let Some(rm) = &self.row_model {
+                for action in staged_rows {
+                    match action {
+                        StagedRowAction::Apply {
+                            index,
+                            show_verified,
+                            verified_org,
+                        } => {
+                            if let Some((img, digest)) = decoded_img.as_ref() {
+                                applied_positive_digest = Some(*digest);
+                                if let Some(mut row) = rm.row_data(index) {
+                                    // Compare artwork digest too so changed brand artwork always
+                                    // updates while identical re-deliveries skip `set_row_data`.
+                                    if !row.has_logo
+                                        || row.verified != show_verified
+                                        || row.verified_org.as_str() != verified_org.as_str()
+                                        || prev_digest != Some(*digest)
+                                    {
+                                        row.logo = img.clone();
+                                        row.has_logo = true;
+                                        row.verified = show_verified;
+                                        row.verified_org = verified_org.into();
+                                        rm.set_row_data(index, row);
+                                    }
+                                }
+                            }
+                        }
+                        StagedRowAction::Clear(index) => {
+                            cleared_key = true;
+                            if let Some(mut row) = rm.row_data(index) {
+                                if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                                    row.logo = slint::Image::default();
+                                    row.has_logo = false;
+                                    row.verified = false;
+                                    row.verified_org = "".into();
+                                    rm.set_row_data(index, row);
+                                }
+                            }
+                        }
+                    }
                 }
             }
+
+            match staged_detail {
+                StagedDetailAction::Apply => {
+                    if let Some((img, digest)) = decoded_img {
+                        applied_positive_digest = Some(digest);
+                        let next_detail = (
+                            upd.account.clone(),
+                            upd.message_id.clone(),
+                            digest,
+                            upd.verified,
+                            upd.verified_org.clone(),
+                        );
+                        if self.bimi_detail_shown.borrow().as_ref() != Some(&next_detail) {
+                            ui.set_sender_logo(img);
+                            ui.set_sender_has_logo(true);
+                            ui.set_sender_verified(upd.verified);
+                            ui.set_sender_verified_org(upd.verified_org.into());
+                            *self.bimi_detail_shown.borrow_mut() = Some(next_detail);
+                            #[cfg(test)]
+                            self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                        }
+                    }
+                }
+                StagedDetailAction::Clear => {
+                    cleared_key = true;
+                    if self.bimi_detail_shown.borrow_mut().take().is_some()
+                        || ui.get_sender_has_logo()
+                        || ui.get_sender_verified()
+                        || !ui.get_sender_verified_org().is_empty()
+                    {
+                        ui.set_sender_logo(slint::Image::default());
+                        ui.set_sender_has_logo(false);
+                        ui.set_sender_verified(false);
+                        ui.set_sender_verified_org("".into());
+                        #[cfg(test)]
+                        self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
+                    }
+                }
+                StagedDetailAction::None => {}
+            }
+
             if let Some(digest) = applied_positive_digest {
                 self.bimi_shown
                     .borrow_mut()
@@ -5778,15 +5914,16 @@ impl Workspace {
                     } else {
                         entry.folder.clone()
                     };
-                    let row_role = folders
+                    let (row_name, row_role) = folders
                         .iter()
                         .find(|(fid, _, _, _)| fid == &row_folder)
-                        .map(|(_, _, role, _)| role.clone())
+                        .map(|(_, name, role, _)| (name.clone(), role.clone()))
                         .unwrap_or_default();
                     to_revalidate.push(crate::bimi::RowProbe {
                         account: current_acct.clone(),
                         message_id: entry.id.clone(),
                         folder: row_folder,
+                        folder_name: row_name,
                         folder_role: row_role,
                         provider,
                         sender_address: entry.address.clone(),
@@ -5814,15 +5951,16 @@ impl Workspace {
                 } else {
                     sel_folder
                 };
-                let folder_role = folders
+                let (folder_name, folder_role) = folders
                     .iter()
                     .find(|(fid, _, _, _)| fid == &folder)
-                    .map(|(_, _, role, _)| role.clone())
+                    .map(|(_, name, role, _)| (name.clone(), role.clone()))
                     .unwrap_or_default();
                 to_revalidate.push(crate::bimi::RowProbe {
                     account: detail_acct,
                     message_id: self.selected_id.clone(),
                     folder,
+                    folder_name,
                     folder_role,
                     provider,
                     sender_address: sel_addr,

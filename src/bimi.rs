@@ -3632,11 +3632,25 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedMap<K, V> {
 // per-message eligibility verification, cancellation, and quiet UI delivery.
 // ---------------------------------------------------------------------------
 
+/// Single shared folder-junk classification used by both the UI eligibility
+/// check (`Workspace::bimi_ui_allows_message`) and the BIMI background worker
+/// (`Worker::enqueue`, `probe_eligibility`, `deliver_batch`, `verified_logo_for`).
+pub fn is_bimi_junk_folder(
+    folder_id: &str,
+    folder_name: &str,
+    folder_role: &str,
+    provider: ReceivingProvider,
+) -> bool {
+    crate::pictures::is_junk_folder(folder_id, folder_role, provider)
+        || crate::pictures::is_junk_folder_name(folder_name)
+}
+
 #[derive(Clone, Debug)]
 pub struct RowProbe {
     pub account: String,
     pub message_id: String,
     pub folder: String,
+    pub folder_name: String,
     pub folder_role: String,
     pub provider: ReceivingProvider,
     pub sender_address: String,
@@ -3697,6 +3711,8 @@ struct QueueState {
     waiting_for_domain: HashMap<String, Vec<(RowProbe, u64, String)>>,
     /// Bounds distinct custom DKIM-signed selectors accepted per `from_domain`.
     custom_selectors: HashMap<String, Vec<String>>,
+    #[cfg(test)]
+    paused: bool,
     shutdown: bool,
 }
 
@@ -3765,6 +3781,8 @@ impl Worker {
                 in_flight_domains: HashSet::new(),
                 waiting_for_domain: HashMap::new(),
                 custom_selectors: HashMap::new(),
+                #[cfg(test)]
+                paused: false,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -3840,8 +3858,23 @@ impl Worker {
         true
     }
 
+    #[cfg(test)]
+    pub fn set_test_pause_dequeue(&self, paused: bool) {
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.paused = paused;
+            if !paused {
+                cv.notify_all();
+            }
+        }
+    }
+
     pub fn invalidation_generation(&self) -> u64 {
         self.invalidation_gen.load(Ordering::Acquire)
+    }
+
+    pub fn is_message_pending(&self, account: &str, message_id: &str) -> bool {
+        self.store.is_bimi_message_pending(account, message_id)
     }
 
     /// Shared UI-delivery validation check used by both the message list and
@@ -3932,15 +3965,22 @@ impl Worker {
     }
 
     /// Public contract for contact-photos: returns a decoded `slint::Image` ONLY
-    /// when this message already passed the full BIMI trust gate and has a fresh
-    /// (`expires_at > now`), non-invalidated `status == Ok` logo with a matching
-    /// per-message/per-sender effective stamp. Never performs network I/O and
-    /// stores no `brand-logo/*` keys.
+    /// when this message already passed the full BIMI trust gate, is NOT in a Junk
+    /// folder (by ID, role, or display name — checked against both current folder
+    /// metadata and the cached entry's `folder_junk` flag), its sender is NOT
+    /// blocked or picture-blocked, and it has a fresh (`expires_at > now`),
+    /// non-invalidated `status == Ok` logo with a matching per-message/per-sender
+    /// effective stamp. Never performs network I/O and stores no `brand-logo/*` keys.
     #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn verified_logo_for(
         &self,
         account: &str,
         message_id: &str,
+        folder: &str,
+        folder_name: &str,
+        folder_role: &str,
+        provider: ReceivingProvider,
         sender_address: &str,
     ) -> Option<slint::Image> {
         if !self.store.show_sender_logos().unwrap_or(false) {
@@ -3950,8 +3990,25 @@ impl Worker {
         if norm_sender.is_empty() {
             return None;
         }
+        if is_bimi_junk_folder(folder, folder_name, folder_role, provider) {
+            return None;
+        }
+        if self
+            .store
+            .junk_senders(account)
+            .is_ok_and(|senders| senders.is_blocked(&norm_sender))
+        {
+            return None;
+        }
+        if self
+            .store
+            .is_picture_blocked(account, &norm_sender)
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let cached = self.cached_for_message_with_sender(account, message_id, &norm_sender)?;
-        if cached.sender_address != norm_sender {
+        if cached.folder_junk || cached.sender_address != norm_sender {
             return None;
         }
         let png = cached.rgba_png.as_deref()?;
@@ -4058,8 +4115,9 @@ impl Worker {
                     &probe.sender_address,
                 );
                 let key = (probe.account.clone(), probe.message_id.clone());
-                let is_junk = crate::pictures::is_junk_folder(
+                let is_junk = is_bimi_junk_folder(
                     &probe.folder,
+                    &probe.folder_name,
                     &probe.folder_role,
                     probe.provider,
                 );
@@ -4097,7 +4155,36 @@ impl Worker {
         }
         let mut added = false;
         for (key, probe) in to_queue {
+            // If this message was coalesced behind an in-flight domain lookup with
+            // stale folder/role/name metadata, drop the stale waiter so it cannot
+            // deliver under the old classification.
+            for waiters in q.waiting_for_domain.values_mut() {
+                waiters.retain(|(w, _, _)| {
+                    !(w.account == key.0
+                        && w.message_id == key.1
+                        && (w.folder != probe.folder
+                            || w.folder_name != probe.folder_name
+                            || w.folder_role != probe.folder_role
+                            || w.provider != probe.provider
+                            || w.sender_address != probe.sender_address))
+                });
+            }
             if q.queued_messages.contains(&key) {
+                if let Some(existing) = q
+                    .pending
+                    .iter_mut()
+                    .find(|p| p.account == key.0 && p.message_id == key.1)
+                {
+                    if existing.folder != probe.folder
+                        || existing.folder_name != probe.folder_name
+                        || existing.folder_role != probe.folder_role
+                        || existing.provider != probe.provider
+                        || existing.sender_address != probe.sender_address
+                    {
+                        *existing = probe;
+                        added = true;
+                    }
+                }
                 continue;
             }
             // Bound pending queue size by dropping oldest pending probe if saturated.
@@ -4152,7 +4239,17 @@ impl Worker {
                     Ok(g) => g,
                     Err(_) => return,
                 };
-                while q.pending.is_empty() && !q.shutdown {
+                while (q.pending.is_empty() || {
+                    #[cfg(test)]
+                    {
+                        q.paused
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                }) && !q.shutdown
+                {
                     q = match cv.wait(q) {
                         Ok(g) => g,
                         Err(_) => return,
@@ -4433,6 +4530,14 @@ impl Worker {
         if policy.folder.is_empty() {
             policy.folder = probe.folder.clone();
         }
+        if is_bimi_junk_folder(
+            &policy.folder,
+            &probe.folder_name,
+            &probe.folder_role,
+            probe.provider,
+        ) {
+            return ProbeEligibility::Ineligible;
+        }
         policy.trusted_auth_host = store
             .trusted_auth_host(&probe.account)
             .ok()
@@ -4551,8 +4656,12 @@ impl Worker {
                 {
                     continue;
                 }
-                let probe_junk =
-                    crate::pictures::is_junk_folder(&p.folder, &p.folder_role, p.provider);
+                let probe_junk = is_bimi_junk_folder(
+                    &p.folder,
+                    &p.folder_name,
+                    &p.folder_role,
+                    p.provider,
+                );
                 let had_positive = mc
                     .get(&(p.account.clone(), p.message_id.clone()))
                     .is_some_and(|prev| prev.rgba_png.is_some());
@@ -5464,6 +5573,7 @@ mod tests {
             account: acct.into(),
             message_id: "m1".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "hi@acme.example".into(),
@@ -5880,6 +5990,7 @@ mod tests {
                 account: acct.into(),
                 message_id: format!("auth-{i}"),
                 folder: "INBOX".into(),
+                folder_name: String::new(),
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "billing@acme.example".into(),
@@ -5889,6 +6000,7 @@ mod tests {
             account: acct.into(),
             message_id: "spoof-1".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "billing@acme.example".into(),
@@ -6440,6 +6552,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-junk-later".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
@@ -7071,6 +7184,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-graph-1".into(),
             folder: "inbox".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Microsoft,
             sender_address: "hi@acme.example".into(),
@@ -7312,6 +7426,7 @@ mod tests {
                 account: "a1".into(),
                 message_id: format!("m-{i}"),
                 folder: "INBOX".into(),
+                folder_name: String::new(),
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "x@y.example".into(),
@@ -7401,6 +7516,7 @@ mod tests {
                         account: acct.into(),
                         message_id: format!("dl-{i}"),
                         folder: "INBOX".into(),
+                        folder_name: String::new(),
                         folder_role: "inbox".into(),
                         provider: ReceivingProvider::Gmail,
                         sender_address: "a@acme.example".into(),
@@ -7435,6 +7551,7 @@ mod tests {
                         account: acct.into(),
                         message_id: "dl-0".into(),
                         folder: "INBOX".into(),
+                        folder_name: String::new(),
                         folder_role: "inbox".into(),
                         provider: ReceivingProvider::Gmail,
                         sender_address: "a@acme.example".into(),
@@ -9015,6 +9132,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-stale".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "billing@acme.example".into(),
@@ -9969,6 +10087,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-neg".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Microsoft,
             sender_address: "hi@acme.example".into(),
@@ -10196,6 +10315,7 @@ mod tests {
             account: acct.into(),
             message_id: id.into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
@@ -10679,6 +10799,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-sub".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "hi@news.example.com".into(),
@@ -11274,6 +11395,7 @@ mod tests {
                 account: acct.into(),
                 message_id: "m-ok".into(),
                 folder: "INBOX".into(),
+                folder_name: String::new(),
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "hi@acme.example".into(),
@@ -11282,6 +11404,7 @@ mod tests {
                 account: acct.into(),
                 message_id: "m-spoof".into(),
                 folder: "INBOX".into(),
+                folder_name: String::new(),
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "hi@acme.example".into(),
@@ -11289,30 +11412,175 @@ mod tests {
         ]);
         let dl = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < dl {
-            if worker.verified_logo_for(acct, "m-ok", "hi@acme.example").is_some() {
+            if worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_some()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(
-            worker.verified_logo_for(acct, "m-ok", "hi@acme.example").is_some(),
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_some(),
             "verified_logo_for must return decoded image for fresh Ok message that passed gate"
         );
         assert!(
-            worker.verified_logo_for(acct, "m-ok", "HI@ACME.EXAMPLE").is_some(),
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "HI@ACME.EXAMPLE",
+                )
+                .is_some(),
             "verified_logo_for must match normalized sender address case-insensitively"
         );
         assert!(
-            worker.verified_logo_for(acct, "m-ok", "spoof@evil.example").is_none(),
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "spoof@evil.example",
+                )
+                .is_none(),
             "verified_logo_for must return None when sender address does not match cached From address"
         );
         assert!(
-            worker.verified_logo_for(acct, "m-ok", "").is_none(),
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "",
+                )
+                .is_none(),
             "verified_logo_for must return None when sender address is empty"
         );
         assert!(
-            worker.verified_logo_for(acct, "m-spoof", "hi@acme.example").is_none(),
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-spoof",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_none(),
             "verified_logo_for must return None for SPF-only/SoftSeal message that failed gate"
+        );
+        // Junk folder by role or display name must be rejected by verified_logo_for.
+        assert!(
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "F_CUSTOM",
+                    "Custom",
+                    "junk",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_none(),
+            "verified_logo_for must return None for junk folder role"
+        );
+        assert!(
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "F_OPAQUE",
+                    "Junk",
+                    "custom",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_none(),
+            "verified_logo_for must return None for junk folder display name"
+        );
+        // Picture-blocked sender must be rejected by verified_logo_for.
+        store
+            .picture_permission(acct, "hi@acme.example", Some(false))
+            .unwrap();
+        assert!(
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_none(),
+            "verified_logo_for must return None when sender pictures are blocked"
+        );
+        // Cached entry flagged `folder_junk = true` must be rejected even for INBOX.
+        store
+            .picture_permission(acct, "hi@acme.example", Some(true))
+            .unwrap();
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap())
+                .unwrap();
+            mc.insert(
+                (acct.into(), "m-junk-cached".into()),
+                CachedUiLogo {
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "hi@acme.example".into(),
+                    folder_junk: true,
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-junk-cached", "hi@acme.example"),
+                },
+            );
+        }
+        assert!(
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-junk-cached",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_none(),
+            "verified_logo_for must reject cached entries marked folder_junk=true"
         );
 
         // Blocking the parent domain immediately revokes verified_logo_for!
@@ -11323,7 +11591,17 @@ mod tests {
             })
             .unwrap();
         assert!(
-            worker.verified_logo_for(acct, "m-ok", "hi@acme.example").is_none(),
+            worker
+                .verified_logo_for(
+                    acct,
+                    "m-ok",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "hi@acme.example",
+                )
+                .is_none(),
             "verified_logo_for must return None once sender/domain is blocked"
         );
 
@@ -11895,6 +12173,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-from".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@alpha.example".into(),
@@ -12150,6 +12429,7 @@ mod tests {
             account: acct.into(),
             message_id: "m-race".into(),
             folder: "INBOX".into(),
+            folder_name: String::new(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
@@ -13003,7 +13283,15 @@ mod tests {
         );
         assert!(
             worker
-                .verified_logo_for(acct, "m-pend", "a@acme.example")
+                .verified_logo_for(
+                    acct,
+                    "m-pend",
+                    "INBOX",
+                    "Inbox",
+                    "inbox",
+                    ReceivingProvider::Gmail,
+                    "a@acme.example",
+                )
                 .is_none(),
             "verified_logo_for must miss while commit is pending before stamp bump"
         );
@@ -13614,5 +13902,626 @@ mod tests {
                 && ui.get_sender_verified_org() == "Acme Corp",
             "reading pane must automatically recover verified logo after Junk -> normal refresh"
         );
+    }
+
+    #[test]
+    fn tdd_r9_1_all_or_nothing_delivery_on_mid_delivery_pending_commit() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r9-1";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-atomic",
+                serde_json::json!({
+                    "id": "m-atomic", "remote": "rem-atomic", "folder": "INBOX", "subject": "Notice",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let stamp0 = store.bimi_effective_stamp(acct, "m-atomic", "a@acme.example");
+        let positive = UiLogoUpdate {
+            account: acct.into(),
+            message_id: "m-atomic".into(),
+            sender_address: "a@acme.example".into(),
+            rgba_png: Some(png),
+            verified: true,
+            verified_org: "Acme Corp".into(),
+            message_stamp: stamp0,
+            expires_at: now_unix_secs() + 3600,
+        };
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let entries = vec![crate::store::Entry {
+            id: "m-atomic".into(),
+            title: "Notice".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-atomic",
+            "folder": "INBOX",
+            "subject": "Notice",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json, &ui).unwrap();
+
+        // Case 1: Starting from unbadged, a pending commit enters mid-delivery
+        // (via the deterministic delivery hook right before final validation).
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+        let store_hook = store.clone();
+        ws.set_bimi_delivery_hook(move || {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let sw = store_hook.clone();
+            let handle = std::thread::spawn(move || {
+                Store::set_after_bimi_commit_before_bump_hook(entered_tx, release_rx);
+                sw.cache_policy_headers(
+                    acct,
+                    "m-atomic",
+                    "rem-atomic",
+                    &serde_json::json!({
+                        "spamFlag": "YES",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                    }),
+                )
+                .unwrap();
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("pending commit must enter before final validation");
+            let _ = writer_tx.send(handle);
+        });
+
+        ws.apply_bimi_updates(
+            vec![positive.clone()],
+            worker.invalidation_generation(),
+            &ui,
+        );
+        // List and reader MUST agree (both unbadged) and nothing badged is untracked.
+        let row0 = ui.get_rows().row_data(0).unwrap();
+        assert_eq!(row0.has_logo, ui.get_sender_has_logo());
+        assert_eq!(row0.verified, ui.get_sender_verified());
+        assert!(!row0.has_logo && !row0.verified && !ui.get_sender_has_logo() && !ui.get_sender_verified());
+        assert!(
+            !ws.bimi_shown_contains(acct, "m-atomic"),
+            "rejected delivery must leave no untracked badge or stale bimi_shown entry"
+        );
+        release_tx.send(()).unwrap();
+        writer_rx.recv().unwrap().join().unwrap();
+
+        // Case 2: Starting from an ALREADY badged list + reader, a subsequent
+        // delivery encounters a pending commit mid-delivery -> BOTH list and reader
+        // AND bimi_shown tracking must be cleared together.
+        let stamp1 = store.bimi_effective_stamp(acct, "m-atomic", "a@acme.example");
+        let positive1 = UiLogoUpdate {
+            message_stamp: stamp1,
+            ..positive
+        };
+        ws.apply_bimi_updates(
+            vec![positive1.clone()],
+            worker.invalidation_generation(),
+            &ui,
+        );
+        assert!(ui.get_rows().row_data(0).unwrap().verified && ui.get_sender_verified());
+        assert!(ws.bimi_shown_contains(acct, "m-atomic"));
+
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let (writer2_tx, writer2_rx) = std::sync::mpsc::channel();
+        let store_hook2 = store.clone();
+        ws.set_bimi_delivery_hook(move || {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let sw = store_hook2.clone();
+            let handle = std::thread::spawn(move || {
+                Store::set_after_bimi_commit_before_bump_hook(entered_tx, release2_rx);
+                sw.cache_policy_headers(
+                    acct,
+                    "m-atomic",
+                    "rem-atomic",
+                    &serde_json::json!({
+                        "spamFlag": "NO",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                    }),
+                )
+                .unwrap();
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("second pending commit must enter before final validation");
+            let _ = writer2_tx.send(handle);
+        });
+        ws.apply_bimi_updates(vec![positive1], worker.invalidation_generation(), &ui);
+        let row0_after = ui.get_rows().row_data(0).unwrap();
+        assert!(!row0_after.has_logo && !row0_after.verified && row0_after.verified_org.is_empty());
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified() && ui.get_sender_verified_org().is_empty());
+        assert!(!ws.bimi_shown_contains(acct, "m-atomic"));
+        release2_tx.send(()).unwrap();
+        writer2_rx.recv().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn tdd_r9_2_queued_probe_replaced_on_quick_junk_normal_flip_both_ways() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R9FlipMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r9-2";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [
+                        ["INBOX", "Inbox", "inbox", false],
+                        ["F_FLIP", "Custom", "custom", false]
+                    ]
+                }),
+            )
+            .unwrap();
+        for id in ["m-j2n", "m-n2j"] {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id, "remote": format!("rem-{id}"), "folder": "F_FLIP", "subject": "Flip",
+                        "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                        "authHeaders": [{
+                            "kind": "auth",
+                            "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                            "aboveBoundary": true
+                        }]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        }
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            902,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let vmc_server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                vmc_server.url("/acme.pem")
+            ),
+            86400,
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<UiLogoUpdate>>();
+        let worker = Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            Arc::new(DualServer(vmc_server, crl_server)),
+            anchors,
+            Arc::new(move |upds, _| {
+                let _ = tx.send(upds);
+            }),
+        );
+
+        // Hold worker threads BEFORE dequeue so both flips happen while still queued.
+        worker.set_test_pause_dequeue(true);
+
+        // Direction 1: Junk -> Normal while queued.
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-j2n".into(),
+            folder: "F_FLIP".into(),
+            folder_name: "Custom".into(),
+            folder_role: "junk".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-j2n".into(),
+            folder: "F_FLIP".into(),
+            folder_name: "Custom".into(),
+            folder_role: "custom".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+
+        // Direction 2: Normal -> Junk while queued.
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-n2j".into(),
+            folder: "F_FLIP".into(),
+            folder_name: "Custom".into(),
+            folder_role: "custom".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-n2j".into(),
+            folder: "F_FLIP".into(),
+            folder_name: "Custom".into(),
+            folder_role: "junk".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "a@acme.example".into(),
+        }]);
+
+        // Release worker threads and wait for both replaced probes to complete.
+        worker.set_test_pause_dequeue(false);
+        assert!(
+            worker.wait_processed_at_least(2, Duration::from_secs(5)),
+            "both replaced probes must finish processing"
+        );
+
+        // Collect all delivered updates.
+        let mut delivered_pos = std::collections::HashSet::new();
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < dl {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(batch) => {
+                    for u in batch {
+                        if u.rgba_png.is_some() {
+                            delivered_pos.insert(u.message_id);
+                        }
+                    }
+                    if delivered_pos.contains("m-j2n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Junk -> Normal MUST resolve as a verified positive (NOT dropped behind stale junk probe).
+        assert!(
+            delivered_pos.contains("m-j2n"),
+            "Junk->Normal queued replacement must deliver positive logo"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-j2n", "a@acme.example")
+                .is_some_and(|c| c.verified && !c.folder_junk),
+            "Junk->Normal replacement must cache fresh verified non-junk positive"
+        );
+
+        // Normal -> Junk MUST resolve as a junk negative (NO positive delivered).
+        assert!(
+            !delivered_pos.contains("m-n2j"),
+            "Normal->Junk queued replacement must NOT deliver a positive logo"
+        );
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            let c = mc
+                .get(&(acct.into(), "m-n2j".into()))
+                .expect("Normal->Junk replacement must cache junk negative");
+            assert!(c.rgba_png.is_none() && c.folder_junk);
+        }
+    }
+
+    #[test]
+    fn tdd_r9_3_folder_rename_to_junk_and_back_restores_list_row_logo() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R9RenameMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r9-3";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [
+                        ["INBOX", "Inbox", "inbox", false],
+                        ["F_OPAQUE", "Projects", "custom", false]
+                    ]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-ren",
+                serde_json::json!({
+                    "id": "m-ren", "remote": "rem-ren", "folder": "F_OPAQUE", "subject": "Update",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            903,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let vmc_server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                vmc_server.url("/acme.pem")
+            ),
+            86400,
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<UiLogoUpdate>, u64)>();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            Arc::new(DualServer(vmc_server, crl_server)),
+            anchors,
+            Arc::new(move |upds, gen| {
+                let _ = tx.send((upds, gen));
+            }),
+        ));
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        // Same opaque ID ("F_OPAQUE") and unchanged role ("custom"); ONLY display name changes!
+        let mk_acct = |folder_name: &str| crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("F_OPAQUE".into(), folder_name.into(), "custom".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(
+            crate::reader::Reader::manual(),
+            vec![mk_acct("Projects")],
+        )
+        .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let entries = vec![crate::store::Entry {
+            id: "m-ren".into(),
+            title: "Update".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "F_OPAQUE".into(),
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-ren",
+            "folder": "F_OPAQUE",
+            "subject": "Update",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        // 1. Initial normal folder name ("Projects"): resolve and display verified logo.
+        ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        let (upds1, gen1) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must deliver verified logo for Projects folder");
+        ws.apply_bimi_updates(upds1, gen1, &ui);
+        assert!(ui.get_rows().row_data(0).unwrap().has_logo && ui.get_rows().row_data(0).unwrap().verified);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // 2. Rename folder display name ONLY to "Junk" (opaque ID & role unchanged):
+        //    normal refresh MUST clear both list row & reader AND worker MUST treat
+        //    the probe as junk via shared `is_bimi_junk_folder`.
+        ws.present(entries.clone(), vec![mk_acct("Junk")], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert!(!ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+        assert!(
+            worker.wait_processed_at_least(2, Duration::from_secs(5)),
+            "worker must process junk-named folder probe"
+        );
+        while let Ok((u, g)) = rx.try_recv() {
+            ws.apply_bimi_updates(u, g, &ui);
+        }
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            let neg = mc
+                .get(&(acct.into(), "m-ren".into()))
+                .expect("junk-named probe must cache junk negative");
+            assert!(neg.rgba_png.is_none() && neg.folder_junk);
+        }
+
+        // 3. Rename folder display name back to "Projects": normal refresh MUST
+        //    re-resolve and restore the verified logo on BOTH list row and reader.
+        ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut recovered = false;
+        while std::time::Instant::now() < deadline {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if let Ok((upds, gen)) = rx.recv_timeout(rem) {
+                let has_pos = upds.iter().any(|u| u.rgba_png.is_some());
+                ws.apply_bimi_updates(upds, gen, &ui);
+                if has_pos {
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            recovered,
+            "renaming Junk back to Projects must re-resolve and restore positive logo"
+        );
+        assert!(
+            ui.get_rows().row_data(0).unwrap().has_logo
+                && ui.get_rows().row_data(0).unwrap().verified
+                && ui.get_rows().row_data(0).unwrap().verified_org == "Acme Corp",
+            "list row must regain verified logo after renaming Junk -> Projects"
+        );
+        assert!(
+            ui.get_sender_has_logo()
+                && ui.get_sender_verified()
+                && ui.get_sender_verified_org() == "Acme Corp",
+            "reading pane must regain verified logo after renaming Junk -> Projects"
+        );
+
+        // 4. Also verify unchanged-list cached-positive restoration directly when
+        //    the row is blank (e.g. after toggling logos off/on or rapid UI hide/show
+        //    while worker cache still holds a fresh eligible positive).
+        ui.set_show_sender_logos(false);
+        ws.present(entries.clone(), vec![mk_acct("Projects")], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(!ui.get_rows().row_data(0).unwrap().has_logo);
+        ui.set_show_sender_logos(true);
+        ws.present(entries, vec![mk_acct("Projects")], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            ui.get_rows().row_data(0).unwrap().has_logo
+                && ui.get_rows().row_data(0).unwrap().verified
+                && ui.get_rows().row_data(0).unwrap().verified_org == "Acme Corp",
+            "unchanged-list branch must restore eligible fresh cached positive onto unbadged row"
+        );
+        assert!(ws.bimi_shown_contains(acct, "m-ren"));
     }
 }
