@@ -9980,10 +9980,34 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "if header :is \"Subject\" \"old\" { keep; }\n",
             "if header :is \"From\" \"boss@example.test\" { stop; }\n",
         );
-        let mut v = completion_editor(script);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true},
+                "rules": [{"id": "main", "enabled": true, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let rule_row = v.ui.get_rows().iter().position(|r| r.title == "main").unwrap();
+        v.w.pick(rule_row, &v.ui).unwrap();
+        v.command("Edit").unwrap();
         let val_idx = v.w.fields.iter().position(|f| f.value == "old").unwrap();
         let hdr_idx = v.w.fields.iter().position(|f| f.value == "Subject").unwrap();
-        let match_idx = v.w.fields.iter().position(|f| f.value == ":is").unwrap();
+        let match_idx = v
+            .w
+            .fields
+            .iter()
+            .position(|f| {
+                f.choices.row_count() > 0
+                    && !f.editable_choices
+                    && f.label.trim() == "Match type"
+            })
+            .unwrap();
         let val_label = v.w.fields[val_idx].label.to_string();
         let hdr_label = v.w.fields[hdr_idx].label.to_string();
         let match_label = v.w.fields[match_idx].label.to_string();
