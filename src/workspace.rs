@@ -634,6 +634,9 @@ pub struct Workspace {
     settings_account: String,
     /// Editable list of alias email addresses while the Aliases dialog is open.
     alias_edit: Vec<String>,
+    /// Accounts with an in-flight `aliases` save and the submitted list so cancelling and
+    /// reopening Aliases cannot launch an overlapping save that overwrites pending edits.
+    pub alias_saving: std::collections::HashMap<String, Vec<String>>,
     /// Paged editor state while the Junk email settings dialog is open.
     junk_edit: Option<crate::junk::PagedSenders>,
     /// Accounts with an in-flight `junk-senders` save so overlapping saves are prevented.
@@ -839,6 +842,7 @@ impl Workspace {
             focus_open: true,
             settings_account: String::new(),
             alias_edit: Vec::new(),
+            alias_saving: Default::default(),
             junk_edit: None,
             junk_saving: Default::default(),
             junk_versions,
@@ -2458,7 +2462,10 @@ impl Workspace {
     /// Validates and adds an alias email address to the open Aliases dialog.
     /// Returns `true` when the alias was added cleanly, or `false` after setting a status error.
     pub fn add_alias(&mut self, raw: &str, ui: &Desktop) -> bool {
-        if ui.get_form() != "Aliases" || ui.get_busy() {
+        if ui.get_form() != "Aliases"
+            || ui.get_busy()
+            || self.alias_saving.contains_key(&self.settings_account)
+        {
             return false;
         }
         let trimmed = raw.trim();
@@ -2470,16 +2477,19 @@ impl Workspace {
             ui.set_status(crate::i18n::tr("Enter a valid email address.").into());
             return false;
         };
+        let norm_or_lower = |s: &str| {
+            crate::junk::normalize_address(s).unwrap_or_else(|| avatar::normalize_email(s))
+        };
         let (primary, in_provider) = self
             .accounts
             .iter()
             .find(|a| a.id == self.settings_account)
             .map(|a| {
                 (
-                    avatar::normalize_email(&a.email),
+                    norm_or_lower(&a.email),
                     a.provider_aliases
                         .iter()
-                        .any(|pa| avatar::normalize_email(pa) == norm),
+                        .any(|pa| norm_or_lower(pa) == norm),
                 )
             })
             .unwrap_or_default();
@@ -2493,7 +2503,7 @@ impl Workspace {
             || self
                 .alias_edit
                 .iter()
-                .any(|a| avatar::normalize_email(a) == norm)
+                .any(|a| norm_or_lower(a) == norm)
         {
             ui.set_status(crate::i18n::tr("That alias is already listed.").into());
             return false;
@@ -2508,15 +2518,62 @@ impl Workspace {
     }
     /// Removes an alias chip from the open Aliases dialog.
     pub fn remove_alias(&mut self, address: &str, ui: &Desktop) {
-        if ui.get_form() != "Aliases" || ui.get_busy() {
+        if ui.get_form() != "Aliases"
+            || ui.get_busy()
+            || self.alias_saving.contains_key(&self.settings_account)
+        {
             return;
         }
-        let target = avatar::normalize_email(address);
-        self.alias_edit.retain(|a| avatar::normalize_email(a) != target);
+        let target = crate::junk::normalize_address(address)
+            .unwrap_or_else(|| avatar::normalize_email(address));
+        self.alias_edit.retain(|a| {
+            crate::junk::normalize_address(a).unwrap_or_else(|| avatar::normalize_email(a))
+                != target
+        });
         ui.set_alias_chips(model(
             self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
         ));
         ui.set_status("".into());
+    }
+    /// Records an in-flight `aliases` save for `account` so reopening Aliases before the worker
+    /// completes shows the pending list and blocks overlapping saves.
+    pub fn begin_alias_save(&mut self, account: &str, aliases: Vec<String>) {
+        self.alias_saving.insert(account.to_owned(), aliases);
+    }
+    /// Clears in-flight `aliases` save ownership for `account` on both success and failure,
+    /// and unlocks a reopened Aliases dialog (`stale_form == true`) with the latest committed list.
+    pub fn finish_alias_save(
+        &mut self,
+        account: &str,
+        saved: Option<&[String]>,
+        stale_form: bool,
+        error: Option<&str>,
+        ui: &Desktop,
+    ) {
+        self.alias_saving.remove(account);
+        if let Some(aliases) = saved {
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) {
+                acc.aliases = aliases.to_vec();
+            }
+        }
+        if stale_form && ui.get_form() == "Aliases" && self.settings_account == account {
+            let committed = self
+                .accounts
+                .iter()
+                .find(|a| a.id == account)
+                .map(|a| a.aliases.clone())
+                .unwrap_or_default();
+            self.alias_edit = committed;
+            ui.set_alias_chips(model(
+                self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
+            ));
+            ui.set_busy(false);
+            if let Some(err) = error {
+                ui.set_status(crate::i18n::tr_str(err).into());
+            } else {
+                ui.set_status("".into());
+            }
+        }
     }
     /// Accepts a compose autocomplete suggestion into field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
     /// Only replaces the trailing token when it matches the active query that produced the
@@ -6364,6 +6421,9 @@ impl Workspace {
                 return Ok(Some(self.draft_base.clone()));
             }
             "Aliases" => {
+                if self.alias_saving.contains_key(&self.settings_account) {
+                    return Err(crate::i18n::tr("Wait for the previous aliases save to finish.").into());
+                }
                 let pending = ui.get_alias_input().to_string();
                 if !pending.trim().is_empty() && !self.add_alias(&pending, ui) {
                     return Ok(None);
@@ -6753,7 +6813,8 @@ impl Workspace {
         if action == "Aliases" {
             self.dialog(ui, "Aliases", vec![], None, &["Cancel", "Save"]);
             self.settings_account = acc.id.clone();
-            self.alias_edit = acc.aliases.clone();
+            let pending = self.alias_saving.get(&acc.id).cloned();
+            self.alias_edit = pending.clone().unwrap_or_else(|| acc.aliases.clone());
             ui.set_alias_chips(model(
                 self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
             ));
@@ -6786,6 +6847,12 @@ impl Workspace {
             ui.set_form_title(
                 crate::i18n::tr1("Aliases for {}", &crate::bidi::safe_address(&acc.email)).into(),
             );
+            if pending.is_some() {
+                ui.set_busy(true);
+                ui.set_status(
+                    crate::i18n::tr("Wait for the previous aliases save to finish.").into(),
+                );
+            }
             return Ok(None);
         }
         if action == "Junk email" {

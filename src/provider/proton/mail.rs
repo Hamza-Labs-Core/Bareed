@@ -205,7 +205,7 @@ impl Client {
         let last_aliases_at = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
         let now_ts = chrono::Utc::now().timestamp();
         let mut aliases_refreshed = false;
-        if last_aliases_at <= 0 || now_ts.saturating_sub(last_aliases_at) >= 86_400 {
+        if last_aliases_at <= 0 || last_aliases_at > now_ts || now_ts - last_aliases_at >= 86_400 {
             let _ = self.emit_provider_aliases(io);
             aliases_refreshed = true;
         }

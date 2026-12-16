@@ -1,6 +1,6 @@
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
-export { Dir, Tool, Toolbar, Tips } from "widgets.slint";
+export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
 export struct MailHop { origin: string, receiver: string, at: string, delay: string }
@@ -285,7 +285,6 @@ component ChipRemoveButton inherits FocusScope {
     callback trigger;
     width: 24px;
     height: 24px;
-    opacity: root.enabled ? 1.0 : 0.45;
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
@@ -307,7 +306,7 @@ component ChipRemoveButton inherits FocusScope {
         border-width: root.enabled && root.has-focus ? 2px : 0px;
         border-color: root.enabled && root.has-focus ? Colors.accent : transparent;
         background: root.enabled && (rc-rm.has-hover || root.has-focus) ? Colors.hover : transparent;
-        Text { text: "×"; color: root.enabled && root.has-focus ? Colors.ink : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+        Text { text: "×"; color: !root.enabled ? Colors.chip-disabled : (root.has-focus ? Colors.ink : Colors.muted); font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
     }
     rc-rm := TouchArea {
         width: parent.width;
@@ -325,7 +324,7 @@ component RecipientChipBar inherits FlexboxLayout {
     flex-wrap: wrap;
     spacing: 5px;
     alignment: start;
-    for chip in root.chips: Rectangle {
+    for chip in root.chips: rc-chip := Rectangle {
         height: 26px;
         width: min(240px, rc-lbl.preferred-width + 60px);
         clip: true;
@@ -2970,7 +2969,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;enabled:!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"));trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

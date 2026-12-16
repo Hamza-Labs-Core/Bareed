@@ -2400,7 +2400,8 @@ impl Store {
             };
             let prov_str = val(&v, "/provider");
             let email_str = val(&v, "/email");
-            let primary_norm = crate::avatar::normalize_email(&email_str);
+            let primary_norm = crate::junk::normalize_address(&email_str)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&email_str));
             let collect_list = |fields: &[&str]| -> Vec<String> {
                 let mut list: Vec<String> = Vec::new();
                 for field in fields {
@@ -7014,7 +7015,10 @@ impl Store {
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = crate::avatar::normalize_email(address);
+        let norm = |s: &str| {
+            crate::junk::normalize_address(s).unwrap_or_else(|| crate::avatar::normalize_email(s))
+        };
+        let addr = norm(address);
         if account.is_empty() || addr.is_empty() {
             return Ok(false);
         }
@@ -7022,18 +7026,18 @@ impl Store {
             return Ok(false);
         };
         let cfg = self.unpack(&raw)?;
-        if crate::avatar::normalize_email(&val(&cfg, "/email")) == addr {
+        if norm(&val(&cfg, "/email")) == addr {
             return Ok(true);
         }
         let username = val(&cfg, "/username");
-        if username.contains('@') && crate::avatar::normalize_email(&username) == addr {
+        if username.contains('@') && norm(&username) == addr {
             return Ok(true);
         }
         for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
             if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if crate::avatar::normalize_email(s) == addr {
+                        if norm(s) == addr {
                             return Ok(true);
                         }
                     } else if item.is_object() {
@@ -7041,7 +7045,7 @@ impl Store {
                             if item
                                 .get(key_name)
                                 .and_then(Value::as_str)
-                                .is_some_and(|s| crate::avatar::normalize_email(s) == addr)
+                                .is_some_and(|s| norm(s) == addr)
                             {
                                 return Ok(true);
                             }
@@ -7074,7 +7078,9 @@ impl Store {
                 return Err(crate::i18n::tr("This mailbox is no longer available.").into());
             };
             let mut cfg = self.unpack(&raw)?;
-            let primary = crate::avatar::normalize_email(&val(&cfg, "/email"));
+            let primary_raw = val(&cfg, "/email");
+            let primary = crate::junk::normalize_address(&primary_raw)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
             let mut clean: Vec<String> = Vec::new();
             for raw_a in aliases {
                 if !crate::avatar::address_photo_eligible(raw_a) {
@@ -7111,7 +7117,9 @@ impl Store {
                 return Ok(());
             };
             let mut cfg = self.unpack(&raw)?;
-            let primary = crate::avatar::normalize_email(&val(&cfg, "/email"));
+            let primary_raw = val(&cfg, "/email");
+            let primary = crate::junk::normalize_address(&primary_raw)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
             let mut clean: Vec<String> = Vec::new();
             for raw_a in aliases {
                 if !crate::avatar::address_photo_eligible(raw_a) {

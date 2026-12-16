@@ -576,15 +576,18 @@ fn learn_tenant(io: &mut Io, config: &mut Value, g: &graph::Graph) -> Result<()>
 fn refresh_outlook_aliases(io: &mut Io, config: &mut Value, g: &graph::Graph) -> Result<()> {
     let last = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
     let now_ts = chrono::Utc::now().timestamp();
-    if last > 0 && now_ts.saturating_sub(last) < 86_400 {
+    if last > 0 && last <= now_ts && now_ts - last < 86_400 {
         return Ok(());
     }
-    match g.req(
-        "GET",
-        "/me",
-        &[("$select", "mail,userPrincipalName,proxyAddresses")],
-        None,
-    ) {
+    let me_res = g
+        .req(
+            "GET",
+            "/me",
+            &[("$select", "mail,userPrincipalName,proxyAddresses")],
+            None,
+        )
+        .or_else(|_| g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None));
+    match me_res {
         Ok(me) => {
             let aliases = oauth::extract_graph_mailbox_aliases(&me, &val(config, "/email"));
             config["providerAliases"] = json!(aliases);

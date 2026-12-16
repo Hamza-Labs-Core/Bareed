@@ -379,7 +379,8 @@ impl Client {
         }
         let keys = self.unlock(&users)?;
         let (folders, _) = self.labels()?;
-        let primary_norm = crate::avatar::normalize_email(&keys.email);
+        let primary_norm = crate::junk::normalize_address(&keys.email)
+            .unwrap_or_else(|| crate::avatar::normalize_email(&keys.email));
         let aliases: Vec<String> = keys
             .all_emails
             .into_iter()

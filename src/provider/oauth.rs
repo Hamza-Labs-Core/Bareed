@@ -505,7 +505,8 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
 /// Collects only `mail`, `userPrincipalName`, and `proxyAddresses` entries carrying a
 /// case-insensitive `smtp:` prefix (ignoring `otherMails` and non-SMTP proxies like `sip:`).
 pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> Vec<String> {
-    let primary_norm = crate::avatar::normalize_email(primary_email);
+    let primary_norm = crate::junk::normalize_address(primary_email)
+        .unwrap_or_else(|| crate::avatar::normalize_email(primary_email));
     let mut out: Vec<String> = Vec::new();
     let mut push_addr = |raw: &str| {
         let trimmed = raw.trim();
@@ -581,14 +582,15 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     } else {
         // Best-effort read of own mailbox aliases from `/me` (covered by existing `User.Read`
         // scope; never requests new scopes and never fails sign-in if unavailable).
-        super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env)
-            .req(
-                "GET",
-                "/me",
-                &[("$select", "mail,userPrincipalName,proxyAddresses")],
-                None,
-            )
-            .ok()
+        let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
+        g.req(
+            "GET",
+            "/me",
+            &[("$select", "mail,userPrincipalName,proxyAddresses")],
+            None,
+        )
+        .or_else(|_| g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None))
+        .ok()
     };
     if email.is_empty() {
         return Err(crate::i18n::tr("Microsoft did not share this account's address.").into());

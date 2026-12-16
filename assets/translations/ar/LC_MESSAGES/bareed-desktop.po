@@ -3817,6 +3817,9 @@ msgstr "هذا العنوان البديل مدرج بالفعل."
 msgid "Aliases saved."
 msgstr "تم حفظ العناوين البديلة."
 
+msgid "Wait for the previous aliases save to finish."
+msgstr "انتظر حتى يكتمل حفظ العناوين البديلة السابق."
+
 msgid "alias@example.com"
 msgstr "alias@example.com"
 

@@ -390,6 +390,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let form = w.form_version;
             let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
             let saving_junk = request["op"] == "junk-senders";
+            let saving_aliases = request["op"] == "aliases";
             let account = request["account"]
                 .as_str()
                 .map(str::to_owned)
@@ -398,6 +399,19 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 ui.set_status(i18n::tr("Wait for the previous Junk email settings save to finish.").into());
                 return;
             }
+            if saving_aliases && w.alias_saving.contains_key(&account) {
+                ui.set_status(i18n::tr("Wait for the previous aliases save to finish.").into());
+                return;
+            }
+            let pending_aliases: Option<Vec<String>> = saving_aliases.then(|| {
+                request["body"]["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
             let work = Work {
                 pending: None,
                 sign_in: w.sign_in.clone().filter(|_| browser),
@@ -433,7 +447,10 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     w.writes_pending += 1;
                 }
                 if saving_junk {
-                    w.junk_saving.insert(account);
+                    w.junk_saving.insert(account.clone());
+                }
+                if let Some(aliases) = pending_aliases {
+                    w.begin_alias_save(&account, aliases);
                 }
                 if syncs {
                     w.sync_started(&sync_account, ui);
@@ -711,6 +728,26 @@ fn workers(
                     }
                     if op == "junk-senders" {
                         w.junk_saving.remove(&account);
+                    }
+                    if op == "aliases" {
+                        let saved = result
+                            .as_ref()
+                            .ok()
+                            .filter(|v| !v["error"].is_string())
+                            .and_then(|v| v["aliases"].as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>()
+                            });
+                        let err_msg = match &result {
+                            Err(e) => Some(e.as_str()),
+                            Ok(v) if v["error"].is_string() => v["error"].as_str(),
+                            _ => None,
+                        };
+                        let stale_form = w.view_version != view || w.form_version != form;
+                        w.finish_alias_save(&account, saved.as_deref(), stale_form, err_msg, &ui);
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {

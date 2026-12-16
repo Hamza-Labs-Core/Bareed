@@ -13573,6 +13573,32 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
         ],
         "R12 Opus P3: Graph alias extraction must include mail/upn/smtp: proxies and drop otherMails/sip:"
     );
+    // R14 P3-e: primary address normalized via `junk::normalize_address` (angle brackets, mailto:, Unicode)
+    // must never reappear as its own alias.
+    let extracted_angle = crate::provider::oauth::extract_graph_mailbox_aliases(
+        &json!({
+            "mail": "me@corp.test",
+            "proxyAddresses": ["SMTP:me@corp.test", "smtp:team@corp.test"]
+        }),
+        "<Me@Corp.Test>",
+    );
+    assert_eq!(
+        extracted_angle,
+        vec!["team@corp.test".to_owned()],
+        "R14 P3-e: angle-bracketed primary must normalize identically and not appear as an alias"
+    );
+    let extracted_unicode = crate::provider::oauth::extract_graph_mailbox_aliases(
+        &json!({
+            "mail": "üser@corp.test",
+            "proxyAddresses": ["SMTP:Üser@Corp.Test", "smtp:alias@corp.test"]
+        }),
+        "Üser@Corp.Test",
+    );
+    assert_eq!(
+        extracted_unicode,
+        vec!["alias@corp.test".to_owned()],
+        "R14 P3-e: Unicode primary must normalize via junk::normalize_address and not appear as an alias"
+    );
 
     // 2. Microsoft reconnect replaces `providerAliases` while preserving manual `aliases`.
     let tmp = tempfile::tempdir().unwrap();
@@ -13731,6 +13757,42 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
         vec!["valid-ms@corp.test".to_owned()],
         "R13 P3-1: set_provider_aliases must normalize via junk::normalize_address and reject 'corp.test'"
     );
+    // R14 P3-e: Store::accounts / set_aliases / set_provider_aliases must normalize primary via
+    // junk::normalize_address so an angle-bracketed or Unicode primary never reappears as an alias.
+    let uni_id = store
+        .connect_account(json!({
+            "provider": "imap",
+            "homeId": "u-r14-p3e",
+            "email": "<Üser@Corp.Test>",
+            "providerAliases": ["üser@corp.test", "real-alias@corp.test"]
+        }))
+        .unwrap();
+    let stored_pa = store
+        .set_provider_aliases(
+            &uni_id,
+            &["üser@corp.test".to_owned(), "real-alias@corp.test".to_owned()],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        stored_pa,
+        vec!["real-alias@corp.test".to_owned()],
+        "R14 P3-e: set_provider_aliases must drop primary matching via junk::normalize_address"
+    );
+    let stored_manual = store
+        .set_aliases(
+            &uni_id,
+            &["üser@corp.test".to_owned(), "manual-ok@corp.test".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(
+        stored_manual,
+        vec!["manual-ok@corp.test".to_owned()],
+        "R14 P3-e: set_aliases must drop primary matching via junk::normalize_address"
+    );
+    let uni_acc = store.accounts().unwrap().into_iter().find(|a| a.id == uni_id).unwrap();
+    assert_eq!(uni_acc.provider_aliases, vec!["real-alias@corp.test".to_owned()]);
+    assert_eq!(uni_acc.aliases, vec!["manual-ok@corp.test".to_owned()]);
 
     // R13 P3-2(a): Sign-in populates `providerAliasesFetchedAt = now`; first sync (empty cursor)
     // must NOT refetch `/core/v4/addresses` immediately!
@@ -13771,6 +13833,18 @@ fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
         "R13 P3-2: first sync after sign-in with recent providerAliasesFetchedAt must skip /core/v4/addresses"
     );
     assert!(store.is_own_address(&p_fresh, "from-signin@proton.test").unwrap());
+
+    // R14 P3-d: A future `providerAliasesFetchedAt` (clock skew) must be treated as stale
+    // and trigger a Proton `/core/v4/addresses` refresh instead of blocking forever.
+    let mut p_fresh_cfg = store.config(&p_fresh).unwrap();
+    p_fresh_cfg["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() + 86_400);
+    store.save_config(&p_fresh, &p_fresh_cfg).unwrap();
+    crate::jobs::execute(&store, &p_fresh, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        fresh_hits.load(Ordering::SeqCst),
+        1,
+        "R14 P3-d: future providerAliasesFetchedAt must be treated as stale and refresh Proton aliases"
+    );
 
     // R13 P3-2(b): When `/core/v4/addresses` fails (HTTP 500), Proton records the attempt timestamp
     // (preserving existing `providerAliases`) and backs off on the next sync instead of retrying every sync.
@@ -13951,10 +14025,26 @@ fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
     }
 }
 
-/// Round-12/13 Astra P3-4: RecipientChipBar keeps the original `+ 60px` outer width allowance
-/// using 3 **uncapped** chips (`width < 220px`, below the 240px cap) tuned right up to the
-/// container's wrapping boundary so `+2px` per chip (`+62px` allowance) would overflow and wrap,
-/// while keeping 24x24px remove targets, 26px height, and zero horizontal overflow in EN & AR.
+slint::slint! {
+    #[edition = "1.19"]
+    export component ChipLabelProbe inherits Window {
+        in property <bool> rtl;
+        default-font-family: root.rtl ? "Noto Sans Arabic" : "";
+        in property <string> sample;
+        out property <length> intrinsic-width: lbl.preferred-width;
+        lbl := Text {
+            text: root.sample;
+            font-size: 11.5px;
+        }
+    }
+}
+
+/// Round-12/13/14 Opus+Astra P3-a: RecipientChipBar keeps the exact `+ 60px` outer width allowance.
+/// Independently measures each label's OS-font intrinsic width via a standalone `ChipLabelProbe`,
+/// directly asserts `chip_outer_width == label_intrinsic_width + 60px` (failing immediately if `+60`
+/// changes to `+62`), and constructs 3 uncapped chips solely from independent probe measurements
+/// leaving `< 5.5px` slack at `+60px` so `+62px` (+6px total) would overflow and wrap, while keeping
+/// 24x24px remove targets, 26px chip height, and zero horizontal overflow in both EN and AR.
 #[test]
 fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
     use i_slint_backend_testing::ElementHandle;
@@ -13963,6 +14053,15 @@ fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
 
     for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let probe = ChipLabelProbe::new().unwrap();
+        probe.set_rtl(lang == crate::i18n::Lang::Ar);
+        probe.window().set_size(slint::LogicalSize::new(600.0, 60.0));
+        probe.show().unwrap();
+        let intrinsic_w = |text: &str| -> f32 {
+            probe.set_sample(text.into());
+            probe.get_intrinsic_width()
+        };
+
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
         let acct = "r12-03";
@@ -13985,84 +14084,93 @@ fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
         let sv_w = sv.size().width;
         let sv_right = sv_left + sv_w;
 
-        let measure_three = |w: &mut crate::workspace::Workspace, addrs: &[String; 3]| -> (bool, [f32; 3]) {
-            w.edit_field(0, addrs.join(", ").into(), &ui);
-            ui.get_fields().set_row_data(0, w.fields[0].clone());
-            w.refresh_recipient_chips(&ui);
-            assert_eq!(ui.get_to_chips().row_count(), 3);
-            let mut ys = [0.0f32; 3];
-            let mut ws = [0.0f32; 3];
-            for (idx, addr) in addrs.iter().enumerate() {
-                let btn = ElementHandle::find_by_accessible_label(
-                    &ui,
-                    &crate::i18n::tr1("Remove {}", addr),
-                )
-                .next()
-                .unwrap();
-                let av = ElementHandle::find_by_accessible_label(
-                    &ui,
-                    &crate::i18n::tr1("Initials for {}", addr),
-                )
-                .next()
-                .unwrap();
-                ys[idx] = btn.absolute_position().y;
-                let left = av.absolute_position().x.min(btn.absolute_position().x);
-                let right = (av.absolute_position().x + av.size().width)
-                    .max(btn.absolute_position().x + btn.size().width);
-                // 2px border + 3px avatar-side padding + 2px button-side padding = 7px outside [av..btn].
-                ws[idx] = (right - left) + 7.0;
-            }
-            let same_row = (ys[0] - ys[1]).abs() < 1.0 && (ys[0] - ys[2]).abs() < 1.0;
-            (same_row, ws)
-        };
+        // Mount RecipientChipBar once with a single dummy chip to read the exact bar container width.
+        w.edit_field(0, "seed@x.test".into(), &ui);
+        ui.get_fields().set_row_data(0, w.fields[0].clone());
+        w.refresh_recipient_chips(&ui);
+        let bar_w = ElementHandle::find_by_element_id(&ui, "RecipientChipBar::root")
+            .next()
+            .expect("RecipientChipBar::root")
+            .size()
+            .width;
 
-        // Start with 3 clearly uncapped addresses (~130px each) and grow them using narrow 'i'
-        // characters until 1 more 'i' forces chip 2 onto row 2.
+        // Construct 3 uncapped addresses purely from the independent `ChipLabelProbe` (NEVER
+        // querying Desktop's chip layout while tuning) so the predicted row width at `+60px`
+        // (sum(intrinsic_w + 60) + 2*5px gaps) leaves 0.5..5.5px slack — meaning a `+62px`
+        // allowance (+6px across 3 chips) MUST overflow `bar_w` and wrap onto row 2!
         let mut addrs = [
             "a0@x.test".to_owned(),
             "b1@x.test".to_owned(),
             "c2@x.test".to_owned(),
         ];
-        // Coarse grow across all 3 evenly so every chip stays well below the 240px cap (<210px).
-        let mut turn = 0usize;
-        loop {
-            let mut next = addrs.clone();
-            next[turn].insert(1, 'm');
-            let (fits, _) = measure_three(&mut w, &next);
-            if !fits {
-                break;
-            }
-            addrs = next;
-            turn = (turn + 1) % 3;
-        }
-        // Fine grow with narrow 'i' (~2.5-3.5px) until remaining slack on the row is < 6px
-        // (i.e. +2px per chip = +6px total would exceed the row width and force a wrap!).
-        for slot in 0..3 {
-            loop {
+        let predicted_row_60 = |a: &[String; 3]| -> (f32, [f32; 3]) {
+            let ws = [intrinsic_w(&a[0]), intrinsic_w(&a[1]), intrinsic_w(&a[2])];
+            let total = (ws[0] + 60.0) + (ws[1] + 60.0) + (ws[2] + 60.0) + 10.0;
+            (total, ws)
+        };
+        for ch in ['m', 'a', 'i'] {
+            let mut turn = 0usize;
+            let mut stalled = 0usize;
+            while stalled < 3 {
                 let mut next = addrs.clone();
-                next[slot].insert(1, 'i');
-                let (fits, _) = measure_three(&mut w, &next);
-                if !fits {
-                    break;
+                next[turn].insert(1, ch);
+                let (total, ws) = predicted_row_60(&next);
+                if total <= bar_w - 0.5 && ws.iter().all(|&lw| lw + 60.0 < 220.0) {
+                    addrs = next;
+                    stalled = 0;
+                } else {
+                    stalled += 1;
                 }
-                addrs = next;
+                turn = (turn + 1) % 3;
             }
         }
-
-        let (fits_at_60, widths) = measure_three(&mut w, &addrs);
+        let (total_60, label_ws) = predicted_row_60(&addrs);
+        let slack_at_60 = bar_w - total_60;
         assert!(
-            fits_at_60,
-            "R13 P3-4 ({lang:?}): 3 uncapped boundary chips must stay on 1 row at +60px allowance"
+            (0.5..5.5).contains(&slack_at_60),
+            "R14 P3-a ({lang:?}): independent probe slack at +60px must be in [0.5, 5.5)px so +62px (+6px) wraps (got slack={slack_at_60:.2}px, bar_w={bar_w:.2}, total_60={total_60:.2})"
         );
-        for (idx, &cw) in widths.iter().enumerate() {
+        assert!(
+            total_60 + 6.0 > bar_w + 0.5,
+            "R14 P3-a ({lang:?}): +62px allowance (+6px across 3 chips) must exceed bar_w={bar_w:.2}"
+        );
+
+        // Render those 3 independently-sized addresses in Desktop's RecipientChipBar.
+        w.edit_field(0, addrs.join(", ").into(), &ui);
+        ui.get_fields().set_row_data(0, w.fields[0].clone());
+        w.refresh_recipient_chips(&ui);
+        assert_eq!(ui.get_to_chips().row_count(), 3);
+
+        let chips: Vec<_> = ElementHandle::find_by_element_id(&ui, "RecipientChipBar::rc-chip").collect();
+        assert_eq!(chips.len(), 3, "R14 P3-a ({lang:?}): expected 3 rendered rc-chip rectangles");
+        let ys: Vec<f32> = chips.iter().map(|c| c.absolute_position().y).collect();
+        assert!(
+            (ys[0] - ys[1]).abs() < 1.0 && (ys[0] - ys[2]).abs() < 1.0,
+            "R14 P3-a ({lang:?}): 3 boundary chips tuned for +60px must fit on 1 row (if +60px regressed to +62px, chip 2 wraps); ys={ys:?}"
+        );
+
+        for (idx, (chip, addr)) in chips.iter().zip(addrs.iter()).enumerate() {
+            let cw = chip.size().width;
+            let ch = chip.size().height;
+            assert!(
+                (ch - 26.0).abs() < 0.5,
+                "R14 P3-a ({lang:?}): chip {idx} height must stay 26px (got {ch:.2})"
+            );
             assert!(
                 cw < 225.0,
-                "R13 P3-4 ({lang:?}): chip {idx} must be strictly UNCAPPED (<225px, below 240px cap), got {cw}"
+                "R14 P3-a ({lang:?}): chip {idx} must be strictly UNCAPPED (<225px, below 240px cap), got {cw:.2}"
             );
-        }
-
-        // Verify 24x24px hit targets and zero horizontal overflow on the tight boundary row.
-        for addr in &addrs {
+            let allowance = cw - label_ws[idx];
+            assert!(
+                (allowance - 60.0).abs() < 1.0,
+                "R14 P3-a ({lang:?}): chip {idx} outer width allowance must be exactly +60px (got +{allowance:.2}px; chip_w={cw:.2}, probe_label_w={:.2})",
+                label_ws[idx]
+            );
+            assert!(
+                chip.absolute_position().x >= sv_left - 0.5
+                    && chip.absolute_position().x + cw <= sv_right + 0.5,
+                "R14 P3-a ({lang:?}): chip {idx} ({addr}) overflowed form-scroll"
+            );
             let btn = ElementHandle::find_by_accessible_label(
                 &ui,
                 &crate::i18n::tr1("Remove {}", addr),
@@ -14073,30 +14181,38 @@ fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
             assert!(
                 btn.absolute_position().x >= sv_left - 0.5
                     && btn.absolute_position().x + btn.size().width <= sv_right + 0.5,
-                "R13 P3-4 ({lang:?}): chip remove button for {addr} overflowed form-scroll"
+                "R14 P3-a ({lang:?}): chip remove button for {addr} overflowed form-scroll"
             );
         }
 
-        // Adding one more narrow 'i' (still uncapped) crosses the boundary and wraps onto row 2.
-        // Because the single narrow 'i' adds < 6px (3 chips * 2px = +6px for +62px vs +60px),
-        // this proves a +62px allowance would have forced these 3 uncapped chips to wrap!
+        // Adding ~6px of label width (mirroring +2px per chip across 3 chips) crosses `bar_w`
+        // and MUST wrap chip 2 onto row 2 while staying uncapped.
         let mut wrapped = addrs.clone();
-        wrapped[2].insert(1, 'i');
-        let (fits_wrapped, wrapped_ws) = measure_three(&mut w, &wrapped);
+        while predicted_row_60(&wrapped).0 <= bar_w + 1.0 {
+            wrapped[2].insert(1, 'i');
+        }
+        let (wrapped_total, _) = predicted_row_60(&wrapped);
         assert!(
-            !fits_wrapped,
-            "R13 P3-4 ({lang:?}): adding one narrow char past boundary must wrap chip 2 onto row 2"
+            wrapped_total - total_60 < 10.0,
+            "R14 P3-a ({lang:?}): small push past boundary must be <10px (got {:.2}px)",
+            wrapped_total - total_60
+        );
+        w.edit_field(0, wrapped.join(", ").into(), &ui);
+        ui.get_fields().set_row_data(0, w.fields[0].clone());
+        w.refresh_recipient_chips(&ui);
+        let wrapped_chips: Vec<_> =
+            ElementHandle::find_by_element_id(&ui, "RecipientChipBar::rc-chip").collect();
+        assert_eq!(wrapped_chips.len(), 3);
+        assert!(
+            wrapped_chips[2].size().width < 230.0,
+            "R14 P3-a ({lang:?}): wrapped chip 2 must remain uncapped (<230px)"
         );
         assert!(
-            wrapped_ws[2] < 230.0,
-            "R13 P3-4 ({lang:?}): wrapped chip 2 must still be uncapped (<230px), got {}",
-            wrapped_ws[2]
+            (wrapped_chips[2].absolute_position().y - wrapped_chips[0].absolute_position().y).abs()
+                > 10.0,
+            "R14 P3-a ({lang:?}): pushing past bar_w must wrap chip 2 onto row 2"
         );
-        let one_char_delta = wrapped_ws[2] - widths[2];
-        assert!(
-            one_char_delta > 0.5 && one_char_delta < 6.0,
-            "R13 P3-4 ({lang:?}): single narrow 'i' delta must be < 6px (got {one_char_delta}px), distinguishing +60px from +62px"
-        );
+        probe.hide().unwrap();
     }
 }
 
@@ -14170,6 +14286,22 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
                     })
                     .to_string(),
                 ),
+                // Mode 2 (R14 P3-c): `$select` with `proxyAddresses` fails (HTTP 400),
+                // fallback `$select=mail,userPrincipalName` succeeds!
+                2 => {
+                    if r.path.contains("proxyAddresses") {
+                        (400, json!({"error": {"code": "BadRequest"}}).to_string())
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "mail": "me@corp.test",
+                                "userPrincipalName": "fallback-upn@corp.test"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
                 _ => (500, json!({"error": {"code": "InternalServerError"}}).to_string()),
             };
         }
@@ -14227,15 +14359,20 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
         "R13 P3-5: Outlook sync within 24h must not refetch /me aliases"
     );
 
-    // Backdate `providerAliasesFetchedAt` by 25h and make `/me` fail (HTTP 500):
-    // Sync 3 attempts once, preserves `fresh-ms@corp.test`, records attempt time; Sync 4 backs off!
+    // Backdate `providerAliasesFetchedAt` by 25h and make BOTH `/me` calls fail (HTTP 500):
+    // Sync 3 attempts primary + fallback (2 hits), preserves `fresh-ms@corp.test`, records attempt time;
+    // Sync 4 backs off (0 additional hits)!
     let mut cfg = store.config(&ms_id).unwrap();
     cfg["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() - 90_000);
     store.save_config(&ms_id, &cfg).unwrap();
     me_mode.store(1, Ordering::SeqCst);
 
     crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
-    assert_eq!(me_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        me_hits.load(Ordering::SeqCst),
+        3,
+        "R14 P3-c: failed primary /me query must retry once with fallback $select=mail,userPrincipalName"
+    );
     assert!(
         store.is_own_address(&ms_id, "fresh-ms@corp.test").unwrap(),
         "R13 P3-5: failed Outlook /me refresh must preserve existing providerAliases"
@@ -14243,7 +14380,299 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
     crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
     assert_eq!(
         me_hits.load(Ordering::SeqCst),
-        2,
+        3,
         "R13 P3-5: failed Outlook /me refresh must record attempt time and back off on next sync"
     );
+
+    // R14 P3-c + P3-d: Set a FUTURE `providerAliasesFetchedAt` (clock skew) AND return HTTP 400
+    // on `proxyAddresses` while succeeding on `$select=mail,userPrincipalName` fallback.
+    // Future timestamp must be treated as stale (triggering refresh), and fallback must populate
+    // `fallback-upn@corp.test` without recording an error attempt!
+    let mut cfg_future = store.config(&ms_id).unwrap();
+    cfg_future["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() + 86_400);
+    store.save_config(&ms_id, &cfg_future).unwrap();
+    me_mode.store(2, Ordering::SeqCst);
+
+    crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        me_hits.load(Ordering::SeqCst),
+        5,
+        "R14 P3-c/d: future providerAliasesFetchedAt must trigger refresh and retry fallback /me on 400"
+    );
+    assert!(
+        store.is_own_address(&ms_id, "fallback-upn@corp.test").unwrap(),
+        "R14 P3-c: fallback /me ($select=mail,userPrincipalName) must populate providerAliases"
+    );
+    assert!(store.is_own_address(&ms_id, "manual-ms@corp.test").unwrap());
+    let updated_ts = store.config(&ms_id).unwrap()["providerAliasesFetchedAt"]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(
+        updated_ts <= chrono::Utc::now().timestamp() + 5,
+        "R14 P3-d: refreshed providerAliasesFetchedAt must be reset to current time"
+    );
+}
+
+/// Round-14 P2 + P3-b (Astra):
+/// - P2: In-flight alias save tracking prevents lost updates across Save A -> Cancel -> Reopen ->
+///   Finish (both failure and success) -> Edit B, and disables the dialog's Save button visually
+///   and accessibly while busy (keeping Cancel enabled).
+/// - P3-b: Disabled `ChipRemoveButton` drops the 0.45 opacity fade, uses explicit `Colors.chip-disabled`
+///   with >= 3:1 (in fact >= 4.5:1) WCAG contrast against `Colors.chip` in both light and dark themes,
+///   and renders zero hover/pressed visual change while disabled.
+#[test]
+fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, Model,
+    };
+    ensure_headless_slint();
+
+    let wcag_contrast = |a: slint::Color, b: slint::Color| -> f64 {
+        let lin = |c: u8| -> f64 {
+            let s = c as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = |col: slint::Color| -> f64 {
+            0.2126 * lin(col.red()) + 0.7152 * lin(col.green()) + 0.0722 * lin(col.blue())
+        };
+        let (l1, l2) = (lum(a), lum(b));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+
+    // 1. P3-b: Live Slint `Colors.chip-disabled` achieves >= 4.5:1 (>= 3:1) WCAG contrast
+    //    against `Colors.chip` in both light and dark themes and stays distinct from active `chip-ink`.
+    {
+        let ui = crate::Desktop::new().unwrap();
+        let colors = ui.global::<crate::Colors>();
+        for dark in [false, true] {
+            ui.set_dark(dark);
+            let chip_bg = colors.get_chip();
+            let chip_dis = colors.get_chip_disabled();
+            let chip_ink = colors.get_chip_ink();
+            assert_ne!(
+                chip_dis, chip_ink,
+                "R14 P3-b (dark={dark}): disabled chip remove color must be visually distinct from active chip-ink"
+            );
+            let ratio = wcag_contrast(chip_dis, chip_bg);
+            assert!(
+                ratio >= 4.5,
+                "R14 P3-b (dark={dark}): Colors.chip-disabled vs Colors.chip contrast must be >= 4.5:1 (got {ratio:.2}:1)"
+            );
+        }
+    }
+
+    // 2. P2: Exact Save A -> Cancel while pending -> Reopen -> Finish (failure & success) -> Edit B
+    //    in both EN and AR, plus disabled Save button & no hover fill on disabled ChipRemoveButton.
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let acct = "r14-01";
+        store
+            .save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9"))
+            .unwrap();
+        let accounts = store.accounts().unwrap();
+
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::PhysicalSize::new(1200, 900));
+        ui.show().unwrap();
+        let mut w =
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+
+        let save_lbl = crate::i18n::tr("Save");
+        let cancel_lbl = crate::i18n::tr("Cancel");
+        let wait_msg = crate::i18n::tr("Wait for the previous aliases save to finish.");
+
+        // Open Aliases, add A, submit Save -> mark in-flight just like `main.rs::dispatch`.
+        let _ = w.account_setting("Aliases", 0, &ui).unwrap();
+        assert!(w.add_alias("a@corp.test", &ui));
+        let job_a = w.submit("Save", &ui).unwrap().expect("aliases save job A");
+        assert_eq!(job_a["op"], "aliases");
+        assert_eq!(job_a["body"]["aliases"], json!(["a@corp.test"]));
+        let form_a = w.form_version;
+        w.begin_alias_save(acct, vec!["a@corp.test".into()]);
+        ui.set_busy(true);
+
+        // Dialog Save action must be visually & accessibly disabled while busy; Cancel stays enabled.
+        let save_btn = ElementHandle::find_by_accessible_label(&ui, save_lbl)
+            .next()
+            .expect("Save button");
+        let cancel_btn = ElementHandle::find_by_accessible_label(&ui, cancel_lbl)
+            .next()
+            .expect("Cancel button");
+        assert_eq!(
+            save_btn.accessible_enabled(),
+            Some(false),
+            "R14 P2 ({lang:?}): Save button must be disabled while alias save is busy"
+        );
+        assert_eq!(
+            cancel_btn.accessible_enabled(),
+            Some(true),
+            "R14 P2 ({lang:?}): Cancel button must remain enabled while alias save is busy"
+        );
+
+        // P3-b pixel check: hovering & clicking disabled ChipRemoveButton causes ZERO pixel change
+        // inside its bounding box in both light and dark themes (no hover/pressed background/border).
+        slint::platform::update_timers_and_animations();
+        let rm_a_lbl = crate::i18n::tr1("Remove {}", &"a@corp.test");
+        let rm_a = ElementHandle::find_by_accessible_label(&ui, &rm_a_lbl)
+            .next()
+            .expect("Remove a@corp.test");
+        assert_eq!(rm_a.accessible_enabled(), Some(false));
+        for dark in [false, true] {
+            ui.set_dark(dark);
+            slint::platform::update_timers_and_animations();
+            let pos = rm_a.absolute_position();
+            let sz = rm_a.size();
+            let cx = pos.x + sz.width / 2.0;
+            let cy = pos.y + sz.height / 2.0;
+            let x0 = (pos.x.floor() as usize).min(1199);
+            let y0 = (pos.y.floor() as usize).min(899);
+            let x1 = ((pos.x + sz.width).ceil() as usize).min(1200);
+            let y1 = ((pos.y + sz.height).ceil() as usize).min(900);
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(1.0, 1.0),
+            });
+            slint::platform::update_timers_and_animations();
+            let before = ui.window().take_snapshot().unwrap();
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(cx, cy),
+            });
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: LogicalPosition::new(cx, cy),
+                button: PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(cx, cy),
+                button: PointerEventButton::Left,
+            });
+            slint::platform::update_timers_and_animations();
+            let after = ui.window().take_snapshot().unwrap();
+            let stride = before.width() as usize;
+            let mut diff_px = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if before.as_slice()[y * stride + x] != after.as_slice()[y * stride + x] {
+                        diff_px += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                diff_px, 0,
+                "R14 P3-b ({lang:?}, dark={dark}): disabled ChipRemoveButton must show no hover/pressed styling"
+            );
+        }
+        ui.set_dark(false);
+
+        // User clicks Cancel while worker A is STILL pending, then immediately reopens Aliases!
+        w.close_form(&ui);
+        assert!(w.alias_saving.contains_key(acct));
+        let _ = w.account_setting("Aliases", 0, &ui).unwrap();
+
+        // Reopened dialog must show the pending list `["a@corp.test"]`, set busy=true, show the
+        // localized wait message, disable Save & edit controls, and refuse overlapping Save!
+        assert_eq!(ui.get_alias_chips().row_count(), 1);
+        assert_eq!(
+            ui.get_alias_chips().row_data(0).unwrap().as_str(),
+            "a@corp.test",
+            "R14 P2 ({lang:?}): reopening Aliases while save is in flight must show pending list"
+        );
+        assert!(ui.get_busy());
+        assert_eq!(ui.get_status().as_str(), wait_msg);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, save_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(false)
+        );
+        assert!(!w.add_alias("b@corp.test", &ui));
+        let dup_err = w.submit("Save", &ui).unwrap_err().to_string();
+        assert_eq!(dup_err, wait_msg);
+
+        // Failure path: worker A fails while reopened -> clears ownership, unlocks dialog,
+        // reloads committed empty list, and surfaces the error!
+        let stale_fail = w.form_version != form_a;
+        assert!(stale_fail);
+        w.finish_alias_save(acct, None, stale_fail, Some("Save failed."), &ui);
+        assert!(
+            !w.alias_saving.contains_key(acct),
+            "R14 P2 ({lang:?}): failed alias save must clear in-flight tracking"
+        );
+        assert!(!ui.get_busy());
+        assert_eq!(ui.get_alias_chips().row_count(), 0);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, save_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(true)
+        );
+
+        // Success path: Save A -> Cancel -> Reopen -> Worker A succeeds -> Edit B -> Save [A, B]!
+        assert!(w.add_alias("a@corp.test", &ui));
+        let job_a2 = w.submit("Save", &ui).unwrap().expect("aliases save job A2");
+        let form_a2 = w.form_version;
+        w.begin_alias_save(acct, vec!["a@corp.test".into()]);
+        ui.set_busy(true);
+        w.close_form(&ui);
+        let _ = w.account_setting("Aliases", 0, &ui).unwrap();
+        assert!(ui.get_busy());
+        assert_eq!(ui.get_alias_chips().row_data(0).unwrap().as_str(), "a@corp.test");
+
+        let res_a = crate::jobs::execute(&store, acct, job_a2).unwrap();
+        let saved_a: Vec<String> = res_a["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let stale_ok = w.form_version != form_a2;
+        assert!(stale_ok);
+        w.finish_alias_save(acct, Some(&saved_a), stale_ok, None, &ui);
+        assert!(!w.alias_saving.contains_key(acct));
+        assert!(!ui.get_busy());
+        assert_eq!(ui.get_status().as_str(), "");
+        assert_eq!(ui.get_alias_chips().row_count(), 1);
+        assert_eq!(ui.get_alias_chips().row_data(0).unwrap().as_str(), "a@corp.test");
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, save_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(true)
+        );
+
+        // Now add B on top of A and save -> both A and B persist cleanly!
+        assert!(w.add_alias("b@corp.test", &ui));
+        let job_ab = w.submit("Save", &ui).unwrap().expect("aliases save job AB");
+        assert_eq!(job_ab["body"]["aliases"], json!(["a@corp.test", "b@corp.test"]));
+        let res_ab = crate::jobs::execute(&store, acct, job_ab).unwrap();
+        w.finish_alias_save(
+            acct,
+            Some(&["a@corp.test".into(), "b@corp.test".into()]),
+            false,
+            None,
+            &ui,
+        );
+        w.account_setting_saved(acct, "aliases", &res_ab, &ui);
+        w.close_form(&ui);
+
+        let final_acc = store.accounts().unwrap().into_iter().find(|a| a.id == acct).unwrap();
+        assert_eq!(
+            final_acc.aliases,
+            vec!["a@corp.test".to_owned(), "b@corp.test".to_owned()],
+            "R14 P2 ({lang:?}): subsequent alias edit B must preserve earlier saved alias A"
+        );
+        ui.hide().unwrap();
+    }
 }
