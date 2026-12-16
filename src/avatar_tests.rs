@@ -14287,8 +14287,24 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
                     })
                     .to_string(),
                 ),
-                // Mode 2 (R14 P3-c): `$select` with `proxyAddresses` fails (HTTP 400),
-                // fallback `$select=mail,userPrincipalName` succeeds!
+                // Mode 1 (R15 Item 1): HTTP 500 on `proxyAddresses` MUST NOT fall back even if
+                // the reduced `$select=mail,userPrincipalName` endpoint would return 200!
+                1 => {
+                    if r.path.contains("proxyAddresses") {
+                        (500, json!({"error": {"code": "InternalServerError"}}).to_string())
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "mail": "me@corp.test",
+                                "userPrincipalName": "should-not-hit@corp.test"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                // Mode 2 (R14 P3-c / R15 Item 1): HTTP 400 on `proxyAddresses` falls back to
+                // `$select=mail,userPrincipalName` and MERGES into existing `providerAliases`.
                 2 => {
                     if r.path.contains("proxyAddresses") {
                         (400, json!({"error": {"code": "BadRequest"}}).to_string())
@@ -14303,7 +14319,15 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
                         )
                     }
                 }
-                _ => (500, json!({"error": {"code": "InternalServerError"}}).to_string()),
+                // Mode 3 (R15 Item 1): Complete 200 on `proxyAddresses` replaces full list.
+                _ => (
+                    200,
+                    json!({
+                        "mail": "me@corp.test",
+                        "proxyAddresses": ["SMTP:me@corp.test", "smtp:replaced-ms@corp.test"]
+                    })
+                    .to_string(),
+                ),
             };
         }
         if path.starts_with("/v1.0/me/mailFolders/inbox") {
@@ -14360,9 +14384,10 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
         "R13 P3-5: Outlook sync within 24h must not refetch /me aliases"
     );
 
-    // Backdate `providerAliasesFetchedAt` by 25h and make BOTH `/me` calls fail (HTTP 500):
-    // Sync 3 attempts primary + fallback (2 hits), preserves `fresh-ms@corp.test`, records attempt time;
-    // Sync 4 backs off (0 additional hits)!
+    // Backdate `providerAliasesFetchedAt` by 25h and make `/me` return HTTP 500 on `proxyAddresses`
+    // (even though the reduced endpoint would return 200!):
+    // R15 Item 1: 500 MUST NOT fall back (only 1 hit -> total 2), preserves `fresh-ms@corp.test`,
+    // records attempt time, and Sync 4 backs off (0 additional hits)!
     let mut cfg = store.config(&ms_id).unwrap();
     cfg["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() - 90_000);
     store.save_config(&ms_id, &cfg).unwrap();
@@ -14371,24 +14396,28 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
     crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
     assert_eq!(
         me_hits.load(Ordering::SeqCst),
-        3,
-        "R14 P3-c: failed primary /me query must retry once with fallback $select=mail,userPrincipalName"
+        2,
+        "R15 Item 1: HTTP 500 on /me must NOT fall back to reduced query (expected 2 total hits)"
     );
     assert!(
         store.is_own_address(&ms_id, "fresh-ms@corp.test").unwrap(),
-        "R13 P3-5: failed Outlook /me refresh must preserve existing providerAliases"
+        "R15 Item 1: HTTP 500 on /me must keep existing proxy aliases"
+    );
+    assert!(
+        !store.is_own_address(&ms_id, "should-not-hit@corp.test").unwrap(),
+        "R15 Item 1: reduced fallback must never run on HTTP 500"
     );
     crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
     assert_eq!(
         me_hits.load(Ordering::SeqCst),
-        3,
+        2,
         "R13 P3-5: failed Outlook /me refresh must record attempt time and back off on next sync"
     );
 
-    // R14 P3-c + P3-d: Set a FUTURE `providerAliasesFetchedAt` (clock skew) AND return HTTP 400
+    // R14 P3-c/d + R15 Item 1: Set a FUTURE `providerAliasesFetchedAt` (clock skew) AND return HTTP 400
     // on `proxyAddresses` while succeeding on `$select=mail,userPrincipalName` fallback.
-    // Future timestamp must be treated as stale (triggering refresh), and fallback must populate
-    // `fallback-upn@corp.test` without recording an error attempt!
+    // Future timestamp must be treated as stale, fallback runs ONLY on 400 (+2 hits -> total 4),
+    // and MERGES `fallback-upn@corp.test` into existing `fresh-ms@corp.test` without wiping proxies!
     let mut cfg_future = store.config(&ms_id).unwrap();
     cfg_future["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() + 86_400);
     store.save_config(&ms_id, &cfg_future).unwrap();
@@ -14397,12 +14426,16 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
     crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
     assert_eq!(
         me_hits.load(Ordering::SeqCst),
-        5,
-        "R14 P3-c/d: future providerAliasesFetchedAt must trigger refresh and retry fallback /me on 400"
+        4,
+        "R15 Item 1: future timestamp triggers refresh and HTTP 400 falls back once (+2 hits -> 4)"
+    );
+    assert!(
+        store.is_own_address(&ms_id, "fresh-ms@corp.test").unwrap(),
+        "R15 Item 1: HTTP 400 fallback during sync must MERGE and preserve existing proxy aliases"
     );
     assert!(
         store.is_own_address(&ms_id, "fallback-upn@corp.test").unwrap(),
-        "R14 P3-c: fallback /me ($select=mail,userPrincipalName) must populate providerAliases"
+        "R15 Item 1: HTTP 400 fallback during sync must add reduced UPN alias"
     );
     assert!(store.is_own_address(&ms_id, "manual-ms@corp.test").unwrap());
     let updated_ts = store.config(&ms_id).unwrap()["providerAliasesFetchedAt"]
@@ -14412,15 +14445,193 @@ fn r13_01_google_alias_heading_and_outlook_24h_alias_refresh() {
         updated_ts <= chrono::Utc::now().timestamp() + 5,
         "R14 P3-d: refreshed providerAliasesFetchedAt must be reset to current time"
     );
+
+    // R15 Item 1 (complete sync replacement): A subsequent complete 200 `/me` response replaces
+    // the full `providerAliases` list while still preserving manual aliases.
+    let mut cfg_stale = store.config(&ms_id).unwrap();
+    cfg_stale["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() - 90_000);
+    store.save_config(&ms_id, &cfg_stale).unwrap();
+    me_mode.store(3, Ordering::SeqCst);
+    crate::jobs::execute(&store, &ms_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(me_hits.load(Ordering::SeqCst), 5);
+    assert!(store.is_own_address(&ms_id, "replaced-ms@corp.test").unwrap());
+    assert!(!store.is_own_address(&ms_id, "fresh-ms@corp.test").unwrap());
+    assert!(!store.is_own_address(&ms_id, "fallback-upn@corp.test").unwrap());
+    assert!(store.is_own_address(&ms_id, "manual-ms@corp.test").unwrap());
+
+    // 3. R15 Item 1 (Reconnect path via `oauth::sign_in` + `Store::connect_account`):
+    //    - HTTP 500 on `/me?...,proxyAddresses` does NOT fall back and preserves existing proxies.
+    //    - HTTP 400 on `/me?...,proxyAddresses` falls back and MERGES into existing proxies.
+    //    - Complete HTTP 200 on `/me?...,proxyAddresses` replaces `providerAliases`.
+    let make_b64 = |v: Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
+    };
+    let tid = "22222222-3333-4444-5555-666666666666";
+    let client_info = make_b64(json!({"uid": "u-reconn", "utid": tid}));
+    let id_token = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({"preferred_username": "reconn@corp.test", "oid": "u-reconn", "tid": tid}))
+    );
+    let reconn_mode = Arc::new(AtomicUsize::new(0));
+    let rm = reconn_mode.clone();
+    let reconn_hits = Arc::new(AtomicUsize::new(0));
+    let rh = reconn_hits.clone();
+    let (reconn_base, _) = crate::provider::fixtures::http(move |r| {
+        let path = r.path.split('?').next().unwrap_or(&r.path);
+        if path == "/token" {
+            return (
+                200,
+                json!({
+                    "access_token": "tok-reconn",
+                    "refresh_token": "ref-reconn",
+                    "expires_in": 3600,
+                    "scope": crate::provider::oauth::SIGN_IN_SCOPES,
+                    "client_info": client_info,
+                    "id_token": id_token
+                })
+                .to_string(),
+            );
+        }
+        if path == "/v1.0/me" {
+            rh.fetch_add(1, Ordering::SeqCst);
+            return match rm.load(Ordering::SeqCst) {
+                // Mode 0: 500 on complete query, 200 on reduced -> must NOT fall back!
+                0 => {
+                    if r.path.contains("proxyAddresses") {
+                        (500, json!({"error": {"code": "InternalServerError"}}).to_string())
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "mail": "reconn@corp.test",
+                                "userPrincipalName": "bad-fallback@corp.test"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                // Mode 1: 400 on complete query, 200 on reduced -> falls back and merges!
+                1 => {
+                    if r.path.contains("proxyAddresses") {
+                        (400, json!({"error": {"code": "BadRequest"}}).to_string())
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "mail": "reconn@corp.test",
+                                "userPrincipalName": "upn-reconn@corp.test"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                // Mode 2: Complete 200 -> replaces full `providerAliases`.
+                _ => (
+                    200,
+                    json!({
+                        "mail": "reconn@corp.test",
+                        "proxyAddresses": ["SMTP:reconn@corp.test", "smtp:complete-reconn@corp.test"]
+                    })
+                    .to_string(),
+                ),
+            };
+        }
+        (404, "{}".into())
+    });
+    let reconn_env = crate::provider::Env {
+        authority: reconn_base.clone(),
+        graph: format!("{reconn_base}/v1.0"),
+        https_only: false,
+        ..Default::default()
+    };
+    let mk_grant = || -> crate::provider::oauth::Grant {
+        serde_json::from_value(json!({
+            "code": "c",
+            "redirect": "http://localhost:12345",
+            "verifier": "v"
+        }))
+        .unwrap()
+    };
+    let reconn_id = store
+        .connect_account(json!({
+            "provider": "outlook",
+            "clientId": "11111111-1111-1111-1111-111111111111",
+            "homeId": format!("u-reconn.{tid}"),
+            "email": "reconn@corp.test",
+            "providerAliases": ["existing-proxy@corp.test"],
+            "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox", "roleSource": "provider"}]
+        }))
+        .unwrap();
+    store
+        .set_aliases(&reconn_id, &["manual-reconn@corp.test".to_owned()])
+        .unwrap();
+
+    let sign_in_cfg = json!({
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111"
+    });
+
+    // Reconnect A (500 on /me): 1 hit only, preserves existing-proxy@corp.test and manual alias.
+    reconn_mode.store(0, Ordering::SeqCst);
+    let out_500 = crate::provider::oauth::sign_in(&sign_in_cfg, &reconn_env, mk_grant()).unwrap();
+    assert_eq!(
+        reconn_hits.load(Ordering::SeqCst),
+        1,
+        "R15 Item 1: reconnect HTTP 500 must NOT call reduced /me fallback"
+    );
+    assert!(out_500.get("providerAliases").is_none());
+    let id_a = store.connect_account(out_500).unwrap();
+    assert_eq!(id_a, reconn_id);
+    assert!(
+        store.is_own_address(&reconn_id, "existing-proxy@corp.test").unwrap(),
+        "R15 Item 1: reconnect after HTTP 500 must preserve existing proxy aliases"
+    );
+    assert!(!store.is_own_address(&reconn_id, "bad-fallback@corp.test").unwrap());
+    assert!(store.is_own_address(&reconn_id, "manual-reconn@corp.test").unwrap());
+
+    // Reconnect B (400 then fallback 200): 2 hits (+2 -> 3), MERGES existing-proxy + upn-reconn.
+    reconn_mode.store(1, Ordering::SeqCst);
+    let out_400 = crate::provider::oauth::sign_in(&sign_in_cfg, &reconn_env, mk_grant()).unwrap();
+    assert_eq!(reconn_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(out_400["providerAliasesPartial"], json!(true));
+    let id_b = store.connect_account(out_400).unwrap();
+    assert_eq!(id_b, reconn_id);
+    assert!(
+        store.is_own_address(&reconn_id, "existing-proxy@corp.test").unwrap(),
+        "R15 Item 1: reconnect HTTP 400 fallback must MERGE and preserve existing proxy aliases"
+    );
+    assert!(
+        store.is_own_address(&reconn_id, "upn-reconn@corp.test").unwrap(),
+        "R15 Item 1: reconnect HTTP 400 fallback must merge reduced UPN alias"
+    );
+    assert!(
+        store.config(&reconn_id).unwrap().get("providerAliasesPartial").is_none(),
+        "R15 Item 1: transient providerAliasesPartial flag must not persist in store"
+    );
+    assert!(store.is_own_address(&reconn_id, "manual-reconn@corp.test").unwrap());
+
+    // Reconnect C (complete 200): 1 hit (+1 -> 4), replaces full providerAliases while keeping manual.
+    reconn_mode.store(2, Ordering::SeqCst);
+    let out_200 = crate::provider::oauth::sign_in(&sign_in_cfg, &reconn_env, mk_grant()).unwrap();
+    assert_eq!(reconn_hits.load(Ordering::SeqCst), 4);
+    assert!(out_200.get("providerAliasesPartial").is_none());
+    store.connect_account(out_200).unwrap();
+    assert!(store.is_own_address(&reconn_id, "complete-reconn@corp.test").unwrap());
+    assert!(!store.is_own_address(&reconn_id, "existing-proxy@corp.test").unwrap());
+    assert!(!store.is_own_address(&reconn_id, "upn-reconn@corp.test").unwrap());
+    assert!(store.is_own_address(&reconn_id, "manual-reconn@corp.test").unwrap());
 }
 
-/// Round-14 P2 + P3-b (Astra):
-/// - P2: In-flight alias save tracking prevents lost updates across Save A -> Cancel -> Reopen ->
-///   Finish (both failure and success) -> Edit B, and disables the dialog's Save button visually
-///   and accessibly while busy (keeping Cancel enabled).
-/// - P3-b: Disabled `ChipRemoveButton` drops the 0.45 opacity fade, uses explicit `Colors.chip-disabled`
-///   with >= 3:1 (in fact >= 4.5:1) WCAG contrast against `Colors.chip` in both light and dark themes,
-///   and renders zero hover/pressed visual change while disabled.
+/// Round-14/15 P2 + P3-b + Items 2, 3, 4, 5:
+/// - Drives production `crate::dispatch` (begin + duplicate-save guard) and `crate::alias_save_outcome`
+///   pure outcome parser instead of bypassing production dispatch.
+/// - Reopening Aliases while a save is pending shows the pending list and disables Save/edits;
+///   failure on a reopened dialog restores the pending list so edits aren't lost on retry.
+/// - Late background reader account snapshots (captured before Save A) cannot roll back a
+///   completed alias save on the stale-form path (`aliases_version` / `preserve_newer_aliases`).
+/// - Disabled `ChipRemoveButton` uses `Colors.chip-disabled` (>= 4.5:1 WCAG contrast in light & dark)
+///   and BOTH disabled `ChipRemoveButton` and disabled `Action` render zero hover/pressed visual change.
 #[test]
 fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
     use i_slint_backend_testing::ElementHandle;
@@ -14429,6 +14640,24 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
         ComponentHandle, LogicalPosition, Model,
     };
     ensure_headless_slint();
+
+    // 0. R15 Item 3: Unit-test pure `crate::alias_save_outcome` across all reply shapes.
+    assert_eq!(
+        crate::alias_save_outcome(&Ok(json!({"ok": true, "aliases": ["a@corp.test"], "version": 3}))),
+        (Some((vec!["a@corp.test".to_owned()], 3)), None)
+    );
+    assert_eq!(
+        crate::alias_save_outcome(&Ok(json!({"error": "Disk full"}))),
+        (None, Some("Disk full"))
+    );
+    assert_eq!(
+        crate::alias_save_outcome(&Err("Worker crashed".into())),
+        (None, Some("Worker crashed"))
+    );
+    assert_eq!(
+        crate::alias_save_outcome(&Ok(json!({"ok": true}))),
+        (None, None)
+    );
 
     let wcag_contrast = |a: slint::Color, b: slint::Color| -> f64 {
         let lin = |c: u8| -> f64 {
@@ -14469,8 +14698,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
         }
     }
 
-    // 2. P2: Exact Save A -> Cancel while pending -> Reopen -> Finish (failure & success) -> Edit B
-    //    in both EN and AR, plus disabled Save button & no hover fill on disabled ChipRemoveButton.
+    // 2. P2 + R15 Items 2, 3, 4, 5 in both EN and AR.
     for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);
         let tmp = tempfile::tempdir().unwrap();
@@ -14487,20 +14715,48 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
         ui.show().unwrap();
         let mut w =
             crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let queues = crate::WorkQueues {
+            inspect: tx.clone(),
+            sign_in: tx.clone(),
+            local: tx.clone(),
+            provider: tx.clone(),
+            toggles: tx,
+        };
 
         let save_lbl = crate::i18n::tr("Save");
         let cancel_lbl = crate::i18n::tr("Cancel");
         let wait_msg = crate::i18n::tr("Wait for the previous aliases save to finish.");
 
-        // Open Aliases, add A, submit Save -> mark in-flight just like `main.rs::dispatch`.
+        // Open Aliases, add A, submit Save through production `crate::dispatch`!
         let _ = w.account_setting("Aliases", 0, &ui).unwrap();
         assert!(w.add_alias("a@corp.test", &ui));
-        let job_a = w.submit("Save", &ui).unwrap().expect("aliases save job A");
-        assert_eq!(job_a["op"], "aliases");
-        assert_eq!(job_a["body"]["aliases"], json!(["a@corp.test"]));
         let form_a = w.form_version;
-        w.begin_alias_save(acct, vec!["a@corp.test".into()]);
-        ui.set_busy(true);
+        let req_a = w.submit("Save", &ui);
+        crate::dispatch(&queues, &mut w, &ui, req_a);
+        let work_a = rx.try_recv().expect("dispatch must queue aliases save A");
+        assert_eq!(work_a.request["op"], "aliases");
+        assert_eq!(work_a.request["body"]["aliases"], json!(["a@corp.test"]));
+        assert_eq!(w.alias_saving.get(acct), Some(&vec!["a@corp.test".to_owned()]));
+        assert!(ui.get_busy());
+
+        // R15 Item 3: Duplicate-save guard through production `crate::dispatch` must refuse
+        // an overlapping aliases save and queue ZERO second jobs!
+        crate::dispatch(
+            &queues,
+            &mut w,
+            &ui,
+            Ok(Some(json!({
+                "op": "aliases",
+                "account": acct,
+                "body": {"aliases": ["overlap@corp.test"]}
+            }))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "R15 Item 3 ({lang:?}): crate::dispatch duplicate-save guard must not queue overlapping alias save"
+        );
+        assert_eq!(ui.get_status().as_str(), wait_msg);
 
         // Dialog Save action must be visually & accessibly disabled while busy; Cancel stays enabled.
         let save_btn = ElementHandle::find_by_accessible_label(&ui, save_lbl)
@@ -14520,58 +14776,67 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             "R14 P2 ({lang:?}): Cancel button must remain enabled while alias save is busy"
         );
 
-        // P3-b pixel check: hovering & clicking disabled ChipRemoveButton causes ZERO pixel change
-        // inside its bounding box in both light and dark themes (no hover/pressed background/border).
+        // P3-b + R15 Item 5 pixel check: hovering & pressing BOTH disabled ChipRemoveButton AND
+        // disabled Save `Action` produces ZERO pixel change in both light and dark themes.
         slint::platform::update_timers_and_animations();
         let rm_a_lbl = crate::i18n::tr1("Remove {}", &"a@corp.test");
         let rm_a = ElementHandle::find_by_accessible_label(&ui, &rm_a_lbl)
             .next()
             .expect("Remove a@corp.test");
         assert_eq!(rm_a.accessible_enabled(), Some(false));
-        for dark in [false, true] {
-            ui.set_dark(dark);
-            slint::platform::update_timers_and_animations();
-            let pos = rm_a.absolute_position();
-            let sz = rm_a.size();
-            let cx = pos.x + sz.width / 2.0;
-            let cy = pos.y + sz.height / 2.0;
-            let x0 = (pos.x.floor() as usize).min(1199);
-            let y0 = (pos.y.floor() as usize).min(899);
-            let x1 = ((pos.x + sz.width).ceil() as usize).min(1200);
-            let y1 = ((pos.y + sz.height).ceil() as usize).min(900);
-            ui.window().dispatch_event(WindowEvent::PointerMoved {
-                position: LogicalPosition::new(1.0, 1.0),
-            });
-            slint::platform::update_timers_and_animations();
-            let before = ui.window().take_snapshot().unwrap();
-            ui.window().dispatch_event(WindowEvent::PointerMoved {
-                position: LogicalPosition::new(cx, cy),
-            });
-            ui.window().dispatch_event(WindowEvent::PointerPressed {
-                position: LogicalPosition::new(cx, cy),
-                button: PointerEventButton::Left,
-            });
-            ui.window().dispatch_event(WindowEvent::PointerReleased {
-                position: LogicalPosition::new(cx, cy),
-                button: PointerEventButton::Left,
-            });
-            slint::platform::update_timers_and_animations();
-            let after = ui.window().take_snapshot().unwrap();
-            let stride = before.width() as usize;
-            let mut diff_px = 0usize;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    if before.as_slice()[y * stride + x] != after.as_slice()[y * stride + x] {
-                        diff_px += 1;
+        let assert_no_hover_change = |el: &ElementHandle, desc: &str| {
+            for dark in [false, true] {
+                ui.set_dark(dark);
+                slint::platform::update_timers_and_animations();
+                let pos = el.absolute_position();
+                let sz = el.size();
+                let cx = pos.x + sz.width / 2.0;
+                let cy = pos.y + sz.height / 2.0;
+                let x0 = (pos.x.floor() as usize).min(1199);
+                let y0 = (pos.y.floor() as usize).min(899);
+                let x1 = ((pos.x + sz.width).ceil() as usize).min(1200);
+                let y1 = ((pos.y + sz.height).ceil() as usize).min(900);
+                ui.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(1.0, 1.0),
+                });
+                slint::platform::update_timers_and_animations();
+                let before = ui.window().take_snapshot().unwrap();
+                ui.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(cx, cy),
+                });
+                ui.window().dispatch_event(WindowEvent::PointerPressed {
+                    position: LogicalPosition::new(cx, cy),
+                    button: PointerEventButton::Left,
+                });
+                slint::platform::update_timers_and_animations();
+                let pressed = ui.window().take_snapshot().unwrap();
+                ui.window().dispatch_event(WindowEvent::PointerReleased {
+                    position: LogicalPosition::new(cx, cy),
+                    button: PointerEventButton::Left,
+                });
+                slint::platform::update_timers_and_animations();
+                let after = ui.window().take_snapshot().unwrap();
+                let stride = before.width() as usize;
+                let mut diff_px = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let px = before.as_slice()[y * stride + x];
+                        if px != pressed.as_slice()[y * stride + x]
+                            || px != after.as_slice()[y * stride + x]
+                        {
+                            diff_px += 1;
+                        }
                     }
                 }
+                assert_eq!(
+                    diff_px, 0,
+                    "R14/15 ({lang:?}, dark={dark}): disabled {desc} must show no hover/pressed styling"
+                );
             }
-            assert_eq!(
-                diff_px, 0,
-                "R14 P3-b ({lang:?}, dark={dark}): disabled ChipRemoveButton must show no hover/pressed styling"
-            );
-        }
-        ui.set_dark(false);
+            ui.set_dark(false);
+        };
+        assert_no_hover_change(&rm_a, "ChipRemoveButton");
+        assert_no_hover_change(&save_btn, "Action (Save)");
 
         // User clicks Cancel while worker A is STILL pending, then immediately reopens Aliases!
         w.close_form(&ui);
@@ -14599,17 +14864,35 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
         let dup_err = w.submit("Save", &ui).unwrap_err().to_string();
         assert_eq!(dup_err, wait_msg);
 
-        // Failure path: worker A fails while reopened -> clears ownership, unlocks dialog,
-        // reloads committed empty list, and surfaces the error!
+        // R15 Item 4 (Failure path while reopened): worker A fails -> clears ownership, unlocks
+        // dialog, surfaces error, AND RESTORES the pending list `["a@corp.test"]` so user can retry!
         let stale_fail = w.form_version != form_a;
         assert!(stale_fail);
-        w.finish_alias_save(acct, None, stale_fail, Some("Save failed."), &ui);
+        let fail_reply: std::result::Result<Value, String> = Err("Save failed.".into());
+        let (fail_saved, fail_err) = crate::alias_save_outcome(&fail_reply);
+        w.finish_alias_save(
+            acct,
+            fail_saved.as_ref().map(|(a, v)| (a.as_slice(), *v)),
+            stale_fail,
+            fail_err,
+            &ui,
+        );
         assert!(
             !w.alias_saving.contains_key(acct),
             "R14 P2 ({lang:?}): failed alias save must clear in-flight tracking"
         );
         assert!(!ui.get_busy());
-        assert_eq!(ui.get_alias_chips().row_count(), 0);
+        assert_eq!(
+            ui.get_alias_chips().row_count(),
+            1,
+            "R15 Item 4 ({lang:?}): failed save on reopened dialog must restore pending list instead of discarding edits"
+        );
+        assert_eq!(
+            ui.get_alias_chips().row_data(0).unwrap().as_str(),
+            "a@corp.test",
+            "R15 Item 4 ({lang:?}): restored pending chip must match the failed save's list"
+        );
+        assert!(store.accounts().unwrap()[0].aliases.is_empty());
         assert_eq!(
             ElementHandle::find_by_accessible_label(&ui, save_lbl)
                 .next()
@@ -14618,51 +14901,91 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             Some(true)
         );
 
-        // Success path: Save A -> Cancel -> Reopen -> Worker A succeeds -> Edit B -> Save [A, B]!
-        assert!(w.add_alias("a@corp.test", &ui));
-        let job_a2 = w.submit("Save", &ui).unwrap().expect("aliases save job A2");
-        let form_a2 = w.form_version;
-        w.begin_alias_save(acct, vec!["a@corp.test".into()]);
-        ui.set_busy(true);
-        w.close_form(&ui);
-        let _ = w.account_setting("Aliases", 0, &ui).unwrap();
-        assert!(ui.get_busy());
-        assert_eq!(ui.get_alias_chips().row_data(0).unwrap().as_str(), "a@corp.test");
+        // R15 Item 2 (Exact 5-step late-reader snapshot scenario):
+        // 1. A background reader captures the OLD accounts snapshot (`aliases: []`, version 0)
+        //    BEFORE Save A completes.
+        let list_query = crate::reader::Query::List {
+            account: acct.into(),
+            kind: "none".into(),
+            folder: String::new(),
+            query: String::new(),
+            page: 0,
+            label: false,
+            conversations: false,
+            expanded: String::new(),
+            tab: None,
+            inbox_folder: None,
+            all_folders: false,
+            after: None,
+        };
+        let crate::reader::Data::List(
+            stale_rows,
+            stale_accounts,
+            stale_local,
+            stale_unread,
+            _,
+        ) = crate::reader::read(&store, list_query, 0, &mut None, || false).unwrap()
+        else {
+            panic!("expected Data::List");
+        };
+        assert!(stale_accounts[0].aliases.is_empty());
+        assert_eq!(stale_accounts[0].aliases_version, 0);
 
-        let res_a = crate::jobs::execute(&store, acct, job_a2).unwrap();
-        let saved_a: Vec<String> = res_a["aliases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        // 2. User retries Save A (with the restored pending `["a@corp.test"]`) through `crate::dispatch`,
+        //    then clicks Cancel (`close_form`) while worker A is in flight!
+        let form_a2 = w.form_version;
+        let req_a2 = w.submit("Save", &ui);
+        crate::dispatch(&queues, &mut w, &ui, req_a2);
+        let work_a2 = rx.try_recv().expect("dispatch must queue retry save A");
+        w.close_form(&ui);
+
+        // 3. Worker A commits on disk and completes on the stale-form path (no refresh scheduled!).
+        let res_a = crate::jobs::execute(&store, acct, work_a2.request).unwrap();
+        assert_eq!(res_a["version"], json!(1));
+        let ok_reply: std::result::Result<Value, String> = Ok(res_a);
+        let (saved_a, err_a) = crate::alias_save_outcome(&ok_reply);
         let stale_ok = w.form_version != form_a2;
         assert!(stale_ok);
-        w.finish_alias_save(acct, Some(&saved_a), stale_ok, None, &ui);
-        assert!(!w.alias_saving.contains_key(acct));
-        assert!(!ui.get_busy());
-        assert_eq!(ui.get_status().as_str(), "");
-        assert_eq!(ui.get_alias_chips().row_count(), 1);
-        assert_eq!(ui.get_alias_chips().row_data(0).unwrap().as_str(), "a@corp.test");
-        assert_eq!(
-            ElementHandle::find_by_accessible_label(&ui, save_lbl)
-                .next()
-                .unwrap()
-                .accessible_enabled(),
-            Some(true)
-        );
-
-        // Now add B on top of A and save -> both A and B persist cleanly!
-        assert!(w.add_alias("b@corp.test", &ui));
-        let job_ab = w.submit("Save", &ui).unwrap().expect("aliases save job AB");
-        assert_eq!(job_ab["body"]["aliases"], json!(["a@corp.test", "b@corp.test"]));
-        let res_ab = crate::jobs::execute(&store, acct, job_ab).unwrap();
         w.finish_alias_save(
             acct,
-            Some(&["a@corp.test".into(), "b@corp.test".into()]),
+            saved_a.as_ref().map(|(a, v)| (a.as_slice(), *v)),
+            stale_ok,
+            err_a,
+            &ui,
+        );
+        assert!(!w.alias_saving.contains_key(acct));
+
+        // 4. The late reader now installs its OLDER pre-Save-A snapshot via `Workspace::present`!
+        w.present(stale_rows, stale_accounts, stale_local, stale_unread, &ui)
+            .unwrap();
+
+        // 5. Reopening Aliases must STILL show `["a@corp.test"]` (late snapshot did NOT roll it back!),
+        //    and adding B + saving produces `["a@corp.test", "b@corp.test"]` at version 2!
+        let _ = w.account_setting("Aliases", 0, &ui).unwrap();
+        assert!(!ui.get_busy());
+        assert_eq!(
+            ui.get_alias_chips().row_count(),
+            1,
+            "R15 Item 2 ({lang:?}): late reader snapshot must NOT undo completed alias save A"
+        );
+        assert_eq!(
+            ui.get_alias_chips().row_data(0).unwrap().as_str(),
+            "a@corp.test"
+        );
+        assert!(w.add_alias("b@corp.test", &ui));
+        let req_ab = w.submit("Save", &ui);
+        crate::dispatch(&queues, &mut w, &ui, req_ab);
+        let work_ab = rx.try_recv().expect("dispatch must queue save AB");
+        assert_eq!(work_ab.request["body"]["aliases"], json!(["a@corp.test", "b@corp.test"]));
+        let res_ab = crate::jobs::execute(&store, acct, work_ab.request).unwrap();
+        assert_eq!(res_ab["version"], json!(2));
+        let ok_ab: std::result::Result<Value, String> = Ok(res_ab.clone());
+        let (saved_ab, err_ab) = crate::alias_save_outcome(&ok_ab);
+        w.finish_alias_save(
+            acct,
+            saved_ab.as_ref().map(|(a, v)| (a.as_slice(), *v)),
             false,
-            None,
+            err_ab,
             &ui,
         );
         w.account_setting_saved(acct, "aliases", &res_ab, &ui);
@@ -14672,8 +14995,9 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
         assert_eq!(
             final_acc.aliases,
             vec!["a@corp.test".to_owned(), "b@corp.test".to_owned()],
-            "R14 P2 ({lang:?}): subsequent alias edit B must preserve earlier saved alias A"
+            "R15 Item 2 ({lang:?}): subsequent alias edit B after late snapshot must preserve alias A"
         );
+        assert_eq!(final_acc.aliases_version, 2);
         ui.hide().unwrap();
     }
 }

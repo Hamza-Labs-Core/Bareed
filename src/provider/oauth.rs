@@ -531,6 +531,28 @@ pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> 
     }
     out
 }
+/// Reads Microsoft Graph `/me` for mailbox aliases. Returns `(payload, complete)`:
+/// - `(me, true)` when `$select=mail,userPrincipalName,proxyAddresses` succeeds (complete snapshot).
+/// - `(me, false)` ONLY when the complete request returns HTTP 400 (`proxyAddresses` unsupported)
+///   and the reduced `$select=mail,userPrincipalName` fallback succeeds (partial snapshot; callers
+///   must merge into existing `providerAliases` rather than replacing them).
+/// - `Err(e)` for every other error (5xx, 429, 401, 403, timeout, transport) without falling back,
+///   so transient failures never wipe known proxy aliases.
+pub(crate) fn fetch_graph_me(g: &super::graph::Graph) -> Result<(Value, bool)> {
+    match g.req(
+        "GET",
+        "/me",
+        &[("$select", "mail,userPrincipalName,proxyAddresses")],
+        None,
+    ) {
+        Ok(me) => Ok((me, true)),
+        Err(e) if super::graph::status_of(e.as_ref()) == Some(400) => {
+            let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
+            Ok((me, false))
+        }
+        Err(e) => Err(e),
+    }
+}
 /// Runs the browser sign-in and returns the account config with the
 /// address, a stable identity and the tokens filled in.
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
@@ -566,38 +588,24 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let mut email = val(&id, "/preferred_username");
     let me_opt = if !email.contains('@') {
         let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
-        let me = g
-            .req(
-                "GET",
-                "/me",
-                &[("$select", "mail,userPrincipalName,proxyAddresses")],
-                None,
-            )
-            .or_else(|_| g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None))?;
+        let (me, complete) = fetch_graph_me(&g)?;
         email = [val(&me, "/mail"), val(&me, "/userPrincipalName")]
             .into_iter()
             .find(|e| e.contains('@'))
             .unwrap_or_default();
-        Some(me)
+        Some((me, complete))
     } else {
         // Best-effort read of own mailbox aliases from `/me` (covered by existing `User.Read`
         // scope; never requests new scopes and never fails sign-in if unavailable).
         let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
-        g.req(
-            "GET",
-            "/me",
-            &[("$select", "mail,userPrincipalName,proxyAddresses")],
-            None,
-        )
-        .or_else(|_| g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None))
-        .ok()
+        fetch_graph_me(&g).ok()
     };
     if email.is_empty() {
         return Err(crate::i18n::tr("Microsoft did not share this account's address.").into());
     }
     let provider_aliases = me_opt
         .as_ref()
-        .map(|me| extract_graph_mailbox_aliases(me, &email));
+        .map(|(me, complete)| (extract_graph_mailbox_aliases(me, &email), *complete));
     let requested_dir = config["directoryConsent"] == true;
     let expected_home = val(config, "/expectedHomeId");
     if requested_dir && expected_home.trim().is_empty() {
@@ -619,12 +627,15 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.remove("directoryConsent");
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
-    if let Some(aliases) = provider_aliases {
+    if let Some((aliases, complete)) = provider_aliases {
         o.insert("providerAliases".into(), json!(aliases));
         o.insert(
             "providerAliasesFetchedAt".into(),
             json!(chrono::Utc::now().timestamp()),
         );
+        if !complete {
+            o.insert("providerAliasesPartial".into(), json!(true));
+        }
     }
     o.insert("homeId".into(), json!(home));
     o.insert("oauth".into(), creds);

@@ -2195,6 +2195,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let fetched_at = event["providerAliasesFetchedAt"].as_i64();
             let _ = s.set_provider_aliases(account, &aliases, fetched_at);
             meta = s.sync_meta(account);
+        } else if let Some(list) = event["providerAliasesMerge"].as_array() {
+            let aliases: Vec<String> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let fetched_at = event["providerAliasesFetchedAt"].as_i64();
+            let _ = s.merge_provider_aliases(account, &aliases, fetched_at);
+            meta = s.sync_meta(account);
         } else if let Some(attempted_at) = event["providerAliasesAttemptedAt"].as_i64() {
             let _ = s.note_provider_aliases_attempt(account, attempted_at);
         } else if let Some(list) = event["masterCategories"].as_array() {
@@ -3996,8 +4005,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            let saved = s.set_aliases(account, &aliases)?;
-            return Ok(json!({"ok":true,"aliases":saved}));
+            let (saved, version) = s.set_aliases_versioned(account, &aliases)?;
+            return Ok(json!({"ok":true,"aliases":saved,"version":version}));
         }
         // The blocked and safe senders lists, from the account's settings.
         "junk-senders" => {

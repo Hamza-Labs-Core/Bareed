@@ -637,6 +637,9 @@ pub struct Workspace {
     /// Accounts with an in-flight `aliases` save and the submitted list so cancelling and
     /// reopening Aliases cannot launch an overlapping save that overwrites pending edits.
     pub alias_saving: std::collections::HashMap<String, Vec<String>>,
+    /// Highest `aliases_version` applied per account so late account snapshots cannot roll back
+    /// a completed alias save.
+    aliases_versions: std::collections::HashMap<String, u64>,
     /// Paged editor state while the Junk email settings dialog is open.
     junk_edit: Option<crate::junk::PagedSenders>,
     /// Accounts with an in-flight `junk-senders` save so overlapping saves are prevented.
@@ -769,6 +772,7 @@ fn draft_actions_wait_for_current_revision() {
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
         let junk_versions = accounts.iter().map(|a| (a.id.clone(), a.junk_version)).collect();
+        let aliases_versions = accounts.iter().map(|a| (a.id.clone(), a.aliases_version)).collect();
         let mut s = Self {
             reader,
             view_version: 0,
@@ -843,6 +847,7 @@ impl Workspace {
             settings_account: String::new(),
             alias_edit: Vec::new(),
             alias_saving: Default::default(),
+            aliases_versions,
             junk_edit: None,
             junk_saving: Default::default(),
             junk_versions,
@@ -2541,29 +2546,44 @@ impl Workspace {
         self.alias_saving.insert(account.to_owned(), aliases);
     }
     /// Clears in-flight `aliases` save ownership for `account` on both success and failure,
-    /// and unlocks a reopened Aliases dialog (`stale_form == true`) with the latest committed list.
+    /// updates the account's aliases/version monotonically, and unlocks a reopened Aliases dialog
+    /// (`stale_form == true`). On failure, restores the list that was being saved so the user can
+    /// retry without losing their edits.
     pub fn finish_alias_save(
         &mut self,
         account: &str,
-        saved: Option<&[String]>,
+        saved: Option<(&[String], u64)>,
         stale_form: bool,
         error: Option<&str>,
         ui: &Desktop,
     ) {
-        self.alias_saving.remove(account);
-        if let Some(aliases) = saved {
-            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) {
-                acc.aliases = aliases.to_vec();
+        let pending = self.alias_saving.remove(account);
+        if let Some((aliases, version)) = saved {
+            let seen = self.aliases_versions.entry(account.to_owned()).or_insert(0);
+            if version >= *seen {
+                *seen = version;
+                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) {
+                    acc.aliases = aliases.to_vec();
+                    acc.aliases_version = version;
+                }
             }
         }
         if stale_form && ui.get_form() == "Aliases" && self.settings_account == account {
-            let committed = self
-                .accounts
-                .iter()
-                .find(|a| a.id == account)
-                .map(|a| a.aliases.clone())
-                .unwrap_or_default();
-            self.alias_edit = committed;
+            self.alias_edit = if saved.is_some() {
+                self.accounts
+                    .iter()
+                    .find(|a| a.id == account)
+                    .map(|a| a.aliases.clone())
+                    .unwrap_or_default()
+            } else {
+                pending.unwrap_or_else(|| {
+                    self.accounts
+                        .iter()
+                        .find(|a| a.id == account)
+                        .map(|a| a.aliases.clone())
+                        .unwrap_or_default()
+                })
+            };
             ui.set_alias_chips(model(
                 self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
             ));
@@ -3306,6 +3326,7 @@ impl Workspace {
             .map(|old| old.id.clone())
             .collect();
         preserve_newer_junk(&mut accounts, &self.accounts, &mut self.junk_versions);
+        preserve_newer_aliases(&mut accounts, &self.accounts, &mut self.aliases_versions);
         self.local.categories = local;
         self.accounts = accounts;
         for gone in removed_ids {
@@ -6993,12 +7014,18 @@ impl Workspace {
                 Err(_) => return,
             },
             "aliases" => {
+                if !newest_aliases(&mut self.aliases_versions, account, v) {
+                    return;
+                }
                 if let Some(arr) = v["aliases"].as_array() {
                     acc.aliases = arr
                         .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
                         .collect();
+                    if let Some(version) = v["version"].as_u64() {
+                        acc.aliases_version = version;
+                    }
                 }
                 return;
             }
@@ -7933,6 +7960,50 @@ pub(crate) fn preserve_newer_junk(
             versions.insert(acc.id.clone(), prev.junk_version);
         } else {
             versions.insert(acc.id.clone(), acc.junk_version);
+        }
+    }
+}
+/// Returns `true` when `v`'s alias save version is at least as new as the
+/// last one applied for `account`, so out-of-order replies never clobber fresher aliases.
+pub(crate) fn newest_aliases(
+    shown: &mut std::collections::HashMap<String, u64>,
+    account: &str,
+    v: &Value,
+) -> bool {
+    let version = v["version"].as_u64().unwrap_or(0);
+    let seen = shown.entry(account.to_owned()).or_insert(0);
+    if version < *seen {
+        return false;
+    }
+    *seen = version;
+    true
+}
+/// Prevents a stale `Store::accounts()` snapshot from rolling back any
+/// account's `aliases` / `aliases_version` behind what the UI already applied.
+pub(crate) fn preserve_newer_aliases(
+    incoming: &mut [Account],
+    existing: &[Account],
+    versions: &mut std::collections::HashMap<String, u64>,
+) {
+    for acc in incoming {
+        let seen = versions.get(&acc.id).copied().unwrap_or(0);
+        if acc.aliases_version < seen {
+            if let Some(prev) = existing
+                .iter()
+                .find(|e| e.id == acc.id && e.aliases_version >= acc.aliases_version)
+            {
+                acc.aliases = prev.aliases.clone();
+                acc.aliases_version = prev.aliases_version;
+            }
+        } else if let Some(prev) = existing
+            .iter()
+            .find(|e| e.id == acc.id && e.aliases_version > acc.aliases_version)
+        {
+            acc.aliases = prev.aliases.clone();
+            acc.aliases_version = prev.aliases_version;
+            versions.insert(acc.id.clone(), prev.aliases_version);
+        } else {
+            versions.insert(acc.id.clone(), acc.aliases_version);
         }
     }
 }

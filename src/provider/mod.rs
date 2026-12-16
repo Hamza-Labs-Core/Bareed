@@ -579,21 +579,36 @@ fn refresh_outlook_aliases(io: &mut Io, config: &mut Value, g: &graph::Graph) ->
     if last > 0 && last <= now_ts && now_ts - last < 86_400 {
         return Ok(());
     }
-    let me_res = g
-        .req(
-            "GET",
-            "/me",
-            &[("$select", "mail,userPrincipalName,proxyAddresses")],
-            None,
-        )
-        .or_else(|_| g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None));
-    match me_res {
-        Ok(me) => {
+    match oauth::fetch_graph_me(g) {
+        Ok((me, true)) => {
             let aliases = oauth::extract_graph_mailbox_aliases(&me, &val(config, "/email"));
             config["providerAliases"] = json!(aliases);
             config["providerAliasesFetchedAt"] = json!(now_ts);
             io.emit(&json!({
                 "providerAliases": aliases,
+                "providerAliasesFetchedAt": now_ts,
+            }))
+        }
+        Ok((me, false)) => {
+            // Reduced HTTP 400 fallback (`mail,userPrincipalName`): merge into existing
+            // `providerAliases` so known proxy aliases are never wiped.
+            let aliases = oauth::extract_graph_mailbox_aliases(&me, &val(config, "/email"));
+            let mut merged: Vec<String> = config["providerAliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for a in &aliases {
+                if !merged.contains(a) {
+                    merged.push(a.clone());
+                }
+            }
+            config["providerAliases"] = json!(merged);
+            config["providerAliasesFetchedAt"] = json!(now_ts);
+            io.emit(&json!({
+                "providerAliasesMerge": aliases,
                 "providerAliasesFetchedAt": now_ts,
             }))
         }

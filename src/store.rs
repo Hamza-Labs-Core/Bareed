@@ -503,6 +503,9 @@ pub struct Account {
     pub folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource>,
     /// User-configured manual email aliases belonging to this account (never overwritten by sync/reconnect).
     pub aliases: Vec<String>,
+    /// Monotonic version of `aliases`, bumped on every `set_aliases` save so late
+    /// background account snapshots cannot roll back a completed alias save.
+    pub aliases_version: u64,
     /// Read-only email aliases synced from the provider (replaced on provider sync/reconnect).
     pub provider_aliases: Vec<String>,
     /// The signature new messages, replies and forwards start with.
@@ -2429,6 +2432,7 @@ impl Store {
                 list
             };
             let aliases = collect_list(&["aliases"]);
+            let aliases_version = v["aliasesVersion"].as_u64().unwrap_or(0);
             let provider_aliases = collect_list(&["providerAliases", "addresses", "Addresses"]);
             let folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource> =
                 v["folders"]
@@ -2471,6 +2475,7 @@ impl Store {
                     .collect(),
                 folder_role_sources,
                 aliases,
+                aliases_version,
                 provider_aliases,
             });
         }
@@ -2701,6 +2706,10 @@ impl Store {
             &provider,
             &format!("{:x}", Sha256::digest(identity.as_bytes())),
         ]);
+        let partial_aliases = config
+            .as_object_mut()
+            .and_then(|o| o.remove("providerAliasesPartial"))
+            .is_some_and(|v| v == true);
         self.retrying(|| {
             let tx = self.tx();
             let existing_id = tx
@@ -2709,22 +2718,55 @@ impl Store {
                 .transpose()?;
             let id = existing_id.clone().unwrap_or_else(uid);
             let ak = key(&["account", &id]);
+            let mut next_cfg = config.clone();
             if existing_id.is_some() {
                 if let Some(old_raw) = tx.get_for_update(&ak, true)? {
                     if let Ok(old_cfg) = self.unpack(&old_raw) {
-                        // Preserve user-configured manual `aliases` across reconnects;
-                        // only `providerAliases` is replaced by the fresh sign-in.
+                        // Preserve user-configured manual `aliases` and their version across reconnects.
                         if old_cfg["aliases"].is_array() {
-                            config["aliases"] = old_cfg["aliases"].clone();
+                            next_cfg["aliases"] = old_cfg["aliases"].clone();
+                        }
+                        if old_cfg["aliasesVersion"].is_u64() {
+                            next_cfg["aliasesVersion"] = old_cfg["aliasesVersion"].clone();
+                        }
+                        // Only a complete `/me` response replaces `providerAliases`.
+                        // A transient `/me` error preserves existing aliases; a reduced HTTP 400
+                        // fallback merges into existing aliases so known proxies are never wiped.
+                        if !next_cfg["providerAliases"].is_array() {
+                            if old_cfg["providerAliases"].is_array() {
+                                next_cfg["providerAliases"] = old_cfg["providerAliases"].clone();
+                            }
+                            if old_cfg["providerAliasesFetchedAt"].is_i64() {
+                                next_cfg["providerAliasesFetchedAt"] =
+                                    old_cfg["providerAliasesFetchedAt"].clone();
+                            }
+                        } else if partial_aliases {
+                            let primary_raw = val(&next_cfg, "/email");
+                            let primary = crate::junk::normalize_address(&primary_raw)
+                                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
+                            let mut merged: Vec<String> = Vec::new();
+                            for src in [&old_cfg["providerAliases"], &next_cfg["providerAliases"]] {
+                                for raw_a in src.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                                    if !crate::avatar::address_photo_eligible(raw_a) {
+                                        continue;
+                                    }
+                                    if let Some(norm) = crate::junk::normalize_address(raw_a) {
+                                        if norm != primary && !merged.contains(&norm) {
+                                            merged.push(norm);
+                                        }
+                                    }
+                                }
+                            }
+                            next_cfg["providerAliases"] = json!(merged);
                         }
                     }
                 }
             }
-            config["id"] = json!(id);
-            config.as_object_mut().unwrap().remove("categoryConsentMissing");
-            crate::junk::ensure_folder(&provider, &mut config["folders"]);
+            next_cfg["id"] = json!(id);
+            next_cfg.as_object_mut().unwrap().remove("categoryConsentMissing");
+            crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
             tx.put(&lookup, id.as_bytes())?;
-            tx.put(&ak, self.pack(&config))?;
+            tx.put(&ak, self.pack(&next_cfg))?;
             self.commit(tx)?;
             Ok(id)
         })
@@ -7068,9 +7110,15 @@ impl Store {
         let cfg = self.unpack(&raw)?;
         Ok(crate::pictures::folder_role_and_source_in_config(&cfg, folder).1)
     }
-    /// Saves the user-edited alias list for `account` inside its encrypted account config.
+    /// Saves the user-edited alias list for `account` inside its encrypted account config,
+    /// bumping the monotonic `aliasesVersion` so late account snapshots cannot roll it back.
     pub fn set_aliases(&self, account: &str, aliases: &[String]) -> Result<Vec<String>> {
+        self.set_aliases_versioned(account, aliases).map(|(a, _)| a)
+    }
+    /// Saves the user-edited alias list and returns `(normalized_aliases, new_version)`.
+    pub fn set_aliases_versioned(&self, account: &str, aliases: &[String]) -> Result<(Vec<String>, u64)> {
         let mut out = Vec::new();
+        let mut version = 0u64;
         self.retrying(|| {
             let tx = self.tx();
             let ak = key(&["account", account]);
@@ -7093,10 +7141,71 @@ impl Store {
                     clean.push(norm);
                 }
             }
+            let next_ver = cfg["aliasesVersion"].as_u64().unwrap_or(0).saturating_add(1);
             cfg["aliases"] = json!(clean);
+            cfg["aliasesVersion"] = json!(next_ver);
             tx.put(&ak, self.pack(&cfg))?;
             self.commit(tx)?;
             out = clean;
+            version = next_ver;
+            Ok(())
+        })?;
+        Ok((out, version))
+    }
+    /// Merges partial provider-synced aliases (from a reduced HTTP 400 `/me` fallback) into
+    /// existing `providerAliases` for `account` so known proxy aliases are never wiped.
+    pub fn merge_provider_aliases(
+        &self,
+        account: &str,
+        aliases: &[String],
+        fetched_at: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Ok(());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            let primary_raw = val(&cfg, "/email");
+            let primary = crate::junk::normalize_address(&primary_raw)
+                .unwrap_or_else(|| crate::avatar::normalize_email(&primary_raw));
+            let mut merged: Vec<String> = Vec::new();
+            let existing: Vec<String> = cfg["providerAliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for raw_a in existing.iter().chain(aliases.iter()) {
+                if !crate::avatar::address_photo_eligible(raw_a) {
+                    continue;
+                }
+                let Some(norm) = crate::junk::normalize_address(raw_a) else {
+                    continue;
+                };
+                if norm != primary && !merged.contains(&norm) {
+                    merged.push(norm);
+                }
+            }
+            let new_val = json!(merged);
+            let mut changed = cfg["providerAliases"] != new_val;
+            if changed {
+                cfg["providerAliases"] = new_val;
+            }
+            if let Some(ts) = fetched_at {
+                if cfg["providerAliasesFetchedAt"].as_i64() != Some(ts) {
+                    cfg["providerAliasesFetchedAt"] = json!(ts);
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.put(&ak, self.pack(&cfg))?;
+                self.commit(tx)?;
+            }
+            out = merged;
             Ok(())
         })?;
         Ok(out)

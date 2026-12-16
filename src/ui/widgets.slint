@@ -137,18 +137,18 @@ export component Action inherits Rectangle {
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
     // thicker accent ring.
-    border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
-    border-width: keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
-    background: joined ? transparent : primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
-        : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    border-color: root.enabled && keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
+    border-width: root.enabled && keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
+    background: joined ? transparent : primary ? (root.enabled && hit.pressed ? Colors.accent.darker(0.18) : root.enabled && hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
+        : root.enabled && hit.pressed ? Colors.hover.darker(0.1) : root.enabled && hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     horizontal-stretch: 0;
     clip: true;
     forward-focus: keys;
     in property <bool> ribbon;
     in property <bool> joined;
     in property <bool> chevron;
-    out property <bool> hovered: hit.has-hover;
-    out property <bool> down: hit.pressed;
+    out property <bool> hovered: root.enabled && hit.has-hover;
+    out property <bool> down: root.enabled && hit.pressed;
     // Match the icon, label and optional dropdown glyph with 6px gaps.
     out property <length> ribbon-width: Toolbar.button-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
     in property <bool> menu-indicator;
@@ -207,7 +207,7 @@ export component Action inherits Rectangle {
     in property <bool> preserve-focus;
     hit := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
+        mouse-cursor: root.enabled ? pointer : default;
         changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
         clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }

@@ -602,6 +602,32 @@ fn reconnect_target<'a>(op: &str, result: &'a Value) -> Option<&'a str> {
 }
 
 // Account-scoped because removal can switch the visible mailbox mid-request.
+/// Parses a completed `"aliases"` worker reply into `(saved_aliases_and_version, error_message)`
+/// so `workers` and tests share the exact same outcome logic on both normal and stale-form paths.
+pub(crate) fn alias_save_outcome(
+    result: &std::result::Result<Value, String>,
+) -> (Option<(Vec<String>, u64)>, Option<&str>) {
+    let saved = result
+        .as_ref()
+        .ok()
+        .filter(|v| !v["error"].is_string())
+        .and_then(|v| {
+            let arr = v["aliases"].as_array()?;
+            let aliases = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let version = v["version"].as_u64().unwrap_or(0);
+            Some((aliases, version))
+        });
+    let err_msg = match result {
+        Err(e) => Some(e.as_str()),
+        Ok(v) if v["error"].is_string() => v["error"].as_str(),
+        _ => None,
+    };
+    (saved, err_msg)
+}
 fn finish_category_op(w: &mut Workspace, ui: &Desktop, account: &str, op: &str, failed: bool) -> bool {
     if !op.starts_with("categories-") {
         return !ui.get_cat_manage_open();
@@ -730,24 +756,15 @@ fn workers(
                         w.junk_saving.remove(&account);
                     }
                     if op == "aliases" {
-                        let saved = result
-                            .as_ref()
-                            .ok()
-                            .filter(|v| !v["error"].is_string())
-                            .and_then(|v| v["aliases"].as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect::<Vec<_>>()
-                            });
-                        let err_msg = match &result {
-                            Err(e) => Some(e.as_str()),
-                            Ok(v) if v["error"].is_string() => v["error"].as_str(),
-                            _ => None,
-                        };
+                        let (saved, err_msg) = alias_save_outcome(&result);
                         let stale_form = w.view_version != view || w.form_version != form;
-                        w.finish_alias_save(&account, saved.as_deref(), stale_form, err_msg, &ui);
+                        w.finish_alias_save(
+                            &account,
+                            saved.as_ref().map(|(a, ver)| (a.as_slice(), *ver)),
+                            stale_form,
+                            err_msg,
+                            &ui,
+                        );
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
