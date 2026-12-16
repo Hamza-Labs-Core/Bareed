@@ -1,0 +1,65 @@
+{
+ "width": 680,
+ "height": 93,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 34,
+     "w": 165.41,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Thanks for subscribing.",
+   "tag": "p",
+   "x": 16,
+   "y": 34,
+   "w": 165.41,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 32,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 71,
+     "w": 482.45,
+     "h": 10
+    },
+    {
+     "x": 16,
+     "y": 83,
+     "w": 223.75,
+     "h": 10
+    }
+   ],
+   "link": true,
+   "text": "You received this update because you subscribed at example.test. Example Press, 125 Main Street, Portland, OR 97205.© 2026 Example Press. All rights reserved. Unsubscribe",
+   "tag": "div",
+   "x": 16,
+   "y": 71,
+   "w": 482.45,
+   "h": 22,
+   "box": {
+    "x": 16,
+    "y": 70,
+    "w": 648,
+    "h": 24
+   },
+   "size": 9,
+   "color": "#777777"
+  }
+ ],
+ "paints": [],
+ "paper": null
+}

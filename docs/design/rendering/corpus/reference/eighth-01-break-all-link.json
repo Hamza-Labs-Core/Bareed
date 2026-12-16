@@ -1,0 +1,90 @@
+{
+ "width": 680,
+ "height": 149,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 34,
+     "w": 207.83,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Download your invoice today.",
+   "tag": "p",
+   "x": 16,
+   "y": 34,
+   "w": 207.83,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 32,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 72,
+     "w": 215.23,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "https://files.example.test/alone",
+   "tag": "p",
+   "x": 16,
+   "y": 72,
+   "w": 215.23,
+   "h": 17,
+   "box": {
+    "x": 16,
+    "y": 70,
+    "w": 648,
+    "h": 22
+   },
+   "size": 16,
+   "color": "#0000ee"
+  },
+  {
+   "lines": [
+    {
+     "x": 16,
+     "y": 110,
+     "w": 641.25,
+     "h": 17
+    },
+    {
+     "x": 16,
+     "y": 132,
+     "w": 380.66,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Reference AB12CD34EF56GH78IJ90KL12MN34OP56QR78ST90UV12WX34YZ56AB78CD90EF12GH34IJ56KL78MN90OP12QR34ST56UV78",
+   "tag": "p",
+   "x": 16,
+   "y": 110,
+   "w": 641.25,
+   "h": 39,
+   "box": {
+    "x": 16,
+    "y": 108,
+    "w": 648,
+    "h": 44
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [],
+ "paper": null
+}

@@ -1,0 +1,23 @@
+<mjml>
+  <mj-head><mj-title>Field notes</mj-title><mj-attributes><mj-all font-family="Arial, sans-serif" /></mj-attributes></mj-head>
+  <mj-body background-color="#f6f4ed">
+    <mj-section background-color="#ffffff" padding="20px 0">
+      <mj-column><mj-image width="120px" src="https://via.placeholder.com/240x80/1f4d3a/ffffff" alt="Field notes" /></mj-column>
+    </mj-section>
+    <mj-section background-color="#ffffff">
+      <mj-column>
+        <mj-image src="https://via.placeholder.com/560x320/c8d8c0/333333" alt="Heron" />
+        <mj-text font-size="18px" font-weight="bold" color="#1f4d3a">Herons return to the lower marsh</mj-text>
+        <mj-text font-size="14px" line-height="22px" color="#444444">Six pairs were counted on the eastern bank this week, the highest number since the survey began.</mj-text>
+        <mj-button background-color="#1f4d3a" color="#ffffff" href="https://example.test/herons">Read the survey</mj-button>
+      </mj-column>
+      <mj-column>
+        <mj-image src="https://via.placeholder.com/560x320/d8c8b0/333333" alt="Reed bed" />
+        <mj-text font-size="18px" font-weight="bold" color="#1f4d3a">Reed cutting starts on Monday</mj-text>
+        <mj-text font-size="14px" line-height="22px" color="#444444">Volunteers are welcome from nine. Bring gloves and waterproof boots.</mj-text>
+        <mj-button background-color="#1f4d3a" color="#ffffff" href="https://example.test/reeds">Sign up</mj-button>
+      </mj-column>
+    </mj-section>
+    <mj-section><mj-column><mj-text align="center" font-size="12px" color="#777777">You receive this because you joined the marsh group.</mj-text></mj-column></mj-section>
+  </mj-body>
+</mjml>

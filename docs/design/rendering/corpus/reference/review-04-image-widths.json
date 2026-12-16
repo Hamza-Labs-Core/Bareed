@@ -1,0 +1,111 @@
+{
+ "width": 680,
+ "height": 555,
+ "images": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 180,
+   "h": 120
+  },
+  {
+   "x": 60,
+   "y": 140,
+   "w": 300,
+   "h": 200
+  },
+  {
+   "x": 60,
+   "y": 360,
+   "w": 560,
+   "h": 175
+  }
+ ],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 230,
+     "y": 42,
+     "w": 391.41,
+     "h": 16
+    },
+    {
+     "x": 230,
+     "y": 62,
+     "w": 208.28,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "The picture asks for 300 pixels but its cell is thirty percent wide, so the split stays thirty to seventy.",
+   "tag": "td",
+   "x": 230,
+   "y": 42,
+   "w": 391.41,
+   "h": 36,
+   "box": {
+    "x": 220,
+    "y": 0,
+    "w": 420,
+    "h": 120
+   },
+   "size": 14,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 0,
+   "w": 600,
+   "h": 555,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 0,
+   "w": 180,
+   "h": 120,
+   "tag": "td",
+   "bg": "#e0fbfc",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 220,
+   "y": 0,
+   "w": 420,
+   "h": 120,
+   "tag": "td",
+   "bg": "#fdf0d5",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": "#f2f2f2"
+}

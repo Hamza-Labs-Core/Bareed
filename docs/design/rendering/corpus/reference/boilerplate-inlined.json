@@ -1,0 +1,271 @@
+{
+ "width": 680,
+ "height": 414,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 65,
+     "y": 50,
+     "w": 56.03,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Hi there",
+   "tag": "p",
+   "x": 65,
+   "y": 50,
+   "w": 56.03,
+   "h": 17,
+   "box": {
+    "x": 65,
+    "y": 49,
+    "w": 550,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 65,
+     "y": 86.8,
+     "w": 537.41,
+     "h": 17
+    },
+    {
+     "x": 65,
+     "y": 107.59,
+     "w": 230.92,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Sometimes you just want to send a simple HTML email with a simple design and clear call to action. This is it.",
+   "tag": "p",
+   "x": 65,
+   "y": 86.8,
+   "w": 537.41,
+   "h": 37.8,
+   "box": {
+    "x": 65,
+    "y": 85.8,
+    "w": 550,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 91,
+     "y": 158.39,
+     "w": 104.61,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Call To Action",
+   "tag": "a",
+   "x": 91,
+   "y": 158.39,
+   "w": 104.61,
+   "h": 17,
+   "box": {
+    "x": 65,
+    "y": 143.39,
+    "w": 156.61,
+    "h": 48.8
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 65,
+     "y": 209.19,
+     "w": 538.41,
+     "h": 17
+    },
+    {
+     "x": 65,
+     "y": 229.98,
+     "w": 269.47,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "This is a really simple email template. It's sole purpose is to get the recipient to click the button with no distractions.",
+   "tag": "p",
+   "x": 65,
+   "y": 209.19,
+   "w": 538.41,
+   "h": 37.8,
+   "box": {
+    "x": 65,
+    "y": 208.19,
+    "w": 550,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 65,
+     "y": 266.78,
+     "w": 182.3,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Good luck! Hope it works.",
+   "tag": "p",
+   "x": 65,
+   "y": 266.78,
+   "w": 182.3,
+   "h": 17,
+   "box": {
+    "x": 65,
+    "y": 265.78,
+    "w": 550,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 154.3,
+     "y": 352.58,
+     "w": 371.39,
+     "h": 17
+    },
+    {
+     "x": 206.84,
+     "y": 373.38,
+     "w": 266.31,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Company Inc, 7-11 Commercial Ct, Belfast BT1 2NB Don't like these emails? Unsubscribe.",
+   "tag": "td",
+   "x": 154.3,
+   "y": 352.58,
+   "w": 371.39,
+   "h": 37.8,
+   "box": {
+    "x": 40,
+    "y": 351.58,
+    "w": 600,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#9a9ea6"
+  },
+  {
+   "lines": [
+    {
+     "x": 246.19,
+     "y": 394.17,
+     "w": 187.63,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Powered by HTMLemail.io",
+   "tag": "td",
+   "x": 246.19,
+   "y": 394.17,
+   "w": 187.63,
+   "h": 17,
+   "box": {
+    "x": 40,
+    "y": 393.17,
+    "w": 600,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#9a9ea6"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 413.97,
+   "tag": "table",
+   "bg": "#f4f5f6",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 24,
+   "w": 600,
+   "h": 303.58,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#eaebed",
+   "radius": 16
+  },
+  {
+   "x": 65,
+   "y": 143.39,
+   "w": 156.61,
+   "h": 48.8,
+   "tag": "td",
+   "bg": "#0867ec",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 4
+  },
+  {
+   "x": 65,
+   "y": 143.39,
+   "w": 156.61,
+   "h": 48.8,
+   "tag": "a",
+   "bg": "#0867ec",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#0867ec",
+   "radius": 4
+  }
+ ],
+ "paper": "#f4f5f6"
+}

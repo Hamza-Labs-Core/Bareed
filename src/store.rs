@@ -9732,6 +9732,15 @@ impl Store {
         self.db.put(key(&["settings", "hijri"]), if on { b"1" } else { b"0" })?;
         Ok(())
     }
+    /// The dark theme adapts the colours of messages made for a light
+    /// page. On unless the reader turned it off.
+    pub fn adapt_mail(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "adapt-mail"]))?.as_deref() != Some(b"0"))
+    }
+    pub fn set_adapt_mail(&self, on: bool) -> Result<()> {
+        self.db.put(key(&["settings", "adapt-mail"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
     fn queue_calendar(
         &self,
         tx: &Tx,

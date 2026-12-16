@@ -75,6 +75,8 @@ struct Writer {
     limit: usize,
     /// Plain text instead of markdown: no markers and no escaping.
     plain: bool,
+    caption: bool,
+    bold: bool,
     blocks: Vec<(Kind, String)>,
     /// What the block being written is.
     row: bool,
@@ -100,7 +102,11 @@ const BLOCKS: &[&str] = &[
 /// Markdown for `StyledText`, or None when the message is too long or too
 /// fragmented to show formatted without slowing the window down.
 pub fn markdown(html: &str) -> Option<String> {
-    let (out, truncated) = render_bounded(html, false, MAX_LEN, false);
+    weighted_markdown(html, false)
+}
+
+pub(crate) fn weighted_markdown(html: &str, bold: bool) -> Option<String> {
+    let (out, truncated) = render_text(html, false, false, bold, MAX_LEN, false);
     (!truncated && !out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES)
         .then_some(out)
 }
@@ -125,7 +131,16 @@ pub fn plain(html: &str) -> String {
 /// `(String::new(), true)` as soon as output passes `limit`; when true, stops
 /// emitting at `limit` and returns the bounded prefix with `truncated = true`.
 fn render_bounded(html: &str, plain: bool, limit: usize, keep_prefix: bool) -> (String, bool) {
-    let mut w = Writer { plain, limit, ..Writer::default() };
+    render_text(html, plain, false, false, limit, keep_prefix)
+}
+
+/// Visible link text for the reader. Replies and search retain destinations.
+pub(crate) fn caption(html: &str) -> String {
+    render_text(html, true, true, false, MAX_PLAIN, true).0
+}
+
+fn render_text(html: &str, plain: bool, caption: bool, bold: bool, limit: usize, keep_prefix: bool) -> (String, bool) {
+    let mut w = Writer { plain, caption, bold, limit, ..Writer::default() };
     let mut rest = html;
     let mut truncated = false;
     while !rest.is_empty() {
@@ -446,11 +461,12 @@ impl Writer {
         let trail = if frame.text.ends_with(' ') { " " } else { "" };
         let span = match frame.style {
             // Plain text keeps where a link goes, unless the label already says it.
-            Style::Link if self.plain => match frame.link.as_deref() {
+            Style::Link if self.plain && !self.caption => match frame.link.as_deref() {
                 Some((url, bare_href)) if bare_target(inner) != *bare_href => format!("{inner} ({url})"),
                 _ => inner.to_owned(),
             },
             _ if self.plain => inner.to_owned(),
+            Style::Strong if self.bold => inner.to_owned(),
             Style::Strong => format!("**{inner}**"),
             Style::Emphasis => format!("*{inner}*"),
             Style::Strike => format!("~~{inner}~~"),
@@ -547,6 +563,15 @@ impl Writer {
                 _ => continuation,
             };
             any_line = true;
+            // Apply a block weight inside the list/quote prefix. Link
+            // destinations and escaped literal asterisks stay untouched.
+            let weighted;
+            let line: &str = if self.bold {
+                weighted = format!("**{line}**");
+                &weighted
+            } else {
+                line
+            };
             if push_bounded(&mut block, prefix, cap)
                 || push_bounded(&mut block, &quote, cap)
                 || push_bounded(&mut block, line, cap)
@@ -591,7 +616,7 @@ pub(crate) fn attribute(attrs: &str, name: &str) -> Option<String> {
 
 /// A link target StyledText can hold: http, https or mailto, with the
 /// characters that would end a markdown link destination percent-encoded.
-fn url(href: &str) -> Option<String> {
+pub(crate) fn url(href: &str) -> Option<String> {
     let ok = href.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         || href.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
         || href.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"));
@@ -607,7 +632,9 @@ fn url(href: &str) -> Option<String> {
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
             '\\' => out.push_str("%5C"),
-            c if c.is_control() => {}
+            // Marks that change the order text is shown in have no place
+            // in an address: they would show or read out another one.
+            c if c.is_control() || crate::bidi::is_bidi_control(c) => {}
             c => out.push(c),
         }
     }

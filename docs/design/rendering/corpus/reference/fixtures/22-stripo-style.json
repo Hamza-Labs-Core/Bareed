@@ -1,0 +1,136 @@
+{
+ "width": 680,
+ "height": 274,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 80,
+     "y": 70,
+     "w": 197.67,
+     "h": 25
+    }
+   ],
+   "link": false,
+   "text": "Weekend selection",
+   "tag": "p",
+   "x": 80,
+   "y": 70,
+   "w": 197.67,
+   "h": 25,
+   "box": {
+    "x": 80,
+    "y": 70,
+    "w": 520,
+    "h": 26
+   },
+   "size": 22,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 80,
+     "y": 118,
+     "w": 298.36,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "A guide to the season's best new releases",
+   "tag": "p",
+   "x": 80,
+   "y": 118,
+   "w": 298.36,
+   "h": 17,
+   "box": {
+    "x": 80,
+    "y": 118,
+    "w": 520,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 304.41,
+     "y": 224,
+     "w": 71.17,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Shop now",
+   "tag": "td",
+   "x": 304.41,
+   "y": 224,
+   "w": 71.17,
+   "h": 17,
+   "box": {
+    "x": 280.41,
+    "y": 212,
+    "w": 119.17,
+    "h": 42
+   },
+   "size": 16,
+   "color": "#ffffff"
+  }
+ ],
+ "paints": [
+  {
+   "x": 40,
+   "y": 8,
+   "w": 600,
+   "h": 266,
+   "tag": "table",
+   "bg": "#111111",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 64,
+   "y": 32,
+   "w": 552,
+   "h": 136,
+   "tag": "td",
+   "bg": "#222222",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 10
+  },
+  {
+   "x": 280.41,
+   "y": 212,
+   "w": 119.17,
+   "h": 42,
+   "tag": "td",
+   "bg": "#0050e0",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 6
+  }
+ ],
+ "paper": null
+}

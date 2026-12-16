@@ -4871,6 +4871,18 @@ msgstr "لم يتم العثور على القاعدة بعد. حدّث مرة �
 msgid "Editing is paused until a second Refresh confirms the rule wasn't created."
 msgstr "التعديل متوقف مؤقتًا حتى يؤكد تحديث ثانٍ أن القاعدة لم تُنشأ."
 
+msgid "Copy link address"
+msgstr "نسخ عنوان الرابط"
+
+msgid "Select all message text"
+msgstr "تحديد كل نص الرسالة"
+
+msgid "Copy message text"
+msgstr "نسخ نص الرسالة"
+
+msgid "Message text"
+msgstr "نص الرسالة"
+
 # --- Contact photos & organisation directory reconnect ---
 
 msgid "Contact photos"
@@ -5022,6 +5034,42 @@ msgstr "معلومات الإصدار قديمة"
 
 msgid "Missing release publication time"
 msgstr "وقت نشر الإصدار مفقود"
+
+msgid "Pictures from this sender are blocked. A link shows {} but opens {}."
+msgstr "الصور من هذا المرسِل محظورة. يظهر في أحد الروابط {} لكنه يفتح {}."
+
+msgid "Pictures blocked. This message is too long for all its links to be checked."
+msgstr "حُظرت الصور. هذه الرسالة أطول من أن تُفحص كل روابطها."
+
+msgid "Colors were adapted to the dark theme."
+msgstr "عُدّلت الألوان لتناسب المظهر الداكن."
+
+msgid "This message is shown in its original colors."
+msgstr "تُعرض هذه الرسالة بألوانها الأصلية."
+
+msgid "Show original colors"
+msgstr "إظهار الألوان الأصلية"
+
+msgid "Adapt colors"
+msgstr "تعديل الألوان"
+
+msgid "Adapt the colors of this message to the dark theme"
+msgstr "تعديل ألوان هذه الرسالة لتناسب المظهر الداكن"
+
+msgid "Show this message in the colors its sender chose"
+msgstr "عرض هذه الرسالة بالألوان التي اختارها مُرسِلها"
+
+msgid "Adapt message colors in the dark theme"
+msgstr "تعديل ألوان الرسائل في المظهر الداكن"
+
+msgid "Something in this message covers part of a link. The link shows {} but opens {}."
+msgstr "شيء في هذه الرسالة يغطي جزءًا من رابط. يظهر في الرابط {} لكنه يفتح {}."
+
+msgid "Keep the colors of messages in the dark theme"
+msgstr "إبقاء ألوان الرسائل كما هي في المظهر الداكن"
+
+msgid "Adapt the colors of messages to the dark theme"
+msgstr "تعديل ألوان الرسائل لتناسب المظهر الداكن"
 
 msgid "Updating suggestions"
 msgstr "جارٍ تحديث الاقتراحات"

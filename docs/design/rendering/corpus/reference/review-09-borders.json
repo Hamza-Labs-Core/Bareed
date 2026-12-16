@@ -1,0 +1,237 @@
+{
+ "width": 680,
+ "height": 274,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 50,
+     "y": 32,
+     "w": 147.06,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "A column with two runs.",
+   "tag": "p",
+   "x": 50,
+   "y": 32,
+   "w": 147.06,
+   "h": 16,
+   "box": {
+    "x": 50,
+    "y": 30,
+    "w": 280,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 62,
+     "y": 74,
+     "w": 153.31,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "The bordered single cell.",
+   "tag": "td",
+   "x": 62,
+   "y": 74,
+   "w": 153.31,
+   "h": 16,
+   "box": {
+    "x": 50,
+    "y": 60,
+    "w": 280,
+    "h": 44
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 350,
+     "y": 32,
+     "w": 112.84,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "The other column.",
+   "tag": "td",
+   "x": 350,
+   "y": 32,
+   "w": 112.84,
+   "h": 16,
+   "box": {
+    "x": 340,
+    "y": 20,
+    "w": 300,
+    "h": 94
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 65,
+     "y": 141,
+     "w": 233.25,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "A table inside a painted, bordered div.",
+   "tag": "td",
+   "x": 65,
+   "y": 141,
+   "w": 233.25,
+   "h": 16,
+   "box": {
+    "x": 65,
+    "y": 139,
+    "w": 550,
+    "h": 20
+   },
+   "size": 14,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 65,
+     "y": 211,
+     "w": 219.5,
+     "h": 16
+    }
+   ],
+   "link": false,
+   "text": "A rounded table over a painted cell.",
+   "tag": "td",
+   "x": 65,
+   "y": 211,
+   "w": 219.5,
+   "h": 16,
+   "box": {
+    "x": 51,
+    "y": 195,
+    "w": 578,
+    "h": 48
+   },
+   "size": 14,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 274,
+   "tag": "div",
+   "bg": "#f6f4ed",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 20,
+   "w": 600,
+   "h": 234,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 60,
+   "w": 280,
+   "h": 44,
+   "tag": "td",
+   "bg": null,
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#bc4749",
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 124,
+   "w": 580,
+   "h": 50,
+   "tag": "div",
+   "bg": "#f2e8cf",
+   "image": false,
+   "border": [
+    3,
+    3,
+    3,
+    3
+   ],
+   "stroke": "#386641",
+   "radius": 0
+  },
+  {
+   "x": 40,
+   "y": 184,
+   "w": 600,
+   "h": 70,
+   "tag": "td",
+   "bg": "#a7c957",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 194,
+   "w": 580,
+   "h": 50,
+   "tag": "table",
+   "bg": "#ffffff",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#6a994e",
+   "radius": 12
+  }
+ ],
+ "paper": "#f2f2f2"
+}

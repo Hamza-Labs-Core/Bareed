@@ -1,0 +1,985 @@
+{
+ "width": 680,
+ "height": 1003,
+ "images": [
+  {
+   "x": 50,
+   "y": 36,
+   "w": 200,
+   "h": 50
+  }
+ ],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 574.84,
+     "y": 51.59,
+     "w": 55.16,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Sidebar",
+   "tag": "p",
+   "x": 574.84,
+   "y": 51.59,
+   "w": 55.16,
+   "h": 17,
+   "box": {
+    "x": 339.17,
+    "y": 50.59,
+    "w": 290.83,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#ffffff"
+  },
+  {
+   "lines": [
+    {
+     "x": 66,
+     "y": 125,
+     "w": 255.13,
+     "h": 33
+    }
+   ],
+   "link": false,
+   "text": "Hello, Han Fastolfe",
+   "tag": "h2",
+   "x": 66,
+   "y": 125,
+   "w": 255.13,
+   "h": 33,
+   "box": {
+    "x": 66,
+    "y": 122,
+    "w": 317.16,
+    "h": 39
+   },
+   "size": 30,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 66,
+     "y": 172,
+     "w": 284.56,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 192.8,
+     "w": 272.14,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 213.59,
+     "w": 274.83,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 234.39,
+     "w": 313.97,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 255.19,
+     "w": 274.8,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Laboriosam nobis velit, aliquid pariatur at fugit. Omnis at quae, libero iusto quisquam animi blanditiis neque, alias minima corporis, ab in explicabo?",
+   "tag": "p",
+   "x": 66,
+   "y": 172,
+   "w": 313.97,
+   "h": 100.19,
+   "box": {
+    "x": 66,
+    "y": 171,
+    "w": 317.16,
+    "h": 103.98
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 66,
+     "y": 285.98,
+     "w": 284.56,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 306.78,
+     "w": 316.58,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 327.58,
+     "w": 289.94,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 348.38,
+     "w": 308.61,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 369.17,
+     "w": 251.69,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 389.97,
+     "w": 278.34,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 410.77,
+     "w": 39.14,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Maxime dignissimos voluptas minus, cupiditate voluptatem, voluptatum iste molestiae consectetur temporibus quae dolore nam possimus reprehenderit blanditiis laborum iusto sit. Perspiciatis, dolor.",
+   "tag": "p",
+   "x": 66,
+   "y": 285.98,
+   "w": 316.58,
+   "h": 141.78,
+   "box": {
+    "x": 66,
+    "y": 284.98,
+    "w": 317.16,
+    "h": 145.58
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 77,
+     "y": 452.56,
+     "w": 284.56,
+     "h": 17
+    },
+    {
+     "x": 77,
+     "y": 473.36,
+     "w": 273.05,
+     "h": 17
+    },
+    {
+     "x": 77,
+     "y": 494.16,
+     "w": 249.92,
+     "h": 17
+    },
+    {
+     "x": 77,
+     "y": 514.95,
+     "w": 291.69,
+     "h": 17
+    },
+    {
+     "x": 77,
+     "y": 535.75,
+     "w": 265.02,
+     "h": 17
+    },
+    {
+     "x": 77,
+     "y": 556.55,
+     "w": 52.45,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Culpa quas optio totam quidem, placeat sunt, sit iusto fugit. Harum omnis deleniti enim nihil iure, quis laudantium veniam velit animi debitis. Click It!",
+   "tag": "th",
+   "x": 77,
+   "y": 452.56,
+   "w": 291.69,
+   "h": 120.98,
+   "box": {
+    "x": 66.5,
+    "y": 441.06,
+    "w": 316.16,
+    "h": 145.78
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 66,
+     "y": 604.34,
+     "w": 284.56,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 625.14,
+     "w": 284.58,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 645.94,
+     "w": 281.03,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 666.73,
+     "w": 247.25,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 687.53,
+     "w": 269.47,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 708.33,
+     "w": 247.22,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Dolores minus eius amet alias odit accusantium, fugit perspiciatis nulla suscipit nisi. Laborum aliquid, voluptatum consectetur fugiat maxime architecto enim molestias aperiam!",
+   "tag": "p",
+   "x": 66,
+   "y": 604.34,
+   "w": 284.58,
+   "h": 120.98,
+   "box": {
+    "x": 66,
+    "y": 603.34,
+    "w": 317.16,
+    "h": 124.78
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 66,
+     "y": 739.13,
+     "w": 284.56,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 759.92,
+     "w": 313.92,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 780.72,
+     "w": 275.69,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 801.52,
+     "w": 265,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 822.31,
+     "w": 313.97,
+     "h": 17
+    },
+    {
+     "x": 66,
+     "y": 843.11,
+     "w": 46.23,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Lorem ipsum dolor sit amet, consectetur adipisicing elit. Ex eveniet veritatis, magnam ipsam et vero necessitatibus. Deserunt facilis impedit, adipisci illo laboriosam assumenda fugiat dolorum nam odio aliquid, sit est.",
+   "tag": "p",
+   "x": 66,
+   "y": 739.13,
+   "w": 313.97,
+   "h": 120.98,
+   "box": {
+    "x": 66,
+    "y": 738.13,
+    "w": 317.16,
+    "h": 124.78
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 189.45,
+     "y": 883.91,
+     "w": 70.25,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Click Me!",
+   "tag": "a",
+   "x": 189.45,
+   "y": 883.91,
+   "w": 70.25,
+   "h": 17,
+   "box": {
+    "x": 68,
+    "y": 874.91,
+    "w": 313.16,
+    "h": 36.8
+   },
+   "size": 16,
+   "color": "#fefefe"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 134,
+     "w": 62.33,
+     "h": 21
+    }
+   ],
+   "link": false,
+   "text": "Header",
+   "tag": "h5",
+   "x": 410.16,
+   "y": 134,
+   "w": 62.33,
+   "h": 21,
+   "box": {
+    "x": 410.16,
+    "y": 133,
+    "w": 192.84,
+    "h": 24.7
+   },
+   "size": 19,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 172.7,
+     "w": 104.53,
+     "h": 22
+    }
+   ],
+   "link": false,
+   "text": "Sub-header",
+   "tag": "p",
+   "x": 410.16,
+   "y": 172.7,
+   "w": 104.53,
+   "h": 22,
+   "box": {
+    "x": 410.16,
+    "y": 167.7,
+    "w": 192.84,
+    "h": 32
+   },
+   "size": 20,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 210.7,
+     "w": 129.86,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Just a Plain Link »",
+   "tag": "p",
+   "x": 410.16,
+   "y": 210.7,
+   "w": 129.86,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 209.7,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 241.5,
+     "w": 129.86,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Just a Plain Link »",
+   "tag": "p",
+   "x": 410.16,
+   "y": 241.5,
+   "w": 129.86,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 240.5,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 272.3,
+     "w": 129.86,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Just a Plain Link »",
+   "tag": "p",
+   "x": 410.16,
+   "y": 272.3,
+   "w": 129.86,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 271.3,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 303.09,
+     "w": 129.86,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Just a Plain Link »",
+   "tag": "p",
+   "x": 410.16,
+   "y": 303.09,
+   "w": 129.86,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 302.09,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 333.89,
+     "w": 129.86,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Just a Plain Link »",
+   "tag": "p",
+   "x": 410.16,
+   "y": 333.89,
+   "w": 129.86,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 332.89,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 402.69,
+     "w": 174.67,
+     "h": 20
+    }
+   ],
+   "link": false,
+   "text": "CONNECT WITH US:",
+   "tag": "h6",
+   "x": 410.16,
+   "y": 402.69,
+   "w": 174.67,
+   "h": 20,
+   "box": {
+    "x": 410.16,
+    "y": 401.69,
+    "w": 192.84,
+    "h": 23.41
+   },
+   "size": 18,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 469.23,
+     "y": 446.09,
+     "w": 74.69,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Facebook",
+   "tag": "a",
+   "x": 469.23,
+   "y": 446.09,
+   "w": 74.69,
+   "h": 17,
+   "box": {
+    "x": 412.16,
+    "y": 437.09,
+    "w": 188.84,
+    "h": 36.8
+   },
+   "size": 16,
+   "color": "#fefefe"
+  },
+  {
+   "lines": [
+    {
+     "x": 480.8,
+     "y": 502.89,
+     "w": 51.56,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Twitter",
+   "tag": "a",
+   "x": 480.8,
+   "y": 502.89,
+   "w": 51.56,
+   "h": 17,
+   "box": {
+    "x": 412.16,
+    "y": 493.89,
+    "w": 188.84,
+    "h": 36.8
+   },
+   "size": 16,
+   "color": "#fefefe"
+  },
+  {
+   "lines": [
+    {
+     "x": 474.34,
+     "y": 559.69,
+     "w": 64.45,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Google+",
+   "tag": "a",
+   "x": 474.34,
+   "y": 559.69,
+   "w": 64.45,
+   "h": 17,
+   "box": {
+    "x": 412.16,
+    "y": 550.69,
+    "w": 188.84,
+    "h": 36.8
+   },
+   "size": 16,
+   "color": "#fefefe"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 606.48,
+     "w": 122.97,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "CONTACT INFO:",
+   "tag": "p",
+   "x": 410.16,
+   "y": 606.48,
+   "w": 122.97,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 605.48,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 637.28,
+     "w": 154.8,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Phone: 408-341-0600",
+   "tag": "p",
+   "x": 410.16,
+   "y": 637.28,
+   "w": 154.8,
+   "h": 17,
+   "box": {
+    "x": 410.16,
+    "y": 636.28,
+    "w": 192.84,
+    "h": 20.8
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 410.16,
+     "y": 668.08,
+     "w": 44.45,
+     "h": 17
+    },
+    {
+     "x": 410.16,
+     "y": 688.88,
+     "w": 156.78,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Email: foundation@zurb.com",
+   "tag": "p",
+   "x": 410.16,
+   "y": 668.08,
+   "w": 156.78,
+   "h": 37.8,
+   "box": {
+    "x": 410.16,
+    "y": 667.08,
+    "w": 192.84,
+    "h": 41.59
+   },
+   "size": 16,
+   "color": "#0a0a0a"
+  },
+  {
+   "lines": [
+    {
+     "x": 227.52,
+     "y": 956.7,
+     "w": 43.56,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Terms",
+   "tag": "th",
+   "x": 227.52,
+   "y": 956.7,
+   "w": 43.56,
+   "h": 17,
+   "box": {
+    "x": 217.52,
+    "y": 945.7,
+    "w": 63.56,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 291.08,
+     "y": 956.7,
+     "w": 52.45,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Privacy",
+   "tag": "th",
+   "x": 291.08,
+   "y": 956.7,
+   "w": 52.45,
+   "h": 17,
+   "box": {
+    "x": 281.08,
+    "y": 945.7,
+    "w": 72.45,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  },
+  {
+   "lines": [
+    {
+     "x": 363.53,
+     "y": 956.7,
+     "w": 88.94,
+     "h": 17
+    }
+   ],
+   "link": true,
+   "text": "Unsubscribe",
+   "tag": "th",
+   "x": 363.53,
+   "y": 956.7,
+   "w": 88.94,
+   "h": 17,
+   "box": {
+    "x": 353.53,
+    "y": 945.7,
+    "w": 108.94,
+    "h": 40.8
+   },
+   "size": 16,
+   "color": "#2199e8"
+  }
+ ],
+ "paints": [
+  {
+   "x": 0,
+   "y": 0,
+   "w": 680,
+   "h": 1002.5,
+   "tag": "table",
+   "bg": "#f3f3f3",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 0,
+   "y": 16,
+   "w": 680,
+   "h": 90,
+   "tag": "table",
+   "bg": "#8a8a8a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 36,
+   "w": 580,
+   "h": 50,
+   "tag": "table",
+   "bg": "#8a8a8a",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 50,
+   "y": 106,
+   "w": 580,
+   "h": 896.5,
+   "tag": "table",
+   "bg": "#fefefe",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  },
+  {
+   "x": 66.5,
+   "y": 441.06,
+   "w": 316.16,
+   "h": 145.78,
+   "tag": "th",
+   "bg": "#ebebeb",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#444444",
+   "radius": 0
+  },
+  {
+   "x": 67,
+   "y": 873.91,
+   "w": 315.16,
+   "h": 38.8,
+   "tag": "td",
+   "bg": "#2199e8",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#2199e8",
+   "radius": 0
+  },
+  {
+   "x": 399.66,
+   "y": 122.5,
+   "w": 213.84,
+   "h": 251.69,
+   "tag": "th",
+   "bg": "#ebebeb",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#444444",
+   "radius": 0
+  },
+  {
+   "x": 399.66,
+   "y": 391.19,
+   "w": 213.84,
+   "h": 337.98,
+   "tag": "th",
+   "bg": "#ebebeb",
+   "image": false,
+   "border": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "stroke": "#444444",
+   "radius": 0
+  },
+  {
+   "x": 411.16,
+   "y": 436.09,
+   "w": 190.84,
+   "h": 38.8,
+   "tag": "td",
+   "bg": "#2199e8",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#2199e8",
+   "radius": 0
+  },
+  {
+   "x": 411.16,
+   "y": 492.89,
+   "w": 190.84,
+   "h": 38.8,
+   "tag": "td",
+   "bg": "#2199e8",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#2199e8",
+   "radius": 0
+  },
+  {
+   "x": 411.16,
+   "y": 549.69,
+   "w": 190.84,
+   "h": 38.8,
+   "tag": "td",
+   "bg": "#2199e8",
+   "image": false,
+   "border": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "stroke": "#2199e8",
+   "radius": 0
+  }
+ ],
+ "paper": "#f3f3f3"
+}

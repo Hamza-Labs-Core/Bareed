@@ -1,0 +1,14 @@
+<mjml lang="ar" dir="rtl">
+  <mj-head><mj-title>نشرة</mj-title><mj-attributes><mj-all font-family="Arial, sans-serif" /><mj-text align="right" /></mj-attributes></mj-head>
+  <mj-body background-color="#f2efe9">
+    <mj-section background-color="#0b4f6c" padding="20px"><mj-column><mj-text align="center" color="#ffffff" font-size="24px">أخبار الميناء</mj-text></mj-column></mj-section>
+    <mj-section background-color="#ffffff" direction="rtl">
+      <mj-column width="40%"><mj-image src="https://via.placeholder.com/400x300/b8d0d8/333333" alt="الميناء" /></mj-column>
+      <mj-column width="60%">
+        <mj-text font-size="18px" font-weight="bold" color="#0b4f6c">افتتاح الرصيف الجديد</mj-text>
+        <mj-text font-size="14px" line-height="24px" color="#333333">يبدأ العمل في الرصيف الشرقي يوم الأحد القادم، وتستمر الرحلات الصباحية كما هي.</mj-text>
+        <mj-button align="right" background-color="#0b4f6c" href="https://example.test/pier">اقرأ المزيد</mj-button>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

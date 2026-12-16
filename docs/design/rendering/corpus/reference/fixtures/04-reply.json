@@ -1,0 +1,127 @@
+{
+ "width": 680,
+ "height": 128,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 8,
+     "w": 179.06,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Yes, the 9:15 train works.",
+   "tag": "div",
+   "x": 8,
+   "y": 8,
+   "w": 179.06,
+   "h": 17,
+   "box": {
+    "x": 8,
+    "y": 8,
+    "w": 664,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 42,
+     "w": 165.13,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "On Monday, Lee wrote:",
+   "tag": "p",
+   "x": 8,
+   "y": 42,
+   "w": 165.13,
+   "h": 17,
+   "box": {
+    "x": 8,
+    "y": 42,
+    "w": 664,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 61,
+     "y": 76,
+     "w": 176.98,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Can we meet at Central?",
+   "tag": "blockquote",
+   "x": 61,
+   "y": 76,
+   "w": 176.98,
+   "h": 17,
+   "box": {
+    "x": 48,
+    "y": 76,
+    "w": 584,
+    "h": 52
+   },
+   "size": 16,
+   "color": "#000000"
+  },
+  {
+   "lines": [
+    {
+     "x": 101,
+     "y": 110,
+     "w": 112.06,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Bring the maps.",
+   "tag": "blockquote",
+   "x": 101,
+   "y": 110,
+   "w": 112.06,
+   "h": 17,
+   "box": {
+    "x": 101,
+    "y": 110,
+    "w": 491,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 48,
+   "y": 76,
+   "w": 584,
+   "h": 52,
+   "tag": "blockquote",
+   "bg": null,
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    1
+   ],
+   "stroke": "#aaaaaa",
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

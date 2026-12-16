@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.39"
+version = "0.6.40"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -33,11 +33,17 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["aws-
 x509-parser = { version = "0.18", default-features = false }
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012", "accessibility"] }
+# The mail layout measures text with the shaping stack Slint paints with.
+parley = "=0.12.0"
+skrifa = "=0.44.0"
+i-slint-common = { version = "=1.19.1", features = ["markdown"] }
 raw-window-handle = "0.6"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 unicode-casefold = "0.2"
+# Word boundaries for a double click in mail. Already in the tree through Slint.
+unicode-segmentation = "1.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"

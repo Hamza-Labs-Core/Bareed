@@ -1,0 +1,83 @@
+{
+ "width": 680,
+ "height": 117,
+ "images": [],
+ "texts": [
+  {
+   "lines": [
+    {
+     "x": 28,
+     "y": 28,
+     "w": 108.5,
+     "h": 17
+    },
+    {
+     "x": 28,
+     "y": 46,
+     "w": 214.91,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Service noticeWater will be off from 10 to 11.",
+   "tag": "td",
+   "x": 28,
+   "y": 28,
+   "w": 214.91,
+   "h": 35,
+   "box": {
+    "x": 10,
+    "y": 10,
+    "w": 660,
+    "h": 72
+   },
+   "size": 16,
+   "color": "#763e00"
+  },
+  {
+   "lines": [
+    {
+     "x": 8,
+     "y": 100,
+     "w": 120.06,
+     "h": 17
+    }
+   ],
+   "link": false,
+   "text": "Building services",
+   "tag": "p",
+   "x": 8,
+   "y": 100,
+   "w": 120.06,
+   "h": 17,
+   "box": {
+    "x": 8,
+    "y": 100,
+    "w": 664,
+    "h": 18
+   },
+   "size": 16,
+   "color": "#000000"
+  }
+ ],
+ "paints": [
+  {
+   "x": 10,
+   "y": 10,
+   "w": 660,
+   "h": 72,
+   "tag": "td",
+   "bg": "#fff4dd",
+   "image": false,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "stroke": null,
+   "radius": 0
+  }
+ ],
+ "paper": null
+}

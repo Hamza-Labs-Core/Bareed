@@ -4701,7 +4701,10 @@ impl Workspace {
         self.bidi_blocks.clear();
         self.structured_text = None;
         ui.set_body_blocks(model(vec![]));
+        // The next message starts at its top, with nothing selected.
+        crate::pictures::mail::forget(ui);
         ui.set_blocked_pictures(false);
+        ui.set_picture_room(false);
         ui.set_trusted_pictures(false);
         ui.set_failed_pictures(false);
         ui.set_known_sender(false);
@@ -4850,6 +4853,19 @@ impl Workspace {
             && self.entries.get(i).is_some()
             && self.detail_account == self.current().id
             && v["id"] == self.selected_id;
+        if !same_record {
+            // Another message: nothing of the last one's place or selection
+            // is kept, and outside a conversation it is read from its top.
+            crate::pictures::mail::forget(ui);
+            // The colours of its sender were asked for the last message only.
+            ui.set_mail_original(false);
+            // Room kept over the last message, for a bar of its that shrank,
+            // is no room of this one: inside a conversation too.
+            ui.set_held_room(0.);
+            if ui.get_thread_focus() < 0 {
+                ui.set_mail_top_tick(ui.get_mail_top_tick().wrapping_add(1));
+            }
+        }
         let same_mail = !force_retranslate && same_record;
         if !same_record && self.section == "Mail" && !self.selected_id.is_empty() {
             ui.set_flyout(ModelRc::default());
@@ -4907,6 +4923,7 @@ impl Workspace {
             if !keep_pictures {
                 self.picture_version = None;
                 ui.set_blocked_pictures(false);
+                ui.set_picture_room(false);
                 ui.set_trusted_pictures(false);
                 ui.set_failed_pictures(false);
                 ui.set_known_sender(false);
@@ -9830,7 +9847,9 @@ pub fn install_ribbon_menus(ui: &Desktop) {
                 crate::i18n::tr("New category…").into(), crate::i18n::tr("Manage categories…").into()
             ]).collect()
         } else {
-            ui.get_flyout().iter().enumerate().map(|(i,s)|ui.invoke_menu_label(s,i as i32)).collect()
+            // The More menu may end with a row that is not in the flyout.
+            let extra = Some(ui.get_picture_menu_command()).filter(|c| !c.is_empty()).map(|c| ui.invoke_caption(c));
+            ui.get_flyout().iter().enumerate().map(|(i,s)|ui.invoke_menu_label(s,i as i32)).chain(extra).collect()
         };
         let mut state = mut_search.borrow_mut();
         let (menu, prefix, last) = &mut *state;
@@ -11579,14 +11598,17 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};
     use crate::store::Store;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::Model;
 
     thread_local! {
+        /// What was last copied, by the reader or from a ribbon menu.
         static TEST_CLIPBOARD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
+
     struct Headless;
     impl slint::platform::Platform for Headless {
         fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
@@ -11619,6 +11641,7 @@ mod view_tests {
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
             ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
+            crate::pictures::mail::wire(&ui);
             install_ribbon_menus(&ui);
             ui.on_write_clipboard(|text| TEST_CLIPBOARD.with(|s| *s.borrow_mut() = text.to_string()));
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
@@ -12020,30 +12043,2924 @@ mod view_tests {
     }
 
     #[test]
-    fn render_reader_fixtures() {
+    fn review_rtl_and_background_notice_pixels() {
         use slint::ComponentHandle;
-        let Some(out) = std::env::var_os("BAREED_RENDER_DIR") else { return };
-        let out = std::path::PathBuf::from(out);
-        std::fs::create_dir_all(&out).unwrap();
-        for fixture in std::fs::read_dir("docs/design/rendering/fixtures").unwrap() {
-            let path = fixture.unwrap().path();
+        let mut v = View::new(
+            false,
+            &[("a", message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", ""))],
+        );
+        let ui = &v.ui;
+        ui.window().set_size(slint::PhysicalSize::new(1500, 800));
+        ui.show().unwrap();
+        let html = crate::provider::mime::picture_html(
+            r##"<table dir="rtl" width="400" background="https://example.test/bg"><tr><td bgcolor="#154075">A</td><td bgcolor="#ca4b68">B</td></tr></table>"##,
+        );
+        let mut first_y = 0;
+        for failed in [false, true] {
+            crate::pictures::render_local_with_banner(
+                &mut v.w,
+                ui,
+                &html,
+                crate::pictures::BannerState {
+                    blocked: false,
+                    trusted: true,
+                    known_sender: true,
+                    sender: "studio@x.test".into(),
+                    block_reason: None,
+            detail: None,
+            authorship: crate::pictures::Authorship::Unknown,
+                    is_junk: false,
+                    failed_pictures: failed,
+                    enriched_policy: None,
+                    enrichment_pending: false,
+                },
+            );
+            let buf = ui.window().take_snapshot().unwrap();
+            let first = |color: [u8; 3]| {
+                let i = buf.as_bytes().chunks_exact(4).position(|px| px[..3] == color).unwrap();
+                (i % 1500, i / 1500)
+            };
+            let (x, y) = first([0x15, 0x40, 0x75]);
+            let (other, _) = first([0xca, 0x4b, 0x68]);
+            // The cells run right to left. The table itself stays at the
+            // left of a left-to-right message, as it does in a browser.
+            assert!(x > other && other < 700, "RTL positions {x} {other}");
+            if failed {
+                assert!((28..=52).contains(&(y - first_y)), "expected one compact retry notice");
+            } else {
+                first_y = y;
+            }
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn neon_junk_and_backdrop_pixels() {
+        use slint::ComponentHandle;
+        let mut v = View::new(
+            false,
+            &[("a", message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", ""))],
+        );
+        let ui = &v.ui;
+        ui.window().set_size(slint::PhysicalSize::new(1500, 800));
+        ui.show().unwrap();
+        let fixture = include_str!("../docs/design/rendering/fixtures/15-nested.html");
+        let src = fixture.split("url('").nth(1).unwrap().split('\'').next().unwrap();
+        let html = crate::provider::mime::picture_html(&format!(
+            r##"<table width="500"><tr><td background="{src}"><div style="background:#eee">Banner</div><p>Body</p></td></tr>
+            <tr><td style="line-height:30px;color:#bb1155;background-color:#ddeeff;padding-top:18px;padding-bottom:12px;padding-right:30px">Ordinary text</td></tr></table>"##
+        ));
+        crate::pictures::render_local(&mut v.w, ui, &html);
+        ui.set_junk_message(true);
+        let buf = ui.window().take_snapshot().unwrap();
+        let count = |rgb: [u8; 3]| buf.as_bytes().chunks_exact(4).filter(|px| px[..3] == rgb).count();
+        let art = count([255, 204, 102]);
+        let ink = count([187, 17, 85]);
+        let paper = count([221, 238, 255]);
+        assert!(
+            art > 0 && ink > 0 && paper > 25000,
+            "backdrop {art}, junk paragraph ink {ink}, padding background {paper}"
+        );
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn review_picture_menu_click() {
+        let v = View::new(
+            false,
+            &[("a", message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", ""))],
+        );
+        let ui = &v.ui;
+        let last = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let cmd = last.clone();
+        ui.on_cmd(move |name| *cmd.borrow_mut() = name.to_string());
+        ui.set_trusted_pictures(true);
+        assert!(ui.get_picture_menu_command().is_empty());
+        ui.invoke_open_menu("More".into(), 10.);
+        let action = ui.get_picture_menu_command();
+        assert_eq!(ui.invoke_caption(action.clone()), "Block pictures from this sender");
+        ui.invoke_activate_menu_item(action);
+        assert_eq!(*last.borrow(), "Block pictures");
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        ui.set_trusted_pictures(false);
+        ui.invoke_open_menu("More".into(), 10.);
+        assert!(ui.get_picture_menu_command().is_empty());
+    }
+
+    #[test]
+    fn neon3_interim_pixels() {
+        use slint::ComponentHandle;
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r##"<table width="520" align="center"><tr><td style="padding:24px 32px;background:#ddeeff;border-radius:14px">Hello<img src="https://example.test/pixel" width="1" height="1"></td></tr><tr><td>Next line</td></tr></table>"##;
+        mail["html"] = json!(crate::provider::mime::safe_html(html));
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        v.ui.window().set_size(slint::PhysicalSize::new(1500, 800));
+        v.ui.show().unwrap();
+        let before = v.ui.window().take_snapshot().unwrap();
+        assert!(
+            before
+                .as_bytes()
+                .chunks_exact(4)
+                .filter(|px| px[..3] == [0xdd, 0xee, 0xff])
+                .count()
+                > 30000
+        );
+        // The fixture worker supplies a local PNG for the HTTPS identifier.
+        crate::pictures::render_granted_fixture(&mut v.w, &v.ui, v.picture_job.take().unwrap());
+        let after = v.ui.window().take_snapshot().unwrap();
+        assert!(
+            before.as_bytes() == after.as_bytes(),
+            "resolving a tracking pixel moved the reading pane"
+        );
+        v.ui.hide().unwrap();
+    }
+
+    /// What Slint paints is where the layout put it. The layout itself is
+    /// held to the browser by the gate in `pictures::mail::tests`; this
+    /// test holds the painting to the layout. With BAREED_RENDER_DIR set,
+    /// the window is saved for every fixture and corpus template.
+    #[test]
+    fn render_reader_fixtures() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        let out = std::env::var_os("BAREED_RENDER_DIR");
+        if let Some(out) = &out {
+            std::fs::create_dir_all(out).unwrap();
+        }
+        let mut pages = vec![];
+        for dir in ["docs/design/rendering/fixtures", "docs/design/rendering/corpus"] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "html") {
+                    pages.push(path);
+                }
+            }
+        }
+        pages.sort();
+        let (mut failures, mut checked) = (vec![], 0);
+        for path in pages {
+            let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let always = matches!(
+                name.as_str(),
+                "05-receipt" | "10-columns" | "13-shipping" | "16-frames" | "17-surfaces" | "23-geometry" | "review-09-borders"
+            );
+            if out.is_none() && !always {
+                continue;
+            }
             let html = std::fs::read_to_string(&path).unwrap();
-            let name = path.file_stem().unwrap().to_str().unwrap();
             let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
             let safe = crate::provider::mime::safe_html(&html);
-            let pictures = crate::provider::mime::picture_html(&html);
             mail["body"]["content"] = json!(crate::rich::plain(&safe));
             mail["html"] = json!(safe);
-            mail["pictureHtml"] = json!(pictures);
+            mail["pictureHtml"] = json!(crate::provider::mime::picture_html(&html));
             let mut v = View::new(false, &[("a", mail)]);
             let job = v.picture_job.take().expect("fixture must reach the picture worker");
             crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
-            assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
             v.ui.set_dark(name.contains("dark"));
-            v.ui.window().set_size(slint::PhysicalSize::new(1280, 800));
+            // A capture to set beside the browser's asks for the browser's width.
+            let width = std::env::var("BAREED_RENDER_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1500usize);
+            let height = 1400usize;
+            v.ui.window().set_size(slint::PhysicalSize::new(width as u32, height as u32));
             v.ui.show().unwrap();
+            // The pane reports its width, and the message is laid out for it.
+            slint::platform::update_timers_and_animations();
             let buf = v.ui.window().take_snapshot().unwrap();
-            image::save_buffer(out.join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8).unwrap();
+            if let Some(out) = &out {
+                image::save_buffer(
+                    std::path::Path::new(out).join(format!("{name}.png")),
+                    buf.as_bytes(),
+                    buf.width(),
+                    buf.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+            // The pages a review wrote are kept in the dark theme as well.
+            if let Some(out) = out.as_ref().filter(|_| (name.starts_with("seventh-") || name.starts_with("eighth-")) && !name.contains("dark")) {
+                v.ui.set_dark(true);
+                let dark = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::Path::new(out).join(format!("{name}-dark.png")),
+                    dark.as_bytes(),
+                    dark.width(),
+                    dark.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.set_dark(false);
+            }
+            let rows = v.ui.get_body_blocks();
+            assert_eq!(rows.row_count(), 1, "{name} is one laid out page");
+            let row = rows.row_data(0).unwrap();
+            assert!(row.doc > 0, "{name} is laid out");
+            let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
+            let (origin, size) = (canvas.absolute_position(), canvas.size());
+            let items = crate::pictures::mail::items(&row);
+            let reach = items.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+            if reach > size.width + 1. {
+                failures.push(format!("{name}: the page reaches {reach} in a pane of {}", size.width));
+            }
+            let rgb = |c: slint::Color| [c.red(), c.green(), c.blue()];
+            let inks: Vec<[u8; 3]> = items.iter().filter(|i| i.kind != 0).flat_map(|i| [rgb(i.light), rgb(i.dark)]).collect();
+            for item in items.iter().filter(|i| i.kind == 0 && i.background.alpha() == 255 && i.w >= 6. && i.h >= 6.) {
+                let colour = rgb(item.background);
+                let unique = items.iter().filter(|i| i.kind == 0 && rgb(i.background) == colour).count() == 1;
+                if !unique || inks.contains(&colour) || colour == [255; 3] || colour == [0; 3] {
+                    continue;
+                }
+                // The colour is looked for inside the rectangle and in a band
+                // of eight pixels around it. A picture or a letter far away
+                // may share it; paint that leaked or moved is next to it.
+                let (left, top) = (origin.x + item.x, origin.y + item.y);
+                let mut found = (usize::MAX, usize::MAX, 0usize, 0usize);
+                for (n, px) in buf.as_bytes().chunks_exact(4).enumerate() {
+                    let (x, y) = ((n % width) as f32, (n / width) as f32);
+                    if px[..3] == colour
+                        && x >= (left - 8.).max(origin.x)
+                        && x <= left + item.w + 8.
+                        && y >= (top - 8.).max(origin.y)
+                        && y <= top + item.h + 8.
+                    {
+                        found = (found.0.min(n % width), found.1.min(n / width), found.2.max(n % width), found.3.max(n / width));
+                    }
+                }
+                if found.0 == usize::MAX {
+                    continue;
+                }
+                checked += 1;
+                let inside = found.0 as f32 >= left - 1.5
+                    && found.1 as f32 >= top - 1.5
+                    && found.2 as f32 <= left + item.w + 1.5
+                    && found.3 as f32 <= top + item.h + 1.5;
+                if !inside {
+                    failures.push(format!(
+                        "{name}: #{:02x}{:02x}{:02x} is painted at {found:?}, the layout put it at {left},{top} {}x{}",
+                        colour[0], colour[1], colour[2], item.w, item.h
+                    ));
+                }
+            }
+            v.ui.hide().unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(checked >= 12, "only {checked} painted boxes were compared with the layout");
+    }
+
+    /// A message from a file of the corpus, open in a window.
+    fn reading(html: &str, size: (u32, u32)) -> View {
+        use slint::ComponentHandle;
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let safe = crate::provider::mime::safe_html(html);
+        mail["body"]["content"] = json!(crate::rich::plain(&safe));
+        mail["html"] = json!(safe);
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        let job = v.picture_job.take().expect("the message reaches the picture worker");
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        v.picture_job = Some(job);
+        v.ui.window().set_size(slint::PhysicalSize::new(size.0, size.1));
+        v.ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        v
+    }
+
+    fn canvas(v: &View) -> (slint::LogicalPosition, Vec<crate::MailItem>) {
+        use i_slint_backend_testing::ElementHandle;
+        let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
+        let row = v.ui.get_body_blocks().row_data(0).unwrap();
+        (canvas.absolute_position(), crate::pictures::mail::items(&row))
+    }
+
+    /// Drag across a run of text and copy.
+    fn copied(v: &View, origin: slint::LogicalPosition, item: &crate::MailItem) -> String {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let window = v.ui.window();
+        let at = |x: f32| slint::LogicalPosition::new(origin.x + item.x + x, origin.y + item.y + item.h.min(20.) / 2.);
+        let button = PointerEventButton::Left;
+        TEST_CLIPBOARD.with(|copied| copied.borrow_mut().clear());
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(1.) });
+        window.dispatch_event(WindowEvent::PointerPressed { position: at(1.), button });
+        for step in 1..=20 {
+            window.dispatch_event(WindowEvent::PointerMoved { position: at(1. + (item.w - 2.) * step as f32 / 20.) });
+        }
+        window.dispatch_event(WindowEvent::PointerReleased { position: at(item.w - 1.), button });
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        window.dispatch_event(WindowEvent::KeyPressed { text: "c".into() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: "c".into() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        TEST_CLIPBOARD.with(|copied| copied.borrow().clone())
+    }
+
+    /// The reviewers' clipboard probe: a drag across a run and Ctrl+C. On
+    /// the receipt and the quoted reply most text has an authored line
+    /// height, and that text copied nothing.
+    #[test]
+    fn seventh_01_every_run_of_text_on_a_receipt_and_a_quoted_reply_can_be_copied() {
+        for name in ["seventh-04-receipt", "seventh-01-gmail"] {
+            let html = std::fs::read_to_string(format!("docs/design/rendering/corpus/{name}.html")).unwrap();
+            let v = reading(&html, (1500, 1400));
+            let (origin, items) = canvas(&v);
+            let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+            let (mut runs, mut silent) = (0, vec![]);
+            for item in items.iter().filter(|i| (i.kind == 1 && i.link.is_empty() || i.kind == 2) && i.w >= 12.) {
+                if origin.y + item.y + item.h > 1390. {
+                    continue;
+                }
+                runs += 1;
+                let got = copied(&v, origin, item);
+                if squeezed(&got).is_empty() || item.kind == 1 && !squeezed(&item.label).contains(&squeezed(&got)) {
+                    silent.push(format!("{:?} copied {got:?}", item.label));
+                }
+            }
+            assert!(silent.is_empty(), "{name}: {silent:#?}");
+            assert!(runs >= 5, "{name}: only {runs} runs of text were tried");
+            // The runs the reviewers named: text with an authored line height.
+            assert!(items.iter().any(|i| i.kind == 1 && i.link.is_empty() && i.factor != 1.), "{name} has no such run");
+        }
+    }
+
+    #[test]
+    fn seventh_01_a_link_box_and_a_linked_picture_say_what_they_are() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        let html = r##"<table><tr><td><a href="https://shop.example.test/go" style="display:block;background:#123456;padding:10px 24px;color:#ffffff;text-decoration:none;line-height:20px">Shop the sale</a></td></tr><tr><td><a href="https://shop.example.test/lookbook"><img src="https://img.example.test/look.png" width="200" height="100" alt="" style="display:block"></a></td></tr></table>"##;
+        let mut v = reading(html, (1200, 800));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (200, 100));
+        slint::platform::update_timers_and_animations();
+        let (_, items) = canvas(&v);
+        let boxed = items.iter().find(|i| i.kind == 0 && !i.link.is_empty()).expect("the button is a box with a link");
+        assert_eq!(boxed.label, "Shop the sale");
+        let picture = items.iter().find(|i| i.kind == 3).unwrap();
+        assert_eq!((picture.link.as_str(), picture.label.as_str()), ("https://shop.example.test/lookbook", "https://shop.example.test/lookbook"));
+        for (label, least) in [("Shop the sale", 2), ("https://shop.example.test/lookbook", 1)] {
+            let buttons = ElementHandle::find_by_accessible_label(&v.ui, label)
+                .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .count();
+            assert!(buttons >= least, "{label}: {buttons} buttons say so");
+        }
+    }
+
+    const NEWS: &str = r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><p>Studio news</p><img IMG style="display:block" src="https://img.example.test/hero.png"><p>Below the picture</p>REST</div>"#;
+
+    /// With BAREED_RENDER_DIR set, the window as it is now.
+    fn shot(v: &View, name: &str) {
+        use slint::ComponentHandle;
+        let Some(out) = std::env::var_os("BAREED_RENDER_DIR") else { return };
+        std::fs::create_dir_all(&out).unwrap();
+        slint::platform::update_timers_and_animations();
+        let buf = v.ui.window().take_snapshot().unwrap();
+        image::save_buffer(std::path::Path::new(&out).join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8)
+            .unwrap();
+    }
+
+    /// Where a run is in the window, from where the page is and where the
+    /// layout put the run on it. It need not be in view.
+    fn place_of(v: &View, label: &str) -> f32 {
+        use slint::ComponentHandle;
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        let (origin, items) = canvas(v);
+        let item = items.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("{label} is on the page"));
+        origin.y + item.y
+    }
+
+    fn top_of(v: &View, label: &str) -> f32 {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        ElementHandle::find_by_accessible_label(&v.ui, label).next().unwrap_or_else(|| panic!("{label} is on the page")).absolute_position().y
+    }
+
+    /// Allowing pictures took the bar away and everything under it moved
+    /// up 45 pixels, though the picture's room was already kept.
+    #[test]
+    fn seventh_08_allowing_pictures_of_a_declared_size_moves_nothing() {
+        let html = NEWS.replace("IMG", r#"width="360" height="180""#).replace("REST", "");
+        let mut v = reading(&html, (1200, 900));
+        assert!(v.ui.get_blocked_pictures());
+        let before = top_of(&v, "Below the picture");
+        shot(&v, "jump-sized-blocked");
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+        assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
+        let after = top_of(&v, "Below the picture");
+        shot(&v, "jump-sized-allowed");
+        assert!((after - before).abs() < 0.5, "the text was at {before} and is at {after}");
+        // The room is for this reading only.
+        v.w.clear_detail(&v.ui);
+        assert!(!v.ui.get_picture_room());
+    }
+
+    /// A picture that only says its width has no height to keep room for.
+    /// When it arrives above what is being read, the pane scrolls with it.
+    #[test]
+    fn seventh_08_a_picture_arriving_above_the_reader_leaves_their_place_alone() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        // Rows of a table are runs of their own. Paragraphs that follow each other are one run.
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = NEWS.replace("IMG", r#"width="360""#).replace("REST", &format!("<table>{rows}</table>"));
+        let mut v = reading(&html, (1200, 700));
+        let job = v.picture_job.take().unwrap();
+        let start = place_of(&v, "Row number 7");
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..3 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        let before = place_of(&v, "Row number 7");
+        assert!(before < start - 100., "the pane scrolled: {start} then {before}");
+        shot(&v, "jump-width-scrolled-blocked");
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
+        let after = place_of(&v, "Row number 7");
+        shot(&v, "jump-width-scrolled-allowed");
+        let (_, items) = canvas(&v);
+        let picture = items.iter().find(|i| i.kind == 3).expect("the picture is shown");
+        assert_eq!((picture.w, picture.h), (360., 180.));
+        assert!(
+            (after - before).abs() < 1.,
+            "the reader's place was at {before} and is at {after}; the message is {} above the pane",
+            crate::pictures::mail::offset()
+        );
+    }
+
+    // Eighth review.
+
+    thread_local! {
+        /// Links the reader was asked to open, and keys that reached the shortcuts.
+        static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        static KEYS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The window as the app wires it, as far as these tests look.
+    fn wired(v: &View) {
+        OPENED.with(|o| o.borrow_mut().clear());
+        KEYS.with(|k| k.borrow_mut().clear());
+        v.ui.on_open_link(|url| OPENED.with(|o| o.borrow_mut().push(url.to_string())));
+        v.ui.on_shortcut(|text, _, _, _, _| {
+            KEYS.with(|k| k.borrow_mut().push(text.to_string()));
+            Default::default()
+        });
+    }
+
+    fn pointer(v: &View, origin: slint::LogicalPosition, x: f32, y: f32) -> slint::LogicalPosition {
+        let _ = v;
+        slint::LogicalPosition::new(origin.x + x, origin.y + y)
+    }
+
+    fn click(v: &View, position: slint::LogicalPosition) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let button = PointerEventButton::Left;
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    fn drag(v: &View, from: slint::LogicalPosition, to: slint::LogicalPosition) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let button = PointerEventButton::Left;
+        let window = v.ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position: from });
+        window.dispatch_event(WindowEvent::PointerPressed { position: from, button });
+        for step in 1..=20 {
+            let t = step as f32 / 20.;
+            let position = slint::LogicalPosition::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+        }
+        window.dispatch_event(WindowEvent::PointerReleased { position: to, button });
+    }
+
+    fn press_keys(v: &View, keys: &[slint::SharedString]) {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        for text in keys {
+            v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        }
+        for text in keys.iter().rev() {
+            v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: text.clone() });
+        }
+    }
+
+    fn copy(v: &View) -> String {
+        TEST_CLIPBOARD.with(|copied| copied.borrow_mut().clear());
+        press_keys(v, &[slint::platform::Key::Control.into(), "c".into()]);
+        TEST_CLIPBOARD.with(|copied| copied.borrow().clone())
+    }
+
+    #[test]
+    fn eighth_02_a_long_link_is_text_to_select_and_only_a_click_opens_it() {
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-06-url.html").unwrap();
+        let v = reading(&html, (1500, 900));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let link = items.iter().find(|i| i.label.starts_with("https://files.example.test/share/")).unwrap();
+        let href = link.label.to_string();
+        // A drag from the first line into the second selects, and opens nothing.
+        drag(&v, pointer(&v, origin, link.x + 2., link.y + 8.), pointer(&v, origin, link.x + 300., link.y + 30.));
+        shot(&v, "eighth-long-link-selected");
+        let got = copy(&v);
+        assert!(got.starts_with("https://files.example") && href.contains(&got), "copied {got:?}");
+        assert!(OPENED.with(|o| o.borrow().is_empty()), "a drag opened {:?}", OPENED.with(|o| o.borrow().clone()));
+        // A click opens the link, once.
+        click(&v, pointer(&v, origin, link.x + 40., link.y + 30.));
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), [href]);
+    }
+
+    const LINKS: &str = r##"<table><tr><td><a href="https://shop.example.test/go" style="display:block;background:#123456;padding:10px 24px;color:#ffffff;text-decoration:none;line-height:20px">Shop the sale</a></td></tr><tr><td style="padding:12px 0;font-size:14px">Read <a href="https://shop.example.test/terms">the terms</a> before you order.</td></tr><tr><td><a href="https://shop.example.test/lookbook"><img src="https://img.example.test/look.png" width="200" height="100" alt="Lookbook" style="display:block"></a></td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">No link in this line.</td></tr></table>"##;
+
+    #[test]
+    fn eighth_03_hovering_any_link_shows_where_it_leads() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let mut v = reading(LINKS, (1200, 800));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (200, 100));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let tip = |v: &View, x: f32, y: f32| {
+            v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer(v, origin, x, y) });
+            slint::platform::update_timers_and_animations();
+            v.ui.global::<crate::Tips>().get_message().to_string()
+        };
+        // The box of the button, outside its words.
+        let button = items.iter().find(|i| i.kind == 0 && !i.link.is_empty()).unwrap();
+        assert_eq!(tip(&v, button.x + 4., button.y + 4.), "https://shop.example.test/go");
+        // Words that are a link inside a sentence, and the words beside them.
+        let sentence = items.iter().find(|i| i.label.starts_with("Read the terms")).unwrap();
+        assert_eq!(tip(&v, sentence.x + 50., sentence.y + sentence.h / 2.), "https://shop.example.test/terms");
+        shot(&v, "eighth-hover");
+        assert_eq!(tip(&v, sentence.x + 5., sentence.y + sentence.h / 2.), "");
+        let picture = items.iter().find(|i| i.kind == 3).unwrap();
+        assert_eq!(tip(&v, picture.x + 100., picture.y + 50.), "https://shop.example.test/lookbook");
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        assert_eq!(tip(&v, plain.x + 20., plain.y + 10.), "");
+        // A screen reader is told the same.
+        let described = ElementHandle::find_by_accessible_label(&v.ui, "Shop the sale")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .filter_map(|e| e.accessible_description())
+            .any(|d| d == "https://shop.example.test/go");
+        assert!(described, "the button says where it leads");
+        // A click in the sentence follows the link under the pointer, and only there.
+        click(&v, pointer(&v, origin, sentence.x + 5., sentence.y + sentence.h / 2.));
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        click(&v, pointer(&v, origin, sentence.x + 50., sentence.y + sentence.h / 2.));
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn eighth_04_after_a_click_in_the_message_the_keys_still_reach_the_list() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::Key;
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-04-receipt.html").unwrap();
+        let v = reading(&html, (1500, 1000));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.kind == 1 && i.link.is_empty() && i.w > 40.).unwrap();
+        click(&v, pointer(&v, origin, run.x + 10., run.y + run.h.min(20.) / 2.));
+        for key in [Key::DownArrow, Key::UpArrow, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Delete] {
+            let key: slint::SharedString = key.into();
+            press_keys(&v, std::slice::from_ref(&key));
+            assert_eq!(KEYS.with(|k| k.borrow().last().cloned()), Some(key.to_string()), "the key did not reach the shortcuts");
+        }
+        // No run of text is an input to stop at with Tab.
+        let page = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().unwrap();
+        let (top, left) = (page.absolute_position().y, page.absolute_position().x);
+        let inside = ElementHandle::find_by_element_type_name(&v.ui, "TextInput")
+            .filter(|e| {
+                let p = e.absolute_position();
+                p.y >= top && p.y < top + page.size().height && p.x >= left && p.x < left + page.size().width && e.size().height > 0.
+            })
+            .count();
+        assert_eq!(inside, 0, "runs of text are inputs");
+    }
+
+    #[test]
+    fn eighth_05_a_selection_crosses_runs_and_ctrl_a_takes_the_whole_message() {
+        let html = std::fs::read_to_string("docs/design/rendering/corpus/seventh-04-receipt.html").unwrap();
+        let v = reading(&html, (1500, 1000));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let mut runs: Vec<&crate::MailItem> = items.iter().filter(|i| (i.kind == 1 || i.kind == 2) && i.w > 30.).collect();
+        runs.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let (first, last) = (runs[0], runs[runs.len() - 1]);
+        assert!(last.y > first.y + first.h, "the receipt has more than one row of text");
+        let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+        // From the start of the first run to the end of the last.
+        drag(&v, pointer(&v, origin, first.x + 1., first.y + 4.), pointer(&v, origin, last.x + last.w - 1., last.y + last.h - 3.));
+        shot(&v, "eighth-selection");
+        let got = squeezed(&copy(&v));
+        let middle = runs[runs.len() / 2];
+        for run in [first, middle, last] {
+            let words = squeezed(run.label.as_str());
+            assert!(got.contains(&words[..words.len().min(12)]), "{:?} is not in what was copied: {got:?}", run.label);
+        }
+        // A click elsewhere ends the selection.
+        click(&v, pointer(&v, origin, first.x + 1., first.y + 4.));
+        assert_eq!(copy(&v), "");
+        // Ctrl+A in the message takes all of its text, in reading order.
+        press_keys(&v, &[slint::platform::Key::Control.into(), "a".into()]);
+        let all = squeezed(&copy(&v));
+        let places: Vec<usize> = [first, middle, last]
+            .iter()
+            .map(|run| {
+                let words = squeezed(run.label.as_str());
+                all.find(&words[..words.len().min(12)]).unwrap_or_else(|| panic!("{:?} is missing from {all:?}", run.label))
+            })
+            .collect();
+        assert!(places[0] <= places[1] && places[1] <= places[2], "{places:?}");
+    }
+
+    #[test]
+    fn eighth_07_a_message_opened_after_another_was_scrolled_keeps_its_own_place() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let long = format!(r#"<div style="font-size:16px;line-height:22px;padding:16px"><p>A long letter</p><table>{rows}</table></div>"#);
+        let news = NEWS.replace("IMG", r#"width="360""#).replace("REST", "");
+        let mut mails = vec![];
+        for (id, subject, at, html) in [("a", "Long", "2026-12-09T09:00:00Z", long.as_str()), ("b", "News", "2026-12-08T09:00:00Z", news.as_str())] {
+            let mut mail = message(subject, "Studio", at, &format!("<{id}@x>"), "");
+            let safe = crate::provider::mime::safe_html(html);
+            mail["body"]["content"] = json!(crate::rich::plain(&safe));
+            mail["html"] = json!(safe);
+            mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+            mails.push((id, mail));
+        }
+        let mut v = View::new(false, &mails);
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 700));
+        v.ui.show().unwrap();
+        let start = place_of(&v, "Row number 7");
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..3 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        assert!(place_of(&v, "Row number 7") < start - 100., "the long letter is scrolled");
+        assert!(crate::pictures::mail::offset() > 100.);
+        // The other message, whose picture says only its width.
+        v.w.open_row(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        let before = place_of(&v, "Below the picture");
+        let pane = canvas(&v).0;
+        // The pane is at its very top: scrolling up moves nothing.
+        v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: 120. });
+        assert!((place_of(&v, "Below the picture") - before).abs() < 0.5, "the place in the last message was kept for the next");
+        assert!(crate::pictures::mail::offset() <= 0., "the message is {} above the pane", crate::pictures::mail::offset());
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 400));
+        let after = place_of(&v, "Below the picture");
+        let pane_after = canvas(&v).0;
+        // The pane is not scrolled: the page is where it was.
+        assert!((pane_after.y - pane.y).abs() < 0.5, "the page was at {} and is at {}", pane.y, pane_after.y);
+        // While its pictures were blocked the message kept no room for one
+        // that says only its width. Allowed, it takes its 240 pixels.
+        assert!((after - before - 240.).abs() < 1., "the text was at {before} and is at {after}");
+    }
+
+    #[test]
+    fn eighth_02_the_menu_copies_where_a_link_leads_and_the_whole_message() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let sentence = items.iter().find(|i| i.label.starts_with("Read the terms")).unwrap();
+        let menu = |v: &View, x: f32, y: f32| -> Vec<&'static str> {
+            let position = pointer(v, origin, x, y);
+            let button = PointerEventButton::Right;
+            v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            ["Copy", "Copy link address", "Select all message text", "Copy message text"]
+                .into_iter()
+                .filter(|label| ElementHandle::find_by_accessible_label(&v.ui, label).next().is_some())
+                .collect()
+        };
+        let pick = |v: &View, label: &str| {
+            TEST_CLIPBOARD.with(|copied| copied.borrow_mut().clear());
+            ElementHandle::find_by_accessible_label(&v.ui, label).next().unwrap().invoke_accessible_default_action();
+            TEST_CLIPBOARD.with(|copied| copied.borrow().clone())
+        };
+        // On a link the menu offers its address, and copies it without opening it.
+        let offered = menu(&v, sentence.x + 50., sentence.y + sentence.h / 2.);
+        assert_eq!(offered, ["Copy link address", "Select all message text", "Copy message text"]);
+        shot(&v, "eighth-menu");
+        assert_eq!(pick(&v, "Copy link address"), "https://shop.example.test/terms");
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        assert!(ElementHandle::find_by_accessible_label(&v.ui, "Copy message text").next().is_none(), "the menu closes");
+        // Off a link it does not. The whole message is copied in reading order.
+        let offered = menu(&v, sentence.x + 5., sentence.y + sentence.h / 2.);
+        assert_eq!(offered, ["Select all message text", "Copy message text"]);
+        let all = pick(&v, "Copy message text");
+        let places: Vec<usize> = ["Shop the sale", "Read the terms before you order.", "No link in this line."]
+            .iter()
+            .map(|words| all.find(words).unwrap_or_else(|| panic!("{words:?} is missing from {all:?}")))
+            .collect();
+        assert!(places[0] < places[1] && places[1] < places[2]);
+        // Select all, then Copy is offered and copies the same.
+        menu(&v, sentence.x + 5., sentence.y + sentence.h / 2.);
+        pick(&v, "Select all message text");
+        assert!(v.ui.get_mail_chosen() && v.ui.get_mail_marks().row_count() >= 3);
+        let offered = menu(&v, sentence.x + 5., sentence.y + sentence.h / 2.);
+        assert_eq!(offered[0], "Copy");
+        assert_eq!(pick(&v, "Copy"), all);
+    }
+
+    /// The room where the picture bar was is given back once it is out of
+    /// sight, and the pane keeps the reader's place while it goes.
+    #[test]
+    fn eighth_15_the_room_of_the_picture_bar_is_given_back_out_of_sight() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = NEWS.replace("IMG", r#"width="360" height="180""#).replace("REST", &format!("<table>{rows}</table>"));
+        let mut v = reading(&html, (1200, 700));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+        assert!(v.ui.get_picture_room());
+        let start = place_of(&v, "Row number 20");
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..3 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        settled(&v);
+        let scrolled = place_of(&v, "Row number 20");
+        assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
+        // What one notch scrolls, measured now that the strip is gone.
+        v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        settled(&v);
+        let fourth = place_of(&v, "Row number 20");
+        let notch = scrolled - fourth;
+        assert!(notch > 20., "a notch scrolls {notch}");
+        // The pane moved by three notches and no more: the strip went without a jump.
+        assert!((start - scrolled - 3. * notch).abs() < 1.5, "{start} then {scrolled}, and a notch is {notch}");
+    }
+
+    // Ninth review.
+
+    #[test]
+    fn ninth_01_a_linked_picture_and_an_empty_linked_box_open_on_a_click() {
+        let html = r##"<div style="padding:16px"><a href="https://x.test/go"><img src="https://img.example.test/hero.png" width="600" height="400" alt="" style="display:block"></a><a href="https://x.test/box" style="display:block;background:#123456;height:40px;margin-top:10px"></a></div>"##;
+        let mut v = reading(html, (1200, 900));
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 400));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        assert!(items.iter().all(|i| i.kind != 1 && i.kind != 2), "the message has no text");
+        let picture = items.iter().find(|i| i.kind == 3).unwrap();
+        let boxed = items.iter().find(|i| i.kind == 0 && i.link == "https://x.test/box").unwrap();
+        let (on_picture, on_box) = (pointer(&v, origin, picture.x + 300., picture.y + 200.), pointer(&v, origin, boxed.x + 40., boxed.y + 20.));
+        click(&v, on_picture);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://x.test/go"]);
+        click(&v, on_box);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://x.test/go", "https://x.test/box"]);
+        // A drag is not a click, on one link or from one to another.
+        drag(&v, on_picture, pointer(&v, origin, picture.x + 420., picture.y + 260.));
+        drag(&v, on_picture, on_box);
+        assert_eq!(OPENED.with(|o| o.borrow().len()), 2, "a drag opened {:?}", OPENED.with(|o| o.borrow().clone()));
+    }
+
+    /// Press a key, and say which link the keyboard is on afterwards.
+    fn keyed(v: &View, key: slint::platform::Key) -> Option<String> {
+        press_keys(v, &[key.into()]);
+        (v.ui.get_mail_ring_doc() > 0).then(|| v.ui.get_mail_ring_link().to_string())
+    }
+
+    fn menu_is_open(v: &View) -> bool {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Copy message text").next().is_some()
+    }
+
+    #[test]
+    fn ninth_03_the_keyboard_reaches_every_link_and_only_links() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        // A link inside a sentence is told to a screen reader on its own.
+        let told = ElementHandle::find_by_accessible_label(&v.ui, "the terms")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .filter_map(|e| e.accessible_description())
+            .any(|d| d == "https://shop.example.test/terms");
+        assert!(told, "the link in the sentence says where it leads");
+        // The reader is in the message.
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        let in_message = pointer(&v, origin, plain.x + 20., plain.y + 10.);
+        click(&v, in_message);
+        assert_eq!(v.ui.get_mail_ring_doc(), 0);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/go"));
+        let ring = v.ui.get_mail_ring();
+        assert!(ring.w > 20. && ring.h > 10., "the ring is around the link: {} by {}", ring.w, ring.h);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        shot(&v, "ninth-link-ring");
+        // Enter opens the link the keyboard is on.
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+        // Back with Shift+Tab, and Escape leaves the links.
+        assert_eq!(keyed(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/go"));
+        assert_eq!(keyed(&v, Key::Escape), None);
+        // From the first link to the last.
+        let mut seen = vec![];
+        for _ in 0..8 {
+            match keyed(&v, Key::Tab) {
+                Some(link) => seen.push(link),
+                None => break,
+            }
+        }
+        seen.dedup();
+        assert_eq!(seen, ["https://shop.example.test/go", "https://shop.example.test/terms", "https://shop.example.test/lookbook"]);
+        // After the last link Tab goes on to the rest of the window, and
+        // does not come round to the first link again.
+        assert_eq!(v.ui.get_mail_ring_doc(), 0);
+        assert_eq!(keyed(&v, Key::Tab), None);
+        assert_eq!(keyed(&v, Key::Tab), None);
+        assert_eq!(OPENED.with(|o| o.borrow().len()), 1);
+        // Back in the message, Shift+Tab comes in at the last link.
+        click(&v, in_message);
+        assert_eq!(keyed(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/lookbook"));
+    }
+
+    #[test]
+    fn tenth_02_enter_in_the_menu_of_a_link_takes_the_menu_item_and_never_opens_the_link() {
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        keyed(&v, Key::Tab);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        // Shift+F10 opens the menu of the link. Every key is the menu's now.
+        TEST_CLIPBOARD.with(|copied| copied.borrow_mut().clear());
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        assert!(menu_is_open(&v), "Shift+F10 opens the menu");
+        shot(&v, "tenth-link-menu");
+        // Enter takes the first item, Copy link address. The link is not opened.
+        press_keys(&v, &[Key::Return.into()]);
+        assert!(!menu_is_open(&v), "the menu closes");
+        assert_eq!(TEST_CLIPBOARD.with(|copied| copied.borrow().clone()), "https://shop.example.test/terms");
+        assert!(OPENED.with(|o| o.borrow().is_empty()), "Enter in the menu opened {:?}", OPENED.with(|o| o.borrow().clone()));
+        // The Menu key does the same, the arrows move in it, and Escape closes it.
+        press_keys(&v, &[Key::Menu.into()]);
+        assert!(menu_is_open(&v), "the Menu key opens the menu");
+        TEST_CLIPBOARD.with(|copied| copied.borrow_mut().clear());
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[Key::Return.into()]);
+        let all = TEST_CLIPBOARD.with(|copied| copied.borrow().clone());
+        assert!(all.contains("Shop the sale") && all.contains("No link in this line."), "the third item copies the message: {all:?}");
+        press_keys(&v, &[Key::Menu.into()]);
+        press_keys(&v, &[Key::Escape.into()]);
+        assert!(!menu_is_open(&v));
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        // With the menu closed, Enter is the link's again.
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn tenth_05_the_ring_follows_its_link_and_the_keyboard_stays_on_it() {
+        use slint::platform::Key;
+        let html = r#"<div style="text-align:center;font-size:14px;line-height:20px;padding:16px"><img src="https://img.example.test/hero.png" width="360" style="display:block"><p>Read <a href="https://shop.example.test/terms">the terms</a> first.</p></div>"#;
+        let mut v = reading(html, (1200, 800));
+        wired(&v);
+        let job = v.picture_job.take().unwrap();
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.label.starts_with("Read")).unwrap();
+        click(&v, pointer(&v, origin, run.x + 1., run.y + run.h / 2.));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        let link = |v: &View| {
+            let row = v.ui.get_body_blocks().row_data(0).unwrap();
+            crate::pictures::mail::items(&row).into_iter().find(|i| i.kind == 6).expect("the link is on the page")
+        };
+        let around = |v: &View| {
+            let (ring, link) = (v.ui.get_mail_ring(), link(v));
+            assert!(
+                (ring.x - link.x).abs() < 0.5 && (ring.y - link.y).abs() < 0.5 && (ring.w - link.w).abs() < 0.5 && (ring.h - link.h).abs() < 0.5,
+                "the ring is at {}, {} and the link at {}, {}",
+                ring.x, ring.y, link.x, link.y
+            );
+            (ring.x, ring.y)
+        };
+        let first = around(&v);
+        // A narrower pane moves the centred line: the ring goes with the link.
+        assert!(crate::pictures::mail::resize(&v.ui, 500.));
+        let narrow = around(&v);
+        assert!(narrow.0 < first.0 - 5., "the link moved from {} to {}", first.0, narrow.0);
+        // The picture arrives above the link. The keyboard is still on the link, where it is now.
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
+        assert_eq!(v.ui.get_mail_ring_doc(), v.ui.get_body_blocks().row_data(0).unwrap().doc);
+        let below = around(&v);
+        assert!(below.1 > narrow.1 + 100., "the link went down from {} to {}", narrow.1, below.1);
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn tenth_07_a_blocked_linked_picture_without_a_size_is_told_to_a_screen_reader() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        let html = r#"<div style="font-size:14px;padding:16px"><p>Hello</p><a href="https://x.test/go"><img src="https://img.example.test/sale.png" alt="Spring sale"></a></div>"#;
+        let v = reading(html, (1200, 800));
+        assert!(v.ui.get_blocked_pictures());
+        let told = ElementHandle::find_by_accessible_label(&v.ui, "Spring sale")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .filter_map(|e| e.accessible_description())
+            .any(|d| d == "https://x.test/go");
+        assert!(told, "the link around the blocked picture is not told");
+    }
+
+    #[test]
+    fn tenth_08_the_keyboard_is_shown_where_a_link_leads() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        let tips = v.ui.global::<crate::Tips>();
+        assert_eq!(tips.get_message(), "");
+        keyed(&v, Key::Tab);
+        assert_eq!((tips.get_lead().as_str(), tips.get_message().as_str()), ("shop.example.test", "https://shop.example.test/go"));
+        keyed(&v, Key::Tab);
+        assert_eq!(tips.get_message(), "https://shop.example.test/terms");
+        // It is on screen beside the link, not only kept.
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        shot(&v, "tenth-ring-tip");
+        let host = ElementHandle::find_by_accessible_label(&v.ui, "shop.example.test").find(|e| e.size().width > 30. && e.size().height > 0.);
+        assert!(host.is_some(), "the host is not shown");
+        // Leaving the links takes it away.
+        keyed(&v, Key::Escape);
+        assert_eq!((tips.get_lead().as_str(), tips.get_message().as_str()), ("", ""));
+    }
+
+    #[test]
+    fn tenth_11_a_taller_pane_paints_more_of_what_is_selected() {
+        let rows: String = (1..=90).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(r#"<div style="font-size:16px;line-height:22px;padding:16px"><p>A long letter</p><table>{rows}</table></div>"#);
+        let v = reading(&html, (1200, 600));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let first = items.iter().find(|i| i.label == "A long letter").unwrap();
+        click(&v, pointer(&v, origin, first.x + 5., first.y + 8.));
+        press_keys(&v, &[slint::platform::Key::Control.into(), "a".into()]);
+        place_of(&v, "Row number 1");
+        let short = v.ui.get_mail_marks().row_count();
+        assert!(short >= 10 && short < 80, "{short} lines are painted in a pane 600 high");
+        // Only the height changes.
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 1100));
+        place_of(&v, "Row number 1");
+        place_of(&v, "Row number 1");
+        let tall = v.ui.get_mail_marks().row_count();
+        assert!(tall >= short + 8, "{short} lines were painted, and {tall} in a taller pane");
+    }
+
+    #[test]
+    fn ninth_04_the_tip_of_a_long_address_shows_the_host_it_leads_to() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let host = format!("{}.evil.test", vec!["a".repeat(50); 6].join("."));
+        let html = format!(r#"<table><tr><td style="padding:12px 0;font-size:14px;line-height:20px">Visit <a href="https://{host}/login?next=home">your account</a> now.</td></tr></table>"#);
+        let v = reading(&html, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let link = items.iter().find(|i| i.kind == 6).expect("the link in the sentence is on the page");
+        assert_eq!(link.label, "your account");
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer(&v, origin, link.x + link.w / 2., link.y + link.h / 2.) });
+        slint::platform::update_timers_and_animations();
+        let tips = v.ui.global::<crate::Tips>();
+        let (lead, tip) = (tips.get_lead().to_string(), tips.get_message().to_string());
+        assert!(lead.ends_with(".evil.test"), "the tip hides where the link leads: {lead:?} {tip:?}");
+        assert!(tip.starts_with("https://") && lead.chars().count() + tip.chars().count() <= 70, "{lead:?} {tip:?}");
+        shot(&v, "ninth-long-tip");
+        v.ui.window().take_snapshot().unwrap();
+        // What is on screen: the tip is no wider than 460, and the host is
+        // inside it at its full width, not cut short by the address.
+        let tooltip = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").find(|e| e.size().width > 40.).expect("the tip is shown");
+        assert!(tooltip.size().width <= 460.5, "the tip is {} wide", tooltip.size().width);
+        let host = ElementHandle::find_by_accessible_label(&v.ui, &lead).find(|e| e.size().width > 0.).expect("the host is shown");
+        let (left, right) = (host.absolute_position().x, host.absolute_position().x + host.size().width);
+        assert!(host.size().width >= lead.chars().count() as f32 * 4., "the host has {} px for {} letters", host.size().width, lead.chars().count());
+        assert!(left >= tooltip.absolute_position().x && right <= tooltip.absolute_position().x + tooltip.size().width + 0.5, "the host runs from {left} to {right}");
+    }
+
+    #[test]
+    fn ninth_05_a_blocked_picture_that_says_only_its_width_leaves_no_hole() {
+        let html = NEWS.replace("IMG", r#"width="600""#).replace("REST", "");
+        let mut v = reading(&html, (1200, 900));
+        assert!(v.ui.get_blocked_pictures());
+        let gap = |v: &View| place_of(v, "Below the picture") - place_of(v, "Studio news") - 22.;
+        // What is left is the margins of the two paragraphs, 16 px each.
+        assert!((gap(&v) - 32.).abs() <= 4., "{} px are kept for a picture that will not come", gap(&v));
+        shot(&v, "ninth-blocked-no-hole");
+        // Allowed and on their way: the likely room is kept, as before.
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (0, 0));
+        assert!(!v.ui.get_blocked_pictures());
+        assert!(gap(&v) >= 240., "{} px for a picture on its way", gap(&v));
+    }
+
+    #[test]
+    fn ninth_06_a_click_in_the_message_lays_nothing_out_again() {
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        let before = crate::pictures::mail::layouts();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        assert_eq!(crate::pictures::mail::layouts(), before, "a click laid the message out");
+        assert!(!v.ui.get_mail_chosen());
+        // Afterwards a new width costs one layout, as it did before the click.
+        assert!(crate::pictures::mail::resize(&v.ui, 500.));
+        assert_eq!(crate::pictures::mail::layouts(), before + 1);
+    }
+
+    #[test]
+    fn ninth_15_what_is_selected_stays_selected_on_the_same_words_when_pictures_arrive() {
+        let html = NEWS.replace("IMG", r#"width="360""#).replace("REST", "");
+        let mut v = reading(&html, (1200, 900));
+        wired(&v);
+        let job = v.picture_job.take().unwrap();
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.label == "Below the picture").unwrap();
+        let y = run.y + run.h / 2.;
+        drag(&v, pointer(&v, origin, run.x + 1., y), pointer(&v, origin, run.x + run.w - 1., y));
+        assert_eq!(copy(&v), "Below the picture");
+        let was = v.ui.get_mail_marks().row_data(0).expect("the selection is painted");
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (600, 300));
+        assert_eq!(copy(&v), "Below the picture");
+        let now = v.ui.get_mail_marks().row_data(0).expect("the selection is still painted");
+        assert!((now.y - was.y - 180.).abs() < 1. && (now.w - was.w).abs() < 0.5, "painted at {} and then at {}", was.y, now.y);
+    }
+
+    // Eleventh review.
+
+    /// Let what was asked of the window happen, and paint it.
+    fn settled(v: &View) {
+        use slint::ComponentHandle;
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            v.ui.window().take_snapshot().unwrap();
+        }
+    }
+
+    fn moved_to(v: &View, position: slint::LogicalPosition) {
+        use slint::ComponentHandle;
+        v.ui.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// The keyboard on the second link of `LINKS`, the one inside a sentence.
+    fn on_the_terms(v: &View) {
+        use slint::platform::Key;
+        wired(v);
+        let (origin, items) = canvas(v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(v, pointer(v, origin, plain.x + 20., plain.y + 10.));
+        // The pointer is out of the way of whatever opens.
+        moved_to(v, slint::LogicalPosition::new(2., 2.));
+        keyed(v, Key::Tab);
+        assert_eq!(keyed(v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+    }
+
+    #[test]
+    fn eleventh_01_the_tip_shows_the_end_of_a_host_of_heavy_letters() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        let host = format!("paypal.com.{}.evil.tk", vec!["m".repeat(40); 3].join("."));
+        let html = format!(r#"<table><tr><td style="padding:12px 0;font-size:14px;line-height:20px">Visit <a href="https://{host}/login?next=home">your account</a> now.</td></tr></table>"#);
+        let v = reading(&html, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let link = items.iter().find(|i| i.kind == 6).expect("the link in the sentence is on the page");
+        moved_to(&v, pointer(&v, origin, link.x + link.w / 2., link.y + link.h / 2.));
+        let tips = v.ui.global::<crate::Tips>();
+        let lead = tips.get_lead().to_string();
+        assert!(lead.starts_with('\u{2026}') && lead.ends_with(".evil.tk"), "the tip hides where the link leads: {lead:?}");
+        v.ui.window().take_snapshot().unwrap();
+        shot(&v, "eleventh-heavy-host");
+        let tooltip = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").find(|e| e.size().width > 40.).expect("the tip is shown");
+        assert!(tooltip.size().width <= 460.5, "the tip is {} wide", tooltip.size().width);
+        let shown = ElementHandle::find_by_accessible_label(&v.ui, &lead).find(|e| e.size().width > 0.).expect("the host is shown");
+        let (width, letters) = (shown.size().width, lead.chars().count() as f32);
+        // The host is given the width it asks for, up to 432. It has less
+        // than that, so it has all it asked for and nothing of it is cut:
+        // its end, which says whose it is, is on screen.
+        assert!(width < 431.5, "the host fills the tip and may be cut at its end: {width} px");
+        // And that is the width of heavy letters, not of ordinary ones.
+        assert!(width >= letters * 6., "the host has {width} px for {letters} letters");
+        // Measured against itself: every heavy letter more makes the host
+        // as much wider, on past the 330 px the tip once gave it.
+        let wide = |letters: usize| -> f32 {
+            let lead = format!("{}.evil.tk", "m".repeat(letters));
+            tips.set_lead(lead.as_str().into());
+            slint::platform::update_timers_and_animations();
+            v.ui.window().take_snapshot().unwrap();
+            ElementHandle::find_by_accessible_label(&v.ui, &lead).map(|e| e.size().width).filter(|w| *w > 0.).fold(f32::MAX, f32::min)
+        };
+        let (ten, twenty) = (wide(10), wide(20));
+        let each = (twenty - ten) / 10.;
+        assert!(ten < 300. && each > 6., "ten heavy letters have {ten} px and twenty have {twenty}");
+        let asked = ten + each * 24.;
+        let given = wide(34);
+        assert!(asked > 330., "34 heavy letters ask for only {asked} px");
+        assert!(given >= asked.min(432.) - 2., "the host asks for {asked} px and has {given}");
+        let lead = tips.get_lead().to_string();
+        let shown = ElementHandle::find_by_accessible_label(&v.ui, &lead).find(|e| e.size().width > 0. && e.size().width <= given + 0.5).expect("the host is shown");
+        let (left, right) = (shown.absolute_position().x, shown.absolute_position().x + shown.size().width);
+        assert!(left >= tooltip.absolute_position().x && right <= tooltip.absolute_position().x + tooltip.size().width + 0.5, "the host runs from {left} to {right}");
+    }
+
+    #[test]
+    fn eleventh_03_the_tip_of_a_link_is_not_shown_over_the_menu_of_that_link() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::Key;
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        on_the_terms(&v);
+        let tip_is_shown = |v: &View| {
+            slint::platform::update_timers_and_animations();
+            v.ui.window().take_snapshot().unwrap();
+            ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").any(|e| e.size().width > 40.)
+        };
+        let tips = v.ui.global::<crate::Tips>();
+        assert!(tip_is_shown(&v), "the keyboard is shown where the link leads");
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        assert!(menu_is_open(&v));
+        shot(&v, "eleventh-menu-without-tip");
+        assert!(!tip_is_shown(&v), "the tip lies over the menu");
+        // The page moves under the menu and the tip is put where the link is now: still not shown.
+        v.ui.invoke_mail_ring_show(false);
+        assert!(!tip_is_shown(&v), "the tip came back over the menu when it was put again");
+        assert_eq!(tips.get_message(), "https://shop.example.test/terms");
+        // The menu goes, and the tip is back beside the link.
+        press_keys(&v, &[Key::Escape.into()]);
+        assert!(!menu_is_open(&v));
+        assert!(tip_is_shown(&v), "the tip did not come back when the menu was closed");
+        assert_eq!((tips.get_lead().as_str(), tips.get_message().as_str()), ("shop.example.test", "https://shop.example.test/terms"));
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
+    }
+
+    /// A message laid out again, as when a picture of it comes, puts the
+    /// tip of the link the keyboard is on where the link now is. It took
+    /// the tip from the badge of a verified sender, which is nobody's as
+    /// the links of a message know owners.
+    #[test]
+    fn twenty_sixth_7_a_page_laid_out_again_leaves_the_tip_of_a_badge() {
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        on_the_terms(&v);
+        let tips = v.ui.global::<crate::Tips>();
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (2, "https://shop.example.test/terms"));
+        // The badge beside the sender takes the tip, as the badge does it.
+        tips.invoke_dismiss();
+        tips.set_badge_kind(2);
+        tips.set_message("Verified sender".into());
+        v.ui.invoke_mail_ring_show(false);
+        assert_eq!((tips.get_badge_kind(), tips.get_owner(), tips.get_message().as_str()), (2, 0, "Verified sender"), "the page laid out again took the tip of the badge");
+        // A badge that is about to show its tip has said so, and shows nothing yet.
+        tips.invoke_dismiss();
+        tips.set_badge_kind(1);
+        v.ui.invoke_mail_ring_show(false);
+        assert_eq!((tips.get_badge_kind(), tips.get_owner(), tips.get_message().as_str()), (1, 0, ""), "the page laid out again took the tip a badge was about to show");
+        // The keys moved to a link take the tip from anyone.
+        v.ui.invoke_mail_ring_show(true);
+        assert_eq!((tips.get_badge_kind(), tips.get_owner(), tips.get_message().as_str()), (0, 2, "https://shop.example.test/terms"));
+        // The menu of a message is one of the things that are open over the window.
+        assert!(!menu_is_open(&v));
+    }
+
+    #[test]
+    fn eleventh_04_the_item_of_the_menu_the_keys_are_on_is_marked_and_told() {
+        // In both themes and in both directions of the window.
+        for (dark, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            menu_item_is_marked(dark, rtl);
+        }
+    }
+
+    fn menu_item_is_marked(dark: bool, rtl: bool) {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::Key;
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        v.ui.set_dark(dark);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        v.ui.set_rtl(rtl);
+        settled(&v);
+        on_the_terms(&v);
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        assert!(menu_is_open(&v));
+        let labels = ["Copy link address", "Select all message text", "Copy message text"];
+        // For each item: whether a screen reader is told it is the selected
+        // one, the colour it is painted on, and the colour of its edge.
+        let state = |v: &View| -> Vec<(Option<bool>, [u8; 3], [u8; 3])> {
+            slint::platform::update_timers_and_animations();
+            let shot = v.ui.window().take_snapshot().unwrap();
+            labels
+                .iter()
+                .map(|label| {
+                    let row = ElementHandle::find_by_accessible_label(&v.ui, label)
+                        .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+                        .unwrap_or_else(|| panic!("{label} is an item of the menu"));
+                    let (at, size) = (row.absolute_position(), row.size());
+                    assert!(size.width > 100. && size.height > 20., "{label} is {} by {}", size.width, size.height);
+                    // Beside the words, where only the row is painted.
+                    let (x, y) = ((at.x + size.width - 5.) as u32, (at.y + 4.) as u32);
+                    let px = &shot.as_bytes()[((y * shot.width() + x) * 4) as usize..][..3];
+                    // Its left edge, half way down, where the outline is straight.
+                    let (x, y) = ((at.x + 1.) as u32, (at.y + size.height / 2.) as u32);
+                    let edge = &shot.as_bytes()[((y * shot.width() + x) * 4) as usize..][..3];
+                    (row.accessible_item_selected(), [px[0], px[1], px[2]], [edge[0], edge[1], edge[2]])
+                })
+                .collect()
+        };
+        let on = |v: &View, at: usize| {
+            let rows = state(v);
+            for (k, row) in rows.iter().enumerate() {
+                assert_eq!(row.0, Some(k == at), "{} is told as selected: {:?}, with the keys on {}", labels[k], row.0, labels[at]);
+            }
+            let (other, third) = (rows[(at + 1) % 3].1, rows[(at + 2) % 3].1);
+            assert_eq!(other, third, "the two items the keys are not on look alike");
+            assert_ne!(rows[at].1, other, "{} is painted like the others: {:?}", labels[at], rows[at].1);
+            // The fill is faint. The outline is what is seen: it stands out
+            // 3 to 1 or better from the menu around the row, from the fill
+            // inside it, and from the edge of a row the keys are not on.
+            let outline = rows[at].2;
+            for (what, colour) in [("the menu", other), ("the fill of the row", rows[at].1), ("the edge of another row", rows[(at + 1) % 3].2)] {
+                let ratio = contrast(outline, colour);
+                assert!(ratio >= 3., "the outline {outline:?} is {ratio:.2} to 1 against {what}, {colour:?}");
+            }
+        };
+        // The menu opens with the keys on its first item, for all to see.
+        on(&v, 0);
+        shot(&v, "eleventh-menu-selection");
+        for (key, at) in [(Key::DownArrow, 1), (Key::DownArrow, 2), (Key::DownArrow, 0), (Key::UpArrow, 2), (Key::Home, 0), (Key::End, 2), (Key::UpArrow, 1)] {
+            press_keys(&v, &[key.into()]);
+            on(&v, at);
+        }
+        // The menu itself is told as a list of that many items.
+        let list = ElementHandle::find_by_accessible_label(&v.ui, "Message text").find(|e| e.accessible_role() == Some(AccessibleRole::List));
+        assert_eq!(list.and_then(|l| l.accessible_item_count()), Some(3));
+        // Enter takes the item the keys are on: the second.
+        press_keys(&v, &[Key::Return.into()]);
+        assert!(!menu_is_open(&v));
+        assert!(v.ui.get_mail_chosen(), "Select all message text was not taken");
+        assert!(OPENED.with(|o| o.borrow().is_empty()));
+        // The keys are the message's again, and the keyboard is still on its link.
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://shop.example.test/terms"]);
+    }
+
+    #[test]
+    fn eleventh_05_a_menu_that_is_not_on_screen_takes_no_key() {
+        use slint::platform::Key;
+        let v = reading(LINKS, (1200, 800));
+        on_the_terms(&v);
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        assert!(menu_is_open(&v));
+        // Another view comes up before the menu was used: it is not on screen.
+        v.ui.set_mode("Settings".into());
+        assert!(!menu_is_open(&v), "the menu of a message is shown in another view");
+        TEST_CLIPBOARD.with(|copied| copied.borrow_mut().clear());
+        press_keys(&v, &[Key::Return.into()]);
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[" ".into()]);
+        assert_eq!(TEST_CLIPBOARD.with(|copied| copied.borrow().clone()), "", "a menu that is not shown took a key");
+        assert!(!v.ui.get_mail_chosen());
+        // And it does not come back with the mail view.
+        slint::platform::update_timers_and_animations();
+        v.ui.set_mode("Mail".into());
+        slint::platform::update_timers_and_animations();
+        assert!(!menu_is_open(&v), "the menu came back with the view");
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[" ".into()]);
+        assert_eq!(TEST_CLIPBOARD.with(|copied| copied.borrow().clone()), "");
+        assert!(!v.ui.get_mail_chosen());
+    }
+
+    #[test]
+    fn eleventh_06_the_tip_of_the_keyboard_and_the_tip_of_the_pointer_leave_each_other_alone() {
+        use slint::platform::Key;
+        use slint::ComponentHandle;
+        let v = reading(LINKS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        let sentence = items.iter().find(|i| i.label.starts_with("Read the terms")).unwrap();
+        let on_terms = pointer(&v, origin, sentence.x + 50., sentence.y + sentence.h / 2.);
+        let beside = pointer(&v, origin, sentence.x + 5., sentence.y + sentence.h / 2.);
+        let tips = v.ui.global::<crate::Tips>();
+        let tip = || tips.get_message().to_string();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/go"));
+        assert_eq!(tip(), "https://shop.example.test/go");
+        // The pointer goes to another link: the tip is the pointer's now.
+        moved_to(&v, on_terms);
+        assert_eq!(tip(), "https://shop.example.test/terms");
+        // The keyboard leaves the links. That takes its ring away, and not the pointer's tip.
+        assert_eq!(keyed(&v, Key::Escape), None);
+        assert_eq!(tip(), "https://shop.example.test/terms", "leaving the links took the pointer's tip away");
+        // The pointer leaves its link: its own tip goes.
+        moved_to(&v, beside);
+        assert_eq!(tip(), "");
+        // Again, and this time the pointer leaves first: the tip of the
+        // link the keyboard is on is back, not gone with the pointer's.
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/go"));
+        assert_eq!(tip(), "https://shop.example.test/go");
+        moved_to(&v, on_terms);
+        assert_eq!(tip(), "https://shop.example.test/terms");
+        moved_to(&v, beside);
+        assert_eq!((tips.get_lead().as_str(), tip().as_str()), ("shop.example.test", "https://shop.example.test/go"), "the pointer took the keyboard's tip with its own");
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/go");
+    }
+
+    #[test]
+    fn eleventh_07_the_link_the_keyboard_is_on_stays_in_view_when_the_page_is_laid_out_again() {
+        use slint::platform::Key;
+        let rows: String = (1..=30)
+            .map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n} with a few more words in it, so that it takes more lines in a narrow pane.</td></tr>"#))
+            .collect();
+        let html = format!(r#"<div style="font-size:14px;line-height:20px;padding:16px"><table>{rows}</table><p>Read <a href="https://shop.example.test/terms">the terms</a> first.</p></div>"#);
+        let v = reading(&html, (1400, 600));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let first = items.iter().find(|i| i.label.starts_with("Row number 1 ")).unwrap();
+        click(&v, pointer(&v, origin, first.x + 5., first.y + 8.));
+        // The only link is far under the pane: Tab brings it into view.
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        settled(&v);
+        let (offset, view, ring) = (crate::pictures::mail::offset(), crate::pictures::mail::view(), v.ui.get_mail_ring());
+        assert!(view > 100. && offset > 100., "the pane is {view} high and scrolled by {offset}");
+        assert!(ring.y >= offset && ring.y + ring.h <= offset + view, "the link is at {} in a pane from {offset} to {}", ring.y, offset + view);
+        let asked = v.ui.get_mail_shift();
+        // A much narrower pane: every row above the link takes more lines, and the link goes down.
+        assert!(crate::pictures::mail::resize(&v.ui, 300.));
+        let (offset, view, ring) = (crate::pictures::mail::offset(), crate::pictures::mail::view(), v.ui.get_mail_ring());
+        assert!(ring.y > offset + view, "the link did not leave the pane: it is at {} and the pane ends at {}", ring.y, offset + view);
+        // The pane is asked to follow it, by as much as brings it back.
+        let to = offset + v.ui.get_mail_shift();
+        assert!(v.ui.get_mail_shift() > asked + 100., "the pane was not asked to scroll: {} then {}", asked, v.ui.get_mail_shift());
+        assert!(ring.y >= to && ring.y + ring.h <= to + view, "the link is at {} and the pane will be from {to} to {}", ring.y, to + view);
+    }
+
+    #[test]
+    fn eleventh_08_the_keyboard_stays_on_its_link_when_a_picture_becomes_a_link_before_it() {
+        use slint::platform::Key;
+        // Two links of words and a picture between them lead to one address.
+        let html = r#"<div style="font-size:14px;line-height:20px;padding:16px"><table><tr><td><a href="https://shop.example.test/offer">First offer</a></td></tr></table><a href="https://shop.example.test/offer"><img src="https://img.example.test/mid.png" alt=""></a><table><tr><td><a href="https://shop.example.test/offer">Second offer</a></td></tr><tr><td>No link in this line.</td></tr></table></div>"#;
+        let mut v = reading(html, (1200, 800));
+        wired(&v);
+        let job = v.picture_job.take().unwrap();
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        click(&v, pointer(&v, origin, plain.x + 20., plain.y + 10.));
+        // The ring is on the item of the page that says this.
+        let on = |v: &View, find: &dyn Fn(&crate::MailItem) -> bool| {
+            let (_, items) = canvas(v);
+            let item = items.iter().find(|i| find(*i)).expect("it is on the page");
+            let ring = v.ui.get_mail_ring();
+            let (x, y) = (ring.x + ring.w / 2., ring.y + ring.h / 2.);
+            v.ui.get_mail_ring_doc() > 0 && x > item.x && x < item.x + item.w && y > item.y && y < item.y + item.h
+        };
+        let second = |i: &crate::MailItem| (i.kind == 1 || i.kind == 2) && i.label == "Second offer";
+        // The picture is blocked and in an anchor of its own: the host it
+        // leads to stands in for it, between the two links of words.
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert!(on(&v, &|i| (i.kind == 1 || i.kind == 2) && i.label == "First offer"));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert!(on(&v, &|i| i.kind == 7 && i.label == "shop.example.test"), "the second Tab is on the words that stand in for the picture");
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert!(on(&v, &second), "the third Tab is on the second link");
+        // The picture arrives, and is a link between the two.
+        crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (200, 100));
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/offer");
+        assert!(on(&v, &second), "the keyboard went to another link to the same address");
+        // Shift+Tab goes back to the picture, and once more to the first link.
+        assert_eq!(keyed(&v, Key::Backtab).as_deref(), Some("https://shop.example.test/offer"));
+        assert!(on(&v, &|i| i.kind == 3), "the picture is the stop before it");
+        keyed(&v, Key::Backtab);
+        assert!(on(&v, &|i| (i.kind == 1 || i.kind == 2) && i.label == "First offer"));
+    }
+
+    #[test]
+    fn eleventh_10_a_blocked_linked_picture_that_says_no_size_is_reached_with_the_keyboard() {
+        use slint::platform::Key;
+        let html = r#"<div style="font-size:14px;line-height:20px;padding:16px"><table><tr><td>Hello there</td></tr></table><a href="https://x.test/go"><img src="https://img.example.test/sale.png" alt="Spring sale"></a></div>"#;
+        let v = reading(html, (1200, 800));
+        wired(&v);
+        assert!(v.ui.get_blocked_pictures());
+        let (origin, items) = canvas(&v);
+        // Its words stand in for it, in the colour of a link.
+        let stand = items.iter().find(|i| i.kind == 7).expect("words stand in for the picture");
+        assert_eq!((stand.label.as_str(), stand.link.as_str()), ("Spring sale", "https://x.test/go"));
+        assert!(stand.w > 40. && stand.w < 200. && stand.h >= 14., "{} by {}", stand.w, stand.h);
+        shot(&v, "eleventh-linked-picture-blocked");
+        let hello = items.iter().find(|i| i.label.starts_with("Hello")).unwrap();
+        click(&v, pointer(&v, origin, hello.x + 5., hello.y + hello.h / 2.));
+        // Tab stops at it, and the ring is around it.
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://x.test/go"));
+        let ring = v.ui.get_mail_ring();
+        assert!((ring.x - stand.x).abs() < 0.5 && (ring.y - stand.y).abs() < 0.5 && (ring.w - stand.w).abs() < 0.5, "the ring is at {}, {} and the words at {}, {}", ring.x, ring.y, stand.x, stand.y);
+        // Enter follows the link, and so does a click on the words.
+        press_keys(&v, &[Key::Return.into()]);
+        assert_eq!(OPENED.with(|o| o.borrow().clone()), ["https://x.test/go"]);
+        click(&v, pointer(&v, origin, stand.x + stand.w / 2., stand.y + stand.h / 2.));
+        assert_eq!(OPENED.with(|o| o.borrow().len()), 2, "a click on the words opened {:?}", OPENED.with(|o| o.borrow().clone()));
+    }
+
+    // Twelfth review.
+
+    /// How far two colours are apart, as WCAG counts it: 1 to 21.
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+        let light = |c: [u8; 3]| {
+            let part = |v: u8| {
+                let v = f32::from(v) / 255.;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(c[0]) + 0.7152 * part(c[1]) + 0.0722 * part(c[2])
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn twelfth_01_a_blocked_picture_that_names_another_site_than_its_link_is_warned_of() {
+        use crate::pictures::{BlockReason, Decision};
+        // No words in the link: the picture says where it claims to lead.
+        let html = r#"<div style="font-size:14px;padding:16px"><table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a></div>"#;
+        let mut v = reading(html, (1200, 800));
+        let job = v.picture_job.take().unwrap();
+        let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false);
+        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch), "what the picture says is not checked against where the link leads");
+        crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), link);
+        let warning = v.ui.get_picture_warning();
+        assert_eq!(warning.kind, "link");
+        assert!(warning.shown.contains("bank-example.test") && warning.target.contains("evil-example.test"), "{:?} and {:?}", warning.shown, warning.target);
+        // And the page shows those words as the link, which is why it is warned of.
+        let (_, items) = canvas(&v);
+        let stand = items.iter().find(|i| i.kind == 7).expect("words stand in for the picture");
+        assert_eq!((stand.label.as_str(), stand.link.as_str()), ("https://www.bank-example.test/signin", "https://login.evil-example.test/x"));
+    }
+
+    #[test]
+    fn twelfth_02_the_menu_of_a_link_scrolled_out_of_the_pane_opens_inside_the_window() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(r#"<div style="font-size:14px;line-height:20px;padding:16px"><p>Read <a href="https://shop.example.test/terms">the terms</a> first.</p><table>{rows}</table></div>"#);
+        let v = reading(&html, (1200, 700));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let run = items.iter().find(|i| i.label.starts_with("Read")).unwrap();
+        click(&v, pointer(&v, origin, run.x + 1., run.y + run.h / 2.));
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/terms"));
+        settled(&v);
+        // The reader scrolls on: the link is far above the pane.
+        let position = slint::LogicalPosition::new(900., 400.);
+        for _ in 0..6 {
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+        }
+        settled(&v);
+        let (offset, ring) = (crate::pictures::mail::offset(), v.ui.get_mail_ring());
+        assert!(ring.y + ring.h < offset - 100., "the link at {} is not far above the pane, which starts at {offset}", ring.y);
+        assert_eq!(v.ui.get_mail_ring_link(), "https://shop.example.test/terms");
+        // Shift+F10: the pane brings the link back, and the menu is in the window.
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        assert!(menu_is_open(&v));
+        settled(&v);
+        // Asked and not yet done, or done: either way the pane ends on the link.
+        let (now, view, ring) = (crate::pictures::mail::offset() + v.ui.get_mail_shift(), crate::pictures::mail::view(), v.ui.get_mail_ring());
+        assert!(now < offset - 100., "the pane was not scrolled back: it started at {offset} and starts at {now}");
+        assert!(ring.y >= now && ring.y + ring.h <= now + view, "the link is at {} in a pane from {now} to {}", ring.y, now + view);
+        let height = v.ui.window().size().height as f32;
+        let rows: Vec<ElementHandle> = ["Copy link address", "Select all message text", "Copy message text"]
+            .iter()
+            .map(|label| {
+                ElementHandle::find_by_accessible_label(&v.ui, label)
+                    .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+                    .unwrap_or_else(|| panic!("{label} is an item of the menu"))
+            })
+            .collect();
+        for row in &rows {
+            let (top, bottom) = (row.absolute_position().y, row.absolute_position().y + row.size().height);
+            assert!(top >= 6. && bottom <= height - 6. && row.size().height > 20., "an item of the menu runs from {top} to {bottom} in a window {height} high");
+        }
+        shot(&v, "twelfth-menu-in-window");
+        // Once the pane has moved, the link is in it again.
+        press_keys(&v, &[Key::Escape.into()]);
+        settled(&v);
+        let (offset, view, ring) = (crate::pictures::mail::offset(), crate::pictures::mail::view(), v.ui.get_mail_ring());
+        assert!(ring.y >= offset && ring.y + ring.h <= offset + view, "the link is at {} and the pane runs from {offset} to {}", ring.y, offset + view);
+    }
+
+    /// Two links to one address, and one to another.
+    const TWINS: &str = r#"<table><tr><td style="padding:12px 0;font-size:14px;line-height:20px">First <a href="https://shop.example.test/offer">the offer</a> here.</td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">Again <a href="https://shop.example.test/offer">the same offer</a> there.</td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">And <a href="https://other.example.test/terms">the terms</a> too.</td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">No link in this line.</td></tr></table>"#;
+
+    #[test]
+    fn twelfth_04_a_tip_is_taken_away_by_whose_it_is_and_not_by_what_it_says() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::Key;
+        use slint::ComponentHandle;
+        let v = reading(TWINS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        // The middle of each link, from the buttons a screen reader is told of.
+        let links: Vec<&crate::MailItem> = items.iter().filter(|i| i.kind == 6).collect();
+        assert_eq!(links.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["the offer", "the same offer", "the terms"]);
+        let middle = |i: &crate::MailItem| pointer(&v, origin, i.x + i.w / 2., i.y + i.h / 2.);
+        let (same, terms) = (middle(links[1]), middle(links[2]));
+        let beside = pointer(&v, origin, plain.x + 20., plain.y + 10.);
+        let tips = v.ui.global::<crate::Tips>();
+        let across = v.ui.window().size().width as f32 / v.ui.window().scale_factor();
+        // Whose the tip is, by where it is on screen: under the pointer (1)
+        // or under the link the keyboard is on (2). And what it says.
+        let tip = |pointer: slint::LogicalPosition| -> (i32, String) {
+            let message = tips.get_message().to_string();
+            if message.is_empty() {
+                return (0, message);
+            }
+            let shown = ElementHandle::find_by_element_type_name(&v.ui, "Tooltip").find(|e| e.size().width > 40.).expect("the tip is shown");
+            let (at, size) = (shown.absolute_position(), shown.size());
+            let placed = |center: f32, bottom: f32| {
+                (at.x - (center - size.width / 2.).clamp(4., across - size.width - 4.)).abs() < 2. && (at.y - (bottom + 6.)).abs() < 2.
+            };
+            let ring = v.ui.get_mail_ring();
+            let by_pointer = placed(pointer.x, pointer.y + 20.);
+            let by_ring = v.ui.get_mail_ring_doc() > 0 && placed(origin.x + ring.x + ring.w / 2., origin.y + ring.y + ring.h + 2.);
+            let whose = match (by_pointer, by_ring) {
+                (true, false) => 1,
+                (false, true) => 2,
+                _ => panic!("the tip {message:?} is at {at:?}, {size:?}: by the pointer {by_pointer}, by the ring {by_ring}"),
+            };
+            (whose, message)
+        };
+        click(&v, beside);
+        // The keyboard is on the first link, and the pointer on the other link to the same address.
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert_eq!(tip(beside), (2, "https://shop.example.test/offer".to_owned()));
+        moved_to(&v, same);
+        assert_eq!(tip(same), (1, "https://shop.example.test/offer".to_owned()), "the tip says the same and is the pointer's now");
+        // Escape leaves the links. The tip says what the ring's said, and is not the ring's.
+        assert_eq!(keyed(&v, Key::Escape), None);
+        assert_eq!(tip(same), (1, "https://shop.example.test/offer".to_owned()), "leaving the links took away the pointer's tip");
+        moved_to(&v, beside);
+        assert_eq!(tip(beside), (0, String::new()));
+        // The keyboard on the first link again, and the pointer on the link to another address.
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        moved_to(&v, terms);
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()));
+        // The page is laid out again under both. The ring is put again, and the pointer's tip stays:
+        // at once, and when what was put off has been done and a frame drawn.
+        assert!(crate::pictures::mail::resize(&v.ui, 520.));
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()), "laying the page out again put the ring's tip over the pointer's");
+        settled(&v);
+        let (_, again) = canvas(&v);
+        let under = again.iter().find(|i| i.kind == 6 && i.label == "the terms").expect("the link is on the new page");
+        assert!((under.x - links[2].x).abs() < 1. && (under.y - links[2].y).abs() < 1., "the link moved from under the pointer, and the test tests nothing");
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()), "the new page took the pointer's tip away, though the pointer is still on the link");
+        // The pointer's tip goes, and the ring's is back.
+        moved_to(&v, beside);
+        assert_eq!(tip(beside), (2, "https://shop.example.test/offer".to_owned()));
+        // A Tab is the keyboard's own move: its tip takes the place of the pointer's.
+        moved_to(&v, same);
+        assert_eq!(tip(same).0, 1);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert_eq!(tip(same), (2, "https://shop.example.test/offer".to_owned()));
+        // The inverse: the keyboard's tip is up and the pointer rests on a link. The page is laid
+        // out again under both, and the tip stays the keyboard's: at once, and when all is settled.
+        assert!(crate::pictures::mail::resize(&v.ui, 600.));
+        assert_ne!(tips.get_owner(), 1, "laying the page out again gave the keyboard's tip to the pointer");
+        settled(&v);
+        let (_, again) = canvas(&v);
+        let under = again.iter().find(|i| i.kind == 6 && i.label == "the same offer").expect("the link is on the new page");
+        assert!((under.x - links[1].x).abs() < 1. && (under.y - links[1].y).abs() < 1., "the link moved from under the pointer, and the test tests nothing");
+        assert_eq!(tip(same), (2, "https://shop.example.test/offer".to_owned()), "the new page gave the keyboard's tip to the pointer, which had not moved");
+        // The pointer moves: that is its own doing, and the tip is its own again.
+        moved_to(&v, terms);
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()));
+    }
+
+    #[test]
+    fn twelfth_06_block_pictures_ends_the_more_menu_for_the_keys_and_for_typing() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::{update_timers_and_animations, Key, WindowEvent};
+        use slint::ComponentHandle;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let v = View::new(false, &[("a", message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+            let ui = &v.ui;
+            let last = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let cmd = last.clone();
+            ui.on_cmd(move |name| *cmd.borrow_mut() = name.to_string());
+            ui.set_trusted_pictures(true);
+            // The words of the window follow the language, as in the app.
+            crate::i18n::apply_ui_lang(ui);
+            ui.show().unwrap();
+            ui.window().set_size(slint::PhysicalSize::new(1200, 810));
+            ui.invoke_open_menu("More".into(), 10.);
+            update_timers_and_animations();
+            // The rows of a menu are made when it is first drawn or keyed.
+            ui.window().take_snapshot().unwrap();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Home.into() });
+            update_timers_and_animations();
+            let command = ui.get_picture_menu_command();
+            assert_eq!(command, "Block pictures");
+            let flyout = ui.get_flyout().row_count();
+            // It is a row of the menu, after those of the flyout.
+            assert_eq!(ElementHandle::find_by_element_type_name(ui, "MenuRow").count(), flyout + 1);
+            update_timers_and_animations();
+            let caption = ui.invoke_caption(command);
+            if lang == crate::i18n::Lang::En {
+                assert_eq!(caption, "Block pictures from this sender");
+            } else {
+                assert!(!caption.is_empty() && !caption.is_ascii(), "the caption is not translated: {caption:?}");
+            }
+            // Typing what it says goes to it, in the language it is shown in.
+            let typed = crate::bidi::strip_bidi_controls(&caption).to_lowercase();
+            assert_eq!(ui.invoke_menu_search(typed.as_str().into(), -1, false), flyout as i32, "typing {typed:?} does not find the last row");
+            // End goes to it and Enter takes it.
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::End.into() });
+            assert_eq!(ui.get_menu_index(), flyout as i32);
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+            assert_eq!(*last.borrow(), "Block pictures");
+            assert_eq!(ui.get_flyout().row_count(), 0);
+            ui.hide().unwrap();
+        }
+    }
+
+    #[test]
+    fn twelfth_09_the_tip_of_the_pointer_does_not_come_back_after_the_menu_it_opened() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle;
+        let v = reading(TWINS, (1200, 800));
+        wired(&v);
+        let (origin, items) = canvas(&v);
+        let link = items.iter().find(|i| i.kind == 6 && i.label == "the terms").unwrap();
+        let position = pointer(&v, origin, link.x + link.w / 2., link.y + link.h / 2.);
+        let tips = v.ui.global::<crate::Tips>();
+        moved_to(&v, position);
+        assert_eq!(tips.get_message(), "https://other.example.test/terms");
+        // The right button opens the menu where the pointer is.
+        let button = PointerEventButton::Right;
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(menu_is_open(&v));
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (0, ""), "the tip is kept under the menu");
+        // The menu goes, and no tip is back for a pointer that has not moved.
+        slint::platform::update_timers_and_animations();
+        press_keys(&v, &[Key::Escape.into()]);
+        assert!(!menu_is_open(&v));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        assert_eq!(tips.get_message(), "", "a tip came back when the menu closed");
+        // The keyboard on one link, and the right button on another: the
+        // menu is the pointer's, and when it goes the pointer's tip is not back.
+        let plain = items.iter().find(|i| i.label.starts_with("No link")).unwrap();
+        let beside = pointer(&v, origin, plain.x + 20., plain.y + 10.);
+        click(&v, beside);
+        moved_to(&v, beside);
+        assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
+        assert_eq!(tips.get_message(), "https://shop.example.test/offer");
+        moved_to(&v, position);
+        assert_eq!(tips.get_message(), "https://other.example.test/terms");
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(menu_is_open(&v));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        assert_ne!(tips.get_message(), "https://other.example.test/terms", "the pointer's tip is over its own menu");
+        press_keys(&v, &[Key::Escape.into()]);
+        assert!(!menu_is_open(&v));
+        slint::platform::update_timers_and_animations();
+        v.ui.window().take_snapshot().unwrap();
+        assert_ne!(tips.get_message(), "https://other.example.test/terms", "the pointer's tip came back when its menu closed");
+    }
+
+    /// A pointer that rests where nothing is, with no tip up, and a new
+    /// page that brings a link under it: what is under the pointer is
+    /// asked again, and the link's tip is put.
+    #[test]
+    fn sixteenth_09_a_new_page_under_a_resting_pointer_is_asked_what_is_under_it() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        // The link is in the middle of the page, wherever that is at the width of the page.
+        let html = r#"<table width="100%"><tr><td align="center" style="padding:12px 0;font-size:14px;line-height:20px">Read <a href="https://other.example.test/terms">the terms</a> now.</td></tr><tr><td style="padding:12px 0;font-size:14px;line-height:20px">No link in this line.</td></tr></table>"#;
+        let v = reading(html, (1200, 800));
+        wired(&v);
+        let wide = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().unwrap().size().width;
+        let place = |v: &View| {
+            let (origin, items) = canvas(v);
+            let link = items.iter().find(|i| i.kind == 6 && i.label == "the terms").expect("the link is on the page");
+            (origin, link.x, link.y, link.w, link.h)
+        };
+        // Where the link is on a narrow page, and on the page as it is now.
+        assert!(crate::pictures::mail::resize(&v.ui, 300.));
+        settled(&v);
+        let (_, x, y, w, h) = place(&v);
+        assert!(crate::pictures::mail::resize(&v.ui, wide));
+        settled(&v);
+        let (origin, now, ..) = place(&v);
+        assert!(now > x + w + 20., "the link is at {now} on the wide page and at {x} on the narrow one: too near, and the test tests nothing");
+        // The pointer rests where the link will be. Nothing is there now, and no tip is up.
+        let position = pointer(&v, origin, x + w / 2., y + h / 2.);
+        let tips = v.ui.global::<crate::Tips>();
+        moved_to(&v, position);
+        settled(&v);
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (0, ""));
+        // The narrow page comes under it. The pointer has not moved.
+        assert!(crate::pictures::mail::resize(&v.ui, 300.));
+        settled(&v);
+        let (_, again, ..) = place(&v);
+        assert!((again - x).abs() < 1., "the link is at {again} and was at {x}");
+        assert_eq!((tips.get_owner(), tips.get_message().as_str()), (1, "https://other.example.test/terms"), "the new page was not asked what is under the pointer");
+    }
+
+    /// The reader lays the message out once, and hands the check the links
+    /// of that layout with the copy that has the pictures. The first frame
+    /// already says what the check found.
+    #[test]
+    fn thirteenth_07_the_reader_hands_the_check_the_page_it_laid_out() {
+        use crate::pictures::{BlockReason, Decision, PageLinks};
+        // The plain copy has no picture in it. Only the picture copy says what the picture claims.
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let plain = r#"<table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"></a>"#;
+        let pictures = r#"<table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a>"#;
+        mail["html"] = json!(plain);
+        mail["pictureHtml"] = json!(pictures);
+        let mut v = View::new(false, &[("a", mail)]);
+        // Before the worker has answered: the bar is the reader's own finding.
+        assert!(v.ui.get_blocked_pictures(), "the first frame shows no bar");
+        assert_eq!(v.ui.get_picture_block_reason(), "suspicious", "the first frame does not warn of the link");
+        let job = v.picture_job.take().expect("the message reaches the picture worker");
+        assert!(!job.policy.html.contains("<img") && !job.policy.html.contains("bank-example"), "{}", job.policy.html);
+        assert!(job.policy.picture_html.contains("bank-example"), "the reader did not hand the picture copy to the check");
+        assert!(matches!(job.policy.page, PageLinks::Laid(_)), "the reader did not hand the links of its layout to the check: {:?}", job.policy.page);
+        let warned = Decision::Block(BlockReason::LinkDomainMismatch);
+        assert_eq!(crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false).0, warned);
+        // The links judged are those of that layout: the copy is not read for them again.
+        let mut kept = job.policy.clone();
+        kept.picture_html = plain.to_owned();
+        assert_eq!(crate::pictures::decide_pictures_with_link(&kept, |_, _| false).0, warned, "the page was parsed again for its links");
+        // With neither the layout nor the copy, the same message says nothing against itself.
+        let mut blind = kept.clone();
+        blind.page = PageLinks::Unread;
+        assert_ne!(crate::pictures::decide_pictures_with_link(&blind, |_, _| false).0, warned);
+    }
+
+    // Fourteenth review.
+
+    /// A link that says one site and leads to another, under a picture.
+    const SPOOF: &str = r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><p>Studio news</p><img width="360" height="180" style="display:block" src="https://img.example.test/hero.png"><table><tr><td style="padding:8px 0"><a href="https://login.accounts.evil-example.test/x">https://signin.accounts.bank-example.test/</a></td></tr>ROWS</table></div>"#;
+    const SHOWN: &str = "signin.accounts.bank-example.test";
+    const TARGET: &str = "login.accounts.evil-example.test";
+
+    /// A bar over the message, found by what it tells a screen reader, and
+    /// the buttons on it from left to right.
+    fn bar_saying(v: &View, says: &str) -> (i_slint_backend_testing::ElementHandle, Vec<i_slint_backend_testing::ElementHandle>) {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        settled(v);
+        // The words inside the bar say the same: the bar is the wider of the two.
+        let bar = ElementHandle::find_by_accessible_label(&v.ui, says)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Text))
+            .max_by(|a, b| a.size().width.total_cmp(&b.size().width))
+            .unwrap_or_else(|| panic!("no bar says {says:?}"));
+        let (at, size) = (bar.absolute_position(), bar.size());
+        let mut links: Vec<ElementHandle> = ElementHandle::find_by_element_type_name(&v.ui, "InfoLink")
+            .filter(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                s.width > 1. && p.y >= at.y - 0.5 && p.y + s.height <= at.y + size.height + 0.5 && p.x >= at.x - 0.5 && p.x + s.width <= at.x + size.width + 0.5
+            })
+            .collect();
+        links.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+        (bar, links)
+    }
+
+    /// The window in a theme, a direction and the language that goes with it.
+    fn dressed(v: &View, dark: bool, rtl: bool) {
+        use slint::ComponentHandle;
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.set_dark(dark);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        v.ui.set_rtl(rtl);
+        settled(v);
+    }
+
+    /// The warning of a link though the sender's pictures are blocked, as
+    /// the store, the verdict and the window make it: the bar is found by
+    /// what it says, and measured where it is drawn.
+    #[test]
+    fn fourteenth_09_the_bar_that_warns_of_a_link_holds_its_words_and_its_buttons_apart() {
+        for (dark, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            warning_bar_holds(1200, dark, rtl);
+        }
+    }
+
+    /// The same in a window as narrow as it gets, and a little wider: the
+    /// pane has no room for the words beside the buttons, and the buttons
+    /// go under the words, whole.
+    #[test]
+    fn fifteenth_04_a_narrow_pane_puts_the_buttons_of_a_bar_under_its_words() {
+        for rtl in [false, true] {
+            // How wide each button is where there is room for everything.
+            let whole = warning_bar_holds(1200, false, rtl);
+            for width in [870, 960, 1050] {
+                let narrow = warning_bar_holds(width, false, rtl);
+                for ((label, least), (_, has)) in whole.iter().zip(&narrow) {
+                    assert!(*has >= least - 1., "{width} wide, right to left {rtl}: {label:?} is cut to {has} of {least}");
+                }
+            }
+        }
+    }
+
+    /// Returns its buttons, by what they say, and how wide each is.
+    fn warning_bar_holds(width: u32, dark: bool, rtl: bool) -> Vec<(String, f32)> {
+        use crate::pictures::{BlockReason, Decision, WarningDetail};
+        use slint::ComponentHandle;
+        let html = SPOOF.replace("ROWS", "");
+        {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (width, 800));
+            dressed(&v, dark, rtl);
+            let job = v.picture_job.take().unwrap();
+            assert!(!job.sender.is_empty());
+            // From a stranger the message is warned of.
+            let (decision, detail) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            assert!(matches!(detail, Some(WarningDetail::Link(_))), "{detail:?}");
+            // The reader blocks the pictures of this sender. The store says so, and the verdict keeps both.
+            v.store.picture_permission("a", &job.sender, Some(false)).unwrap();
+            let (decision, detail) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked), "the block is kept");
+            assert!(matches!(detail, Some(WarningDetail::Link(_))), "the link is not warned of: {detail:?}");
+            assert_eq!(v.ui.get_picture_block_reason(), "picture-blocked");
+            let said = v.ui.get_blocked_picture_message().to_string();
+            assert!(said.contains(SHOWN) && said.contains(TARGET), "{said:?}");
+            if rtl {
+                assert!(!said.starts_with("Pictures"), "the bar is not translated: {said:?}");
+            } else {
+                assert!(said.starts_with("Pictures from this sender are blocked. A link shows "), "{said:?}");
+            }
+            let what = format!("{width} wide, dark {dark}, right to left {rtl}");
+            let (bar, links) = bar_saying(&v, &said);
+            let (at, size) = (bar.absolute_position(), bar.size());
+            // It says more than one line holds here, and grows to hold it.
+            assert!(size.height > 33., "{what}: the bar is {} high for {said:?} in {} of width", size.height, size.width);
+            assert!((v.ui.get_picture_bar_height() - size.height).abs() < 0.5, "{what}: the window knows the bar as {} high and it is {}", v.ui.get_picture_bar_height(), size.height);
+            // Both buttons are on it, whole, apart from each other, and at its far edge.
+            assert_eq!(links.len(), 2, "{what}: {} buttons are on the bar", links.len());
+            let edges: Vec<(f32, f32)> = links.iter().map(|l| (l.absolute_position().x, l.absolute_position().x + l.size().width)).collect();
+            assert!(edges.iter().all(|(from, to)| to - from > 40.), "{what}: {edges:?}");
+            // Side by side, or one over the other when the bar is too narrow for both.
+            let tops: Vec<f32> = links.iter().map(|l| l.absolute_position().y).collect();
+            let apart = (edges[1].0 - edges[0].1).max((tops[1] - tops[0]).abs() - links[0].size().height);
+            assert!(apart >= 3., "{what}: the buttons are {apart} apart, at {edges:?} and {tops:?}");
+            let (first, last) = (edges.iter().map(|e| e.0).fold(f32::MAX, f32::min), edges.iter().map(|e| e.1).fold(f32::MIN, f32::max));
+            if rtl {
+                assert!((first - (at.x + 8.)).abs() < 1.5, "{what}: the buttons start at {first} on a bar from {}", at.x);
+            } else {
+                assert!((last - (at.x + size.width - 8.)).abs() < 1.5, "{what}: the buttons end at {last} on a bar to {}", at.x + size.width);
+            }
+            let labels: Vec<String> = links.iter().map(|l| l.accessible_label().unwrap_or_default().to_string()).collect();
+            // Each button says what it does, in this language, in the order they are read:
+            // down the bar, and across it from where a line starts.
+            let mut read: Vec<(f32, f32, &String)> = links.iter().zip(&labels).map(|(l, label)| (l.absolute_position().y.round(), l.absolute_position().x, label)).collect();
+            read.sort_by(|a, b| a.0.total_cmp(&b.0).then(if rtl { b.1.total_cmp(&a.1) } else { a.1.total_cmp(&b.1) }));
+            let sender = v.ui.get_picture_sender();
+            assert!(!sender.is_empty());
+            let hints = [crate::i18n::tr("Download pictures for this message").to_owned(), crate::i18n::tr1("Always allow pictures from {}", &sender)];
+            assert_eq!(read.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), hints.iter().map(String::as_str).collect::<Vec<_>>(), "{what}");
+            // And in the order a screen reader goes through them, which is the order
+            // they stand in the window's tree of elements, whatever side they are drawn on.
+            let gone: Vec<String> = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "InfoLink")
+                .filter(|e| {
+                    let (p, s) = (e.absolute_position(), e.size());
+                    s.width > 1. && p.y >= at.y - 0.5 && p.y + s.height <= at.y + size.height + 0.5 && p.x >= at.x - 0.5 && p.x + s.width <= at.x + size.width + 0.5
+                })
+                .map(|e| e.accessible_label().unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(gone, hints, "{what}: the order the buttons are gone through");
+            assert!(hints[1].contains(sender.as_str()), "{what}: {hints:?}");
+            if rtl {
+                assert!(hints.iter().all(|h| !h.starts_with("Download") && !h.starts_with("Always")), "{what}: the hints are not translated: {hints:?}");
+            } else {
+                assert_eq!(hints, ["Download pictures for this message".to_owned(), format!("Always allow pictures from {sender}")]);
+            }
+            // The words are beside the buttons and not under them.
+            let words = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &said)
+                .filter(|e| e.size().width > 1. && e.size().width < size.width - 1.)
+                .min_by(|a, b| a.size().width.total_cmp(&b.size().width))
+                .unwrap_or_else(|| panic!("{what}: the words of the bar are not found"));
+            let (from, to) = (words.absolute_position().x, words.absolute_position().x + words.size().width);
+            // They have room to be read in: most of the bar when the buttons are under them.
+            assert!(to - from > 140., "{what}: the words have {} of width in a bar {} wide", to - from, size.width);
+            let under = links.iter().all(|l| l.absolute_position().y >= words.absolute_position().y + words.size().height - 0.5);
+            assert!(under || to <= edges[0].0 - 3. || from >= edges[1].1 + 3., "{what}: the words run from {from} to {to} and the buttons are at {edges:?}");
+            if under {
+                assert!(to - from > size.width - 60., "{what}: the buttons are under the words, which have only {} of {}", to - from, size.width);
+            }
+            // And they can be read on the bar, in this theme.
+            slint::platform::update_timers_and_animations();
+            let frame = v.ui.window().take_snapshot().unwrap();
+            let pixel = |x: f32, y: f32| {
+                let px = &frame.as_bytes()[((y as u32 * frame.width() + x as u32) * 4) as usize..][..3];
+                [px[0], px[1], px[2]]
+            };
+            // Above the words, inside its edge, only the bar is painted.
+            let ground = pixel((from + to) / 2., at.y + 2.);
+            let mut best = 1f32;
+            let (mut y, bottom) = (at.y + 3., words.absolute_position().y + words.size().height - 3.);
+            while y < bottom {
+                let mut x = from;
+                while x < to {
+                    best = best.max(contrast(pixel(x, y), ground));
+                    x += 1.;
+                }
+                y += 1.;
+            }
+            // Thin letters are never painted at their full colour: 3 to 1 at the least is asked of the darkest of them.
+            assert!(best >= 3., "{what}: the words are {best:.2} to 1 against the bar, {ground:?}");
+            shot(&v, &format!("fourteenth-bar-{width}-{}-{}", if dark { "dark" } else { "light" }, if rtl { "rtl" } else { "ltr" }));
+            // Without the warning the same bar says one line, and the window knows it.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), None);
+            let plain = v.ui.get_blocked_picture_message().to_string();
+            assert!(!plain.contains("evil-example") && plain.chars().count() + 30 < said.chars().count(), "{plain:?}");
+            let (bar, _) = bar_saying(&v, &plain);
+            assert!((v.ui.get_picture_bar_height() - bar.size().height).abs() < 0.5 && bar.size().height < size.height - 5., "{what}: {} and {}", bar.size().height, v.ui.get_picture_bar_height());
+            if width == 1200 {
+                assert!((bar.size().height - 30.).abs() < 0.5, "{what}: {}", bar.size().height);
+            }
+            v.ui.hide().unwrap();
+            let mut widths: Vec<(String, f32)> = labels.into_iter().zip(edges.iter().map(|(from, to)| to - from)).collect();
+            widths.sort_by(|a, b| a.0.cmp(&b.0));
+            widths
+        }
+    }
+
+    /// A warning of several lines takes more room than a bar of one. When
+    /// the pictures are allowed the room it leaves is as high as it was,
+    /// and what the pane gives back out of sight is as much.
+    #[test]
+    fn fourteenth_03_a_warning_of_several_lines_leaves_and_gives_back_the_room_it_took() {
+        room_of_a_wrapped_warning(0);
+    }
+
+    /// The pictures are allowed and cannot be fetched: the bar that offers
+    /// to try again stands in the room the warning left, and nothing moves.
+    #[test]
+    fn fifteenth_03_a_picture_that_fails_under_a_warning_of_several_lines_moves_nothing() {
+        room_of_a_wrapped_warning(1);
+    }
+
+    /// The reader has scrolled past the warning while the pictures were on
+    /// their way. They fail, and a bar comes above what is read; a second
+    /// try brings them, and the bar goes. Nothing in view moves either time.
+    #[test]
+    fn sixteenth_03_a_picture_that_fails_after_the_reader_scrolled_on_moves_nothing() {
+        room_of_a_wrapped_warning(2);
+    }
+
+    /// `fails`: 0 the pictures come, 1 they fail before the reader scrolls, 2 after.
+    fn room_of_a_wrapped_warning(fails: u8) {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = SPOOF.replace("ROWS", &rows);
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+            let said = v.ui.get_suspicious_picture_message().to_string();
+            assert!(said.contains(SHOWN) && said.contains(TARGET), "{said:?}");
+            assert_eq!(said.starts_with("Pictures blocked. A link shows "), !rtl, "{said:?}");
+            let (bar, links) = bar_saying(&v, &said);
+            let high = bar.size().height;
+            assert!(high > 33., "the warning is {high} high: it says one line, and the test tests nothing");
+            assert_eq!(links.len(), 1);
+            assert!((v.ui.get_picture_bar_height() - high).abs() < 0.5);
+            // The pictures are allowed: the bar goes, and nothing under it moves.
+            let before = place_of(&v, "Row number 3");
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, if fails > 0 { (0, 0) } else { (360, 180) });
+            assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
+            let after = place_of(&v, "Row number 3");
+            assert!((after - before).abs() < 0.5, "right to left {rtl}: the text was at {before} and is at {after}, under a bar {high} high");
+            if fails == 1 {
+                // No picture comes: the bar that says so takes the place of the room.
+                crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+                settled(&v);
+                assert!(v.ui.get_failed_pictures() && v.ui.get_picture_room());
+                let failed = place_of(&v, "Row number 3");
+                assert!((failed - before).abs() < 0.5, "right to left {rtl}: the text was at {before} and is at {failed} when the pictures failed, under a bar {high} high");
+                assert!(v.ui.get_retry_bar_height() >= 30. && v.ui.get_retry_bar_height() < high, "the bar to retry is {} high and the warning was {high}", v.ui.get_retry_bar_height());
+            }
+            // The reader scrolls on, and the room is given back without a jump.
+            let start = place_of(&v, "Row number 20");
+            // The pane is wherever the row is: the wheel turns over it.
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            for _ in 0..3 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            let scrolled = place_of(&v, "Row number 20");
+            assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            settled(&v);
+            let fourth = place_of(&v, "Row number 20");
+            let notch = scrolled - fourth;
+            assert!(notch > 20., "a notch scrolls {notch}");
+            assert!((start - scrolled - 3. * notch).abs() < 1.5, "right to left {rtl}, failing {fails}: {start} then {scrolled}, a notch is {notch}, and the bar was {high} high");
+            if fails == 1 {
+                assert!(v.ui.get_failed_pictures(), "the bar to retry went with the room");
+            }
+            if fails == 2 {
+                // The pictures fail now, with the reader far below where the bar comes.
+                assert!(!v.ui.get_failed_pictures());
+                crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+                settled(&v);
+                assert!(v.ui.get_failed_pictures() && !v.ui.get_picture_room());
+                let failed = place_of(&v, "Row number 20");
+                assert!((failed - fourth).abs() < 1., "right to left {rtl}: the text was at {fourth} and is at {failed} when the pictures failed above it");
+            }
+            if fails > 0 {
+                // A second try brings them: the bar goes, and what is read stays.
+                crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+                settled(&v);
+                assert!(!v.ui.get_failed_pictures());
+                let retried = place_of(&v, "Row number 20");
+                assert!((retried - fourth).abs() < 1., "right to left {rtl}, failing {fails}: the text was at {fourth} and is at {retried} when the pictures came after all");
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+
+    // Seventeenth review.
+
+    /// Paints four frames, one at a time, and holds a row to where it was on
+    /// each of them: the first frame after a change is one the reader sees.
+    fn held(v: &View, label: &str, at: f32, what: &str) {
+        for frame in 1..=4 {
+            let now = place_of(v, label);
+            // Said apart: where the page is in the window, where the row is in the page, and how far the message is scrolled.
+            let (origin, items) = canvas(v);
+            let local = items.iter().find(|i| i.label == label).map(|i| i.y).unwrap_or(f32::NAN);
+            assert!(
+                (now - at).abs() < 1.,
+                "{what}: on frame {frame} after it, {label:?} is at {now} and was at {at}; the page is at {}, the row at {local} in it, the message is scrolled {} and {} of room is kept",
+                origin.y,
+                crate::pictures::mail::offset(),
+                v.ui.get_held_room()
+            );
+        }
+    }
+
+    /// Rows to read first, and the picture and the link under them, so that
+    /// a narrower pane wraps nothing above a row. Nothing in it is wider
+    /// than the narrowest pane: a page wider than its pane is shown
+    /// smaller, and every row of it moves then.
+    fn rows_over_a_spoof() -> String {
+        let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        format!(
+            r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><table>{rows}</table><p style="font-size:11px"><a href="https://{TARGET}/">{SHOWN}</a></p><img width="120" height="60" style="display:block" src="https://img.example.test/hero.png"></div>"#
+        )
+    }
+
+    /// The reader is far down the message. Bars above it come, go, change
+    /// for another and grow as the window narrows; the row being read is
+    /// where it was on every frame painted, the first one too.
+    #[test]
+    fn seventeenth_05_what_is_read_stays_on_every_frame_while_the_bars_above_it_change() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 30";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            // The sender's pictures are blocked and a link is warned of: a bar of several lines and two buttons.
+            v.store.picture_permission("a", &job.sender, Some(false)).unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked));
+            settled(&v);
+            let top = place_of(&v, ROW);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            for _ in 0..6 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            let at = place_of(&v, ROW);
+            assert!(top - at > 110., "right to left {rtl}: six notches scrolled {}", top - at);
+            let wide = v.ui.get_picture_bar_height();
+            // The window narrows past where the buttons go under the words, and widens again.
+            for (width, what) in [(1050, "narrowed to 1050"), (960, "narrowed to 960"), (870, "narrowed to 870"), (1200, "widened to 1200")] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                held(&v, ROW, at, &format!("right to left {rtl}, {what}"));
+                if width == 870 {
+                    let narrow = v.ui.get_picture_bar_height();
+                    assert!((narrow - wide).abs() > 1., "right to left {rtl}: the bar is {narrow} high at 870 and {wide} at 1200, and the test tests nothing");
+                }
+            }
+            // Another bar takes its place: the warning alone, which says less.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+            held(&v, ROW, at, &format!("right to left {rtl}, one bar for another"));
+            // The pictures are allowed and the bar goes.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (0, 0));
+            assert!(!v.ui.get_blocked_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar gone"));
+            // They cannot be fetched, and a bar comes to say so.
+            crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+            assert!(v.ui.get_failed_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, a bar come"));
+            // That bar too grows and shrinks with the window.
+            for width in [870, 1200] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide under the bar to retry"));
+            }
+            // A second try brings them, and it goes.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+            assert!(!v.ui.get_failed_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry gone"));
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The same at the top of the message, where the bars are in view and
+    /// nothing is scrolled to make up for them: the room of a bar is kept
+    /// when it goes, and the pane stays at its top, on every frame.
+    #[test]
+    fn seventeenth_05_the_top_of_a_message_stays_on_every_frame_while_its_bars_change() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 3";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            let said = v.ui.get_suspicious_picture_message().to_string();
+            let (bar, _) = bar_saying(&v, &said);
+            let (bar_top, high) = (bar.absolute_position().y, bar.size().height);
+            assert!(high > 33., "the warning is {high} high: it says one line, and the test tests nothing");
+            let at = place_of(&v, ROW);
+            // How far under the bar the page of the message begins: the bar and the
+            // message flow together while this holds, and the pane is at its top.
+            let under = canvas(&v).0.y - bar_top - high;
+            let local = at - canvas(&v).0.y;
+            // The window narrows and widens. The bar grows over the row, and the row is as far under it on every frame.
+            for width in [1050, 960, 870, 1200] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                // Where the bar and the row are on the first frame is where they are on every frame after it.
+                let mut first = None;
+                for frame in 1..=4 {
+                    let now = place_of(&v, ROW);
+                    let (bar, tall) = (bar.absolute_position().y, bar.size().height);
+                    let page = canvas(&v).0.y;
+                    assert!((page - bar - tall - under).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the message begins at {page} under a bar at {bar}, {tall} high, and began {under} under it");
+                    // Nothing in this message is wider than the pane: the row is where it was in its page.
+                    assert!((now - page - local).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the row is {} into its page and was {local}", now - page);
+                    assert_eq!(v.ui.get_held_room(), 0.);
+                    let (bar_was, tall_was, row_was) = *first.get_or_insert((bar, tall, now));
+                    assert!((bar - bar_was).abs() < 1. && (tall - tall_was).abs() < 1. && (now - row_was).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the bar is at {bar}, {tall} high, over a row at {now}; on the first frame they were at {bar_was}, {tall_was} and {row_was}");
+                }
+                // Back at the width it had, everything is where it was.
+                if width == 1200 {
+                    let (bar_was, tall_was, row_was) = first.unwrap();
+                    assert!((bar_was - bar_top).abs() < 1. && (tall_was - high).abs() < 1. && (row_was - at).abs() < 1., "right to left {rtl}: the bar is at {bar_was}, {tall_was} high, over a row at {row_was}, and they were at {bar_top}, {high} and {at}");
+                }
+            }
+            let at = place_of(&v, ROW);
+            // The pictures are allowed: the bar goes and its room is kept.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (0, 0));
+            assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning gone at the top"));
+            // They fail: the bar to retry stands in that room.
+            crate::pictures::render_failed_fixture(&mut v.w, &v.ui, &job);
+            assert!(v.ui.get_failed_pictures() && v.ui.get_picture_room());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry come at the top"));
+            let retry = bar_saying(&v, crate::i18n::tr("Some pictures couldn't be downloaded")).0.absolute_position().y;
+            assert!((retry - bar_top).abs() < 1., "right to left {rtl}: the bar to retry is at {retry} and the warning was at {bar_top}");
+            // A second try brings them.
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+            assert!(!v.ui.get_failed_pictures());
+            held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry gone at the top"));
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The widest window in which the warning is taller with its link named
+    /// than without: in one language that is a wide window, and in another,
+    /// whose words are shorter, a narrower one.
+    fn width_where_a_named_link_makes_the_warning_taller(html: &str, rtl: bool) -> u32 {
+        use crate::pictures::BlockReason;
+        use slint::ComponentHandle;
+        let mut seen = vec![];
+        for width in (870..=1200u32).rev().step_by(30) {
+            let mut v = reading(html, (width, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            settled(&v);
+            let tall = v.ui.get_picture_bar_height();
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            settled(&v);
+            let low = v.ui.get_picture_bar_height();
+            v.ui.hide().unwrap();
+            if tall - low > 5. {
+                return width;
+            }
+            seen.push((width, tall, low));
+        }
+        panic!("right to left {rtl}: the warning is as high with its link as without at every width, and the test tests nothing: {seen:?}");
+    }
+
+    /// The reader has scrolled a little: the heading is partly out of view
+    /// and the bar still in it. The warning grows, and the window narrows
+    /// and widens; the rows of the message stay on every frame.
+    #[test]
+    fn eighteenth_07_what_is_read_stays_when_a_bar_grows_and_the_pane_is_scrolled_only_a_little() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 12";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let wide = width_where_a_named_link_makes_the_warning_taller(&html, rtl);
+            let mut v = reading(&html, (wide, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            settled(&v);
+            let tall = v.ui.get_picture_bar_height();
+            // The warning that names no link says less, and is lower.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            let vague = v.ui.get_suspicious_picture_message().to_string();
+            let (bar, _) = bar_saying(&v, &vague);
+            let low = bar.size().height;
+            assert!(tall - low > 5., "right to left {rtl}: the warning is {tall} high with its link and {low} without, and the test tests nothing");
+            let top = place_of(&v, ROW);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            settled(&v);
+            let at = place_of(&v, ROW);
+            assert!(top - at > 5., "right to left {rtl}: a notch scrolled {}", top - at);
+            // The bar is still in view under the toolbar: the message has not reached the top of the pane.
+            let foot = bar.absolute_position().y + bar.size().height;
+            assert!(foot > 60., "right to left {rtl}: the bar ends at {foot}, out of view, and the test tests nothing");
+            // The warning names its link again, and grows.
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning grown under a pane scrolled a little"));
+            assert!((v.ui.get_picture_bar_height() - tall).abs() < 0.5);
+            // The window narrows, the bar grows again, and it widens.
+            for width in [960, 870, wide] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide under a pane scrolled a little"));
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+
+    // Nineteenth review.
+
+    /// A message whose page is wider than a narrow pane and is shown
+    /// smaller there: every row of it moves when the window narrows. What
+    /// is at the top of the pane is found again, and stays there.
+    #[test]
+    fn nineteenth_0c_what_is_at_the_top_of_the_pane_stays_when_the_page_is_shown_smaller() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(
+            r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><img width="560" height="40" style="display:block" src="https://img.example.test/wide.png"><table>{rows}</table></div>"#
+        );
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let v = reading(&html, (1500, 700));
+            dressed(&v, false, rtl);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            for _ in 0..6 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            // The first row at the top of the pane, in part or whole.
+            let offset = crate::pictures::mail::offset();
+            assert!(offset > 40., "right to left {rtl}: the message is scrolled {offset}, and the test tests nothing");
+            let (_, items) = canvas(&v);
+            let first = items
+                .iter()
+                .filter(|i| i.kind == 1 && i.label.starts_with("Row number") && i.y + i.h > offset)
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .expect("a row is at the top of the pane")
+                .clone();
+            let far = items.iter().find(|i| i.label == "Row number 60").unwrap().y;
+            let at = place_of(&v, &first.label);
+            let mut shrunk = false;
+            for width in [1100, 870, 1500] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                for frame in 1..=4 {
+                    let now = place_of(&v, &first.label);
+                    let (origin, items) = canvas(&v);
+                    let row = items.iter().find(|i| i.label == first.label).unwrap();
+                    // The point of the row that was at the top of the pane is kept: its own
+                    // top moves by no more than the row grew or shrank.
+                    assert!(
+                        (now - at).abs() <= first.h + 1.,
+                        "right to left {rtl}, {width} wide, frame {frame}: {:?} is at {now} and was at {at}; the page is at {}, the row at {} in it and was at {}, and the message is scrolled {}",
+                        first.label,
+                        origin.y,
+                        row.y,
+                        first.y,
+                        crate::pictures::mail::offset()
+                    );
+                }
+                let (_, items) = canvas(&v);
+                shrunk |= (items.iter().find(|i| i.label == "Row number 60").unwrap().y - far).abs() > 40.;
+            }
+            assert!(shrunk, "right to left {rtl}: the page was never shown smaller, and the test tests nothing");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A bar above the message shrinks by more than the pane is scrolled.
+    /// The pane stops at its top and the rest is kept as room over the
+    /// message, so that no row moves; the room goes as the reader scrolls on.
+    #[test]
+    fn nineteenth_23_a_bar_that_shrinks_by_more_than_is_scrolled_leaves_room_and_moves_nothing() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 12";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let wide = width_where_a_named_link_makes_the_warning_taller(&html, rtl);
+            let mut v = reading(&html, (wide, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            settled(&v);
+            let tall = v.ui.get_picture_bar_height();
+            let top = place_of(&v, ROW);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            // The least the wheel scrolls.
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -4. });
+            settled(&v);
+            let at = place_of(&v, ROW);
+            let scrolled = top - at;
+            assert!(scrolled > 0.5, "right to left {rtl}: the wheel scrolled {scrolled}");
+            assert_eq!(v.ui.get_held_room(), 0.);
+            // The warning that names no link says less, and is lower.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            held(&v, ROW, at, &format!("right to left {rtl}, a warning that shrank under a pane scrolled {scrolled}"));
+            let low = v.ui.get_picture_bar_height();
+            let (went, room) = (tall - low, v.ui.get_held_room());
+            assert!(went > 5., "right to left {rtl}: the warning is {tall} high with its link and {low} without, and the test tests nothing");
+            assert!((room - (went - scrolled).max(0.)).abs() < 1., "right to left {rtl}: {went} went from above a pane scrolled {scrolled}, and {room} is kept");
+            // It grows again: what is read stays, whatever room is kept.
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning grown again"));
+            // The reader scrolls on, and no room is kept once the pane is scrolled past it.
+            for _ in 0..3 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            settled(&v);
+            assert_eq!(v.ui.get_held_room(), 0., "right to left {rtl}");
+            let on = place_of(&v, ROW);
+            assert!(on < at - 20., "right to left {rtl}: the pane did not scroll on: {on} after {at}");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The reader is at the foot of the message. A bar far above grows and
+    /// shrinks; the last rows stay on every frame.
+    #[test]
+    fn nineteenth_23_the_foot_of_a_message_stays_while_a_bar_above_it_changes() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 58";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            settled(&v);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            // As far as the pane goes.
+            let mut last = f32::MAX;
+            for _ in 0..200 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+                settled(&v);
+                let now = place_of(&v, ROW);
+                if (last - now).abs() < 0.5 {
+                    break;
+                }
+                last = now;
+            }
+            let at = place_of(&v, ROW);
+            assert!(at < 700., "right to left {rtl}: the foot of the message is not in view: {ROW} is at {at}");
+            // The warning names its link, and grows; then it says less again.
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning grown over the foot of the message"));
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning shrunk over the foot of the message"));
+            assert_eq!(v.ui.get_held_room(), 0.);
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A message with a tag of more attributes than any tag has, short and
+    /// very long, opens in the pane with its words and none of the tag's.
+    #[test]
+    fn nineteenth_22_a_message_with_a_crowded_tag_opens_with_its_words() {
+        use slint::ComponentHandle;
+        for (many, what) in [(600usize, "a short message"), (100_000, "a message over the limit as it came")] {
+            let names: String = (0..many).map(|n| format!("zq{n} ")).collect();
+            let html = format!(
+                r#"<table {names}><tr><td style="padding:8px 0">Hello there</td></tr><tr><td {names} style="padding:8px 0">Second row</td></tr></table><img width="120" height="60" style="display:block" src="https://img.example.test/hero.png">"#
+            );
+            assert_eq!(html.len() > crate::pictures::HTML_LIMIT, many > 600);
+            for rtl in [false, true] {
+                let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+                let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+                let v = reading(&html, (1200, 700));
+                dressed(&v, false, rtl);
+                let (origin, items) = canvas(&v);
+                // Words with no line height of their own are runs of the second kind.
+                let said: Vec<&str> = items.iter().filter(|i| i.kind == 1 || i.kind == 2).map(|i| i.label.as_str()).collect();
+                assert_eq!(said, ["Hello there", "Second row"], "{what}, right to left {rtl}");
+                // The first words are near the top of the page, and not under a tag written out.
+                let first = items.iter().find(|i| i.label == "Hello there").unwrap();
+                assert!(first.y < 60. && origin.y + first.y < 600., "{what}, right to left {rtl}: the first words are at {} in the page", first.y);
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+
+    /// How many pixels of the page are white or nearly white in the window
+    /// as it is painted now, and how many pixels of the page there are.
+    /// Surfaces are what is asked about. A picture of the message is the
+    /// author's artwork, and so is a picture behind a box where it covers
+    /// the box: those places are left out of both counts. A picture that
+    /// stands in a part of its box leaves the rest of the box to be seen,
+    /// and that is counted. So is the room of every run of words: white
+    /// letters are the author's ink, but a run that is white over more
+    /// than two fifths of its room stands on a white surface, and then its
+    /// white is counted.
+    fn white_in_page(v: &View) -> (usize, usize) {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        slint::platform::update_timers_and_animations();
+        let shot = v.ui.window().take_snapshot().unwrap();
+        let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
+        let (at, size) = (canvas.absolute_position(), canvas.size());
+        let row = v.ui.get_body_blocks().row_data(0).unwrap();
+        let shown = crate::pictures::mail::items(&row);
+        let room = |i: &crate::MailItem| [at.x + i.x - 1., at.y + i.y - 1., i.w + 2., i.h + 2.];
+        let artwork: Vec<[f32; 4]> = shown
+            .iter()
+            .filter(|i| i.kind == 3 || i.kind == 0 && i.backdrop.size().width > 0 && (i.fit == 1 || i.fit == 3 || i.fit == 0 && i.repeat == 0))
+            .map(room)
+            .collect();
+        let words: Vec<[f32; 4]> = shown.iter().filter(|i| i.kind != 0 && i.kind != 3).map(room).collect();
+        // The white pixels and all pixels of each run of words.
+        let mut written = vec![(0usize, 0usize); words.len()];
+        let holds = |r: &[f32; 4], x: f32, y: f32| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3];
+        let width = shot.width() as usize;
+        let (mut white, mut all) = (0, 0);
+        for (n, px) in shot.as_bytes().chunks_exact(4).enumerate() {
+            let (x, y) = ((n % width) as f32, (n / width) as f32);
+            if !(x >= at.x && x < at.x + size.width && y >= at.y && y < at.y + size.height) || artwork.iter().any(|r| holds(r, x, y)) {
+                continue;
+            }
+            let is_white = px[..3].iter().all(|c| *c >= 0xf0);
+            all += 1;
+            match words.iter().position(|r| holds(r, x, y)) {
+                Some(run) => {
+                    written[run].1 += 1;
+                    written[run].0 += usize::from(is_white);
+                }
+                None => white += usize::from(is_white),
+            }
+        }
+        for (light, room) in written {
+            if light * 5 > room * 2 {
+                white += light;
+            }
+        }
+        (white, all)
+    }
+
+    /// A picture that covers its box is cut as its position says: from
+    /// the top it keeps its top, from the middle its middle. The artwork
+    /// is green at its top, red under that and blue from half way down,
+    /// and the pixels of the window say which part is shown.
+    #[test]
+    fn twenty_first_07_a_picture_that_covers_its_box_is_placed_as_its_position_says() {
+        use slint::ComponentHandle;
+        let art = image::RgbaImage::from_fn(100, 400, |_, y| {
+            image::Rgba(if y < 40 {
+                [0, 200, 0, 255]
+            } else if y < 200 {
+                [200, 0, 0, 255]
+            } else {
+                [0, 0, 200, 255]
+            })
+        });
+        for (position, place, wanted) in [("top", 2, ("green", "green")), ("center", 1, ("red", "blue")), ("left top", 0, ("green", "green"))] {
+            let html = format!(
+                r##"<table width="300" cellpadding="0" cellspacing="0"><tr><td width="300" height="100" bgcolor="#222222" style="width:300px;height:100px;background-image:url(https://img.example.test/art.png);background-size:cover;background-position:{position}">&nbsp;</td></tr></table>"##
+            );
+            let mut v = reading(&html, (1500, 800));
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_painted_fixture(&mut v.w, &v.ui, &job, &art);
+            settled(&v);
+            let (origin, items) = canvas(&v);
+            let boxed = items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0).unwrap_or_else(|| panic!("{position}: the box has its picture"));
+            assert_eq!((boxed.fit, boxed.place), (1, place), "{position}");
+            assert!((boxed.w - 300.).abs() <= 1. && (boxed.h - 100.).abs() <= 1., "{position}: the box is {}x{}", boxed.w, boxed.h);
+            let shot = v.ui.window().take_snapshot().unwrap();
+            let colour = |down: f32| {
+                let (x, y) = ((origin.x + boxed.x + boxed.w / 2.) as usize, (origin.y + boxed.y + boxed.h * down) as usize);
+                let px = &shot.as_bytes()[(y * shot.width() as usize + x) * 4..][..3];
+                match (px[0], px[1], px[2]) {
+                    (r, g, b) if g > 140 && r < 90 && b < 90 => "green",
+                    (r, g, b) if r > 140 && g < 90 && b < 90 => "red",
+                    (r, g, b) if b > 140 && r < 90 && g < 90 => "blue",
+                    _ => "something else",
+                }
+            };
+            assert_eq!((colour(0.25), colour(0.75)), wanted, "{position}: the upper and the lower half of the box");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A picture behind a box that is drawn once, at its own size, stands
+    /// where its position says, each way for itself. The artwork is a red
+    /// strip of 60 by 30 in a box of 300 by 100: the pixels of the window
+    /// say where it is, and that it is not where it would be the other
+    /// way round.
+    #[test]
+    fn twenty_second_h_a_picture_drawn_once_stands_where_its_position_says() {
+        use slint::ComponentHandle;
+        let art = image::RgbaImage::from_pixel(60, 30, image::Rgba([200, 0, 0, 255]));
+        for (position, across, down) in [
+            ("left top", 0., 0.),
+            ("center top", 0.5, 0.),
+            ("right top", 1., 0.),
+            ("left center", 0., 0.5),
+            ("center center", 0.5, 0.5),
+            ("right center", 1., 0.5),
+            ("left bottom", 0., 1.),
+            ("center bottom", 0.5, 1.),
+            ("right bottom", 1., 1.),
+            ("50% 100%", 0.5, 1.),
+            ("bottom", 0.5, 1.),
+            ("right", 1., 0.5),
+        ] {
+            let html = format!(
+                r##"<table width="300" cellpadding="0" cellspacing="0"><tr><td width="300" height="100" bgcolor="#222222" style="width:300px;height:100px;background-image:url(https://img.example.test/art.png);background-repeat:no-repeat;background-position:{position}">&nbsp;</td></tr></table>"##
+            );
+            let mut v = reading(&html, (1500, 800));
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_painted_fixture(&mut v.w, &v.ui, &job, &art);
+            settled(&v);
+            let (origin, items) = canvas(&v);
+            let boxed = items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0).unwrap_or_else(|| panic!("{position}: the box has its picture"));
+            assert!((boxed.w - 300.).abs() <= 1. && (boxed.h - 100.).abs() <= 1., "{position}: the box is {}x{}", boxed.w, boxed.h);
+            assert_eq!((boxed.place_x, boxed.place_y), (across, down), "{position}");
+            let shot = v.ui.window().take_snapshot().unwrap();
+            let red = |across: f32, down: f32| {
+                let (x, y) = ((origin.x + boxed.x + (boxed.w - 60.) * across + 30.) as usize, (origin.y + boxed.y + (boxed.h - 30.) * down + 15.) as usize);
+                let px = &shot.as_bytes()[(y * shot.width() as usize + x) * 4..][..3];
+                px[0] > 140 && px[1] < 90 && px[2] < 90
+            };
+            assert!(red(across, down), "{position}: the picture is not where its position says");
+            for (other_across, other_down) in [(1. - across, down), (across, 1. - down), (1. - across, 1. - down)] {
+                if (other_across, other_down) != (across, down) {
+                    assert!(!red(other_across, other_down), "{position}: the picture is also at {other_across} across and {other_down} down");
+                }
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A white hero with a picture behind it that stands whole at its far
+    /// end, opened in the dark theme: the picture is where its position
+    /// says, and nothing of the hero around it is white, on the frame the
+    /// picture comes in and after.
+    #[test]
+    fn twenty_second_p3_the_surface_around_a_picture_that_stands_in_a_part_of_its_box_is_dark() {
+        use slint::ComponentHandle;
+        let html = r##"<html><body bgcolor="#ffffff" style="margin:0"><table width="600" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="600" height="200" valign="top" style="width:600px;height:200px;background-image:url(https://img.example.test/mark.png);background-size:contain;background-repeat:no-repeat;background-position:right center;color:#000000;font-family:Arial,sans-serif;font-size:16px;line-height:24px">Words over art</td></tr></table></body></html>"##;
+        let art = image::RgbaImage::from_pixel(50, 50, image::Rgba([200, 0, 0, 255]));
+        let mut v = reading(html, (1500, 800));
+        v.ui.set_dark(true);
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_painted_fixture(&mut v.w, &v.ui, &job, &art);
+        for frame in ["the frame the picture comes in", "settled"] {
+            let (white, all) = white_in_page(&v);
+            assert!(all > 20_000, "{frame}: the page is on screen, {all} pixels of it");
+            assert_eq!(white, 0, "{frame}: {white} of {all} pixels are white");
+            let (origin, items) = canvas(&v);
+            let hero = items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0).expect("the hero has its picture");
+            assert!((hero.w - 600.).abs() <= 1. && (hero.h - 200.).abs() <= 1., "{frame}: the hero is {}x{}", hero.w, hero.h);
+            let shot = v.ui.window().take_snapshot().unwrap();
+            let at = |across: f32| {
+                let (x, y) = ((origin.x + hero.x + across) as usize, (origin.y + hero.y + hero.h / 2.) as usize);
+                let px = &shot.as_bytes()[(y * shot.width() as usize + x) * 4..][..3];
+                (px[0], px[1], px[2])
+            };
+            // The picture is as high as the hero, 200 by 200, at its right end.
+            let (r, g, b) = at(500.);
+            assert!(r > 140 && g < 90 && b < 90, "{frame}: the picture is not at the right end: {r},{g},{b}");
+            let (r, g, b) = at(300.);
+            assert!(r < 90 && g < 90 && b < 90, "{frame}: the middle of the hero is {r},{g},{b}");
+            // The words are light on the dark surface that shows.
+            let words = items.iter().find(|i| (i.kind == 1 || i.kind == 2) && i.label.contains("Words over art")).expect("the words are on the page");
+            let ink = words.adapted.as_argb_encoded() & 0xffffff;
+            assert!(crate::pictures::mail::tree::contrast(ink, crate::pictures::mail::tree::DARK_PAPER) >= 4.5, "{frame}: the words are #{ink:06x}");
+            settled(&v);
+        }
+        v.ui.hide().unwrap();
+    }
+
+    /// The bar about colours says one thing while the message is adapted
+    /// and another while it is not, and its button is called differently.
+    /// It is as high and its button as wide in both, at every width, so
+    /// turning the colours back and forth moves no row on any frame. Junk
+    /// has the bar as well.
+    #[test]
+    fn twenty_first_08_turning_the_colours_back_moves_nothing_at_any_width() {
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=60).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = format!(r##"<div style="background:#ffffff;color:#222222;font-family:Arial;font-size:16px;line-height:22px;padding:16px"><table>{rows}</table></div>"##);
+        const ROW: &str = "Row number 12";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let adapted = crate::i18n::tr("Colors were adapted to the dark theme.").to_string();
+            let original = crate::i18n::tr("This message is shown in its original colors.").to_string();
+            for width in [1200u32, 1050, 960, 870] {
+                let v = reading(&html, (width, 700));
+                dressed(&v, true, rtl);
+                assert!(v.ui.get_mail_adaptable(), "right to left {rtl}, {width} wide: the page says it is adapted");
+                let (origin, items) = canvas(&v);
+                let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+                let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+                settled(&v);
+                let at = place_of(&v, ROW);
+                let (bar, links) = bar_saying(&v, &adapted);
+                assert_eq!(links.len(), 1, "right to left {rtl}, {width} wide");
+                let (high, wide) = (bar.size().height, links[0].size().width);
+                // The sender's colours, and back.
+                v.ui.set_mail_original(true);
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide, the sender's colours asked for"));
+                let (bar, links) = bar_saying(&v, &original);
+                assert_eq!(links.len(), 1, "right to left {rtl}, {width} wide");
+                assert!(
+                    (bar.size().height - high).abs() < 0.5 && (links[0].size().width - wide).abs() < 0.5,
+                    "right to left {rtl}, {width} wide: the bar was {high} high with a button {wide} wide, and is {} with one {}",
+                    bar.size().height,
+                    links[0].size().width
+                );
+                v.ui.set_mail_original(false);
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide, adapted again"));
+                // Junk is adapted too, and offers its own colours as well.
+                v.ui.set_junk_message(true);
+                settled(&v);
+                let (_, links) = bar_saying(&v, &adapted);
+                assert_eq!(links.len(), 1, "right to left {rtl}, {width} wide: junk has the bar");
+                v.ui.hide().unwrap();
+            }
+        }
+    }
+
+    /// Room kept over a message, for a bar of its that shrank, went with
+    /// the reader into the next message of the same conversation and
+    /// stood there as a gap over it.
+    #[test]
+    fn twenty_first_09_room_kept_over_one_message_is_not_kept_over_the_next_in_its_conversation() {
+        let mut v = View::new(true, &[
+            ("m2", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<m2@x>", "")),
+            ("m3", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<m3@x>", "<m2@x>")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        v.w.pick(2, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        v.w.thread_pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        assert!(v.ui.get_thread_focus() >= 0, "the message is read inside its conversation");
+        // A bar over it shrank by more than the pane was scrolled.
+        v.ui.set_held_room(37.);
+        // The same message picked in the list again is still the one read.
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        v.ui.set_held_room(37.);
+        // Another message of the conversation has none of it.
+        v.w.thread_pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m2");
+        assert_eq!(v.ui.get_held_room(), 0., "the room of the last message is over this one");
+    }
+
+    /// A newsletter made for a white page, in the dark theme: no surface
+    /// of it is left white, from the first frame the theme is painted in.
+    /// The reader can have the sender's colours back for this message, on
+    /// a bar that keeps its height, and can turn the adapting off for all.
+    /// In the light theme the message is as its sender made it, and a
+    /// message made for a dark page is left alone in both.
+    #[test]
+    fn twentieth_08_the_dark_theme_leaves_no_surface_of_a_light_message_white() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        const ADAPTED: &str = "Colors were adapted to the dark theme.";
+        const ORIGINAL: &str = "This message is shown in its original colors.";
+        let bars = |v: &View, says: &str| ElementHandle::find_by_accessible_label(&v.ui, says).count();
+        let v = reading(crate::pictures::mail::SOCIAL, (1200, 900));
+        crate::i18n::apply_ui_lang(&v.ui);
+        // The light theme: a white page, and nothing said about colours.
+        let (white, all) = white_in_page(&v);
+        assert!(all > 20_000 && white * 2 > all, "light theme: {white} of {all} pixels of the page are white");
+        assert!(v.ui.get_mail_adaptable(), "the page says that the dark theme would change it");
+        assert_eq!(bars(&v, ADAPTED), 0, "the light theme has no bar about colours");
+        // The dark theme: the first frame it is painted in has no white.
+        v.ui.set_dark(true);
+        let (white, all) = white_in_page(&v);
+        assert_eq!(white, 0, "dark theme, first frame: {white} of {all} pixels of the page are white");
+        settled(&v);
+        assert_eq!(white_in_page(&v).0, 0, "dark theme, settled");
+        // The bar that says so is small, and gives the colours back.
+        let (bar, links) = bar_saying(&v, ADAPTED);
+        let high = bar.size().height;
+        assert!(high <= 36., "the bar is {high} high");
+        assert_eq!(links.len(), 1, "one button is on the bar");
+        assert_eq!(links[0].accessible_label().unwrap_or_default().as_str(), "Show this message in the colors its sender chose");
+        links[0].invoke_accessible_default_action();
+        settled(&v);
+        assert!(v.ui.get_mail_original());
+        let (white, all) = white_in_page(&v);
+        assert!(white * 2 > all, "original colours: {white} of {all} pixels of the page are white");
+        let (bar, links) = bar_saying(&v, ORIGINAL);
+        assert!((bar.size().height - high).abs() < 0.5, "the bar was {high} high and is {}", bar.size().height);
+        assert_eq!(links.len(), 1);
+        links[0].invoke_accessible_default_action();
+        settled(&v);
+        assert!(!v.ui.get_mail_original());
+        assert_eq!(white_in_page(&v).0, 0, "adapted again");
+        // Turned off in the settings: every message keeps its colours, and no bar offers them.
+        v.ui.set_adapt_mail(false);
+        settled(&v);
+        let (white, all) = white_in_page(&v);
+        assert!(white * 2 > all, "adapting is off: {white} of {all} pixels of the page are white");
+        assert_eq!(bars(&v, ADAPTED) + bars(&v, ORIGINAL), 0, "no bar when adapting is off");
+        v.ui.set_adapt_mail(true);
+        settled(&v);
+        assert_eq!(white_in_page(&v).0, 0);
+        // Back in the light theme it is white again.
+        v.ui.set_dark(false);
+        settled(&v);
+        let (white, all) = white_in_page(&v);
+        assert!(white * 2 > all, "light theme again: {white} of {all}");
+        v.ui.hide().unwrap();
+        // A message made for a dark page: nothing to adapt, and no bar.
+        let v = reading(crate::pictures::mail::GAMES, (1200, 900));
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.set_dark(true);
+        settled(&v);
+        assert!(!v.ui.get_mail_adaptable(), "a dark message is left as it is");
+        assert_eq!(bars(&v, ADAPTED) + bars(&v, ORIGINAL), 0);
+        let (white, _) = white_in_page(&v);
+        assert_eq!(white, 0, "a dark message has no white surface");
+        v.ui.hide().unwrap();
+    }
+
+    /// A message opened while the dark theme is already on: the first
+    /// frame it is painted in has no white surface, and the bar that
+    /// offers its own colours is there with it.
+    #[test]
+    fn twenty_first_p3_a_message_opened_in_the_dark_theme_is_dark_on_its_first_frame() {
+        use slint::ComponentHandle;
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        // The newer one opens first; the newsletter is the older.
+        let plain = message("Lunch", "Ann", "2026-12-10T09:00:00Z", "<p@x>", "");
+        let mut letter = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<n@x>", "");
+        let safe = crate::provider::mime::safe_html(crate::pictures::mail::SOCIAL);
+        letter["body"]["content"] = json!(crate::rich::plain(&safe));
+        letter["html"] = json!(safe);
+        letter["pictureHtml"] = json!(crate::provider::mime::picture_html(crate::pictures::mail::SOCIAL));
+        let mut v = View::new(false, &[("p", plain), ("n", letter)]);
+        let row = v.rows().iter().position(|id| id == "n").expect("the newsletter is in the list");
+        assert_ne!(v.w.selected_id, "n", "the plain message is the one open");
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 900));
+        v.ui.show().unwrap();
+        v.ui.set_dark(true);
+        settled(&v);
+        assert!(!v.ui.get_mail_adaptable(), "nothing of a plain message is adapted");
+        // The newsletter is opened, and painted for the first time.
+        v.w.pick(row, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job = v.picture_job.take().expect("the newsletter reaches the picture worker");
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        assert!(v.ui.get_mail_adaptable() && !v.ui.get_mail_original());
+        let (white, all) = white_in_page(&v);
+        assert!(all > 20_000, "the page is on screen: {all} pixels of it");
+        assert_eq!(white, 0, "the first frame of a message opened in the dark theme: {white} of {all} pixels are white");
+        let (bar, links) = bar_saying(&v, "Colors were adapted to the dark theme.");
+        assert!(bar.size().height <= 36. && links.len() == 1);
+        assert_eq!(white_in_page(&v).0, 0, "settled");
+        v.ui.hide().unwrap();
+    }
+
+    /// A message too long for its links to be read says that, and not that
+    /// it may be suspicious. No message of that length reaches the picture
+    /// check from the reader today, so the bar is set as the check would.
+    #[test]
+    fn fourteenth_08_a_message_too_long_to_check_says_so_on_its_bar() {
+        use crate::pictures::{BlockReason, WarningDetail};
+        use slint::ComponentHandle;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let v = reading(&SPOOF.replace("ROWS", ""), (1200, 800));
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.ui.set_blocked_pictures(true);
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            let vague = v.ui.get_suspicious_picture_message().to_string();
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked));
+            assert_eq!(v.ui.get_picture_warning().kind, "unchecked");
+            let said = v.ui.get_suspicious_picture_message().to_string();
+            assert!(!said.is_empty() && said != vague, "{said:?}");
+            if lang == crate::i18n::Lang::En {
+                assert_eq!(said, "Pictures blocked. This message is too long for all its links to be checked.");
+            } else {
+                assert!(!said.is_ascii(), "the bar is not translated: {said:?}");
+            }
+            let (bar, links) = bar_saying(&v, &said);
+            assert!(bar.size().height >= 30. && links.len() == 1);
             v.ui.hide().unwrap();
         }
     }
@@ -22682,11 +25599,14 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         // Only the reader answer has run. No permission lookup or decode yet.
         let text = v.ui.get_body_blocks();
         assert_eq!(text.row_count(), 1);
-        assert_eq!(text.row_data(0).unwrap().cells.row_data(0).unwrap().label, "Headline");
+        assert_eq!(crate::pictures::mail::texts(&text.row_data(0).unwrap())[0].label, "Headline");
         let job = v.picture_job.take().unwrap();
         crate::pictures::render_granted_fixture(&mut v.w, &v.ui, job);
         let with_image = v.ui.get_body_blocks();
-        assert_eq!(with_image.row_count(), 2);
+        assert_eq!(with_image.row_count(), 1);
+        let shown = crate::pictures::mail::items(&with_image.row_data(0).unwrap());
+        assert!(shown.iter().any(|i| i.kind == 3 && i.picture.size().width > 0), "the picture joined the page");
+        assert!(shown.iter().any(|i| i.label == "Headline"));
         v.w.refresh(&v.ui).unwrap();
         assert!(v.run(Lane::List) && v.run(Lane::Detail));
         assert!(v.ui.get_body_blocks() == with_image, "no interim repaint during refresh");
@@ -22701,9 +25621,31 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
+    fn the_picture_banner_arrives_with_the_message() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<table><tr><td>Headline</td></tr></table><img src="https://example.test/hero">"#;
+        mail["html"] = json!(crate::provider::mime::safe_html(html));
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        // Nothing asks before downloading: no banner, and none is invented.
+        assert!(!v.ui.get_blocked_pictures());
+        v.store.set_ask_before_pictures(true).unwrap();
+        v.w.open_row(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Only the reader has answered. The picture worker has not run, and
+        // the banner is already there with the text: the page will not move.
+        assert!(v.picture_job.is_some());
+        assert!(v.ui.get_blocked_pictures());
+        assert_eq!(v.ui.get_picture_block_reason(), "privacy");
+        assert_eq!(v.ui.get_picture_sender().as_str(), crate::bidi::safe_address("studio@x.test"));
+        assert_eq!(v.ui.get_body_blocks().row_count(), 1);
+    }
+
+    #[test]
     fn large_table_with_only_a_blocked_pixel_keeps_rich_or_paged_text() {
+        // More runs of text than the layout takes on.
         let row = format!("<tr>{}</tr>", "<td>Price</td>".repeat(4));
-        let html = format!(r#"<table>{}</table><img src="https://example.test/pixel">"#, row.repeat(70));
+        let html = format!(r#"<table>{}</table><img src="https://example.test/pixel">"#, row.repeat(140));
         for rich in [true, false] {
             let mut mail = message("Table", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
             mail["body"]["content"] = json!("x".repeat(9000));

@@ -42,12 +42,50 @@ export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: s
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
-export struct BodyCell {
-    text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool,
-    align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
-    pad-x:int, pad-y:int, image-width:float, share:float,
+// One positioned piece of a laid out message. Rust computes every
+// rectangle. Nothing here decides where anything goes.
+// kind: 0 painted box, 1 plain text, 2 rich text, 3 picture, 5 the underline
+// of one line of a link, 6 a link inside rich text, for a screen reader.
+export struct MailItem {
+    kind:int, x:float, y:float, w:float, h:float,
+    background:color, radius:float, border:float, stroke:color, backdrop:image, repeat:int,
+    text:styled-text, label:string, link:string, family:string, size:float, weight:int,
+    italic:bool, tracking:float, factor:float, nowrap:bool, charwrap:bool, align:int,
+    light:color, dark:color, authored:bool, link-light:color, link-dark:color, picture:image, failed:bool,
+    // What the dark theme paints when it adapts the message: its surfaces,
+    // its lines and its text. They come with the page, so the first frame
+    // is already in the colours the reader is to see.
+    background-dark:color, stroke-dark:color, adapted:color, link-adapted:color,
+    // A gradient: 0 none, then the side it runs to: 1 down, 2 right, 3 up, 4 left.
+    sweep:int, shade-a:color, shade-b:color, shade-a-dark:color, shade-b-dark:color,
+    // The picture behind a box: 0 at its own size, 1 covering the box, 2
+    // whole inside it, 3 stretched; 0 from the top left corner, 1 in the
+    // middle, 2 in the middle of the top edge.
+    fit:int, place:int,
+    // Where it sits, each way for itself: the share of the room left over
+    // that is before it, and how many pixels further on it is moved.
+    place-x:float, place-y:float, nudge-x:float, nudge-y:float,
+    // The text stands on a surface the author painted: a link of junk
+    // mail is dimmed so that it can be read on it, in each theme.
+    surfaced:bool, junk-light:color, junk-dark:color, junk-adapted:color,
+    // A surface behind a dimmed link on a sweep of colours: painted for
+    // junk mail only.
+    junk-veil:bool,
+    // The share a page wider than the pane is shown at. Nought: all of it.
+    backdrop-scale:float,
 }
-export struct BodyBlock { gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
+// `adapted`: something in the page is another colour when the dark theme adapts it.
+// `covered-shown`, `covered-target`: at the width the pane has, something
+// painted lies over a link that shows one site and leads to another.
+export struct MailPage { items:[MailItem], height:float, adapted:bool, covered-shown:string, covered-target:string }
+// One line of selected text, and what is under the pointer.
+export struct MailMark { x:float, y:float, w:float, h:float }
+// What is shown for the link: `host` is the host it leads to, as a browser
+// resolves it, and `tip` its address, with the middle left out when long.
+export struct MailUnder { link:string, host:string, tip:string, text:bool }
+// A laid out message is one block with a page. Other blocks are plain
+// text or a picture, stacked.
+export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -196,14 +234,21 @@ component Section inherits VerticalLayout {
 component Tooltip inherits Rectangle {
     in property <length> bounds-width; in property <length> bounds-height;
     visible: Tips.message != "";
-    width: min(bounds-width - 8px, caption.preferred-width + 20px);
+    // The lead takes the room it needs first, up to the whole tip: it is
+    // the host a link leads to, and its end says whose it is. Only the
+    // message is cut short.
+    property <length> lead-width: Tips.lead == "" ? 0px : min(lead-whole.preferred-width, 432px, max(0px, bounds-width - 36px)) + 8px;
+    width: min(bounds-width - 8px, 460px, self.lead-width + caption.preferred-width + 20px);
     height: 30px;
     x: clamp(Tips.center - self.width / 2, 4px, bounds-width - self.width - 4px);
     y: clamp(Tips.bottom + self.height + 10px <= bounds-height ? Tips.bottom + 6px : Tips.top - self.height - 6px,
              4px, bounds-height - self.height - 4px);
     background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 5px;
     drop-shadow-color: #0003; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
-    caption := Label { text: Tips.message; width: parent.width - 20px; font-size: 12px; }
+    // The host at the width it asks for, never painted: what the lead is held to.
+    lead-whole := Text { x: 10px; text: Tips.lead; width: self.preferred-width; font-size: 12px; font-weight: 600; opacity: 0; accessible-role: none; }
+    lead := Label { x: 10px; text: Tips.lead; width: max(0px, root.lead-width - 8px); font-size: 12px; font-weight: 600; horizontal-alignment: left; }
+    caption := Label { x: 10px + root.lead-width; text: Tips.message; width: max(0px, parent.width - 20px - root.lead-width); font-size: 12px; horizontal-alignment: left; }
 }
 // Measure with the visible button's typeface and spacing. Keeping the prefix
 // independent of the window width avoids layout feedback when labels collapse.
@@ -235,6 +280,9 @@ component MenuRow inherits Rectangle {
     height: 32px; border-radius: 4px;
     callback hover;
     background: active ? Colors.hover : transparent;
+    // The fill alone is faint. The outline is in the accent colour, which
+    // stands out from the menu and from the fill in both themes.
+    border-width: active ? 2px : 0px; border-color: Colors.accent;
     accessible-role: list-item; accessible-label: text;
     accessible-checkable: checkable; accessible-checked: checked;
     accessible-action-default => { root.trigger(); }
@@ -306,7 +354,7 @@ component RibbonMenu inherits FocusScope {
     }
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: min(root.top, parent.height - self.height - 6px);
+        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: clamp(root.top, 6px, max(6px, parent.height - self.height - 6px));
         width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
         background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
         drop-shadow-blur: 12px; drop-shadow-color: #0003;
@@ -695,6 +743,252 @@ component RuleGrip inherits FocusScope {
         }
     }
 }
+// A message laid out by Rust: every item is painted where the layout put it.
+// Nothing painted here takes the pointer or the keyboard. One area over the
+// page tells Rust where the pointer is, and Rust knows what is there: which
+// link, and which character of the one selection the message has.
+component MailCanvas inherits Rectangle {
+    in property <MailPage> page;
+    in property <[MailMark]> marks;
+    // The link the keyboard is on.
+    in property <MailMark> ring;
+    in property <bool> ringed;
+    in property <bool> junk-message;
+    // The message is shown in the colours its sender chose, in any theme.
+    in property <bool> original;
+    // The dark theme paints the message in the colours made for it.
+    property <bool> adapt: Colors.dark && !root.original;
+    // A link of junk mail is not followed and is painted dimmed. On the
+    // pane that is the pane's own dimmed colour; on a surface the author
+    // painted it is one that can be read there.
+    pure function dimmed(item: MailItem) -> color {
+        return !item.surfaced ? Colors.muted : root.adapt ? item.junk-adapted : Colors.dark ? item.junk-dark : item.junk-light;
+    }
+    callback open-link(string);
+    callback resized(length);
+    // Where the page is in the window, so that what is being read can be
+    // kept in place when the page above it changes.
+    callback moved(length);
+    // The pointer, in the page's own coordinates.
+    callback pressed(length, length, bool);
+    callback dragged(length, length);
+    callback released(length, length) -> string;
+    callback under(length, length) -> MailUnder;
+    callback menu(length, length);
+    property <MailUnder> hover;
+    property <string> target;
+    property <bool> tipped;
+    // The pointer's tip is gone: one it covered may be shown again.
+    callback untipped();
+    min-width:0px;
+    height:page.height * 1px;
+    clip:true;
+    init => { root.resized(self.width); if (self.absolute-position.y > 0) { root.moved(self.absolute-position.y); } }
+    changed width => { root.resized(self.width); }
+    // What was under the pointer is not once the page moves under it, or
+    // is another page.
+    changed absolute-position => { root.moved(self.absolute-position.y); root.unpoint(); }
+    // Another page under a pointer that has not moved: what is under it
+    // now is asked again, and its tip stays the pointer's if it is a link.
+    changed page => { root.repoint(); }
+    // What is under the pointer is always asked again. Its tip is put
+    // again unless the keyboard has the tip, or the badge of a verified
+    // sender has it or is about to: a new page does not take it from them.
+    // The pointer takes it when it moves.
+    function repoint() {
+        if (!hit.has-hover || hit.pressed) {
+            root.unpoint();
+        } else if ((Tips.owner != 0 && Tips.owner != 1) || Tips.badge-kind != 0) {
+            // Another has the tip. What is under the pointer is still known.
+            root.untip();
+            root.hover = root.under(hit.mouse-x, hit.mouse-y);
+        } else {
+            root.point();
+        }
+    }
+    function unpoint() { root.untip(); root.hover = { link: "", host: "", tip: "", text: false }; }
+    // Only the pointer's own tip is taken away, not one put up since:
+    // by whose it is, not by what it says.
+    function untip() {
+        if (root.tipped) {
+            root.tipped = false;
+            if (Tips.owner == 1) { Tips.dismiss(); }
+            root.untipped();
+        }
+    }
+    // Where a link leads is shown as soon as the pointer is on it, before any click.
+    function point() {
+        root.hover = root.under(hit.mouse-x, hit.mouse-y);
+        if (root.hover.link == "") {
+            root.untip();
+        } else if (!root.tipped || Tips.owner != 1 || Tips.message != root.hover.tip || Tips.lead != root.hover.host) {
+            Tips.dismiss();
+            Tips.center = self.absolute-position.x + hit.mouse-x;
+            Tips.top = self.absolute-position.y + hit.mouse-y - 6px;
+            Tips.bottom = Tips.top + 26px;
+            Tips.lead = root.hover.host;
+            Tips.message = root.hover.tip;
+            Tips.owner = 1;
+            root.tipped = true;
+        }
+    }
+    for item in page.items: Rectangle {
+        x:item.x * 1px; y:item.y * 1px; width:item.w * 1px; height:item.h * 1px;
+        if item.kind == 0: Rectangle {
+            background:(item.junk-veil && !root.junk-message) ? #00000000 : (root.adapt ? item.background-dark : item.background);
+            border-radius:item.radius * 1px;
+            border-width:item.border * 1px; border-color:root.adapt ? item.stroke-dark : item.stroke;
+            clip:item.backdrop.width > 0 || (item.radius > 0 && item.sweep > 0);
+            if item.sweep > 0: Rectangle {
+                property <color> a: root.adapt ? item.shade-a-dark : item.shade-a;
+                property <color> b: root.adapt ? item.shade-b-dark : item.shade-b;
+                width:parent.width; height:parent.height;
+                background:item.sweep == 1 ? @linear-gradient(180deg, self.a 0%, self.b 100%)
+                    : item.sweep == 2 ? @linear-gradient(90deg, self.a 0%, self.b 100%)
+                    : item.sweep == 3 ? @linear-gradient(0deg, self.a 0%, self.b 100%)
+                    : @linear-gradient(270deg, self.a 0%, self.b 100%);
+            }
+            // Laid side by side. The way it is not repeated in, it stands
+            // at the start, the middle or the end, whichever is nearest
+            // to what its position says.
+            if item.backdrop.width > 0 && item.fit == 0 && item.repeat != 3: Image {
+                source:item.backdrop; width:parent.width; height:parent.height;
+                horizontal-tiling:item.repeat == 0 || item.repeat == 1 ? repeat : none;
+                vertical-tiling:item.repeat == 0 || item.repeat == 2 ? repeat : none;
+                image-fit:preserve;
+                horizontal-alignment:item.repeat != 2 || item.place-x < 0.25 ? left : item.place-x > 0.75 ? right : center;
+                vertical-alignment:item.repeat != 1 || item.place-y < 0.25 ? top : item.place-y > 0.75 ? bottom : center;
+            }
+            // Once, at its own size or as large as fits whole in the box:
+            // it stands where its position says, each way for itself, by
+            // the share of the room left over and the pixels after that.
+            if item.backdrop.width > 0 && (item.fit == 2 || (item.fit == 0 && item.repeat == 3)): Image {
+                property <float> ratio: item.fit == 2
+                    ? min(parent.width / 1px / item.backdrop.width, parent.height / 1px / item.backdrop.height)
+                    : (item.backdrop-scale > 0 ? item.backdrop-scale : 1);
+                source:item.backdrop; image-fit:fill;
+                width:item.backdrop.width * self.ratio * 1px; height:item.backdrop.height * self.ratio * 1px;
+                x:(parent.width - self.width) * item.place-x + item.nudge-x * 1px;
+                y:(parent.height - self.height) * item.place-y + item.nudge-y * 1px;
+            }
+            // A picture that covers its box or is stretched over it is
+            // scaled to it. What of it is cut away is as its position
+            // says: the start, the middle or the end, whichever is nearest.
+            if item.backdrop.width > 0 && (item.fit == 1 || item.fit == 3): Image {
+                source:item.backdrop; width:parent.width; height:parent.height;
+                image-fit:item.fit == 1 ? cover : fill;
+                horizontal-alignment:item.place-x < 0.25 ? left : item.place-x > 0.75 ? right : center;
+                vertical-alignment:item.place-y < 0.25 ? top : item.place-y > 0.75 ? bottom : center;
+            }
+            if item.link != "": Rectangle {
+                accessible-role:button; accessible-label:item.label; accessible-description:item.link;
+                accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
+            }
+        }
+        // A run of text follows the line height the layout gave it.
+        if item.kind == 1 && item.link == "": Text {
+            width:parent.width; height:parent.height;
+            text:item.label;
+            color:root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
+            font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
+            font-italic:item.italic; letter-spacing:item.tracking * 1px;
+            line-height-factor:item.factor;
+            wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
+            horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+            vertical-alignment:center;
+            accessible-role:text; accessible-label:item.label;
+        }
+        if item.kind == 1 && item.link != "": Text {
+            width:parent.width; height:parent.height;
+            text:item.label;
+            color:root.junk-message ? root.dimmed(item)
+                : item.charwrap && !item.authored ? Colors.accent
+                : item.charwrap ? (root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light)
+                : root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
+            font-family:item.family; font-weight:item.weight; font-size:item.size * 1px;
+            font-italic:item.italic; letter-spacing:item.tracking * 1px;
+            line-height-factor:item.factor;
+            wrap:item.nowrap ? no-wrap : item.charwrap ? char-wrap : word-wrap;
+            horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+            vertical-alignment:center;
+            accessible-role:button; accessible-label:item.label; accessible-description:item.link;
+            accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
+        }
+        if item.kind == 2: StyledText {
+            width:parent.width; height:parent.height;
+            text:item.text; default-color:root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
+            link-color:root.junk-message ? root.dimmed(item)
+                : !item.authored ? Colors.accent
+                : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
+            default-font-family:item.family; default-font-size:item.size * 1px;
+            horizontal-alignment:item.align == 1 ? center : item.align == 2 ? right : left;
+            vertical-alignment:center;
+            accessible-role:text; accessible-label:item.label;
+        }
+        if item.kind == 3: Rectangle {
+            border-radius:item.radius * 1px; clip:item.radius > 0;
+            if item.picture.width > 0: Image {
+                source:item.picture; image-fit:fill; width:parent.width; height:parent.height;
+                accessible-role:image; accessible-label:item.label;
+            }
+            if item.failed: Label {
+                text:item.label == "" ? @tr("Image unavailable") : item.label;
+                color:Colors.muted; font-size:11px; horizontal-alignment:center;
+            }
+            if item.link != "": Rectangle {
+                accessible-role:button; accessible-label:item.label; accessible-description:item.link;
+                accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
+            }
+        }
+        if item.kind == 6: Rectangle {
+            accessible-role:button; accessible-label:item.label; accessible-description:item.link;
+            accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
+        }
+        if item.kind == 7: Text {
+            width:parent.width; height:parent.height;
+            text:item.label;
+            color:root.junk-message ? Colors.muted : Colors.accent;
+            font-family:item.family; font-size:item.size * 1px;
+            overflow:elide; vertical-alignment:center;
+            accessible-role:button; accessible-label:item.label; accessible-description:item.link;
+            accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
+        }
+        if item.kind == 5: Rectangle {
+            background:root.junk-message ? root.dimmed(item)
+                : !item.authored ? Colors.accent
+                : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
+        }
+    }
+    for mark in root.marks: Rectangle {
+        x:mark.x * 1px; y:mark.y * 1px; width:mark.w * 1px; height:mark.h * 1px;
+        background:Colors.accent.with-alpha(0.32);
+    }
+    if root.ringed: Rectangle {
+        x:root.ring.x * 1px - 2px; y:root.ring.y * 1px - 2px;
+        width:root.ring.w * 1px + 4px; height:root.ring.h * 1px + 4px;
+        border-width:2px; border-color:Colors.accent; border-radius:3px;
+    }
+    hit := TouchArea {
+        mouse-cursor:root.hover.link != "" && !root.junk-message ? pointer : root.hover.text ? text : default;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.untip();
+                root.pressed(self.mouse-x, self.mouse-y, e.modifiers.shift);
+            } else if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.untip();
+                root.menu(self.mouse-x, self.mouse-y);
+            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.target = root.released(self.mouse-x, self.mouse-y);
+                if (root.target != "" && !root.junk-message) { root.open-link(root.target); }
+            } else if (e.kind == PointerEventKind.move) {
+                if (self.pressed) { root.dragged(self.mouse-x, self.mouse-y); } else { root.point(); }
+            } else if (e.kind == PointerEventKind.cancel) {
+                root.untip();
+            }
+        }
+        changed has-hover => { if (!self.has-hover) { root.unpoint(); } }
+    }
+}
 export struct MaximizeBounds { x: length, y: length, width: length, height: length }
 
 export component Desktop inherits Window {
@@ -708,7 +1002,7 @@ export component Desktop inherits Window {
     // These overlays intercept input across the entire window, including the caption.
     property <bool> ribbon-menu-visible: flyout.length > 0 && mode == "Mail" && form == "";
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible;
+    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: root.rtl ? "Noto Sans Arabic" : "";
@@ -771,8 +1065,153 @@ export component Desktop inherits Window {
     in property <string> contact-photo-initials;
     callback pick-contact-photo(bool);
     in property <[BodyBlock]> body-blocks;
+    // The dark theme adapts the colours of messages made for a light page.
+    in-out property <bool> adapt-mail: true;
+    callback toggle-adapt-mail(bool);
+    // The open message is shown in the colours its sender chose.
+    in-out property <bool> mail-original;
+    // Something in the open message is another colour when it is adapted:
+    // known with the page itself, so the bar that says so comes with it.
+    // Any page of it: a model asked for a row it does not have gives an empty one.
+    out property <bool> mail-adaptable: root.body-blocks[0].page.adapted || root.body-blocks[1].page.adapted
+        || root.body-blocks[2].page.adapted || root.body-blocks[3].page.adapted
+        || root.body-blocks[4].page.adapted || root.body-blocks[5].page.adapted
+        || root.body-blocks[6].page.adapted || root.body-blocks[7].page.adapted
+        || root.body-blocks[8].page.adapted || root.body-blocks[9].page.adapted
+        || root.body-blocks[10].page.adapted || root.body-blocks[11].page.adapted;
+    // At the width the pane has, something painted lies over a link that
+    // shows one site and leads to another: the page says so itself.
+    out property <string> covered-shown: root.body-blocks[0].page.covered-shown;
+    out property <string> covered-target: root.body-blocks[0].page.covered-target;
+    // The reading pane reports its width so the message is laid out for it.
+    callback mail-width(length);
+    // How far the top of the open message is above the top of the pane.
+    // How far the page is above the top of the pane, and how tall the pane is.
+    callback mail-scrolled(length, length);
+    // Tab and Shift+Tab through the links of the message: 1 or -1. False
+    // when there is no link that way.
+    callback mail-step(int) -> bool;
+    in property <MailMark> mail-ring;
+    in property <int> mail-ring-doc;
+    in property <string> mail-ring-link;
+    // Where the ringed link leads, shown beside it as for the pointer.
+    in property <string> mail-ring-host;
+    in property <string> mail-ring-tip;
+    property <bool> mail-ring-tipped;
+    // Tab has been through the links and went on to the rest of the window.
+    in-out property <bool> mail-toured;
+    // The pane is this tall now.
+    callback mail-viewed(length);
+    property <length> mail-origin-x;
+    property <length> mail-origin-y;
+    // `taken`: the keyboard was just moved to the link, and its tip takes
+    // the place of any other. Otherwise the page only moved or was laid
+    // out again: a tip the pointer is showing stays, and so does the tip
+    // of the badge of a verified sender, shown or about to be. The ring's
+    // comes back when the pointer's goes.
+    public function mail-ring-show(taken: bool) {
+        root.mail-ring-tipped = true;
+        if (!taken && (Tips.owner == 1 || Tips.badge-kind != 0)) { return; }
+        Tips.dismiss();
+        Tips.center = root.mail-origin-x + (root.mail-ring.x + root.mail-ring.w / 2) * 1px;
+        Tips.top = root.mail-origin-y + root.mail-ring.y * 1px - 6px;
+        Tips.bottom = root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px + 2px;
+        Tips.lead = root.mail-ring-host;
+        Tips.message = root.mail-ring-tip;
+        Tips.owner = 2;
+    }
+    public function mail-ring-hide() {
+        if (root.mail-ring-tipped) {
+            root.mail-ring-tipped = false;
+            // Only the ring's own tip, not one the pointer put up since.
+            if (Tips.owner == 2) { Tips.dismiss(); }
+        }
+    }
+    // Bring the link the keyboard is on into the pane.
+    callback mail-reveal();
+    // The pointer in a laid out message: the message, and where on its page.
+    callback mail-press(int, length, length, bool);
+    callback mail-drag(int, length, length);
+    callback mail-release(int, length, length) -> string;
+    callback mail-under(int, length, length) -> MailUnder;
+    // What the menu offers at a place of the message, and what was picked
+    // from it or asked for with the keys.
+    callback mail-context(int, length, length) -> [string];
+    callback mail-command(string);
+    // The lines of selected text, and the message they are in.
+    in property <[MailMark]> mail-marks;
+    in property <int> mail-marks-doc;
+    // Text is selected in the message; the pointer last worked in it.
+    in property <bool> mail-chosen;
+    in property <bool> mail-active;
+    property <[string]> mail-menu;
+    // The item of the menu the keys are on.
+    property <int> mail-menu-at;
+    property <string> mail-menu-pick;
+    property <length> mail-menu-x;
+    property <length> mail-menu-y;
+    // The menu is on screen: in the mail view, with no form and no other menu over it.
+    property <bool> mail-menu-open: root.mail-menu.length > 0 && root.mode == "Mail" && root.form == ""
+        && root.flyout.length == 0 && !root.cat-menu-open;
+    // `pointed`: the right button opened it. The pointer's tip is for where
+    // the pointer was, and does not come back when the menu is gone.
+    function mail-menu-show(items: [string], x: length, y: length, pointed: bool) {
+        if (pointed) { Tips.dismiss(); }
+        root.flyout = [];
+        root.cat-menu-open = false;
+        root.mail-menu-at = 0;
+        root.mail-menu-x = x;
+        root.mail-menu-y = y;
+        root.mail-menu = items;
+    }
+    function mail-menu-close() { root.mail-menu = []; shortcuts.focus(); }
+    // A menu taken away with its view or by a form gives the keys back too.
+    changed mail-menu => {
+        if (mail-menu.length == 0 && form == "" && flyout.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+    }
+    function mail-menu-take(at: int) {
+        if (at < 0 || at >= root.mail-menu.length) { return; }
+        root.mail-menu-pick = root.mail-menu[at];
+        root.mail-menu = [];
+        shortcuts.focus();
+        root.mail-command(root.mail-menu-pick);
+    }
+    function mail-caption(id: string) -> string {
+        if (id == "Copy") { return @tr("Copy"); }
+        if (id == "Copy link address") { return @tr("Copy link address"); }
+        if (id == "Select all message text") { return @tr("Select all message text"); }
+        return @tr("Copy message text");
+    }
+    // The clipboard is reached through a text input that is never shown
+    // and never takes the focus.
+    public function copy-text(text: string, bytes: int) {
+        clip.text = text;
+        clip.set-selection-offsets(0, bytes);
+        clip.copy();
+        clip.text = "";
+    }
+    // The page above what is being read grew or shrank by this much: the
+    // pane scrolls with it so that the reader's place stays put.
+    // How far the pane scrolls with its next update. Taken, it is nothing again.
+    in-out property <length> mail-shift;
+    in property <int> mail-shift-tick;
+    // Another message was opened: the pane starts at its top.
+    in property <int> mail-top-tick;
+    // Room where the picture bar was, kept while the message stays open so
+    // that allowing pictures moves nothing.
+    in property <bool> picture-room;
+    // Room kept over the message so that a bar that went from above it
+    // moves nothing, when the pane was scrolled by less than the bar was high.
+    in-out property <length> held-room;
+    // How high the bar of blocked pictures was when it was last shown. The
+    // room kept for it when it goes is as high, however many lines it said.
+    in-out property <length> picture-bar-height: 30px;
+    // How high the bar that offers to retry failed pictures is.
+    in-out property <length> retry-bar-height: 30px;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
+    out property <string> picture-menu-command: flyout.length > 0 && menu-name == "More"
+        && focus-open && trusted-pictures && !junk-message ? "Block pictures" : "";
     in property <bool> failed-pictures;
     in property <bool> known-sender;
     in property <string> picture-sender;
@@ -782,10 +1221,17 @@ export component Desktop inherits Window {
         root.picture-warning.kind == "auth" ? @tr("Pictures blocked. The sender failed authentication.")
         : root.picture-warning.kind == "display-name" ? @tr("Pictures blocked. The display name shows a different email address.")
         : root.picture-warning.kind == "link" ? @tr("Pictures blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
+        : root.picture-warning.kind == "unchecked" ? @tr("Pictures blocked. This message is too long for all its links to be checked.")
         : root.picture-warning.kind == "spam" ? @tr("Pictures blocked. Your email provider marked this message as spam.")
         : root.picture-warning.kind == "relay" ? @tr("Pictures blocked. An organization unrelated to {} relayed this message through Microsoft 365.", root.picture-warning.target)
         : root.picture-warning.kind == "tenant-relay" ? @tr("Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}.", root.picture-warning.shown, root.picture-warning.target)
         : @tr("This message may be suspicious. Pictures were blocked to help protect your privacy.");
+    // What the bar of pictures blocked by the reader's own choice says.
+    out property <string> blocked-picture-message:
+        root.picture-block-reason != "picture-blocked" ? @tr("Pictures blocked for your privacy")
+        : root.picture-warning.kind == "link"
+            ? @tr("Pictures from this sender are blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
+            : @tr("Pictures from this sender are blocked.");
     in property <AuthorshipNote> authorship-note;
     out property <string> authorship-message:
         root.authorship-note.kind == "relay" ? @tr("This message came through {}'s mail servers, but we couldn't confirm {} sent it.", root.authorship-note.relay, root.authorship-note.domain)
@@ -879,7 +1325,7 @@ export component Desktop inherits Window {
         root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 : 16);
     in-out property <[string]> flyout;
     changed flyout => {
-        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -901,6 +1347,7 @@ export component Desktop inherits Window {
         menu-index = -1;
         menu-labels = name == "Move" ? ribbon-recents : name == "Quick steps" ? quick-steps : [];
         Tips.dismiss();
+        root.mail-menu = [];
         anchor = pos;
         menu-name = name;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
@@ -962,6 +1409,7 @@ export component Desktop inherits Window {
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
     public pure function caption(name: string) -> string {
+        if (name == "Block pictures") { return @tr("Block pictures from this sender"); }
         if (name == "Compose") { return @tr("New mail"); }
         if (name == "Trash") { return @tr("Delete"); }
         if (name == "Archive") { return @tr("action" => "Archive"); }
@@ -1244,7 +1692,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0;
+    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
@@ -1256,9 +1704,9 @@ export component Desktop inherits Window {
     changed sender => { if (root.sender == "") { Tips.dismiss-badge(2); } }
     changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { shortcuts.focus(); } }
     changed help-open => {
         root.kb-nav = false;
         Tips.dismiss();
@@ -1271,6 +1719,7 @@ export component Desktop inherits Window {
     changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
     changed form => {
         if (flyout.length > 0) { flyout = []; }
+        if (root.mail-menu.length > 0) { root.mail-menu = []; }
         root.kb-nav = false;
         Tips.dismiss();
         if (root.form != "New message") {
@@ -1417,16 +1866,84 @@ export component Desktop inherits Window {
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
+    clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
     shortcuts := FocusScope {
         enabled: !Modal.open;
-        changed has-focus => { if (!self.has-focus) { root.kb-nav = false; } }
+        // The links of a message are left when the focus goes elsewhere. When
+        // it comes back, Tab may go through them again. Not while the focus
+        // is in the menu of a link: the menu is for the link the keys are on.
+        changed has-focus => {
+            if (self.has-focus) { root.mail-toured = false; }
+            else { root.kb-nav = false; if (root.mail-ring-doc > 0 && root.mail-menu.length == 0) { root.mail-command("Leave links"); } }
+        }
         key-pressed(e) => {
+        // The menu of the message takes the focus and its own keys. Until
+        // it has, they are answered here in the same way: Enter takes the
+        // item they are on, and never the link behind it. A menu that is
+        // not on screen takes no key.
+        if (root.mail-menu-open) {
+            if (e.text == Key.Escape) { root.mail-menu-close(); return accept; }
+            if (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) {
+                if (root.mail-menu-at > 0) { root.mail-menu-at -= 1; } else { root.mail-menu-close(); }
+            } else if (e.text == Key.Tab) {
+                if (root.mail-menu-at + 1 >= root.mail-menu.length) { root.mail-menu-close(); } else { root.mail-menu-at += 1; }
+            } else if (e.text == Key.DownArrow) {
+                root.mail-menu-at = root.mail-menu-at + 1 >= root.mail-menu.length ? 0 : root.mail-menu-at + 1;
+            } else if (e.text == Key.UpArrow) {
+                root.mail-menu-at = root.mail-menu-at <= 0 ? root.mail-menu.length - 1 : root.mail-menu-at - 1;
+            } else if (e.text == Key.Home || e.text == Key.End) {
+                root.mail-menu-at = e.text == Key.Home ? 0 : root.mail-menu.length - 1;
+            } else if (e.text == Key.Return || e.text == " ") {
+                root.mail-menu-take(root.mail-menu-at);
+            }
+            return accept;
+        }
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
             if e.text == Key.Return { Modal.opener = ""; root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
             if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
             if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
         }
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
+        // The links of the open message are reached with Tab, opened with
+        // Enter, and their menu with Shift+F10 or the Menu key. Text that is
+        // not a link is not a stop. Only while the keys are with the list
+        // and the message: a Tab another control passed on is not taken, and
+        // after the last link Tab goes on to the rest of the window.
+        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
+            && !e.modifiers.control && !e.modifiers.alt && self.has-focus) {
+            if (!root.mail-toured && e.text == Key.Tab && !e.modifiers.shift) {
+                if (root.mail-step(1)) { return accept; }
+                root.mail-toured = true;
+            } else if (!root.mail-toured && (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift))) {
+                if (root.mail-step(-1)) { return accept; }
+                root.mail-toured = true;
+            }
+            if (root.mail-ring-doc > 0) {
+                if (e.text == Key.Return) {
+                    if (!root.junk-message) { root.open-link(root.mail-ring-link); }
+                    return accept;
+                }
+                if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) {
+                    // The link may have been scrolled out of the pane: it is
+                    // brought back first, and the menu opens under where the
+                    // link will be once the pane has moved. The menu itself
+                    // never leaves the window.
+                    root.mail-reveal();
+                    // No place: the menu is for the link the keyboard is on.
+                    root.mail-menu-show(root.mail-context(root.mail-ring-doc, -1px, -1px),
+                        root.mail-origin-x + root.mail-ring.x * 1px,
+                        root.mail-origin-y + (root.mail-ring.y + root.mail-ring.h) * 1px - root.mail-shift, false);
+                    return accept;
+                }
+                if (e.text == Key.Escape) { root.mail-command("Leave links"); return accept; }
+            }
+        }
+        // One selection covers the whole message, so its keys are here and
+        // not in a text input: every other key still reaches the list.
+        if (e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && root.form == "" && !root.help-open && !root.cat-manage-open) {
+            if (root.mail-chosen && (e.text == "c" || e.text == "C" || e.text == "\u{0624}")) { root.mail-command("Copy"); return accept; }
+            if (root.mail-active && (e.text == "a" || e.text == "A" || e.text == "\u{0634}")) { root.mail-command("Select all message text"); return accept; }
+        }
         if (e.text == Key.Escape) { root.kb-nav = false; Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
@@ -2486,8 +3003,28 @@ export component Desktop inherits Window {
                         }
                     }
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
-                        property <bool> focus-scrolling;
+                        property <int> shift-tick: root.mail-shift-tick;
+                        // The message was laid out again and what is read moved in it: the pane
+                        // follows, and no further than the pane now has to scroll.
+                        changed shift-tick => {
+                            self.content-y = max(min(0px, self.visible-height - self.content-height), min(0px, self.content-y - root.mail-shift));
+                            root.mail-shift = 0px;
+                        }
+                        property <int> top-tick: root.mail-top-tick;
+                        changed top-tick => { root.held-room = 0px; self.content-y = 0px; }
+                        // Room kept above the message is given back as the reader scrolls
+                        // into it: the pane is scrolled that much less, and nothing in view
+                        // moves but by the reader's own scrolling.
                         changed content-y => {
+                            if (root.held-room > 0px && self.content-y < 0px) {
+                                if (root.held-room > -self.content-y) {
+                                    root.held-room = root.held-room + self.content-y;
+                                    self.content-y = 0px;
+                                } else {
+                                    self.content-y = self.content-y + root.held-room;
+                                    root.held-room = 0px;
+                                }
+                            }
                             if (self.focus-scrolling && readerhdrbox.hdr-focused && readerhdrbox.in-view && !root.modal-open) {
                                 Tips.dismiss-badge(2);
                                 readerhdrbox.tip-rev += 1;
@@ -2495,6 +3032,8 @@ export component Desktop inherits Window {
                                 Tips.dismiss-badge(2);
                             }
                         }
+                        changed visible-height => { root.mail-viewed(self.visible-height); }
+                        property <bool> focus-scrolling;
                         scrolled => {
                             self.focus-scrolling = false;
                             Tips.dismiss-badge(2);
@@ -2821,17 +3360,15 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.focus-open && root.trusted-pictures && !root.junk-message: InfoBar {
-                                message: @tr("Pictures from this sender are allowed");
-                                rtl: root.rtl;
-                                action1-text: @tr("Block pictures");
-                                action1-hint: @tr("Block pictures from this sender");
-                                action1 => { root.cmd("Block pictures"); }
-                            }
                             if root.focus-open && (root.junk-message || (root.blocked-pictures && root.picture-block-reason == "junk")): InfoBar {
                                 icon: @image-url("icons/junk.svg");
                                 emphasized: true;
                                 message: @tr("This message was identified as junk. Pictures and links are disabled.");
+                                stack: true;
+                                init => { root.picture-bar-height = self.height; }
+                                changed height => {
+                                    if (root.junk-message || (root.blocked-pictures && root.picture-block-reason == "junk")) { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: @tr("Not junk");
                                 action1-hint: @tr("Move this message out of Junk to Inbox");
@@ -2841,6 +3378,11 @@ export component Desktop inherits Window {
                                 icon: @image-url("icons/junk.svg");
                                 emphasized: true;
                                 message: @tr("This sender is blocked. Pictures were blocked to help protect your privacy.");
+                                stack: true;
+                                init => { root.picture-bar-height = self.height; }
+                                changed height => {
+                                    if (!root.junk-message && root.blocked-pictures && root.picture-block-reason == "blocked-sender") { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: root.known-sender ? @tr("Unblock sender") : "";
                                 action1-hint: root.picture-sender != ""
@@ -2852,6 +3394,12 @@ export component Desktop inherits Window {
                                 emphasized: true;
                                 wrap: true;
                                 message: root.suspicious-picture-message;
+                                stack: true;
+                                init => { root.picture-bar-height = self.height; }
+                                // Only while it is the bar shown: on its way out its words are already another bar's.
+                                changed height => {
+                                    if (root.blocked-pictures && root.picture-block-reason == "suspicious") { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
@@ -2868,9 +3416,17 @@ export component Desktop inherits Window {
                                 && root.picture-block-reason != "blocked-sender"
                                 && root.picture-block-reason != "pending"
                                 && root.picture-block-reason != "suspicious": InfoBar {
-                                message: root.picture-block-reason == "picture-blocked"
-                                    ? @tr("Pictures from this sender are blocked.")
-                                    : @tr("Pictures blocked for your privacy");
+                                // A sender whose pictures are blocked is still warned of
+                                // when one of its links names another site than it opens.
+                                emphasized: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
+                                wrap: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
+                                message: root.blocked-picture-message;
+                                stack: true;
+                                init => { root.picture-bar-height = self.height; }
+                                changed height => {
+                                    if (root.blocked-pictures && root.picture-block-reason != "junk" && root.picture-block-reason != "blocked-sender"
+                                        && root.picture-block-reason != "pending" && root.picture-block-reason != "suspicious") { root.picture-bar-height = self.height; }
+                                }
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
@@ -2881,57 +3437,149 @@ export component Desktop inherits Window {
                                 action1 => { root.cmd("Download pictures"); }
                                 action2 => { root.cmd("Always allow pictures"); }
                             }
-                            if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: InfoBar {
-                                message: @tr("Some pictures couldn't be downloaded");
+                            if root.focus-open && root.picture-room && !root.blocked-pictures && !root.failed-pictures: Rectangle { height: max(30px, root.picture-bar-height); }
+                            // It takes the place of the room kept for the bar that left, and
+                            // is given all of that room, so that a failed picture moves nothing.
+                            if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: Rectangle {
+                                height: root.picture-room ? max(retry.height, root.picture-bar-height) : retry.height;
+                                retry := InfoBar {
+                                    y: 0px;
+                                    width: parent.width;
+                                    stack: true;
+                                    message: @tr("Some pictures couldn't be downloaded");
+                                    init => { root.retry-bar-height = self.height; }
+                                    changed height => { root.retry-bar-height = self.height; }
+                                    rtl: root.rtl;
+                                    action1-text: @tr("Retry");
+                                    action1-hint: @tr("Retry downloading HTTPS pictures");
+                                    action1 => { root.cmd("Download pictures"); }
+                                }
+                            }
+                            // The dark theme turned the light surfaces of the message dark.
+                            // The bar is there with the message, in either state at one
+                            // height, so that turning the colours back moves nothing.
+                            // A link under something painted over it, found at this width
+                            // of the pane and at none of those tried when the message was
+                            // judged. Not said twice when the message is warned of already.
+                            if root.focus-open && root.covered-shown != ""
+                                && !(root.blocked-pictures && root.picture-warning.kind == "link"): InfoBar {
+                                emphasized: true;
+                                wrap: true;
+                                message: @tr("Something in this message covers part of a link. The link shows {} but opens {}.", root.covered-shown, root.covered-target);
                                 rtl: root.rtl;
-                                action1-text: @tr("Retry");
-                                action1-hint: @tr("Retry downloading HTTPS pictures");
-                                action1 => { root.cmd("Download pictures"); }
+                            }
+                            // Junk is adapted like any other message, and has the bar too.
+                            if root.focus-open && root.dark && root.adapt-mail && root.mail-adaptable: InfoBar {
+                                icon: @image-url("icons/contrast.svg");
+                                stack: true;
+                                message: root.mail-original ? @tr("This message is shown in its original colors.") : @tr("Colors were adapted to the dark theme.");
+                                // The bar is as high, and its button as wide, as the longer
+                                // of its two states needs: turning the colours moves nothing.
+                                message-other: root.mail-original ? @tr("Colors were adapted to the dark theme.") : @tr("This message is shown in its original colors.");
+                                action1-other: root.mail-original ? @tr("Show original colors") : @tr("Adapt colors");
+                                rtl: root.rtl;
+                                action1-text: root.mail-original ? @tr("Adapt colors") : @tr("Show original colors");
+                                action1-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
+                                action1 => { root.mail-original = !root.mail-original; }
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
-                                for block in root.body-blocks: HorizontalLayout {
-                                    padding-top: block.gap * 1px;
-                                    alignment: block.cells.length == 1 && block.cells[0].button ? center : stretch;
-                                    for cell in block.cells: Rectangle {
-                                        min-width:0px; preferred-width:cell.button ? 180px : 0px; horizontal-stretch:cell.share * 100;
-                                        background: cell.background; border-radius:cell.button ? 5px : 0px;
-                                        VerticalLayout {
-                                            padding-left: cell.pad-x * 1px;
-                                            padding-right: cell.pad-x * 1px;
-                                            padding-top: cell.pad-y * 1px;
-                                            padding-bottom: cell.pad-y * 1px;
-                                            if cell.has-text: StyledText {
-                                                text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
-                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
-                                                link-color:root.junk-message ? Colors.muted : (cell.tinted ? self.default-color : Colors.accent);
-                                                default-font-size:cell.font-px * 1px; selectable:true;
-                                                accessible-role:text;accessible-label:cell.label;
-                                                link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }
-                                            }
-                                            if cell.failed: Rectangle {
-                                                height: 22px;
-                                                border-radius: 4px;
-                                                border-width: 1px;
-                                                border-color: Colors.edge;
-                                                background: Colors.list;
-                                                accessible-role: text;
-                                                accessible-label: @tr("Image unavailable");
-                                                HorizontalLayout {
-                                                    padding-left: 6px;
-                                                    padding-right: 6px;
-                                                    spacing: 5px;
-                                                    alignment: root.rtl ? end : start;
-                                                    if !root.rtl: Image { width: 12px; height: 12px; y: 5px; source: @image-url("icons/picture.svg"); colorize: Colors.muted; }
-                                                    Label { text: @tr("Image unavailable"); font-size: 11px; color: Colors.muted; }
-                                                    if root.rtl: Image { width: 12px; height: 12px; y: 5px; source: @image-url("icons/picture.svg"); colorize: Colors.muted; }
-                                                }
-                                            }
-                                            if cell.picture.width > 0: Image {
-                                                source:cell.picture; image-fit:contain;
-                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
-                                                height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
+                                // Room kept over the message when more went from above it than
+                                // the pane was scrolled. It is inside this layout, and is no
+                                // part of what stands above it.
+                                padding-top: root.held-room;
+                                // How much stands above the message in the pane: its heading and
+                                // its bars, with the gaps between them. When that changes while the
+                                // pane is scrolled at all, the pane scrolls by as much, so that a
+                                // bar that comes, goes or changes its height moves no row of the
+                                // message. At the very top nothing is scrolled, and a bar that
+                                // grows there pushes the message down in plain view.
+                                property <length> above: self.absolute-position.y - readerscroll.absolute-position.y - readerscroll.content-y;
+                                property <length> was-above;
+                                property <length> wanted;
+                                // How far the pane was scrolled before what stands above the
+                                // message changed. At the foot of a message the pane itself comes
+                                // back when a bar shrinks, since it cannot be scrolled past its
+                                // end: that is not the reader's scrolling, and is not made up
+                                // for a second time.
+                                property <length> pane-y: readerscroll.content-y;
+                                property <length> steady-y;
+                                property <length> from-y;
+                                init => { self.was-above = self.above; self.steady-y = readerscroll.content-y; }
+                                changed pane-y => {
+                                    if (abs((self.above - self.was-above) / 1px) <= 0.5) { self.steady-y = self.pane-y; }
+                                }
+                                changed above => {
+                                    if (abs((self.above - self.was-above) / 1px) > 0.5) {
+                                        self.from-y = self.above < self.was-above && self.steady-y < readerscroll.content-y - 0.5px
+                                            && abs((readerscroll.content-y - min(0px, readerscroll.visible-height - readerscroll.content-height)) / 1px) < 1
+                                            ? self.steady-y : readerscroll.content-y;
+                                        if (self.from-y < 0px || root.held-room > 0px) {
+                                            // Where the message stands in the pane is what stands above it,
+                                            // the room kept over it, and how far the pane is scrolled. The
+                                            // last two make up for the first. When more went than the pane
+                                            // is scrolled, the pane stops at its top and the rest is room.
+                                            self.wanted = root.held-room + self.from-y - (self.above - self.was-above);
+                                            if (self.wanted > 0px) {
+                                                root.held-room = self.wanted;
+                                                readerscroll.content-y = 0px;
+                                            } else {
+                                                root.held-room = 0px;
+                                                readerscroll.content-y = self.wanted;
                                             }
                                         }
+                                        self.was-above = self.above;
+                                        self.steady-y = readerscroll.content-y;
+                                    }
+                                }
+                                for block in root.body-blocks: VerticalLayout {
+                                    if block.doc > 0: MailCanvas {
+                                        page:block.page; junk-message:root.junk-message;
+                                        original:root.mail-original || !root.adapt-mail;
+                                        marks:root.mail-marks-doc == block.doc ? root.mail-marks : [];
+                                        ring:root.mail-ring; ringed:root.mail-ring-doc == block.doc;
+                                        open-link(url) => { root.open-link(url); }
+                                        resized(width) => { root.mail-width(width); }
+                                        moved(y) => {
+                                            root.mail-origin-x = self.absolute-position.x;
+                                            root.mail-origin-y = y;
+                                            root.mail-scrolled(readerscroll.absolute-position.y - y, readerscroll.visible-height);
+                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc) { root.mail-ring-show(false); }
+                                        }
+                                        pressed(x, y, shift) => { shortcuts.focus(); root.mail-toured = false; root.mail-menu = []; root.mail-press(block.doc, x, y, shift); }
+                                        dragged(x, y) => { root.mail-drag(block.doc, x, y); }
+                                        released(x, y) => { return root.mail-release(block.doc, x, y); }
+                                        under(x, y) => { return root.mail-under(block.doc, x, y); }
+                                        menu(x, y) => {
+                                            shortcuts.focus();
+                                            root.mail-menu-show(root.mail-context(block.doc, x, y),
+                                                self.absolute-position.x + x, self.absolute-position.y + y, true);
+                                        }
+                                        // The pointer's tip covered the ring's: it is shown again.
+                                        untipped => {
+                                            if (root.mail-ring-tipped && root.mail-ring-doc == block.doc && Tips.message == "") { root.mail-ring-show(false); }
+                                        }
+                                    }
+                                    if block.doc == 0 && block.has-text: StyledText {
+                                        text:block.text; default-color:Colors.body;
+                                        link-color:root.junk-message ? Colors.muted : Colors.accent;
+                                        default-font-size:block.font-px * 1px; selectable:true;
+                                        horizontal-alignment:block.rtl ? right : left;
+                                        accessible-role:text; accessible-label:block.label;
+                                        link-clicked(url) => { if (!root.junk-message) { root.open-link(url); } }
+                                    }
+                                    if block.doc == 0 && block.picture.width > 0: Rectangle {
+                                        min-width:0px;
+                                        height:min(self.width, block.picture.width * 1px) * block.picture.height / max(1, block.picture.width);
+                                        Image {
+                                            source:block.picture; image-fit:fill;
+                                            width:min(parent.width, block.picture.width * 1px); height:parent.height;
+                                            x:block.rtl ? parent.width - self.width : 0px;
+                                            accessible-role:image; accessible-label:block.label;
+                                        }
+                                    }
+                                    if block.doc == 0 && block.failed: Label {
+                                        text:block.label == "" ? @tr("Image unavailable") : block.label;
+                                        color:Colors.muted; font-size:11px; horizontal-alignment:center;
                                     }
                                 }
                             }
@@ -2982,6 +3630,13 @@ export component Desktop inherits Window {
                         Section { title:@tr("Appearance"); note:@tr("Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
                                 for choice in ["System","Light","Dark"]: Action{text:root.tr-action(choice);primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                            }
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
+                                Label{text:@tr("Adapt message colors in the dark theme");color:Colors.body;}
+                                Action{text:@tr("Off");primary:!root.adapt-mail;checkable:true;checked:!root.adapt-mail;
+                                    hint:@tr("Keep the colors of messages in the dark theme");trigger=>{root.toggle-adapt-mail(false);}}
+                                Action{text:@tr("On");primary:root.adapt-mail;checkable:true;checked:root.adapt-mail;
+                                    hint:@tr("Adapt the colors of messages to the dark theme");trigger=>{root.toggle-adapt-mail(true);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
@@ -3265,18 +3920,45 @@ export component Desktop inherits Window {
     if root.ribbon-menu-visible: menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
-        count: root.flyout.length;
+        // The More menu of a sender whose pictures are allowed ends with
+        // the way to block them again.
+        count: root.flyout.length + (root.picture-menu-command != "" ? 1 : 0);
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
         close => { root.flyout = []; shortcuts.focus(); }
-        activate(i) => { root.activate-menu-item(root.flyout[i]); }
+        activate(i) => { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
         for item[j] in root.flyout: MenuRow {
             item-index: j; item-count: menu.count;
             rtl: root.rtl; active: menu.current == j; hover => { menu.current = j; }
             text: root.menu-label(item, j); icon: root.menu-icon(item);
             divider: root.menu-divider(item, j);
             trigger => { root.activate-menu-item(item); }
+        }
+        if root.picture-menu-command != "": MenuRow {
+            item-index: root.flyout.length; item-count: menu.count;
+            rtl: root.rtl; active: menu.current == root.flyout.length; hover => { menu.current = root.flyout.length; }
+            text: root.caption(root.picture-menu-command); icon: root.menu-icon(root.picture-menu-command);
+            divider: true;
+            trigger => { root.activate-menu-item(root.picture-menu-command); }
+        }
+    }
+    // The menu of a laid out message, where the right button was pressed
+    // or under the link the keyboard is on. It is a menu like the ribbon's:
+    // it takes the focus, the item the keys are on is marked and told to a
+    // screen reader as the selected one, and Escape gives the keys back.
+    if root.mail-menu-open: mails := RibbonMenu {
+        anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: 250px;
+        title: @tr("Message text"); count: root.mail-menu.length;
+        current <=> root.mail-menu-at;
+        close => { root.mail-menu-close(); }
+        activate(i) => { root.mail-menu-take(i); }
+        for item[at] in root.mail-menu: MenuRow {
+            item-index: at; item-count: mails.count;
+            rtl: root.rtl; active: mails.current == at; hover => { mails.current = at; }
+            text: root.mail-caption(item);
+            icon: item == "Select all message text" ? @image-url("icons/accept.svg") : @image-url("icons/copy.svg");
+            trigger => { root.mail-menu-take(at); }
         }
     }
     if root.category-menu-visible: cats := RibbonMenu {
@@ -4405,7 +5087,10 @@ export component Desktop inherits Window {
         }
     }
 
-    Tooltip { bounds-width: root.width; bounds-height: root.height; }
+    // The tip of the link the keyboard is on would lie over the menu of
+    // that link. It is not shown while the menu is, wherever it is put
+    // meanwhile, and is back when the menu is gone.
+    if !root.mail-menu-open: Tooltip { bounds-width: root.width; bounds-height: root.height; }
     for index in [0,1,2,3,4,5,6,7]: TouchArea {
         width:index==0||index==1 ? parent.width - 14px : index==2||index==3 ? 4px : 7px;
         height:index==2||index==3 ? parent.height - 14px : index==0||index==1 ? root.resize-strip : 7px;
