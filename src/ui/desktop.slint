@@ -318,7 +318,7 @@ component RecipientChipBar inherits FlexboxLayout {
     alignment: start;
     for chip in root.chips: Rectangle {
         height: 26px;
-        width: min(240px, rc-lbl.preferred-width + 62px);
+        width: min(240px, rc-lbl.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
         background: Colors.chip;
@@ -329,8 +329,8 @@ component RecipientChipBar inherits FlexboxLayout {
             flex-wrap: no-wrap;
             cross-axis-alignment: center;
             alignment: start;
-            padding-left: 3px;
-            padding-right: 3px;
+            padding-left: Dir.rtl ? 2px : 3px;
+            padding-right: Dir.rtl ? 3px : 2px;
             spacing: 4px;
             Avatar {
                 size: 20px;
@@ -349,7 +349,7 @@ component RecipientChipBar inherits FlexboxLayout {
                 font-size: 11.5px;
                 vertical-alignment: center;
                 overflow: elide;
-                max-width: 176px;
+                max-width: 178px;
                 horizontal-stretch: 1;
             }
             ChipRemoveButton {
@@ -761,6 +761,10 @@ export component Desktop inherits Window {
     in-out property <bool> has-quote;
     in-out property <string> editor-body; in property <[string]> form-actions;
     in property <[string]> alias-chips;
+    in property <[string]> provider-alias-chips;
+    in property <string> provider-alias-heading;
+    in property <bool> alias-sent-unverified;
+    in property <[bool]> account-sent-unverified;
     in-out property <string> alias-input;
     callback add-alias(string);
     callback remove-alias(string);
@@ -2193,12 +2197,20 @@ export component Desktop inherits Window {
                             Action{text:@tr("Keyboard shortcuts");hint:@tr("Show keyboard shortcuts (F1 or ?)");height:32px;trigger=>{root.help-open = true;}}
                         }
                         Section { title:@tr("Accounts"); note: root.account-names.length == 0 ? @tr("No mailbox connected yet. Calendar, People and Tasks are kept on this computer until you add one.") : @tr("Mailboxes connected to Bareed on this computer.");
-                            for name[i] in root.account-names: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px; spacing:10px;
-                                Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
-                                    Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
-                                Label { text:name; horizontal-stretch:1; }
-                                Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
-                                Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
+                            for name[i] in root.account-names: VerticalLayout { spacing: 4px;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px; spacing:10px;
+                                    Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
+                                        Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
+                                    Label { text:name; horizontal-stretch:1; }
+                                    Action { text:@tr("Aliases"); hint:@tr("Aliases for {}", name); height:30px; trigger=>{root.account-setting("Aliases", i);} }
+                                    Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
+                                    Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
+                                }
+                                if i < root.account-sent-unverified.length && root.account-sent-unverified[i]: InfoBar {
+                                    message: @tr("Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.");
+                                    rtl: root.rtl;
+                                    wrap: true;
+                                }
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px; height:32px;
                                 Action { text:@tr("Add account"); primary:true; trigger=>{root.cmd("Add account");} }
@@ -2671,6 +2683,16 @@ export component Desktop inherits Window {
                                 border-radius: 6px;
                                 accessible-role: list;
                                 accessible-item-count: root.autocomplete-items.length;
+                                // Single polite live status announced once when the list enters the stale state,
+                                // never repeated per suggestion row or per keystroke.
+                                autocomplete-live-status := Rectangle {
+                                    width: 0px;
+                                    height: 0px;
+                                    clip: true;
+                                    accessible-role: text;
+                                    accessible-live-region: polite;
+                                    accessible-label: root.autocomplete-stale ? @tr("Updating suggestions") : "";
+                                }
                                 VerticalLayout { padding: 4px; spacing: 2px;
                                     for sug[j] in root.autocomplete-items: Rectangle {
                                         property <bool> highlighted: !root.autocomplete-stale && j == root.autocomplete-index;
@@ -2682,7 +2704,6 @@ export component Desktop inherits Window {
                                         accessible-role: list-item;
                                         accessible-label: sug.name + " " + sug.address;
                                         accessible-enabled: !root.autocomplete-stale;
-                                        accessible-description: root.autocomplete-stale ? @tr("Updating suggestions") : "";
                                         accessible-item-selectable: !root.autocomplete-stale;
                                         accessible-item-selected: self.highlighted;
                                         accessible-item-index: j;
@@ -2758,14 +2779,59 @@ export component Desktop inherits Window {
                                 label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
                             }
                         }
-                        if root.form == "Aliases": VerticalLayout { spacing: 10px;
+                        if root.form == "Aliases": alias-panel := VerticalLayout {
+                            property <int> focus-edit-seq: 0;
+                            spacing: 10px;
                             Label {
-                                text: @tr("Add extra email addresses that belong to this account so replies from Sent recognize your own mail.");
+                                text: @tr("Add extra email addresses that belong to this account so Bareed recognizes your own mail.");
                                 color: Colors.muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
                             }
-                            if root.alias-chips.length == 0: Label {
+                            if root.alias-sent-unverified: InfoBar {
+                                message: @tr("Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.");
+                                rtl: root.rtl;
+                                wrap: true;
+                            }
+                            if root.provider-alias-chips.length > 0: VerticalLayout { spacing: 5px;
+                                Label {
+                                    text: root.provider-alias-heading;
+                                    color: Colors.muted;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                }
+                                FlexboxLayout {
+                                    flex-direction: Dir.row;
+                                    flex-wrap: wrap;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for addr in root.provider-alias-chips: Rectangle {
+                                        height: 26px;
+                                        width: min(320px, ro-lbl.preferred-width + 22px);
+                                        clip: true;
+                                        border-radius: 13px;
+                                        background: Colors.list;
+                                        border-width: 1px;
+                                        border-color: Colors.edge;
+                                        accessible-role: text;
+                                        accessible-label: addr + " · " + root.provider-alias-heading;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: center;
+                                            ro-lbl := Text {
+                                                text: addr;
+                                                color: Colors.muted;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                max-width: 298px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.alias-chips.length == 0 && root.provider-alias-chips.length == 0: Label {
                                 text: @tr("No aliases added yet.");
                                 color: Colors.muted;
                                 font-size: 12px;
@@ -2778,7 +2844,7 @@ export component Desktop inherits Window {
                                 alignment: start;
                                 for addr in root.alias-chips: Rectangle {
                                     height: 26px;
-                                    width: min(320px, al-lbl.preferred-width + 40px);
+                                    width: min(320px, al-lbl.preferred-width + 42px);
                                     clip: true;
                                     border-radius: 13px;
                                     background: Colors.chip;
@@ -2789,8 +2855,8 @@ export component Desktop inherits Window {
                                         flex-wrap: no-wrap;
                                         cross-axis-alignment: center;
                                         alignment: start;
-                                        padding-left: Dir.rtl ? 3px : 10px;
-                                        padding-right: Dir.rtl ? 10px : 3px;
+                                        padding-left: Dir.rtl ? 3px : 9px;
+                                        padding-right: Dir.rtl ? 9px : 3px;
                                         spacing: 4px;
                                         al-lbl := Text {
                                             text: addr;
@@ -2803,7 +2869,10 @@ export component Desktop inherits Window {
                                         }
                                         ChipRemoveButton {
                                             label: @tr("Remove {}", addr);
-                                            trigger => { root.remove-alias(addr); }
+                                            trigger => {
+                                                root.remove-alias(addr);
+                                                alias-panel.focus-edit-seq += 1;
+                                            }
                                         }
                                     }
                                 }
@@ -2814,7 +2883,9 @@ export component Desktop inherits Window {
                                 alignment: stretch;
                                 spacing: 6px;
                                 height: 34px;
-                                LineEdit {
+                                alias-input-edit := LineEdit {
+                                    property <int> focus-seq: alias-panel.focus-edit-seq;
+                                    changed focus-seq => { self.focus(); }
                                     text <=> root.alias-input;
                                     placeholder-text: @tr("alias@example.com");
                                     horizontal-alignment: left;

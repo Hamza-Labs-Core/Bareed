@@ -389,7 +389,8 @@ impl Client {
             "provider": "proton-native",
             "homeId": required(&users, "/User/ID")?,
             "email": keys.email,
-            "aliases": aliases,
+            "providerAliases": aliases,
+            "providerAliasesFetchedAt": chrono::Utc::now().timestamp(),
             "oauth": *self.auth.borrow(),
             "folders": folders
         }))
@@ -428,7 +429,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
     }
     let users = api.get("/core/v4/users")?;
     match op.as_str() {
-        "sync" => api.sync(io, &data["cursors"]),
+        "sync" => api.sync(io, &data["cursors"], c),
         "purge" => {
             api.purge(&required(data, "/folder")?, data["remote"].as_str())?;
             io.emit(&json!({"ok":true}))

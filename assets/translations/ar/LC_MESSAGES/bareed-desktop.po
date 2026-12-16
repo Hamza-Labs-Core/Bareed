@@ -3793,8 +3793,8 @@ msgstr "العناوين البديلة"
 msgid "Aliases for {}"
 msgstr "العناوين البديلة لحساب {}"
 
-msgid "Add extra email addresses that belong to this account so replies from Sent recognize your own mail."
-msgstr "أضف عناوين بريد إلكتروني إضافية تابعة لهذا الحساب حتى تتعرف الردود من المرسلة على بريدك الخاص."
+msgid "Add extra email addresses that belong to this account so Bareed recognizes your own mail."
+msgstr "أضف عناوين بريد إلكتروني إضافية تابعة لهذا الحساب حتى يتعرف بريد على بريدك الخاص."
 
 msgid "No aliases added yet."
 msgstr "لم تتم إضافة عناوين بديلة بعد."
@@ -3819,3 +3819,18 @@ msgstr "تم حفظ العناوين البديلة."
 
 msgid "alias@example.com"
 msgstr "alias@example.com"
+
+msgid "From Outlook"
+msgstr "من Outlook"
+
+msgid "From Proton"
+msgstr "من Proton"
+
+msgid "From Google"
+msgstr "من Google"
+
+msgid "From your mail provider"
+msgstr "من مزوّد البريد"
+
+msgid "Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos."
+msgstr "لا يحدّد خادم البريد مجلد الرسائل المرسلة، لذلك تعرض الردود منه الأحرف الأولى بدلاً من الصور."

@@ -150,27 +150,31 @@ impl Client {
             .map(|l| json!({"id":l["ID"],"displayName":l["Name"],"color":l["Color"]}))
             .collect::<Vec<_>>();
         io.emit(&json!({"masterCategories":categories}))?;
-        // Best-effort refresh of Proton account aliases from `/core/v4/addresses` without
-        // failing sync if unavailable.
-        if let Ok(all) = self.get("/core/v4/addresses") {
-            let mut aliases: Vec<String> = Vec::new();
-            for a in all["Addresses"].as_array().into_iter().flatten() {
-                let addr = val(a, "/Email");
-                if a["Status"] == 1
-                    && !addr.is_empty()
-                    && crate::avatar::address_photo_eligible(&addr)
-                {
-                    let norm = crate::avatar::normalize_email(&addr);
-                    if !norm.is_empty() && !aliases.contains(&norm) {
-                        aliases.push(norm);
-                    }
+        Ok((folders, labels))
+    }
+    /// Refreshes Proton active mailbox addresses from `/core/v4/addresses` and emits a
+    /// replacement `providerAliases` snapshot (never touching manual user `aliases`).
+    fn emit_provider_aliases(&self, io: &mut Io) -> Result<()> {
+        let Ok(all) = self.get("/core/v4/addresses") else {
+            return Ok(());
+        };
+        let mut aliases: Vec<String> = Vec::new();
+        for a in all["Addresses"].as_array().into_iter().flatten() {
+            let addr = val(a, "/Email");
+            if a["Status"] == 1
+                && !addr.is_empty()
+                && crate::avatar::address_photo_eligible(&addr)
+            {
+                let norm = crate::avatar::normalize_email(&addr);
+                if !norm.is_empty() && !aliases.contains(&norm) {
+                    aliases.push(norm);
                 }
             }
-            if !aliases.is_empty() {
-                io.emit(&json!({"aliases": aliases}))?;
-            }
         }
-        Ok((folders, labels))
+        io.emit(&json!({
+            "providerAliases": aliases,
+            "providerAliasesFetchedAt": chrono::Utc::now().timestamp(),
+        }))
     }
     fn describe(
         &self,
@@ -190,10 +194,20 @@ impl Client {
         }
         metadata(item, &catalogue.0, &catalogue.1)
     }
-    pub(super) fn sync(&self, io: &mut Io, cursors: &Value) -> Result<()> {
+    pub(super) fn sync(&self, io: &mut Io, cursors: &Value, config: &Value) -> Result<()> {
         let mut catalogue = self.catalogue(io)?;
         let mut cursor = val(cursors, "/proton");
         let mut reset = false;
+        let last_aliases_at = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut aliases_refreshed = false;
+        if cursor.is_empty()
+            || last_aliases_at <= 0
+            || now_ts.saturating_sub(last_aliases_at) >= 86_400
+        {
+            let _ = self.emit_provider_aliases(io);
+            aliases_refreshed = true;
+        }
         loop {
             if cursor.is_empty() {
                 // Keep the event anchor from before the first page so changes
@@ -238,12 +252,22 @@ impl Client {
                     return Err(crate::i18n::tr("Proton repeatedly requested a mailbox rebuild.").into());
                 }
                 catalogue = self.catalogue(io)?;
+                if !aliases_refreshed {
+                    let _ = self.emit_provider_aliases(io);
+                    aliases_refreshed = true;
+                }
                 reset = true;
                 cursor.clear();
                 continue;
             }
             if event["Labels"].as_array().is_some_and(|l| !l.is_empty()) {
                 catalogue = self.catalogue(io)?;
+            }
+            if !aliases_refreshed
+                && event["Addresses"].as_array().is_some_and(|a| !a.is_empty())
+            {
+                let _ = self.emit_provider_aliases(io);
+                aliases_refreshed = true;
             }
             for change in event["Messages"].as_array().into_iter().flatten() {
                 let id = required(change, "/ID")?;

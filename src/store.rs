@@ -501,8 +501,10 @@ pub struct Account {
     pub folders: Vec<(String, String, String, bool)>,
     /// Verified role provenance (`server`, `provider`, or `name`) per folder ID.
     pub folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource>,
-    /// Additional configured or provider-synced email aliases belonging to this account.
+    /// User-configured manual email aliases belonging to this account (never overwritten by sync/reconnect).
     pub aliases: Vec<String>,
+    /// Read-only email aliases synced from the provider (replaced on provider sync/reconnect).
+    pub provider_aliases: Vec<String>,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
     /// The automatic replies setting last read from or saved to Microsoft
@@ -517,6 +519,29 @@ pub struct Account {
     pub categories: Vec<crate::categories::Category>,
     /// Whether Microsoft org-directory photos need interactive `User.ReadBasic.All` consent.
     pub directory_consent_missing: bool,
+}
+impl Account {
+    /// True when an IMAP account has a Sent or Drafts folder whose role was inferred only from
+    /// its display name (`RoleSource::NameInferred`) instead of server `SPECIAL-USE` flags.
+    pub fn has_unverified_sent_role(&self) -> bool {
+        if matches!(
+            self.provider.as_str(),
+            "outlook" | "proton-native" | "sample" | "local" | ""
+        ) {
+            return false;
+        }
+        self.folders.iter().any(|(fid, _, role, _)| {
+            matches!(
+                role.to_ascii_lowercase().as_str(),
+                "sent" | "sentitems" | "drafts"
+            ) && !self
+                .folder_role_sources
+                .get(fid)
+                .copied()
+                .unwrap_or(crate::pictures::RoleSource::NameInferred)
+                .is_trusted_for_own_mail()
+        })
+    }
 }
 /// How long the queue waits to look again for a message it couldn't place,
 /// after `attempts` lookups that couldn't: the next sync after the first,
@@ -2376,28 +2401,33 @@ impl Store {
             let prov_str = val(&v, "/provider");
             let email_str = val(&v, "/email");
             let primary_norm = crate::avatar::normalize_email(&email_str);
-            let mut aliases: Vec<String> = Vec::new();
-            for field in ["aliases", "addresses", "Addresses"] {
-                for item in v[field].as_array().into_iter().flatten() {
-                    let raw = if let Some(s) = item.as_str() {
-                        Some(s)
-                    } else if item.is_object() {
-                        ["address", "email", "Email"]
-                            .into_iter()
-                            .find_map(|k| item.get(k).and_then(Value::as_str))
-                    } else {
-                        None
-                    };
-                    if let Some(s) = raw {
-                        if crate::avatar::address_photo_eligible(s) {
-                            let norm = crate::avatar::normalize_email(s);
-                            if !norm.is_empty() && norm != primary_norm && !aliases.contains(&norm) {
-                                aliases.push(norm);
+            let collect_list = |fields: &[&str]| -> Vec<String> {
+                let mut list: Vec<String> = Vec::new();
+                for field in fields {
+                    for item in v[*field].as_array().into_iter().flatten() {
+                        let raw = if let Some(s) = item.as_str() {
+                            Some(s)
+                        } else if item.is_object() {
+                            ["address", "email", "Email"]
+                                .into_iter()
+                                .find_map(|k| item.get(k).and_then(Value::as_str))
+                        } else {
+                            None
+                        };
+                        if let Some(s) = raw {
+                            if crate::avatar::address_photo_eligible(s) {
+                                let norm = crate::avatar::normalize_email(s);
+                                if !norm.is_empty() && norm != primary_norm && !list.contains(&norm) {
+                                    list.push(norm);
+                                }
                             }
                         }
                     }
                 }
-            }
+                list
+            };
+            let aliases = collect_list(&["aliases"]);
+            let provider_aliases = collect_list(&["providerAliases", "addresses", "Addresses"]);
             let folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource> =
                 v["folders"]
                     .as_array()
@@ -2438,6 +2468,7 @@ impl Store {
                     .collect(),
                 folder_role_sources,
                 aliases,
+                provider_aliases,
             });
         }
         Ok(out)
@@ -2669,16 +2700,28 @@ impl Store {
         ]);
         self.retrying(|| {
             let tx = self.tx();
-            let id = tx
+            let existing_id = tx
                 .get_for_update(&lookup, true)?
                 .map(String::from_utf8)
-                .transpose()?
-                .unwrap_or_else(uid);
+                .transpose()?;
+            let id = existing_id.clone().unwrap_or_else(uid);
+            let ak = key(&["account", &id]);
+            if existing_id.is_some() {
+                if let Some(old_raw) = tx.get_for_update(&ak, true)? {
+                    if let Ok(old_cfg) = self.unpack(&old_raw) {
+                        // Preserve user-configured manual `aliases` across reconnects;
+                        // only `providerAliases` is replaced by the fresh sign-in.
+                        if old_cfg["aliases"].is_array() {
+                            config["aliases"] = old_cfg["aliases"].clone();
+                        }
+                    }
+                }
+            }
             config["id"] = json!(id);
             config.as_object_mut().unwrap().remove("categoryConsentMissing");
             crate::junk::ensure_folder(&provider, &mut config["folders"]);
             tx.put(&lookup, id.as_bytes())?;
-            tx.put(key(&["account", &id]), self.pack(&config))?;
+            tx.put(&ak, self.pack(&config))?;
             self.commit(tx)?;
             Ok(id)
         })
@@ -5400,7 +5443,7 @@ impl Store {
             if username.contains('@') {
                 push_own(&username);
             }
-            for field in ["aliases", "addresses", "Addresses"] {
+            for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
                 for item in cfg[field].as_array().into_iter().flatten() {
                     if let Some(s) = item.as_str() {
                         push_own(s);
@@ -6984,7 +7027,7 @@ impl Store {
         if username.contains('@') && crate::avatar::normalize_email(&username) == addr {
             return Ok(true);
         }
-        for field in ["aliases", "addresses", "Addresses"] {
+        for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
             if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -7050,12 +7093,15 @@ impl Store {
         })?;
         Ok(out)
     }
-    /// Merges provider-discovered aliases (e.g. Proton `/core/v4/addresses`) into `account`
-    /// without wiping user-added aliases.
-    pub fn merge_provider_aliases(&self, account: &str, aliases: &[String]) -> Result<()> {
-        if aliases.is_empty() {
-            return Ok(());
-        }
+    /// Replaces provider-synced aliases (`providerAliases`) for `account` without touching
+    /// user-configured manual `aliases`. Passing an empty slice clears `providerAliases`.
+    pub fn set_provider_aliases(
+        &self,
+        account: &str,
+        aliases: &[String],
+        fetched_at: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::new();
         self.retrying(|| {
             let tx = self.tx();
             let ak = key(&["account", account]);
@@ -7064,32 +7110,35 @@ impl Store {
             };
             let mut cfg = self.unpack(&raw)?;
             let primary = crate::avatar::normalize_email(&val(&cfg, "/email"));
-            let mut merged: Vec<String> = cfg["aliases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(crate::avatar::normalize_email)
-                .filter(|a| !a.is_empty() && a != &primary)
-                .collect();
-            let mut changed = false;
+            let mut clean: Vec<String> = Vec::new();
             for raw_a in aliases {
                 if !crate::avatar::address_photo_eligible(raw_a) {
                     continue;
                 }
                 let norm = crate::avatar::normalize_email(raw_a);
-                if !norm.is_empty() && norm != primary && !merged.contains(&norm) {
-                    merged.push(norm);
+                if !norm.is_empty() && norm != primary && !clean.contains(&norm) {
+                    clean.push(norm);
+                }
+            }
+            let new_val = json!(clean);
+            let mut changed = cfg["providerAliases"] != new_val;
+            if changed {
+                cfg["providerAliases"] = new_val;
+            }
+            if let Some(ts) = fetched_at {
+                if cfg["providerAliasesFetchedAt"].as_i64() != Some(ts) {
+                    cfg["providerAliasesFetchedAt"] = json!(ts);
                     changed = true;
                 }
             }
             if changed {
-                cfg["aliases"] = json!(merged);
                 tx.put(&ak, self.pack(&cfg))?;
                 self.commit(tx)?;
             }
+            out = clean;
             Ok(())
-        })
+        })?;
+        Ok(out)
     }
     /// Returns `Ok(Some(role))` when `folder` is found in `account`'s folder
     /// metadata (with `role` normalized to lowercase, inheriting `"junk"` for

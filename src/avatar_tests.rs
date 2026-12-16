@@ -11575,9 +11575,29 @@ fn r9_03_query_change_clears_highlight_and_hides_stale_rows_until_delayed_result
             "R11 ({lang:?}): stale autocomplete row must not be selectable"
         );
         assert_eq!(
-            carol_stale.accessible_description().as_deref(),
-            Some(crate::i18n::tr("Updating suggestions")),
-            "R11 ({lang:?}): stale autocomplete row must announce localized 'Updating suggestions'"
+            carol_stale.accessible_description().as_deref().unwrap_or(""),
+            "",
+            "R12 P2-4 ({lang:?}): stale suggestion rows must NOT repeat 'Updating suggestions' per row"
+        );
+        let updating_lbl = crate::i18n::tr("Updating suggestions");
+        let live_nodes: Vec<_> =
+            ElementHandle::find_by_accessible_label(&ui, updating_lbl).collect();
+        assert_eq!(
+            live_nodes.len(),
+            1,
+            "R12 P2-4 ({lang:?}): stale autocomplete must expose ONE single live status element"
+        );
+        assert_eq!(
+            live_nodes[0].accessible_live_region(),
+            Some(i_slint_backend_testing::AccessibleLiveness::Polite),
+            "R12 P2-4 ({lang:?}): Updating suggestions live status must be polite"
+        );
+        // Typing another character while already stale keeps the SAME single live status (no per-keystroke duplication).
+        type_str("x");
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, updating_lbl).count(),
+            1,
+            "R12 P2-4 ({lang:?}): subsequent keystrokes while stale must keep a single live status"
         );
         carol_stale.invoke_accessible_default_action();
         assert_eq!(
@@ -11602,11 +11622,16 @@ fn r9_03_query_change_clears_highlight_and_hides_stale_rows_until_delayed_result
             "R10-2 ({lang:?}): clicking a stale row before delayed results arrive must NOT pick Carol"
         );
 
-        // Deliver delayed results for "cole": stale clears, a11y re-enables, highlight resets to 0, and Return picks Cole.
+        // Deliver delayed results for "colex": stale clears, live status clears, a11y re-enables, highlight resets to 0.
         ws.borrow_mut()
             .set_autocomplete(0, vec![("Cole Four".into(), "cole@example.test".into())], &ui);
         assert!(!ui.get_autocomplete_stale());
         assert_eq!(ui.get_autocomplete_index(), 0);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, updating_lbl).count(),
+            0,
+            "R12 P2-4 ({lang:?}): fresh autocomplete results must clear the live status announcement"
+        );
         let cole_fresh = ElementHandle::find_by_accessible_label(&ui, "Cole Four cole@example.test")
             .next()
             .expect("fresh Cole row");
@@ -11614,11 +11639,6 @@ fn r9_03_query_change_clears_highlight_and_hides_stale_rows_until_delayed_result
             cole_fresh.accessible_enabled(),
             Some(true),
             "R11 ({lang:?}): fresh autocomplete row must re-enable accessible-enabled=true"
-        );
-        assert_eq!(
-            cole_fresh.accessible_description().as_deref().unwrap_or(""),
-            "",
-            "R11 ({lang:?}): fresh autocomplete row must clear Updating suggestions description"
         );
         send_key(Key::Return);
         assert_eq!(
@@ -13064,104 +13084,266 @@ fn r11_03_ineligible_stored_contact_never_matches_clean_address_and_v3_migration
     );
 }
 
-/// Round-11 Opus P3-1: Settings → Accounts Aliases chip editor validates, adds, removes, and
-/// persists account aliases via the `aliases` job, and `merge_provider_aliases` merges Proton /
-/// Graph provider aliases without clobbering user-edited aliases or adding new OAuth scopes.
+/// Round-11 Opus P3-1 + Round-12 P2-1/P2-2/P2-3 + Astra P3:
+/// - `Toolbar.lookup("Aliases")` renders a proper icon + translated hint/accessible name
+/// - Settings → Accounts rows expose the Aliases entry button
+/// - Provider aliases appear read-only ("From Outlook") and cannot be deleted by the user
+/// - Validation messages are localized in both EN and AR
+/// - Keyboard navigation (`Backtab` + `Space`/`Return`) removes manual alias chips (including the
+///   only chip) and restores focus cleanly to the alias input in both EN and AR.
 #[test]
 fn r11_04_aliases_editor_and_provider_alias_population() {
-    use slint::Model;
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{Key, PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, Model,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
     ensure_headless_slint();
-    let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
 
-    let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(tmp.path()).unwrap());
-    let acct = "r11-04";
-    store
-        .save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9"))
-        .unwrap();
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
 
-    let accounts = store.accounts().unwrap();
-    let ui = crate::Desktop::new().unwrap();
-    crate::i18n::apply_ui_lang(&ui);
-    let mut w =
-        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
-    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
-    w.set_avatars(loader, true, &ui);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "r11-04";
+        store
+            .save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9"))
+            .unwrap();
+        store
+            .set_provider_aliases(
+                acct,
+                &[
+                    "me@example.test".to_owned(),
+                    "outlook-alias@example.test".to_owned(),
+                    "bad\u{200B}@example.test".to_owned(),
+                ],
+                Some(1_700_000_000),
+            )
+            .unwrap();
 
-    // Navigate to Accounts, select the account, verify "Aliases" tool is exposed, and open it.
-    let acct_entries = vec![crate::store::Entry {
-        id: acct.into(),
-        title: "me@example.test".into(),
-        subtitle: "outlook".into(),
-        ..Default::default()
-    }];
-    w.section = "Accounts".into();
-    w.present(acct_entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
-    w.show_detail(0, Value::Null, &ui).unwrap();
-    let tools: Vec<String> = (0..ui.get_tools().row_count())
-        .map(|i| ui.get_tools().row_data(i).unwrap().to_string())
-        .collect();
-    assert!(
-        tools.iter().any(|t| t == "Aliases"),
-        "R11 P3-1: Accounts toolbar must expose Aliases button; got {tools:?}"
-    );
+        let accounts = store.accounts().unwrap();
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
 
-    let _ = w.command("Aliases", &ui).unwrap();
-    assert_eq!(ui.get_form().as_str(), "Aliases");
-    assert_eq!(ui.get_alias_chips().row_count(), 0);
+        // 1. Toolbar.lookup("Aliases") exposes a proper icon (not fallback more.svg) and localized hint.
+        let toolbar = ui.global::<crate::Toolbar>();
+        let alias_tool = toolbar.invoke_lookup("Aliases".into());
+        let fallback_tool = toolbar.invoke_lookup("__nonexistent__".into());
+        assert!(
+            alias_tool.icon.size().width > 0 && alias_tool.icon != fallback_tool.icon,
+            "R12 P2-2 ({lang:?}): Toolbar.lookup('Aliases') must return a dedicated icon"
+        );
+        assert_eq!(
+            alias_tool.hint.as_str(),
+            crate::i18n::tr("Aliases"),
+            "R12 P2-2 ({lang:?}): Toolbar.lookup('Aliases') must return localized hint"
+        );
 
-    // Reject invalid, ineligible, and primary addresses.
-    assert!(!w.add_alias("not-an-email", &ui));
-    assert!(!w.add_alias("a\u{200B}lias@example.test", &ui));
-    assert!(!w.add_alias("me@example.test", &ui));
-    assert_eq!(ui.get_alias_chips().row_count(), 0);
+        let ws = Rc::new(RefCell::new(
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap(),
+        ));
+        let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+        ws.borrow_mut().set_avatars(loader, true, &ui);
+        ui.on_add_alias({
+            let ws = ws.clone();
+            let weak = ui.as_weak();
+            move |addr| {
+                if let Some(ui) = weak.upgrade() {
+                    let _ = ws.borrow_mut().add_alias(&addr, &ui);
+                }
+            }
+        });
+        ui.on_remove_alias({
+            let ws = ws.clone();
+            let weak = ui.as_weak();
+            move |addr| {
+                if let Some(ui) = weak.upgrade() {
+                    ws.borrow_mut().remove_alias(&addr, &ui);
+                }
+            }
+        });
 
-    // Add valid aliases, reject duplicate, remove one, and save.
-    assert!(w.add_alias("Sales@Example.Test", &ui));
-    assert!(!w.add_alias("sales@example.test", &ui));
-    assert!(w.add_alias("temp@example.test", &ui));
-    assert_eq!(ui.get_alias_chips().row_count(), 2);
-    w.remove_alias("temp@example.test", &ui);
-    assert_eq!(ui.get_alias_chips().row_count(), 1);
-    assert_eq!(ui.get_alias_chips().row_data(0).unwrap().as_str(), "sales@example.test");
+        // 2. Settings → Accounts rows expose the Aliases entry button.
+        ws.borrow_mut().section = "Settings".into();
+        ws.borrow_mut().refresh(&ui).unwrap();
+        let settings_alias_hint =
+            crate::i18n::tr1("Aliases for {}", &crate::bidi::safe_address("me@example.test"));
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, &settings_alias_hint)
+                .next()
+                .is_some(),
+            "R12 P2-2 ({lang:?}): Settings → Accounts row must expose '{settings_alias_hint}'"
+        );
 
-    let job = w.submit("Save", &ui).unwrap().expect("aliases save job");
-    assert_eq!(job["op"], "aliases");
-    let res = crate::jobs::execute(&store, acct, job).unwrap();
-    w.account_setting_saved(acct, "aliases", &res, &ui);
-    w.close_form(&ui);
+        // 3. Accounts toolbar renders the Aliases button with localized accessible label.
+        let acct_entries = vec![crate::store::Entry {
+            id: acct.into(),
+            title: "me@example.test".into(),
+            subtitle: "outlook".into(),
+            ..Default::default()
+        }];
+        ws.borrow_mut().section = "Accounts".into();
+        ws.borrow_mut()
+            .present(acct_entries.clone(), accounts, vec![], (0, 0), &ui)
+            .unwrap();
+        ws.borrow_mut().show_detail(0, Value::Null, &ui).unwrap();
+        let tools: Vec<String> = (0..ui.get_tools().row_count())
+            .map(|i| ui.get_tools().row_data(i).unwrap().to_string())
+            .collect();
+        assert!(tools.iter().any(|t| t == "Aliases"));
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, crate::i18n::tr("Aliases"))
+                .next()
+                .is_some(),
+            "R12 P2-2 ({lang:?}): Accounts toolbar must render Aliases button with accessible label"
+        );
 
-    assert!(store.is_own_address(acct, "sales@example.test").unwrap());
-    assert!(!store.is_own_address(acct, "temp@example.test").unwrap());
-    assert!(store.is_own_address(acct, "me@example.test").unwrap());
+        // 4. Open Aliases dialog: provider alias shown read-only with localized heading, no remove button.
+        let _ = ws.borrow_mut().command("Aliases", &ui).unwrap();
+        assert_eq!(ui.get_form().as_str(), "Aliases");
+        assert_eq!(ui.get_alias_chips().row_count(), 0);
+        assert_eq!(ui.get_provider_alias_chips().row_count(), 1);
+        assert_eq!(
+            ui.get_provider_alias_chips().row_data(0).unwrap().as_str(),
+            "outlook-alias@example.test"
+        );
+        assert_eq!(
+            ui.get_provider_alias_heading().as_str(),
+            crate::i18n::tr("From Outlook"),
+            "R12 P2-1 ({lang:?}): provider alias heading must be localized 'From Outlook'"
+        );
+        let prov_rm_label = crate::i18n::tr1("Remove {}", &"outlook-alias@example.test");
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, &prov_rm_label)
+                .next()
+                .is_none(),
+            "R12 P2-1 ({lang:?}): provider alias chip must be read-only (no Remove button)"
+        );
+        // Direct removal attempt against a provider alias leaves it intact.
+        ws.borrow_mut()
+            .remove_alias("outlook-alias@example.test", &ui);
+        assert_eq!(ui.get_provider_alias_chips().row_count(), 1);
+        assert!(store.is_own_address(acct, "outlook-alias@example.test").unwrap());
 
-    // Provider alias merge (Proton Addresses / Graph /me) appends new valid aliases without
-    // wiping user-configured aliases and skips primary/ineligible addresses.
-    store
-        .merge_provider_aliases(
-            acct,
-            &[
-                "me@example.test".to_owned(),
-                "proton-alt@example.test".to_owned(),
-                "bad\u{200B}@example.test".to_owned(),
-            ],
-        )
-        .unwrap();
-    assert!(store.is_own_address(acct, "sales@example.test").unwrap());
-    assert!(store.is_own_address(acct, "proton-alt@example.test").unwrap());
-    assert!(!store.is_own_address(acct, "bad\u{200B}@example.test").unwrap());
+        // 5. Localized validation messages in BOTH EN and AR (invalid, ineligible, primary, duplicate).
+        assert!(!ws.borrow_mut().add_alias("not-an-email", &ui));
+        assert_eq!(
+            ui.get_status().as_str(),
+            crate::i18n::tr("Enter a valid email address."),
+            "R12 ({lang:?}): invalid email validation message must be localized"
+        );
+        assert!(!ws.borrow_mut().add_alias("a\u{200B}lias@example.test", &ui));
+        assert_eq!(
+            ui.get_status().as_str(),
+            crate::i18n::tr("Enter a valid email address.")
+        );
+        assert!(!ws.borrow_mut().add_alias("me@example.test", &ui));
+        assert_eq!(
+            ui.get_status().as_str(),
+            crate::i18n::tr("That is already the primary address for this account."),
+            "R12 ({lang:?}): primary email validation message must be localized"
+        );
+        assert!(!ws.borrow_mut().add_alias("outlook-alias@example.test", &ui));
+        assert_eq!(
+            ui.get_status().as_str(),
+            crate::i18n::tr("That alias is already listed."),
+            "R12 ({lang:?}): duplicate of provider alias must be rejected with localized status"
+        );
 
-    // Removing the alias in the UI clears it from Store too.
-    let reloaded = store.accounts().unwrap();
-    w.present(acct_entries, reloaded, vec![], (0, 0), &ui).unwrap();
-    w.show_detail(0, Value::Null, &ui).unwrap();
-    let _ = w.command("Aliases", &ui).unwrap();
-    w.remove_alias("sales@example.test", &ui);
-    let job2 = w.submit("Save", &ui).unwrap().expect("aliases save job 2");
-    let res2 = crate::jobs::execute(&store, acct, job2).unwrap();
-    w.account_setting_saved(acct, "aliases", &res2, &ui);
-    assert!(!store.is_own_address(acct, "sales@example.test").unwrap());
-    assert!(store.is_own_address(acct, "proton-alt@example.test").unwrap());
+        // 6. Add two manual aliases, reject duplicate, then exercise keyboard navigation + focus return!
+        assert!(ws.borrow_mut().add_alias("Sales@Example.Test", &ui));
+        assert!(!ws.borrow_mut().add_alias("sales@example.test", &ui));
+        assert_eq!(
+            ui.get_status().as_str(),
+            crate::i18n::tr("That alias is already listed.")
+        );
+        assert!(ws.borrow_mut().add_alias("temp@example.test", &ui));
+        assert_eq!(ui.get_alias_chips().row_count(), 2);
+
+        // Focus the alias input LineEdit via click, Backtab onto `temp@example.test`, Space removes it
+        // and puts focus right back into the alias input!
+        let click_alias_input = || {
+            let input_lbl = crate::i18n::tr("Alias email address");
+            let el = ElementHandle::find_by_accessible_label(&ui, input_lbl)
+                .next()
+                .expect("Alias email address LineEdit");
+            let p = el.absolute_position();
+            let s = el.size();
+            let pt = LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0);
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pt,
+                button: PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pt,
+                button: PointerEventButton::Left,
+            });
+        };
+        let send_key = |k: Key| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        };
+        let send_text = |s: &str| {
+            for ch in s.chars() {
+                let t: slint::SharedString = ch.to_string().into();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+            }
+        };
+
+        click_alias_input();
+        send_key(Key::Backtab);
+        send_text(" ");
+        assert_eq!(
+            ui.get_alias_chips().row_count(),
+            1,
+            "R12 P2-3 ({lang:?}): Backtab + Space must remove temp@example.test chip"
+        );
+        assert_eq!(
+            ui.get_alias_chips().row_data(0).unwrap().as_str(),
+            "sales@example.test"
+        );
+        send_text("q");
+        assert_eq!(
+            ui.get_alias_input().as_str(),
+            "q",
+            "R12 P2-3 ({lang:?}): typing immediately after removing an alias must land in alias input"
+        );
+
+        // Now remove the ONLY remaining manual alias via Backtab + Return, and verify focus returns!
+        ui.set_alias_input("".into());
+        click_alias_input();
+        send_key(Key::Backtab);
+        send_key(Key::Return);
+        assert_eq!(
+            ui.get_alias_chips().row_count(),
+            0,
+            "R12 P2-3 ({lang:?}): Backtab + Return must remove the only manual alias chip"
+        );
+        send_text("keep@example.test");
+        assert_eq!(
+            ui.get_alias_input().as_str(),
+            "keep@example.test",
+            "R12 P2-3 ({lang:?}): typing immediately after removing the ONLY alias must land in alias input"
+        );
+
+        // Save commits the typed alias cleanly into manual `aliases` without touching `providerAliases`.
+        let job = ws.borrow_mut().submit("Save", &ui).unwrap().expect("aliases save job");
+        assert_eq!(job["op"], "aliases");
+        let res = crate::jobs::execute(&store, acct, job).unwrap();
+        ws.borrow_mut().account_setting_saved(acct, "aliases", &res, &ui);
+        ws.borrow_mut().close_form(&ui);
+
+        let cfg = store.config(acct).unwrap();
+        assert_eq!(cfg["aliases"], json!(["keep@example.test"]));
+        assert_eq!(cfg["providerAliases"], json!(["outlook-alias@example.test"]));
+        assert!(store.is_own_address(acct, "keep@example.test").unwrap());
+        assert!(store.is_own_address(acct, "outlook-alias@example.test").unwrap());
+        assert!(!store.is_own_address(acct, "temp@example.test").unwrap());
+    }
 }
 
 /// Round-11 Opus P3-2: Under `ask_before_downloading = true`, foreign senders in a user-named
@@ -13293,4 +13475,363 @@ fn r11_05_ask_before_pictures_blocks_foreign_in_sent_mail_folder() {
         0,
         "R11 P3-2: foreign sender in 'Sent Mail' must make 0 remote directory lookups"
     );
+}
+
+/// Round-12 P2-1 + Opus P3 (`otherMails`/`sip:`, Proton sync throttle & disabled address removal):
+/// - Graph alias extraction collects only `mail`, `userPrincipalName`, and `smtp:` proxyAddresses
+///   (dropping `otherMails` and `sip:`/`x500:`).
+/// - Microsoft reconnect preserves manual `aliases` while replacing `providerAliases`.
+/// - Proton incremental sync skips `/core/v4/addresses` while fresh (<24h), refreshes on
+///   `Addresses` event, removes a disabled address from `providerAliases`, and keeps manual `aliases`.
+#[test]
+fn r12_01_provider_aliases_separate_reconnect_and_proton_sync_removal() {
+    // 1. Graph `/me` extraction drops `otherMails` and non-SMTP proxies (`sip:`, `x500:`, `spo:`).
+    let me_payload = json!({
+        "mail": "me@corp.test",
+        "userPrincipalName": "upn-alias@corp.test",
+        "otherMails": ["personal@gmail.test", "backup@yahoo.test"],
+        "proxyAddresses": [
+            "SMTP:me@corp.test",
+            "smtp:sales@corp.test",
+            "SMTP:Support@Corp.Test",
+            "sip:sip-user@corp.test",
+            "SIP:sip-upper@corp.test",
+            "x500:/o=Exchange/ou=First",
+            "spo:spo@corp.test",
+            "bare-no-prefix@corp.test"
+        ]
+    });
+    let extracted = crate::provider::oauth::extract_graph_mailbox_aliases(&me_payload, "me@corp.test");
+    assert_eq!(
+        extracted,
+        vec![
+            "upn-alias@corp.test".to_owned(),
+            "sales@corp.test".to_owned(),
+            "support@corp.test".to_owned(),
+        ],
+        "R12 Opus P3: Graph alias extraction must include mail/upn/smtp: proxies and drop otherMails/sip:"
+    );
+
+    // 2. Microsoft reconnect replaces `providerAliases` while preserving manual `aliases`.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ms_id = store
+        .connect_account(json!({
+            "provider": "outlook",
+            "homeId": "uid-r12.tid-r12",
+            "email": "me@corp.test",
+            "providerAliases": ["old-outlook@corp.test"],
+            "folders": [
+                {"id": "inbox", "name": "Inbox", "role": "inbox", "roleSource": "provider"},
+                {"id": "sentitems", "name": "Sent Items", "role": "sent", "roleSource": "provider"}
+            ]
+        }))
+        .unwrap();
+    store
+        .set_aliases(&ms_id, &["manual-keep@corp.test".to_owned()])
+        .unwrap();
+    assert!(store.is_own_address(&ms_id, "manual-keep@corp.test").unwrap());
+    assert!(store.is_own_address(&ms_id, "old-outlook@corp.test").unwrap());
+
+    // Reconnect with updated providerAliases and NO `aliases` field in the reconnect payload.
+    let ms_id_2 = store
+        .connect_account(json!({
+            "provider": "outlook",
+            "homeId": "uid-r12.tid-r12",
+            "email": "me@corp.test",
+            "providerAliases": ["new-outlook@corp.test"],
+            "folders": [
+                {"id": "inbox", "name": "Inbox", "role": "inbox", "roleSource": "provider"},
+                {"id": "sentitems", "name": "Sent Items", "role": "sent", "roleSource": "provider"}
+            ]
+        }))
+        .unwrap();
+    assert_eq!(ms_id, ms_id_2);
+    let accs = store.accounts().unwrap();
+    let ms_acc = accs.iter().find(|a| a.id == ms_id).unwrap();
+    assert_eq!(
+        ms_acc.aliases,
+        vec!["manual-keep@corp.test".to_owned()],
+        "R12 P2-1: Microsoft reconnect must preserve manual aliases"
+    );
+    assert_eq!(
+        ms_acc.provider_aliases,
+        vec!["new-outlook@corp.test".to_owned()],
+        "R12 P2-1: Microsoft reconnect must replace providerAliases"
+    );
+    assert!(store.is_own_address(&ms_id, "manual-keep@corp.test").unwrap());
+    assert!(store.is_own_address(&ms_id, "new-outlook@corp.test").unwrap());
+    assert!(
+        !store.is_own_address(&ms_id, "old-outlook@corp.test").unwrap(),
+        "R12 P2-1: removed Outlook alias must no longer be trusted after reconnect"
+    );
+
+    // 3. Proton sync: throttles `/core/v4/addresses` on normal incremental sync, refreshes on
+    //    `Addresses` event, removes disabled address from `providerAliases`, and preserves manual `aliases`.
+    let stage = Arc::new(AtomicUsize::new(0));
+    let st = stage.clone();
+    let addr_hits = Arc::new(AtomicUsize::new(0));
+    let ah = addr_hits.clone();
+    let (proton_base, _) = crate::provider::fixtures::http(move |r| {
+        let body = match r.path.as_str() {
+            "/core/v4/users" => json!({"User": {"ID": "u-p12"}}),
+            "/core/v4/labels?Type=3" => json!({"Labels": []}),
+            "/core/v4/labels?Type=1" => json!({"Labels": []}),
+            "/core/v4/events/latest" => json!({"EventID": "ev-1"}),
+            "/mail/v4/messages" => json!({"Messages": []}),
+            "/core/v4/events/ev-1" => json!({"EventID": "ev-2", "More": 0}),
+            "/core/v4/events/ev-2" => json!({"EventID": "ev-3", "More": 0}),
+            "/core/v4/events/ev-3" => json!({
+                "EventID": "ev-4",
+                "More": 0,
+                "Addresses": [{"ID": "addr-2", "Action": 2}]
+            }),
+            "/core/v4/addresses" => {
+                ah.fetch_add(1, Ordering::SeqCst);
+                if st.load(Ordering::SeqCst) == 0 {
+                    json!({"Addresses": [
+                        {"Email": "me@proton.test", "Status": 1, "Order": 1},
+                        {"Email": "active@proton.test", "Status": 1, "Order": 2},
+                        {"Email": "disabled-later@proton.test", "Status": 1, "Order": 3}
+                    ]})
+                } else {
+                    json!({"Addresses": [
+                        {"Email": "me@proton.test", "Status": 1, "Order": 1},
+                        {"Email": "active@proton.test", "Status": 1, "Order": 2},
+                        {"Email": "disabled-later@proton.test", "Status": 0, "Order": 3}
+                    ]})
+                }
+            }
+            _ => json!({"Code": 1000}),
+        };
+        (200, body.to_string())
+    });
+    let p_id = store
+        .connect_account(json!({
+            "provider": "proton-native",
+            "homeId": "u-p12",
+            "email": "me@proton.test",
+            "testEnv": {"proton": proton_base},
+            "oauth": {"uid": "uid", "accessToken": "tok", "refreshToken": "ref", "keyPass": "kp"}
+        }))
+        .unwrap();
+    store
+        .set_aliases(&p_id, &["manual-proton@corp.test".to_owned()])
+        .unwrap();
+
+    // Sync 1 (initial): fetches `/core/v4/addresses` once and populates both active aliases.
+    crate::jobs::execute(&store, &p_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(addr_hits.load(Ordering::SeqCst), 1);
+    assert!(store.is_own_address(&p_id, "active@proton.test").unwrap());
+    assert!(store.is_own_address(&p_id, "disabled-later@proton.test").unwrap());
+    assert!(store.is_own_address(&p_id, "manual-proton@corp.test").unwrap());
+
+    // Sync 2 (normal incremental sync <24h, no Addresses event): ZERO extra `/core/v4/addresses` hits!
+    crate::jobs::execute(&store, &p_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(
+        addr_hits.load(Ordering::SeqCst),
+        1,
+        "R12 Opus P3: incremental Proton sync without Addresses event must not refetch /core/v4/addresses"
+    );
+
+    // Sync 3 (Proton disables `disabled-later@proton.test` and emits `Addresses` event):
+    // refreshes `/core/v4/addresses` once, removes disabled address from providerAliases, keeps manual aliases!
+    stage.store(1, Ordering::SeqCst);
+    crate::jobs::execute(&store, &p_id, json!({"op": "sync"})).unwrap();
+    assert_eq!(addr_hits.load(Ordering::SeqCst), 2);
+    let p_acc = store.accounts().unwrap().into_iter().find(|a| a.id == p_id).unwrap();
+    assert_eq!(p_acc.provider_aliases, vec!["active@proton.test".to_owned()]);
+    assert_eq!(p_acc.aliases, vec!["manual-proton@corp.test".to_owned()]);
+    assert!(store.is_own_address(&p_id, "active@proton.test").unwrap());
+    assert!(store.is_own_address(&p_id, "manual-proton@corp.test").unwrap());
+    assert!(
+        !store.is_own_address(&p_id, "disabled-later@proton.test").unwrap(),
+        "R12 P2-1: Proton sync must remove disabled address from providerAliases"
+    );
+}
+
+/// Round-12 P2-5: When an IMAP account's Sent/Drafts role is name-inferred (server without
+/// SPECIAL-USE), show the localized fail-closed hint with side icon in both Settings → Accounts
+/// rows and the Aliases dialog (EN and AR); hide it on servers with verified Sent roles.
+#[test]
+fn r12_02_fail_closed_imap_hint_in_aliases_dialog_and_account_settings() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{ComponentHandle, Model};
+    ensure_headless_slint();
+
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let imap_acct = "r12-imap-nosu";
+        let outlook_acct = "r12-outlook-ok";
+        store
+            .save_config(
+                imap_acct,
+                &json!({
+                    "id": imap_acct,
+                    "provider": "imap",
+                    "email": "imap-user@legacy.test",
+                    "folders": [
+                        {"id": "INBOX", "name": "INBOX", "role": "inbox", "roleSource": "server"},
+                        {"id": "Sent", "name": "Sent", "role": "sent", "roleSource": "name"}
+                    ]
+                }),
+            )
+            .unwrap();
+        store
+            .save_config(
+                outlook_acct,
+                &r4_work_outlook_cfg(outlook_acct, "http://127.0.0.1:9"),
+            )
+            .unwrap();
+
+        let accounts = store.accounts().unwrap();
+        let imap_idx = accounts.iter().position(|a| a.id == imap_acct).unwrap();
+        let outlook_idx = accounts.iter().position(|a| a.id == outlook_acct).unwrap();
+        assert!(accounts[imap_idx].has_unverified_sent_role());
+        assert!(!accounts[outlook_idx].has_unverified_sent_role());
+
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
+        let mut w =
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+
+        let hint = crate::i18n::tr(
+            "Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.",
+        );
+
+        // 1. Settings → Accounts shows the InfoBar hint ONLY for the name-inferred IMAP account.
+        w.section = "Settings".into();
+        w.refresh(&ui).unwrap();
+        assert_eq!(
+            ui.get_account_sent_unverified().row_data(imap_idx),
+            Some(true),
+            "R12 P2-5 ({lang:?}): Settings must flag IMAP name-inferred Sent account"
+        );
+        assert_eq!(
+            ui.get_account_sent_unverified().row_data(outlook_idx),
+            Some(false),
+            "R12 P2-5 ({lang:?}): Settings must not flag Outlook verified Sent account"
+        );
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, hint).count(),
+            1,
+            "R12 P2-5 ({lang:?}): Settings → Accounts must render the localized fail-closed hint once"
+        );
+
+        // 2. Aliases dialog for IMAP name-inferred Sent shows the InfoBar hint; Outlook hides it.
+        let _ = w.account_setting("Aliases", imap_idx, &ui).unwrap();
+        assert!(ui.get_alias_sent_unverified());
+        // Now 2 InfoBars exist (one in Settings behind the modal, one inside the Aliases dialog).
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, hint).count(),
+            2,
+            "R12 P2-5 ({lang:?}): Aliases dialog for name-inferred IMAP must render localized hint"
+        );
+        w.close_form(&ui);
+
+        let _ = w.account_setting("Aliases", outlook_idx, &ui).unwrap();
+        assert!(!ui.get_alias_sent_unverified());
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, hint).count(),
+            1,
+            "R12 P2-5 ({lang:?}): Aliases dialog for verified Outlook must NOT render fail-closed hint"
+        );
+        w.close_form(&ui);
+    }
+}
+
+/// Round-12 Astra P3: RecipientChipBar keeps the original `+ 60px` outer width allowance
+/// (matching the pre-24px-button wrapping boundary) while keeping 24x24px remove hit targets,
+/// 26px chip height, and zero horizontal overflow in both EN (LTR) and AR (RTL).
+#[test]
+fn r12_03_recipient_chip_outer_width_boundary_wrapping() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{ComponentHandle, Model};
+    ensure_headless_slint();
+
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "r12-03";
+        store
+            .save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9"))
+            .unwrap();
+        let accounts = store.accounts().unwrap();
+
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
+        let mut w =
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+        let _ = w.command("Compose", &ui).unwrap();
+
+        // Two max-width (240px) chips + 5px gap = 485px, fitting side-by-side inside the 540px
+        // dialog scroll width without wrapping; adding a 3rd short chip wraps cleanly onto row 2.
+        let boundary_addrs = [
+            "alice-boundary-max-width-label-one@example.test",
+            "bob-boundary-max-width-label-two@example.test",
+        ];
+        w.edit_field(0, boundary_addrs.join(", ").into(), &ui);
+        ui.get_fields().set_row_data(0, w.fields[0].clone());
+        w.refresh_recipient_chips(&ui);
+        assert_eq!(ui.get_to_chips().row_count(), 2);
+
+        let b0 = ElementHandle::find_by_accessible_label(
+            &ui,
+            &crate::i18n::tr1("Remove {}", &boundary_addrs[0]),
+        )
+        .next()
+        .unwrap();
+        let b1 = ElementHandle::find_by_accessible_label(
+            &ui,
+            &crate::i18n::tr1("Remove {}", &boundary_addrs[1]),
+        )
+        .next()
+        .unwrap();
+        assert!(
+            (b0.absolute_position().y - b1.absolute_position().y).abs() < 1.0,
+            "R12 Astra P3 ({lang:?}): two boundary chips must stay on 1 row with +60px outer width"
+        );
+        assert!(b0.size().width >= 24.0 && b0.size().height >= 24.0);
+        assert!(b1.size().width >= 24.0 && b1.size().height >= 24.0);
+
+        // Adding a 3rd chip pushes it onto row 2 with 0 horizontal overflow.
+        let three_addrs = [boundary_addrs[0], boundary_addrs[1], "carol@example.test"];
+        w.edit_field(0, three_addrs.join(", ").into(), &ui);
+        ui.get_fields().set_row_data(0, w.fields[0].clone());
+        w.refresh_recipient_chips(&ui);
+        let b2 = ElementHandle::find_by_accessible_label(
+            &ui,
+            &crate::i18n::tr1("Remove {}", &three_addrs[2]),
+        )
+        .next()
+        .unwrap();
+        assert!(
+            b2.absolute_position().y > b0.absolute_position().y + 20.0,
+            "R12 Astra P3 ({lang:?}): 3rd chip beyond two 240px boundary chips must wrap cleanly to row 2"
+        );
+        let sv = ElementHandle::find_by_element_id(&ui, "Desktop::form-scroll")
+            .next()
+            .unwrap();
+        let sv_left = sv.absolute_position().x;
+        let sv_right = sv_left + sv.size().width;
+        for addr in three_addrs {
+            let btn = ElementHandle::find_by_accessible_label(
+                &ui,
+                &crate::i18n::tr1("Remove {}", &addr),
+            )
+            .next()
+            .unwrap();
+            assert!(
+                btn.absolute_position().x >= sv_left - 0.5
+                    && btn.absolute_position().x + btn.size().width <= sv_right + 0.5,
+                "R12 Astra P3 ({lang:?}): chip remove button for {addr} overflowed form-scroll"
+            );
+        }
+    }
 }

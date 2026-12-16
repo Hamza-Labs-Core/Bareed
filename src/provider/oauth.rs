@@ -501,6 +501,34 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
     })?;
     Ok(Grant { code: Zeroizing::new(code), redirect, verifier })
 }
+/// Extracts mailbox-owned SMTP aliases from a Microsoft Graph `/me` payload.
+/// Collects only `mail`, `userPrincipalName`, and `proxyAddresses` entries carrying a
+/// case-insensitive `smtp:` prefix (ignoring `otherMails` and non-SMTP proxies like `sip:`).
+pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> Vec<String> {
+    let primary_norm = crate::avatar::normalize_email(primary_email);
+    let mut out: Vec<String> = Vec::new();
+    let mut push_addr = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.contains('@') && crate::avatar::address_photo_eligible(trimmed) {
+            let norm = crate::avatar::normalize_email(trimmed);
+            if !norm.is_empty() && norm != primary_norm && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    };
+    push_addr(&val(me, "/mail"));
+    push_addr(&val(me, "/userPrincipalName"));
+    for entry in me["proxyAddresses"].as_array().into_iter().flatten() {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("smtp:")) {
+            push_addr(&trimmed[5..]);
+        }
+    }
+    out
+}
 /// Runs the browser sign-in and returns the account config with the
 /// address, a stable identity and the tokens filled in.
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
@@ -534,27 +562,13 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
         },
     };
     let mut email = val(&id, "/preferred_username");
-    let mut aliases: Vec<String> = Vec::new();
-    let collect_alias = |raw: &str, primary: &str, out_list: &mut Vec<String>| {
-        let trimmed = raw
-            .trim()
-            .strip_prefix("SMTP:")
-            .or_else(|| raw.trim().strip_prefix("smtp:"))
-            .unwrap_or(raw.trim());
-        if trimmed.contains('@') && crate::avatar::address_photo_eligible(trimmed) {
-            let norm = crate::avatar::normalize_email(trimmed);
-            if !norm.is_empty() && norm != primary && !out_list.contains(&norm) {
-                out_list.push(norm);
-            }
-        }
-    };
     let me_opt = if !email.contains('@') {
         let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
         let me = g
             .req(
                 "GET",
                 "/me",
-                &[("$select", "mail,userPrincipalName,otherMails,proxyAddresses")],
+                &[("$select", "mail,userPrincipalName,proxyAddresses")],
                 None,
             )
             .or_else(|_| g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None))?;
@@ -564,13 +578,13 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
             .unwrap_or_default();
         Some(me)
     } else {
-        // Best-effort read of own aliases from `/me` (covered by existing `User.Read` scope;
-        // never requests new scopes and never fails sign-in if unavailable).
+        // Best-effort read of own mailbox aliases from `/me` (covered by existing `User.Read`
+        // scope; never requests new scopes and never fails sign-in if unavailable).
         super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env)
             .req(
                 "GET",
                 "/me",
-                &[("$select", "mail,userPrincipalName,otherMails,proxyAddresses")],
+                &[("$select", "mail,userPrincipalName,proxyAddresses")],
                 None,
             )
             .ok()
@@ -578,21 +592,9 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     if email.is_empty() {
         return Err(crate::i18n::tr("Microsoft did not share this account's address.").into());
     }
-    if let Some(me) = me_opt {
-        let primary_norm = crate::avatar::normalize_email(&email);
-        collect_alias(&val(&me, "/mail"), &primary_norm, &mut aliases);
-        collect_alias(&val(&me, "/userPrincipalName"), &primary_norm, &mut aliases);
-        for a in me["otherMails"].as_array().into_iter().flatten() {
-            if let Some(s) = a.as_str() {
-                collect_alias(s, &primary_norm, &mut aliases);
-            }
-        }
-        for a in me["proxyAddresses"].as_array().into_iter().flatten() {
-            if let Some(s) = a.as_str() {
-                collect_alias(s, &primary_norm, &mut aliases);
-            }
-        }
-    }
+    let provider_aliases = me_opt
+        .as_ref()
+        .map(|me| extract_graph_mailbox_aliases(me, &email));
     let requested_dir = config["directoryConsent"] == true;
     let expected_home = val(config, "/expectedHomeId");
     if requested_dir && expected_home.trim().is_empty() {
@@ -614,8 +616,8 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.remove("directoryConsent");
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
-    if !aliases.is_empty() {
-        o.insert("aliases".into(), json!(aliases));
+    if let Some(aliases) = provider_aliases {
+        o.insert("providerAliases".into(), json!(aliases));
     }
     o.insert("homeId".into(), json!(home));
     o.insert("oauth".into(), creds);

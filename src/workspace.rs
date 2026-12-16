@@ -1127,7 +1127,7 @@ impl Workspace {
             .find(|a| a.id == acct)
             .is_some_and(|a| {
                 avatar::normalize_email(&a.email) == norm
-                    || a.aliases.iter().any(|al| {
+                    || a.aliases.iter().chain(a.provider_aliases.iter()).any(|al| {
                         avatar::address_photo_eligible(al) && avatar::normalize_email(al) == norm
                     })
             })
@@ -2470,11 +2470,18 @@ impl Workspace {
             ui.set_status(crate::i18n::tr("Enter a valid email address.").into());
             return false;
         };
-        let primary = self
+        let (primary, in_provider) = self
             .accounts
             .iter()
             .find(|a| a.id == self.settings_account)
-            .map(|a| avatar::normalize_email(&a.email))
+            .map(|a| {
+                (
+                    avatar::normalize_email(&a.email),
+                    a.provider_aliases
+                        .iter()
+                        .any(|pa| avatar::normalize_email(pa) == norm),
+                )
+            })
             .unwrap_or_default();
         if !primary.is_empty() && norm == primary {
             ui.set_status(
@@ -2482,10 +2489,11 @@ impl Workspace {
             );
             return false;
         }
-        if self
-            .alias_edit
-            .iter()
-            .any(|a| avatar::normalize_email(a) == norm)
+        if in_provider
+            || self
+                .alias_edit
+                .iter()
+                .any(|a| avatar::normalize_email(a) == norm)
         {
             ui.set_status(crate::i18n::tr("That alias is already listed.").into());
             return false;
@@ -3078,6 +3086,15 @@ impl Workspace {
             .collect();
         if !names.iter().eq(expected.iter().cloned()) {
             ui.set_account_names(model(expected));
+        }
+        let unverified = ui.get_account_sent_unverified();
+        let expected_unverified: Vec<bool> = self
+            .accounts
+            .iter()
+            .map(Account::has_unverified_sent_role)
+            .collect();
+        if !unverified.iter().eq(expected_unverified.iter().copied()) {
+            ui.set_account_sent_unverified(model(expected_unverified));
         }
     }
 
@@ -4525,15 +4542,19 @@ impl Workspace {
                 self.picked_account = row.id.clone();
                 title = crate::bidi::safe_address(&title);
                 sender = provider_label(&row.subtitle).into();
-                let dir_missing = self
-                    .accounts
-                    .iter()
-                    .find(|a| a.id == row.id)
-                    .is_some_and(|a| a.directory_consent_missing);
+                let picked = self.accounts.iter().find(|a| a.id == row.id);
+                let dir_missing = picked.is_some_and(|a| a.directory_consent_missing);
+                let sent_unverified = picked.is_some_and(Account::has_unverified_sent_role);
                 body = crate::i18n::tr1(
                     "Signed in as {}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched.",
                     &title,
                 );
+                if sent_unverified {
+                    body.push_str("\n\n");
+                    body.push_str(&crate::i18n::tr(
+                        "Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos.",
+                    ));
+                }
                 if dir_missing {
                     body.push_str("\n\n");
                     body.push_str(&crate::i18n::tr(
@@ -5094,6 +5115,9 @@ impl Workspace {
         ui.set_contact_photo_initials("".into());
         self.alias_edit.clear();
         ui.set_alias_chips(model(vec![]));
+        ui.set_provider_alias_chips(model(vec![]));
+        ui.set_provider_alias_heading("".into());
+        ui.set_alias_sent_unverified(false);
         ui.set_alias_input("".into());
     }
     pub fn close_form(&mut self, ui: &Desktop) {
@@ -5113,6 +5137,9 @@ impl Workspace {
         self.junk_edit = None;
         self.alias_edit.clear();
         ui.set_alias_chips(model(vec![]));
+        ui.set_provider_alias_chips(model(vec![]));
+        ui.set_provider_alias_heading("".into());
+        ui.set_alias_sent_unverified(false);
         ui.set_alias_input("".into());
         self.draft_base = Value::Null;
         self.compose_files.clear();
@@ -6730,8 +6757,29 @@ impl Workspace {
             ui.set_alias_chips(model(
                 self.alias_edit.iter().map(|s| s.as_str().into()).collect(),
             ));
+            ui.set_provider_alias_chips(model(
+                acc.provider_aliases
+                    .iter()
+                    .map(|s| s.as_str().into())
+                    .collect(),
+            ));
+            let prov_heading = match acc.provider.as_str() {
+                "outlook" => crate::i18n::tr("From Outlook"),
+                "proton-native" | "proton" => crate::i18n::tr("From Proton"),
+                "google" => crate::i18n::tr("From Google"),
+                _ => crate::i18n::tr("From your mail provider"),
+            };
+            ui.set_provider_alias_heading(prov_heading.into());
+            let sent_unverified = acc.has_unverified_sent_role();
+            ui.set_alias_sent_unverified(sent_unverified);
             ui.set_alias_input("".into());
-            ui.set_form_height(360.0);
+            ui.set_form_height(
+                if !acc.provider_aliases.is_empty() || sent_unverified {
+                    440.0
+                } else {
+                    360.0
+                },
+            );
             ui.set_form_title(
                 crate::i18n::tr1("Aliases for {}", &crate::bidi::safe_address(&acc.email)).into(),
             );
