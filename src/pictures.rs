@@ -2169,20 +2169,20 @@ impl RoleSource {
 
 /// Resolves a folder's `(role, RoleSource)` from an account config JSON object.
 pub fn folder_role_and_source_in_config(config: &Value, folder: &str) -> (String, RoleSource) {
-    let provider = val(config, "/provider");
+    let provider = crate::store::val(config, "/provider");
     let Some(entry) = config["folders"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|f| val(f, "/id") == folder)
+        .find(|f| crate::store::val(f, "/id") == folder)
     else {
         return (String::new(), RoleSource::NameInferred);
     };
-    let role = val(entry, "/role").to_lowercase();
+    let role = crate::store::val(entry, "/role").to_lowercase();
     let src = if role.is_empty() {
         RoleSource::NameInferred
     } else {
-        RoleSource::parse(&val(entry, "/roleSource"), &provider)
+        RoleSource::parse(&crate::store::val(entry, "/roleSource"), &provider)
     };
     (role, src)
 }
