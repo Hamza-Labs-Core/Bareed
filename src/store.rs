@@ -6291,6 +6291,7 @@ impl Store {
         let mixed = h ^ (h >> 30);
         if mixed == 0 { 1 } else { mixed }
     }
+    #[cfg(test)]
     pub(crate) fn bump_bimi_message_stamp(&self, account: &str, id: &str) {
         let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut m) = self.bimi_message_stamps.write() {
