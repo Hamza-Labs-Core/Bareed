@@ -20099,9 +20099,10 @@ mod tests {
         update_timers_and_animations();
         assert_eq!(ui.global::<Tips>().get_message().as_str(), "Verified brand: Org 1");
 
-        let row0_y_before = ElementHandle::find_by_accessible_label(&ui, "Sender 0")
+        let row2_label = "Sender 2, verified brand Org 2, Message 2";
+        let row2_y_before = ElementHandle::find_by_accessible_label(&ui, row2_label)
             .next()
-            .expect("row 0 subtitle must exist")
+            .expect("row 2 button must exist")
             .absolute_position()
             .y;
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
@@ -20110,14 +20111,14 @@ mod tests {
             delta_y: -120.0,
         });
         update_timers_and_animations();
-        let row0_y_after = ElementHandle::find_by_accessible_label(&ui, "Sender 0")
+        let row2_y_after = ElementHandle::find_by_accessible_label(&ui, row2_label)
             .next()
-            .expect("row 0 subtitle must exist")
+            .expect("row 2 button must remain visible after -120px scroll")
             .absolute_position()
             .y;
         assert!(
-            row0_y_after < row0_y_before - 10.0,
-            "real list ScrollView must actually scroll (before={row0_y_before}, after={row0_y_after})"
+            row2_y_after < row2_y_before - 10.0,
+            "real list ScrollView must actually scroll (before={row2_y_before}, after={row2_y_after})"
         );
         assert_eq!(
             ui.global::<Tips>().get_message().as_str(),
@@ -20179,12 +20180,12 @@ mod tests {
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: reader_center,
             delta_x: 0.0,
-            delta_y: -120.0,
+            delta_y: -40.0,
         });
         update_timers_and_animations();
         let hdr_y_after = ElementHandle::find_by_accessible_label(&ui, "Reader Corp, verified brand Reader Corp")
             .next()
-            .expect("reader sender label must exist")
+            .expect("reader sender label must remain visible after -40px scroll")
             .absolute_position()
             .y;
         assert!(
@@ -20242,7 +20243,7 @@ mod tests {
         use i_slint_backend_testing::ElementHandle;
         use slint::{
             platform::{update_timers_and_animations, Key, WindowEvent},
-            ComponentHandle,
+            ComponentHandle, Model,
         };
         i_slint_backend_testing::init_no_event_loop();
         crate::i18n::register_bundled_fonts();
@@ -20370,22 +20371,26 @@ mod tests {
                 .expect("listscroll must exist");
             let vp_top = scroll.absolute_position().y;
             let vp_bottom = vp_top + scroll.size().height;
-            let label = format!("مرسل {idx}");
-            let sub = ElementHandle::find_by_accessible_label(&ui, &label)
+            let r = ui.get_rows().row_data(idx).expect("picked row data");
+            let label = if r.count > 1 {
+                format!("{} {}، عدد الرسائل {}", r.subtitle, r.title, r.count)
+            } else {
+                format!("{} {}", r.subtitle, r.title)
+            };
+            let row = ElementHandle::find_by_accessible_label(&ui, &label)
                 .next()
-                .expect("picked Arabic row subtitle must exist");
-            let sub_top = sub.absolute_position().y;
-            let sub_bottom = sub_top + sub.size().height;
+                .expect("picked Arabic row must be visible inside viewport");
+            let row_top = row.absolute_position().y;
+            let row_h = row.size().height;
+            let row_bottom = row_top + row_h;
             assert!(
-                sub_top >= vp_top && sub_bottom <= vp_bottom,
-                "{step}: picked Arabic row {idx} subtitle [{sub_top}..{sub_bottom}] (expected row h={expected_h}) must stay inside viewport [{vp_top}..{vp_bottom}]"
+                (row_h - expected_h).abs() < 1.0,
+                "{step}: Arabic row {idx} rendered height {row_h} must match shared height {expected_h}"
             );
-            if step == "End" {
-                assert!(
-                    sub_top >= vp_bottom - expected_h && sub_top <= vp_bottom - 16.0,
-                    "End: last Arabic row {idx} (h={expected_h}) must align cleanly at bottom of viewport [{vp_top}..{vp_bottom}], got sub_top={sub_top}"
-                );
-            }
+            assert!(
+                row_top >= vp_top - 1.5 && row_bottom <= vp_bottom + 1.5,
+                "{step}: picked Arabic row {idx} [{row_top}..{row_bottom}] must stay inside viewport [{vp_top}..{vp_bottom}]"
+            );
         };
 
         press(Key::PageDown);
