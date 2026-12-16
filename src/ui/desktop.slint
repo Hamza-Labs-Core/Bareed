@@ -2762,8 +2762,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{
-                                horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked;accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
+                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked;accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
                                 accessible-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-reveal;
