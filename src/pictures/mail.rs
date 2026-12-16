@@ -354,14 +354,15 @@ pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
     Document::read(html).map(|doc| doc.anchors().to_vec())
 }
 
-/// The picture says in its style how wide and how high it is, in pixels,
-/// so that nothing of its room follows from the picture itself. A height
-/// or a width of nothing is not said: the picture, or the sign that it
-/// failed, takes its own. A width that is a share of the room is no width
-/// where a table, a float or a box in a line asks the picture how wide it
-/// would be. What its tag says is a guess until the picture has come, and
-/// the picture's own size then takes its place wherever the style leaves
-/// one of the two to it.
+/// The picture says how wide and how high it is, in pixels, so that
+/// nothing of its room follows from the picture itself: by its style, or
+/// by the `width` and `height` of its tag where the style does not say
+/// otherwise. A height or a width of nothing is not said: the picture, or
+/// the sign that it failed, takes its own. A width that is a share of the
+/// room is no width where a table, a float or a box in a line asks the
+/// picture how wide it would be. Where the style leaves one of the two to
+/// the picture, as `height:auto` does over a height in the tag, what the
+/// tag says is a guess until the picture has come.
 fn known_size(style: &Style) -> bool {
     matches!(style.width, tree::Len::Px(w) if w > 0.) && matches!(style.height, tree::Len::Px(h) if h > 0.)
 }
@@ -642,6 +643,11 @@ fn covered(
     };
     let leads = |nth: usize, address: &str| anchors[nth].link == address || anchors[nth].href == address;
     for (at, address, words) in &links {
+        // The words of a link in lines too close to hold them are drawn
+        // out of their lines, above and below: that is where they are.
+        let item = &page.items[*at];
+        let pad = if item.style.cramped() && item.ink[3] > item.h { (item.ink[3] - item.h) / 2. } else { 0. };
+        let words = &[words[0], words[1] - pad, words[2], words[3] + 2. * pad];
         let hidden = over(*at, words);
         let written: &[usize] = match page.items[*at].leaf.checked_sub(1).and_then(|leaf| leaves.get(leaf)) {
             Some(leaf) => &leaf.spans,
@@ -5632,5 +5638,75 @@ mod twenty_seventh {
         let html = format!(r##"<div style="font-size:0;line-height:0">Opening words</div>{line}<table><tr><td style="font-size:0;line-height:0">&nbsp;</td></tr></table><div style="background:#eeeeee;height:20px"></div>"##);
         let links = anchors(&html).unwrap();
         assert!(!links[0].pulled && !links[0].overlapped, "a spacer of no size marked the link");
+    }
+}
+
+#[cfg(test)]
+mod twenty_eighth {
+    use super::twentieth::ready;
+    use super::twenty_first::found;
+    use super::*;
+
+    const LINK: &str = r##"href="https://evil.x.io/" style="color:#000000;text-decoration:none""##;
+
+    fn warned() -> Option<(String, String)> {
+        Some(("bank-example.com".to_owned(), "evil.x.io".to_owned()))
+    }
+
+    /// The link itself in lines too close to hold its letters: they are
+    /// drawn above and below a line of no height, or of four, and the
+    /// box after it, which is where any box after it would be, is drawn
+    /// over the lower half of them. The room of the line was held
+    /// against the box, and the two only meet.
+    #[test]
+    fn twenty_eighth_1_a_link_in_lines_too_close_to_hold_it_is_under_the_box_after_it() {
+        ready();
+        let link = |leading: &str| format!(r##"<div style="font-size:24px;line-height:{leading}"><a {LINK}>www.bank-example.com.x.io</a></div>"##);
+        let boxed = r##"<div style="width:400px;height:20px;background:#ffffff"></div>"##;
+        let rule = r##"<hr style="margin:0;height:20px;border:0;background:#ffffff">"##;
+        for leading in ["0px", "4px"] {
+            for (what, after) in [("a painted box", boxed), ("a rule", rule)] {
+                let html = format!("{}{after}", link(leading));
+                let links = anchors(&html).unwrap();
+                assert!(links[0].pulled, "{leading}, {what}: the parser does not mark the link");
+                assert!(links[0].overlapped, "{leading}, {what}: the link was cleared");
+                assert_eq!(found(&html), warned(), "{leading}, {what}");
+            }
+        }
+        // In lines that hold it, the same boxes are under it.
+        for after in [boxed, rule] {
+            let html = format!("{}{after}", link("28px"));
+            let links = anchors(&html).unwrap();
+            assert!(!links[0].pulled && !links[0].overlapped, "a link in lines of its own was marked");
+            assert_eq!(found(&html), None);
+        }
+    }
+
+    /// Space that does not break opens a run with the look of its box,
+    /// lines of no height and all. Words after it, in a box of their own
+    /// whose lines would hold them, join that run and are set in its
+    /// lines: over the link before, and nothing said so.
+    #[test]
+    fn twenty_eighth_2_words_that_join_a_run_in_lines_too_close_cover_the_link_before_them() {
+        ready();
+        let line = format!(r##"<div style="font-size:16px;line-height:20px"><a {LINK}>www.bank-example.com.x.io</a></div>"##);
+        let over = |before: &str| format!(r##"{line}<div style="height:1px;font-size:24px;line-height:0px">{before}<span style="line-height:24px;color:#ffffff">MMMMMMMMMMMMMMMM</span></div>"##);
+        let html = over("&nbsp;");
+        let links = anchors(&html).unwrap();
+        assert!(links[0].pulled, "the parser does not mark the link");
+        assert!(links[0].overlapped, "letters drawn over the link cleared it");
+        assert_eq!(found(&html), warned());
+        // With no such space the words open a run of their own, in lines that hold them.
+        let html = over("");
+        let links = anchors(&html).unwrap();
+        assert!(!links[0].pulled && !links[0].overlapped, "words in lines of their own marked the link before them");
+        assert_eq!(found(&html), None);
+    }
+
+    /// An end tag of a picture is nothing: no picture, and no margin of one.
+    #[test]
+    fn twenty_eighth_3_the_end_tag_of_a_picture_is_no_picture() {
+        let (_, leaves) = tree::parse(r#"<p>Words</p></img style="margin-top:-20px" src="https://cdn.x.io/a.png"><p style="background:#eeeeee">More</p>"#).expect("the page is read");
+        assert!(leaves.iter().all(|leaf| leaf.src.is_empty() && !leaf.style.shifted), "an end tag made a picture or a pull");
     }
 }

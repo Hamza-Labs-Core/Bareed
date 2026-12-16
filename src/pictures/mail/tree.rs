@@ -1734,7 +1734,11 @@ impl Flow {
                 // the line before, with no margin that says so: they are
                 // held against the links before them as what comes after
                 // a pull is.
-                if !self.dirs.pulling && style.cramped() && t.chars().any(shows) {
+                // The run they join may be the one in such lines: space
+                // that does not break opened it with the look of its box,
+                // and words in a box of their own with lines that would
+                // hold them are set in the lines of the run.
+                if !self.dirs.pulling && (style.cramped() || self.run.is_some_and(|run| run.cramped())) && t.chars().any(shows) {
                     self.dirs.pulling = true;
                     self.pulled_first();
                     style.shifted = true;
@@ -1850,6 +1854,10 @@ impl Flow {
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 if name == "img" {
+                    // A picture has no end tag: one that is written is nothing.
+                    if tag.kind != StartTag {
+                        return Some(());
+                    }
                     let image = self.styled(&tag);
                     if image.hidden {
                         return Some(());
