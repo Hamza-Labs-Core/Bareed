@@ -2234,8 +2234,8 @@ export component Desktop inherits Window {
                         Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Contact photos"); note:@tr("Show photos from your contacts and organisation directory beside people's names.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px; height:32px;
-                                Action{text:@tr("Show contact photos"); primary:root.show-contact-photos; trigger=>{root.toggle-contact-photos(true);}}
-                                Action{text:@tr("Initials only"); primary:!root.show-contact-photos; trigger=>{root.toggle-contact-photos(false);}}
+                                Action{text:@tr("Show contact photos"); primary:root.show-contact-photos; checkable:true; checked:root.show-contact-photos; trigger=>{root.toggle-contact-photos(true);}}
+                                Action{text:@tr("Initials only"); primary:!root.show-contact-photos; checkable:true; checked:!root.show-contact-photos; trigger=>{root.toggle-contact-photos(false);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}

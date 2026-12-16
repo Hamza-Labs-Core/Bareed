@@ -532,8 +532,11 @@ pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> 
     out
 }
 /// Reads Microsoft Graph `/me` for mailbox aliases. Returns `(payload, complete)`:
-/// - `(me, true)` when `$select=mail,userPrincipalName,proxyAddresses` succeeds (complete snapshot).
-/// - `(me, false)` ONLY when the complete request returns HTTP 400 (`proxyAddresses` unsupported)
+/// - `(me, true)` ONLY when `$select=mail,userPrincipalName,proxyAddresses` returns 200 AND
+///   `me["proxyAddresses"].is_array()` (including explicitly empty `[]`, which replaces stored
+///   proxies). A 200 response with omitted or `null` `proxyAddresses` returns `(me, false)` so
+///   callers merge rather than wiping known proxy aliases.
+/// - `(me, false)` when the complete request returns HTTP 400 (`proxyAddresses` unsupported)
 ///   and the reduced `$select=mail,userPrincipalName` fallback succeeds (partial snapshot; callers
 ///   must merge into existing `providerAliases` rather than replacing them).
 /// - `Err(e)` for every other error (5xx, 429, 401, 403, timeout, transport) without falling back,
@@ -545,7 +548,10 @@ pub(crate) fn fetch_graph_me(g: &super::graph::Graph) -> Result<(Value, bool)> {
         &[("$select", "mail,userPrincipalName,proxyAddresses")],
         None,
     ) {
-        Ok(me) => Ok((me, true)),
+        Ok(me) => {
+            let complete = me["proxyAddresses"].is_array();
+            Ok((me, complete))
+        }
         Err(e) if super::graph::status_of(e.as_ref()) == Some(400) => {
             let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
             Ok((me, false))
@@ -588,7 +594,24 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let mut email = val(&id, "/preferred_username");
     let me_opt = if !email.contains('@') {
         let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
-        let (me, complete) = fetch_graph_me(&g)?;
+        let (me, complete) = match g.req(
+            "GET",
+            "/me",
+            &[("$select", "mail,userPrincipalName,proxyAddresses")],
+            None,
+        ) {
+            Ok(me) => {
+                let complete = me["proxyAddresses"].is_array();
+                (me, complete)
+            }
+            Err(e) if super::graph::status_of(e.as_ref()) != Some(401) => {
+                // ID token had no `@` address: retry reduced `/me` solely to recover the sign-in
+                // address, marking it partial (`false`) so stored proxies are never wiped.
+                let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
+                (me, false)
+            }
+            Err(e) => return Err(e),
+        };
         email = [val(&me, "/mail"), val(&me, "/userPrincipalName")]
             .into_iter()
             .find(|e| e.contains('@'))

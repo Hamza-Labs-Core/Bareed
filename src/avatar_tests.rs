@@ -15001,3 +15001,534 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
         ui.hide().unwrap();
     }
 }
+
+/// Round-16 Items 1 & 5 (Astra P2 + Opus P3-1 + Opus P3-3):
+/// - Item 1: Graph `/me` HTTP 200 is classified as complete ONLY when `proxyAddresses` is an
+///   array (explicit `[]` still replaces stored proxies). Omitted or `null` `proxyAddresses` is
+///   treated as partial and merges into existing `providerAliases` on both sync and reconnect.
+/// - Item 5: When the ID token has no `@` email, a non-401 error on the full `/me` query retries
+///   `$select=mail,userPrincipalName` solely to recover the sign-in address while marking it
+///   partial (never wiping stored proxies); HTTP 401 fails immediately without retrying.
+#[test]
+fn r16_01_graph_incomplete_200_merges_and_no_at_id_token_fallback() {
+    // Part A: Sync path (`jobs::execute` "sync")
+    let sync_mode = Arc::new(AtomicUsize::new(0));
+    let sm = sync_mode.clone();
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let bh = base_holder.clone();
+    let (graph_base, _) = crate::provider::fixtures::http(move |r| {
+        let path = r.path.split('?').next().unwrap_or(&r.path);
+        if path == "/v1.0/me" {
+            return match sm.load(Ordering::SeqCst) {
+                // 0: 200 omitting `proxyAddresses` -> partial (merge!)
+                0 => (
+                    200,
+                    json!({
+                        "mail": "me@corp.test",
+                        "userPrincipalName": "upn-omitted@corp.test"
+                    })
+                    .to_string(),
+                ),
+                // 1: 200 with `proxyAddresses: null` -> partial (merge!)
+                1 => (
+                    200,
+                    json!({
+                        "mail": "me@corp.test",
+                        "userPrincipalName": "upn-null@corp.test",
+                        "proxyAddresses": Value::Null
+                    })
+                    .to_string(),
+                ),
+                // 2: 200 with explicit empty `proxyAddresses: []` -> complete (replace!)
+                _ => (
+                    200,
+                    json!({
+                        "mail": "me@corp.test",
+                        "proxyAddresses": []
+                    })
+                    .to_string(),
+                ),
+            };
+        }
+        if path.starts_with("/v1.0/me/mailFolders/inbox") {
+            if path.ends_with("/messages/delta") {
+                let b = bh.lock().unwrap().clone();
+                return (
+                    200,
+                    json!({"value": [], "@odata.deltaLink": format!("{b}/v1.0/me/mailFolders/inbox/messages/delta?tok=1")})
+                        .to_string(),
+                );
+            }
+            return (200, json!({"id": "inbox", "displayName": "Inbox"}).to_string());
+        }
+        if path == "/v1.0/me/mailFolders" {
+            return (
+                200,
+                json!({"value": [{"id": "inbox", "displayName": "Inbox"}]}).to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+    *base_holder.lock().unwrap() = graph_base.clone();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let sync_id = store
+        .connect_account(json!({
+            "provider": "outlook",
+            "clientId": "5182090e-0573-4349-9975-bb5106527f51",
+            "homeId": "u-r16.9188040d-6c67-4c5b-b112-36a304b66dad",
+            "email": "me@corp.test",
+            "providerAliases": ["existing-proxy@corp.test"],
+            "categoryConsentMissing": true,
+            "oauth": {"accessToken": "tok", "refreshToken": "ref", "expiresAt": chrono::Utc::now().timestamp() + 3600},
+            "testEnv": {"graph": format!("{graph_base}/v1.0"), "authority": graph_base},
+            "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox", "roleSource": "provider"}]
+        }))
+        .unwrap();
+    store
+        .set_aliases(&sync_id, &["manual@corp.test".to_owned()])
+        .unwrap();
+
+    // Sync with omitted `proxyAddresses` -> merges into existing proxies!
+    sync_mode.store(0, Ordering::SeqCst);
+    crate::jobs::execute(&store, &sync_id, json!({"op": "sync"})).unwrap();
+    assert!(
+        store.is_own_address(&sync_id, "existing-proxy@corp.test").unwrap(),
+        "R16 Item 1: sync 200 omitting proxyAddresses must NOT wipe existing proxies"
+    );
+    assert!(store.is_own_address(&sync_id, "upn-omitted@corp.test").unwrap());
+    assert!(store.is_own_address(&sync_id, "manual@corp.test").unwrap());
+
+    // Sync with `proxyAddresses: null` -> merges into existing proxies!
+    let mut cfg = store.config(&sync_id).unwrap();
+    cfg["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() - 90_000);
+    store.save_config(&sync_id, &cfg).unwrap();
+    sync_mode.store(1, Ordering::SeqCst);
+    crate::jobs::execute(&store, &sync_id, json!({"op": "sync"})).unwrap();
+    assert!(
+        store.is_own_address(&sync_id, "existing-proxy@corp.test").unwrap(),
+        "R16 Item 1: sync 200 with proxyAddresses: null must NOT wipe existing proxies"
+    );
+    assert!(store.is_own_address(&sync_id, "upn-omitted@corp.test").unwrap());
+    assert!(store.is_own_address(&sync_id, "upn-null@corp.test").unwrap());
+
+    // Sync with explicit `proxyAddresses: []` -> complete response replaces stored proxies!
+    let mut cfg = store.config(&sync_id).unwrap();
+    cfg["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp() - 90_000);
+    store.save_config(&sync_id, &cfg).unwrap();
+    sync_mode.store(2, Ordering::SeqCst);
+    crate::jobs::execute(&store, &sync_id, json!({"op": "sync"})).unwrap();
+    assert!(
+        !store.is_own_address(&sync_id, "existing-proxy@corp.test").unwrap(),
+        "R16 Item 1: sync 200 with explicit proxyAddresses: [] must replace stored proxies"
+    );
+    assert!(!store.is_own_address(&sync_id, "upn-omitted@corp.test").unwrap());
+    assert!(!store.is_own_address(&sync_id, "upn-null@corp.test").unwrap());
+    assert!(store.is_own_address(&sync_id, "manual@corp.test").unwrap());
+
+    // Part B + Part C: Reconnect path (`oauth::sign_in` + `Store::connect_account`)
+    let make_b64 = |v: Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
+    };
+    let tid = "33333333-4444-5555-6666-777777777777";
+    let client_info = make_b64(json!({"uid": "u-r16-re", "utid": tid}));
+    let id_token_with_at = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({"preferred_username": "re16@corp.test", "oid": "u-r16-re", "tid": tid}))
+    );
+    let id_token_no_at = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({"preferred_username": "handle-without-at", "oid": "u-r16-re", "tid": tid}))
+    );
+    let use_no_at = Arc::new(AtomicBool::new(false));
+    let una = use_no_at.clone();
+    let re_mode = Arc::new(AtomicUsize::new(0));
+    let rm = re_mode.clone();
+    let me_hits = Arc::new(AtomicUsize::new(0));
+    let mh = me_hits.clone();
+    let (re_base, _) = crate::provider::fixtures::http(move |r| {
+        let path = r.path.split('?').next().unwrap_or(&r.path);
+        if path == "/token" {
+            let tok = if una.load(Ordering::SeqCst) {
+                id_token_no_at.clone()
+            } else {
+                id_token_with_at.clone()
+            };
+            return (
+                200,
+                json!({
+                    "access_token": "tok-r16",
+                    "refresh_token": "ref-r16",
+                    "expires_in": 3600,
+                    "scope": crate::provider::oauth::SIGN_IN_SCOPES,
+                    "client_info": client_info,
+                    "id_token": tok
+                })
+                .to_string(),
+            );
+        }
+        if path == "/v1.0/me" {
+            mh.fetch_add(1, Ordering::SeqCst);
+            return match rm.load(Ordering::SeqCst) {
+                // 0: 200 omitting `proxyAddresses` -> partial
+                0 => (
+                    200,
+                    json!({
+                        "mail": "re16@corp.test",
+                        "userPrincipalName": "re16-omitted@corp.test"
+                    })
+                    .to_string(),
+                ),
+                // 1: 200 with `proxyAddresses: null` -> partial
+                1 => (
+                    200,
+                    json!({
+                        "mail": "re16@corp.test",
+                        "userPrincipalName": "re16-null@corp.test",
+                        "proxyAddresses": Value::Null
+                    })
+                    .to_string(),
+                ),
+                // 2: 200 with explicit `proxyAddresses: []` -> complete
+                2 => (
+                    200,
+                    json!({
+                        "mail": "re16@corp.test",
+                        "proxyAddresses": []
+                    })
+                    .to_string(),
+                ),
+                // 3 (Item 5): full query returns 403/500, reduced returns 200 to recover email
+                3 => {
+                    if r.path.contains("proxyAddresses") {
+                        (403, json!({"error": {"code": "Forbidden"}}).to_string())
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "mail": "re16@corp.test",
+                                "userPrincipalName": "re16-recovered@corp.test"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                // 4 (Item 5): full query returns 401 -> must fail immediately without retry
+                _ => (401, json!({"error": {"code": "InvalidAuthenticationToken"}}).to_string()),
+            };
+        }
+        (404, "{}".into())
+    });
+    let re_env = crate::provider::Env {
+        authority: re_base.clone(),
+        graph: format!("{re_base}/v1.0"),
+        https_only: false,
+        ..Default::default()
+    };
+    let mk_grant = || -> crate::provider::oauth::Grant {
+        serde_json::from_value(json!({
+            "code": "c",
+            "redirect": "http://localhost:12345",
+            "verifier": "v"
+        }))
+        .unwrap()
+    };
+    let sign_in_cfg = json!({
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111"
+    });
+
+    let re_id = store
+        .connect_account(json!({
+            "provider": "outlook",
+            "clientId": "11111111-1111-1111-1111-111111111111",
+            "homeId": format!("u-r16-re.{tid}"),
+            "email": "re16@corp.test",
+            "providerAliases": ["keep-proxy@corp.test"],
+            "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox", "roleSource": "provider"}]
+        }))
+        .unwrap();
+    store
+        .set_aliases(&re_id, &["keep-manual@corp.test".to_owned()])
+        .unwrap();
+
+    // Reconnect with omitted `proxyAddresses` -> partial, merges into `keep-proxy@corp.test`.
+    re_mode.store(0, Ordering::SeqCst);
+    let out0 = crate::provider::oauth::sign_in(&sign_in_cfg, &re_env, mk_grant()).unwrap();
+    assert_eq!(out0["providerAliasesPartial"], json!(true));
+    store.connect_account(out0).unwrap();
+    assert!(
+        store.is_own_address(&re_id, "keep-proxy@corp.test").unwrap(),
+        "R16 Item 1: reconnect 200 omitting proxyAddresses must NOT wipe existing proxies"
+    );
+    assert!(store.is_own_address(&re_id, "re16-omitted@corp.test").unwrap());
+
+    // Reconnect with `proxyAddresses: null` -> partial, merges into existing proxies.
+    re_mode.store(1, Ordering::SeqCst);
+    let out1 = crate::provider::oauth::sign_in(&sign_in_cfg, &re_env, mk_grant()).unwrap();
+    assert_eq!(out1["providerAliasesPartial"], json!(true));
+    store.connect_account(out1).unwrap();
+    assert!(
+        store.is_own_address(&re_id, "keep-proxy@corp.test").unwrap(),
+        "R16 Item 1: reconnect 200 with proxyAddresses: null must NOT wipe existing proxies"
+    );
+    assert!(store.is_own_address(&re_id, "re16-null@corp.test").unwrap());
+
+    // Part C (Item 5): ID-token without `@`, full `/me` returns 403 -> retries reduced `/me`,
+    // recovers sign-in email, marks partial, and merges without wiping stored proxies!
+    use_no_at.store(true, Ordering::SeqCst);
+    re_mode.store(3, Ordering::SeqCst);
+    let hits_before = me_hits.load(Ordering::SeqCst);
+    let out_rec = crate::provider::oauth::sign_in(&sign_in_cfg, &re_env, mk_grant()).unwrap();
+    assert_eq!(me_hits.load(Ordering::SeqCst) - hits_before, 2);
+    assert_eq!(out_rec["email"], json!("re16@corp.test"));
+    assert_eq!(out_rec["providerAliasesPartial"], json!(true));
+    store.connect_account(out_rec).unwrap();
+    assert!(
+        store.is_own_address(&re_id, "keep-proxy@corp.test").unwrap(),
+        "R16 Item 5: no-@ ID-token fallback must mark partial and preserve stored proxies"
+    );
+    assert!(store.is_own_address(&re_id, "re16-recovered@corp.test").unwrap());
+
+    // Part C (Item 5): ID-token without `@`, full `/me` returns 401 -> fails immediately (1 hit).
+    re_mode.store(4, Ordering::SeqCst);
+    let hits_401 = me_hits.load(Ordering::SeqCst);
+    assert!(crate::provider::oauth::sign_in(&sign_in_cfg, &re_env, mk_grant()).is_err());
+    assert_eq!(
+        me_hits.load(Ordering::SeqCst) - hits_401,
+        1,
+        "R16 Item 5: 401 on full /me must fail immediately without calling reduced fallback"
+    );
+
+    // Reconnect with explicit `proxyAddresses: []` -> complete, replaces stored proxies.
+    use_no_at.store(false, Ordering::SeqCst);
+    re_mode.store(2, Ordering::SeqCst);
+    let out2 = crate::provider::oauth::sign_in(&sign_in_cfg, &re_env, mk_grant()).unwrap();
+    assert!(out2.get("providerAliasesPartial").is_none());
+    store.connect_account(out2).unwrap();
+    assert!(
+        !store.is_own_address(&re_id, "keep-proxy@corp.test").unwrap(),
+        "R16 Item 1: reconnect 200 with explicit proxyAddresses: [] must replace stored proxies"
+    );
+    assert!(store.is_own_address(&re_id, "keep-manual@corp.test").unwrap());
+}
+
+slint::slint! {
+    #[edition = "1.19"]
+    import { Action } from "src/ui/widgets.slint";
+    export component DisabledActionProbe inherits Window {
+        in-out property <bool> btn-enabled: true;
+        out property <int> trigger-count: 0;
+        public function focus-btn() { btn.focus(); }
+        btn := Action {
+            x: 0px;
+            y: 0px;
+            text: "Save";
+            enabled: root.btn-enabled;
+            trigger => { root.trigger-count += 1; }
+        }
+    }
+}
+
+/// Round-16 Items 2, 3, and 4 (Astra P2 + Astra P3 + Opus P3-4):
+/// - Item 2: Late contact-photo picker decode completion (success or error) from contact A after
+///   Cancel -> open contact B is dropped cleanly without modifying B; same-contact removal or
+///   replacement also invalidates earlier in-flight picks.
+/// - Item 3: Settings -> Contact photos preference `Action` buttons expose `accessible-checkable`
+///   and `accessible-checked` in both EN and AR.
+/// - Item 4: A focused `Action` that becomes disabled ignores keyboard Enter and Space as well as
+///   pointer clicks.
+#[test]
+fn r16_02_late_contact_photo_pick_a11y_checks_and_disabled_action_keys() {
+    use base64::Engine;
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{Key, PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, Model,
+    };
+    ensure_headless_slint();
+
+    // 1. Item 4: Focused `Action` ignores Enter, Space, and clicks once disabled.
+    {
+        let probe = DisabledActionProbe::new().unwrap();
+        probe.window().set_size(slint::LogicalSize::new(200.0, 60.0));
+        probe.show().unwrap();
+        probe.invoke_focus_btn();
+        let send_key = |k: Key| {
+            probe.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            probe.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        };
+        let send_space = || {
+            probe.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+            probe.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+        };
+        send_key(Key::Return);
+        send_space();
+        assert_eq!(
+            probe.get_trigger_count(),
+            2,
+            "R16 Item 4: enabled focused Action must fire on Enter and Space"
+        );
+        // Disable while focus is held -> Enter, Space, and click must all be ignored!
+        probe.set_btn_enabled(false);
+        send_key(Key::Return);
+        send_space();
+        let pos = LogicalPosition::new(20.0, 16.0);
+        probe.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        probe.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        assert_eq!(
+            probe.get_trigger_count(),
+            2,
+            "R16 Item 4: disabled focused Action must ignore Enter, Space, and clicks"
+        );
+        probe.hide().unwrap();
+    }
+
+    // 2. Item 2 (late contact-photo pick) + Item 3 (Contact photos preference a11y state) in EN & AR.
+    let a_png_b64 = base64::engine::general_purpose::STANDARD.encode(solid_png(64, 64, [200, 40, 40]));
+    let b_png_b64 = base64::engine::general_purpose::STANDARD.encode(solid_png(64, 64, [40, 180, 70]));
+
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "r16-02";
+        store
+            .save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9"))
+            .unwrap();
+        store
+            .save_item(
+                acct,
+                "people",
+                json!({
+                    "id": "c-a",
+                    "displayName": "Alice A",
+                    "emailAddresses": [{"address": "alice@corp.test"}]
+                }),
+            )
+            .unwrap();
+        store
+            .save_item(
+                acct,
+                "people",
+                json!({
+                    "id": "c-b",
+                    "displayName": "Bob B",
+                    "emailAddresses": [{"address": "bob@corp.test"}]
+                }),
+            )
+            .unwrap();
+        let accounts = store.accounts().unwrap();
+
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
+        let mut w =
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+
+        // Item 3: Settings -> Contact photos buttons expose `accessible-checkable` + `accessible-checked`.
+        w.section = "Settings".into();
+        w.refresh(&ui).unwrap();
+        let show_lbl = crate::i18n::tr("Show contact photos");
+        let init_lbl = crate::i18n::tr("Initials only");
+        ui.set_show_contact_photos(true);
+        let show_btn = ElementHandle::find_by_accessible_label(&ui, show_lbl)
+            .next()
+            .expect("Show contact photos button");
+        let init_btn = ElementHandle::find_by_accessible_label(&ui, init_lbl)
+            .next()
+            .expect("Initials only button");
+        assert_eq!(show_btn.accessible_checkable(), Some(true));
+        assert_eq!(show_btn.accessible_checked(), Some(true));
+        assert_eq!(init_btn.accessible_checkable(), Some(true));
+        assert_eq!(init_btn.accessible_checked(), Some(false));
+        ui.set_show_contact_photos(false);
+        assert_eq!(show_btn.accessible_checked(), Some(false));
+        assert_eq!(init_btn.accessible_checked(), Some(true));
+        ui.set_show_contact_photos(true);
+
+        // Item 2: Open Contact A -> start async photo pick -> Cancel -> open Contact B ->
+        // late A success AND late A error must both be dropped without modifying B!
+        let drain_people = |w: &mut crate::workspace::Workspace, ui: &crate::Desktop| {
+            for lane in [crate::reader::Lane::List, crate::reader::Lane::Detail] {
+                if let Some((gen, q)) = w.reader.take(lane) {
+                    let mut pics = None;
+                    let res = crate::reader::read(&store, q, gen, &mut pics, || false)
+                        .map_err(|e| e.to_string());
+                    crate::reader::answer(w, ui, lane, gen, res);
+                }
+            }
+        };
+        w.command("People", &ui).unwrap();
+        drain_people(&mut w, &ui);
+        // Edit Contact A (index 0: Alice A)
+        w.command("Edit", &ui).unwrap();
+        assert_eq!(ui.get_form().as_str(), "Contact");
+        assert!(ui.get_form_contact_photo());
+        assert_eq!(ui.get_fields().row_data(0).unwrap().value.as_str(), "Alice A");
+        let (form_a, gen_a) = w.begin_contact_photo_pick();
+
+        // Cancel Contact A while photo decode is in flight, then open Contact B (index 1: Bob B)!
+        w.close_form(&ui);
+        w.pick(1, &ui).unwrap();
+        drain_people(&mut w, &ui);
+        w.command("Edit", &ui).unwrap();
+        assert_eq!(ui.get_form().as_str(), "Contact");
+        assert!(ui.get_form_contact_photo());
+        assert_eq!(ui.get_fields().row_data(0).unwrap().value.as_str(), "Bob B");
+        assert!(!ui.get_contact_has_photo());
+        ui.set_status("".into());
+
+        // Late success completion from A must be dropped and leave B untouched.
+        assert!(
+            !w.finish_contact_photo_pick(form_a, gen_a, Some(a_png_b64.clone()), &ui),
+            "R16 Item 2 ({lang:?}): late photo decode from cancelled Contact A must be dropped"
+        );
+        assert!(!ui.get_contact_has_photo());
+        let save_b = w.submit("Save", &ui).unwrap().expect("save Contact B job");
+        assert_eq!(save_b["body"]["name"], json!("Bob B"));
+        assert!(
+            save_b["body"].get("photoPng").is_none(),
+            "R16 Item 2 ({lang:?}): stale photo from Contact A must not stage into Contact B save"
+        );
+
+        // Late error completion from A must also be dropped without writing an error into B.
+        assert!(
+            !w.finish_contact_photo_pick(form_a, gen_a, None, &ui),
+            "R16 Item 2 ({lang:?}): late photo decode error from Contact A must be dropped"
+        );
+        assert_eq!(
+            ui.get_status().as_str(),
+            "",
+            "R16 Item 2 ({lang:?}): stale decode error from Contact A must not overwrite Contact B status"
+        );
+
+        // Same-contact removal invalidates an earlier in-flight pick on Contact B.
+        let (form_b1, gen_b1) = w.begin_contact_photo_pick();
+        w.set_contact_photo(None, &ui);
+        assert!(
+            !w.finish_contact_photo_pick(form_b1, gen_b1, Some(a_png_b64.clone()), &ui),
+            "R16 Item 2 ({lang:?}): removing photo must invalidate earlier in-flight pick"
+        );
+        assert!(!ui.get_contact_has_photo());
+
+        // Same-contact replacement invalidates the earlier pick while allowing the newer pick.
+        let (form_b2, gen_b2) = w.begin_contact_photo_pick();
+        let (form_b3, gen_b3) = w.begin_contact_photo_pick();
+        assert!(!w.finish_contact_photo_pick(form_b2, gen_b2, Some(a_png_b64.clone()), &ui));
+        assert!(w.finish_contact_photo_pick(form_b3, gen_b3, Some(b_png_b64.clone()), &ui));
+        assert!(ui.get_contact_has_photo());
+        let save_b_with_photo = w.submit("Save", &ui).unwrap().expect("save Contact B with photo");
+        assert_eq!(save_b_with_photo["body"]["photoPng"], json!(b_png_b64));
+        w.close_form(&ui);
+    }
+}

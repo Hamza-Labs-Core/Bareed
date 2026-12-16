@@ -695,6 +695,10 @@ pub struct Workspace {
     /// Pending local contact photo change in the open Contact dialog:
     /// `None` = untouched, `Some("")` = cleared, `Some(b64)` = new PNG bytes.
     contact_photo_png: Option<String>,
+    /// Monotonic generation for async contact-photo picker decodes; bumped on pick start,
+    /// replacement, removal, and dialog open/close so late completions never leak into
+    /// another contact's editor.
+    contact_photo_gen: u64,
     /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
     autocomplete_field: i32,
     /// Trailing query token that produced the currently shown autocomplete suggestions.
@@ -873,6 +877,7 @@ impl Workspace {
             reading_verdict_known: false,
             message_verdicts: std::collections::HashMap::new(),
             contact_photo_png: None,
+            contact_photo_gen: 0,
             autocomplete_field: -1,
             autocomplete_query: String::new(),
             autocomplete_stale: false,
@@ -2655,8 +2660,38 @@ impl Workspace {
         self.set_autocomplete(-1, vec![], ui);
         self.refresh_recipient_chips(ui);
     }
+    /// Captures `(form_version, contact_photo_gen)` when launching an async contact-photo pick,
+    /// invalidating any earlier in-flight pick for the Contact dialog.
+    pub fn begin_contact_photo_pick(&mut self) -> (u64, u64) {
+        self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
+        (self.form_version, self.contact_photo_gen)
+    }
+    /// Applies an async contact-photo decode completion only if the same Contact dialog and photo
+    /// generation are still active; drops stale success and error completions silently.
+    pub fn finish_contact_photo_pick(
+        &mut self,
+        form_version: u64,
+        photo_gen: u64,
+        encoded: Option<String>,
+        ui: &Desktop,
+    ) -> bool {
+        if self.form_version != form_version
+            || self.contact_photo_gen != photo_gen
+            || !ui.get_form_contact_photo()
+        {
+            return false;
+        }
+        match encoded {
+            Some(b64) => self.set_contact_photo(Some(b64), ui),
+            None => ui.set_status(
+                crate::i18n::tr("Choose a JPEG or PNG photo up to 256 KB.").into(),
+            ),
+        }
+        true
+    }
     /// Stages or clears a local contact photo in the open Contact dialog.
     pub fn set_contact_photo(&mut self, png_b64: Option<String>, ui: &Desktop) {
+        self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
         match png_b64 {
             Some(b64) if !b64.is_empty() => {
                 if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64) {
@@ -5187,6 +5222,7 @@ impl Workspace {
         ui.set_focused_recipient_field(-1);
         ui.set_autocomplete_items(model(vec![]));
         self.contact_photo_png = None;
+        self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
         ui.set_form_contact_photo(false);
         ui.set_contact_has_photo(false);
         ui.set_contact_photo_preview(slint::Image::default());
@@ -5245,6 +5281,7 @@ impl Workspace {
         ui.set_focused_recipient_field(-1);
         ui.set_autocomplete_items(model(vec![]));
         self.contact_photo_png = None;
+        self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
         ui.set_form_contact_photo(false);
         ui.set_contact_has_photo(false);
         ui.set_contact_photo_preview(slint::Image::default());

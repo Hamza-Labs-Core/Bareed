@@ -601,7 +601,6 @@ fn reconnect_target<'a>(op: &str, result: &'a Value) -> Option<&'a str> {
     if op == "account" { result["account"].as_str() } else { None }
 }
 
-// Account-scoped because removal can switch the visible mailbox mid-request.
 /// Parses a completed `"aliases"` worker reply into `(saved_aliases_and_version, error_message)`
 /// so `workers` and tests share the exact same outcome logic on both normal and stale-form paths.
 pub(crate) fn alias_save_outcome(
@@ -628,6 +627,7 @@ pub(crate) fn alias_save_outcome(
     };
     (saved, err_msg)
 }
+// Account-scoped because removal can switch the visible mailbox mid-request.
 fn finish_category_op(w: &mut Workspace, ui: &Desktop, account: &str, op: &str, failed: bool) -> bool {
     if !op.starts_with("categories-") {
         return !ui.get_cat_manage_open();
@@ -2001,6 +2001,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 with_state(|w| w.set_contact_photo(None, &ui));
                 return;
             }
+            let (form_ver, photo_gen) = with_state(|w| w.begin_contact_photo_pick());
             let dialog = rfd::AsyncFileDialog::new()
                 .set_title(i18n::tr("Choose contact photo"))
                 .add_filter("Images", &["png", "jpg", "jpeg"])
@@ -2023,11 +2024,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         Some(base64::engine::general_purpose::STANDARD.encode(png))
                     });
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    with_state(|w| match encoded {
-                        Some(b64) => w.set_contact_photo(Some(b64), &ui),
-                        None => ui.set_status(
-                            i18n::tr("Choose a JPEG or PNG photo up to 256 KB.").into(),
-                        ),
+                    with_state(|w| {
+                        w.finish_contact_photo_pick(form_ver, photo_gen, encoded, &ui);
                     });
                 });
             });

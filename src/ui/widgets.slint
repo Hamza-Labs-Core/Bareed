@@ -199,6 +199,7 @@ export component Action inherits Rectangle {
         enabled: root.enabled;
         changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
+            if (!root.enabled) { return reject; }
             if (e.text == Key.Escape) { Tips.dismiss(); }
             if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
             return reject;
@@ -210,7 +211,7 @@ export component Action inherits Rectangle {
         mouse-cursor: root.enabled ? pointer : default;
         changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
-        clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
+        clicked => { if (!root.enabled) { return; } if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
     }
 }
 export component IconAction inherits Action {
