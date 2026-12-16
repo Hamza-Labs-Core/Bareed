@@ -502,11 +502,6 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
     credentials(&token, Some(refresh))
 }
 
-/// A fresh access token that may also manage mailbox settings (automatic
-/// replies, server rules or Outlook categories), with the new credentials to store. Always
-/// refreshed: a cached token may predate the permission. A mailbox signed in
-/// before Bareed asked for that permission is told to reconnect with
-/// `needs_consent`; its other work is unaffected.
 /// Typed error indicating that an OAuth permission/consent prompt (reconnect) is required.
 #[derive(Debug)]
 pub struct ConsentRequired(pub String);
@@ -519,6 +514,12 @@ impl std::error::Error for ConsentRequired {}
 pub fn is_consent_required(e: &(dyn std::error::Error + 'static)) -> bool {
     e.is::<ConsentRequired>() || e.source().is_some_and(is_consent_required)
 }
+
+/// A fresh access token that may also manage mailbox settings (automatic
+/// replies, server rules or Outlook categories), with the new credentials to store. Always
+/// refreshed: a cached token may predate the permission. A mailbox signed in
+/// before Bareed asked for that permission is told to reconnect with
+/// `needs_consent`; its other work is unaffected.
 pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
     let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;

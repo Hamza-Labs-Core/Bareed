@@ -53,6 +53,8 @@ pub(in crate::workspace) struct Editor {
     inactive_notice: Option<String>,
     reenable: Option<ReenableState>,
     pub(super) pending_create_reconcile: Option<String>,
+    pub(super) pending_create_needs_consent: bool,
+    pub(super) reconcile_token: Option<u64>,
     known_ids: std::collections::HashSet<String>,
 }
 impl Editor {
@@ -73,7 +75,11 @@ impl Editor {
     }
     pub(super) fn editor_actions(&self) -> &'static [&'static str] {
         if self.pending_create_reconcile.is_some() {
-            &["Cancel", "Refresh"]
+            if self.pending_create_needs_consent {
+                &["Cancel", "Reconnect"]
+            } else {
+                &["Cancel", "Refresh"]
+            }
         } else if self.can_check() {
             &["Cancel", "Add", "Test rule", "Check", "Save"]
         } else {
@@ -2190,6 +2196,8 @@ impl Workspace {
             inactive_notice,
             reenable: None,
             pending_create_reconcile: None,
+            pending_create_needs_consent: false,
+            reconcile_token: None,
             known_ids,
             draft,
             before,
@@ -2236,6 +2244,8 @@ impl Workspace {
             inactive_notice: None,
             reenable: None,
             pending_create_reconcile: None,
+            pending_create_needs_consent: false,
+            reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
             draft: before.clone(),
             before,
@@ -2276,6 +2286,8 @@ impl Workspace {
             inactive_notice: None,
             reenable: Some(state),
             pending_create_reconcile: None,
+            pending_create_needs_consent: false,
+            reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
             draft: rule.clone(),
             before: rule,
@@ -2766,10 +2778,26 @@ impl Workspace {
             )));
         }
         if e.pending_create_reconcile.is_some() {
+            if e.pending_create_needs_consent {
+                if action == "Reconnect" && a.provider == "outlook" {
+                    self.setup_email = a.email.clone();
+                    return Ok(Some(json!({
+                        "op": "account",
+                        "body": {"provider": "outlook", "loginHint": a.email}
+                    })));
+                }
+                ui.set_status(tr(ui, CONSENT).into());
+                return Ok(None);
+            }
             ui.set_status(tr(ui, "This rule may have been created. Refreshing…").into());
             if action == "Refresh" {
+                let token = self.next_server_token();
+                if let Some(ed) = self.server.editor.as_mut() {
+                    ed.reconcile_token = Some(token);
+                }
                 let mut req = job(&e.account, json!({"kind": "list"}));
                 req["backgroundRefresh"] = json!(true);
+                req["reconcileToken"] = json!(token);
                 return Ok(Some(req));
             }
             return Ok(None);

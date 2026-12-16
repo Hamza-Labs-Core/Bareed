@@ -407,19 +407,40 @@ fn schedule_rule_check(
         }
     });
 }
+thread_local! {
+    static RECONCILE_TIMER: RefCell<Option<Rc<Timer>>> = const { RefCell::new(None) };
+}
+const CREATE_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
+fn schedule_reconcile_timeout(ui: &Desktop, account: String, token: u64) {
+    let weak = ui.as_weak();
+    let timer = RECONCILE_TIMER.with(|cell| {
+        cell.borrow_mut()
+            .get_or_insert_with(|| Rc::new(Timer::default()))
+            .clone()
+    });
+    timer.start(TimerMode::SingleShot, CREATE_RECONCILE_TIMEOUT, move || {
+        if let Some(ui) = weak.upgrade() {
+            with_state(|w| {
+                w.timeout_pending_create_reconcile(&account, token, &ui);
+            });
+        }
+    });
+}
 fn dispatch_server_refresh(
+    ui: &Desktop,
     account: String,
     provider: String,
     view: u64,
     form: u64,
     request: Value,
 ) {
-    if let Some((_, queue)) = RULE_CHECKER.with(|c| c.borrow().clone()) {
-        let _ = queue.submit(
+    let reconcile_token = request["reconcileToken"].as_u64();
+    let submitted = if let Some((_, queue)) = RULE_CHECKER.with(|c| c.borrow().clone()) {
+        queue.submit(
             Work {
                 pending: None,
                 sign_in: None,
-                account,
+                account: account.clone(),
                 view,
                 form,
                 request,
@@ -427,7 +448,16 @@ fn dispatch_server_refresh(
                 _files: vec![],
             },
             &provider,
-        );
+        )
+    } else {
+        false
+    };
+    if !submitted {
+        with_state(|w| {
+            w.fail_pending_create_reconcile(&account, "", ui);
+        });
+    } else if let Some(token) = reconcile_token {
+        schedule_reconcile_timeout(ui, account, token);
     }
 }
 fn reschedule_rule_check(ui: &Desktop, form: u64, delay: Duration) {
@@ -492,12 +522,21 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
                 .then(|| work.account.clone());
             let (sync_account, syncs) = (work.account.clone(), work.request["op"] == "sync");
+            let bg_server_refresh = work.request["op"] == "server-rules"
+                && work.request["backgroundRefresh"] == true;
+            let reconcile_token = work.request["reconcileToken"].as_u64();
             let lock_dismiss = work.request["op"] == "server-rules"
                 && matches!(
                     work.request["change"]["kind"].as_str(),
                     Some("deactivate-and-delete" | "delete" | "toggle")
                 );
-            if !sender.submit(work, &w.current().provider) {
+            let target_provider = w
+                .accounts
+                .iter()
+                .find(|a| a.id == account)
+                .map(|a| a.provider.clone())
+                .unwrap_or_else(|| w.current().provider.clone());
+            if !sender.submit(work, &target_provider) {
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
                 }
@@ -507,6 +546,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                         Err(i18n::tr("Could not start sign-in. Try again shortly.").to_owned()),
                         ui,
                     );
+                } else if bg_server_refresh && w.fail_pending_create_reconcile(&account, "", ui) {
                 } else {
                     ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
@@ -518,7 +558,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     w.writes_pending += 1;
                 }
                 if saving_junk {
-                    w.junk_saving.insert(account);
+                    w.junk_saving.insert(account.clone());
                 }
                 if syncs {
                     w.sync_started(&sync_account, ui);
@@ -526,16 +566,20 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 if let Some(account) = category_account {
                     w.category_ops.push(account);
                 }
-                if !ui.get_form().is_empty()
-                    || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
-                {
-                    ui.set_busy(true);
-                    if lock_dismiss && !ui.get_form().is_empty() {
-                        ui.set_form_lock_dismiss(true);
+                if !bg_server_refresh {
+                    if !ui.get_form().is_empty()
+                        || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
+                    {
+                        ui.set_busy(true);
+                        if lock_dismiss && !ui.get_form().is_empty() {
+                            ui.set_form_lock_dismiss(true);
+                        }
                     }
-                }
-                if !browser {
-                    ui.set_status(i18n::tr("Working...").into());
+                    if !browser {
+                        ui.set_status(i18n::tr("Working...").into());
+                    }
+                } else if let Some(token) = reconcile_token {
+                    schedule_reconcile_timeout(ui, account, token);
                 }
             }
         }
@@ -1114,7 +1158,7 @@ fn workers(
                     reschedule_rule_check(&ui, f, delay);
                 }
                 if let Some((acc, prov, v, f, req)) = follow_up_refresh {
-                    dispatch_server_refresh(acc, prov, v, f, req);
+                    dispatch_server_refresh(&ui, acc, prov, v, f, req);
                 }
             });
             if let Some(resume_account) = resume_account {
@@ -1134,7 +1178,9 @@ pub(crate) fn complete_server_rules_job(
 ) -> Option<Value> {
     let same_context = w.view_version == view && w.form_version == form;
     let is_bg = server_op.is_some_and(|o| o.background);
-    if !is_bg && same_context && !ui.get_cat_manage_open() {
+    let clearing_pending_create =
+        is_bg && same_context && w.has_pending_create_reconcile(account);
+    if (!is_bg || clearing_pending_create) && same_context && !ui.get_cat_manage_open() {
         ui.set_busy(false);
     }
     w.finish_server_rule(account, server_op, same_context, result, ui)

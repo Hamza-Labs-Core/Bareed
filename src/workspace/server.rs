@@ -496,6 +496,58 @@ impl Workspace {
             self.row_id = header(account);
         }
     }
+    pub(crate) fn has_pending_create_reconcile(&self, account: &str) -> bool {
+        self.server
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.is_pending_create(account) && ed.pending_create_reconcile.is_some())
+    }
+    pub(crate) fn fail_pending_create_reconcile(
+        &mut self,
+        account: &str,
+        details: &str,
+        ui: &Desktop,
+    ) -> bool {
+        let Some(ed) = self
+            .server
+            .editor
+            .as_mut()
+            .filter(|ed| ed.is_pending_create(account) && ed.pending_create_reconcile.is_some())
+        else {
+            return false;
+        };
+        ed.reconcile_token = None;
+        ui.set_form_actions(strings(ed.editor_actions()));
+        ui.set_status(
+            tr(
+                ui,
+                "Couldn't check whether the rule was created. Try again.",
+            )
+            .into(),
+        );
+        ui.set_status_details(details.into());
+        ui.set_status_details_open(false);
+        true
+    }
+    pub(crate) fn timeout_pending_create_reconcile(
+        &mut self,
+        account: &str,
+        token: u64,
+        ui: &Desktop,
+    ) -> bool {
+        let matches = self.server.editor.as_ref().is_some_and(|ed| {
+            ed.is_pending_create(account)
+                && ed.pending_create_reconcile.is_some()
+                && ed.reconcile_token == Some(token)
+        });
+        if !matches {
+            return false;
+        }
+        if !ui.get_cat_manage_open() {
+            ui.set_busy(false);
+        }
+        self.fail_pending_create_reconcile(account, "", ui)
+    }
     fn begin_pending_create_reconcile(
         &mut self,
         account: &str,
@@ -519,10 +571,15 @@ impl Workspace {
                 }
             })
             .unwrap_or_default();
+        let token = (!needs_consent).then(|| self.next_server_token());
         if let Some(ed) = self.server.editor.as_mut() {
             ed.pending_create_reconcile = Some(submitted_name);
+            ed.pending_create_needs_consent = needs_consent;
+            ed.reconcile_token = token;
             ui.set_form_actions(strings(ed.editor_actions()));
         }
+        ui.set_rule_conflict_active(true);
+        ui.set_rule_picker_open_index(-1);
         if needs_consent {
             ui.set_status(tr(ui, CONSENT).into());
             ui.set_status_details("".into());
@@ -534,6 +591,9 @@ impl Workspace {
         ui.set_status_details_open(false);
         let mut req = job(account, json!({"kind": "list"}));
         req["backgroundRefresh"] = json!(true);
+        if let Some(tok) = token {
+            req["reconcileToken"] = json!(tok);
+        }
         Some(req)
     }
     fn reconcile_pending_create(&mut self, account: &str, ui: &Desktop) -> bool {
@@ -583,9 +643,14 @@ impl Workspace {
         }
         if let Some(ed) = self.server.editor.as_mut() {
             ed.pending_create_reconcile = None;
+            ed.pending_create_needs_consent = false;
+            ed.reconcile_token = None;
             ui.set_form_actions(strings(ed.editor_actions()));
         }
-        ui.set_status("".into());
+        ui.set_rule_conflict_active(false);
+        ui.set_status(tr(ui, "The rule wasn't created. You can save again.").into());
+        ui.set_status_details("".into());
+        ui.set_status_details_open(false);
         true
     }
     fn show_reconnect_dialog(&mut self, account: &str, ui: &Desktop) {
@@ -672,6 +737,7 @@ impl Workspace {
         let data = match result {
             Err(e) => {
                 if is_bg {
+                    self.fail_pending_create_reconcile(account, &e, ui);
                     return None;
                 }
                 if self
@@ -762,10 +828,8 @@ impl Workspace {
                     }
                     return None;
                 }
-                let is_consent = e == CONSENT || e == tr(ui, CONSENT);
                 let lower = e.to_ascii_lowercase();
-                let is_definite_client = is_consent
-                    || lower.contains("read-only")
+                let is_definite_client = lower.contains("read-only")
                     || e.contains("Manage filters in Proton")
                     || e == tr(ui, "Manage filters in Proton");
                 let is_create_op = op_ref.is_some_and(|o| o.kind == "create");
@@ -812,16 +876,6 @@ impl Workspace {
                     return Some(req);
                 }
                 if !same_context {
-                    return None;
-                }
-                if is_consent {
-                    self.show_reconnect_dialog(account, ui);
-                    ui.set_rule_error("".into());
-                    ui.set_rule_error_index(-1);
-                    ui.set_rule_error_rule_index(-1);
-                    ui.set_status(tr(ui, CONSENT).into());
-                    ui.set_status_details("".into());
-                    ui.set_status_details_open(false);
                     return None;
                 }
                 if self
@@ -1004,14 +1058,29 @@ impl Workspace {
             {
                 self.server.seed = None;
             }
-            if is_bg || !same_context {
-                return None;
-            }
             let raw = data["detail"]
                 .as_str()
                 .or_else(|| data["error"].as_str())
                 .unwrap_or("");
             let needs_consent = data["needsConsent"] == true;
+            if is_bg {
+                if needs_consent && self.has_pending_create_reconcile(account) {
+                    if let Some(ed) = self.server.editor.as_mut() {
+                        ed.pending_create_needs_consent = true;
+                        ed.reconcile_token = None;
+                        ui.set_form_actions(strings(ed.editor_actions()));
+                    }
+                    ui.set_status(tr(ui, CONSENT).into());
+                    ui.set_status_details("".into());
+                    ui.set_status_details_open(false);
+                } else {
+                    self.fail_pending_create_reconcile(account, raw, ui);
+                }
+                return None;
+            }
+            if !same_context {
+                return None;
+            }
             if needs_consent {
                 self.show_reconnect_dialog(account, ui);
                 ui.set_rule_error("".into());
@@ -1047,14 +1116,15 @@ impl Workspace {
             return None;
         }
         if data["outcomeUnknown"] == true {
-            if is_bg {
-                return None;
-            }
             let details = data["detail"]
                 .as_str()
                 .or_else(|| data["error"].as_str())
                 .unwrap_or("")
                 .to_owned();
+            if is_bg {
+                self.fail_pending_create_reconcile(account, &details, ui);
+                return None;
+            }
             let single_active_unknown = data["singleActive"] == true
                 || (data["singleActive"].is_null() && is_single_active);
             if !single_active_unknown {

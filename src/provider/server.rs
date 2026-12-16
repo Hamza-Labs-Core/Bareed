@@ -290,7 +290,7 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
             if kind == "toggle" && single_active {
                 return Ok(not_applied_json(caps, &e.to_string(), false));
             }
-            if !single_active && kind != "list" && kind != "check" {
+            if kind != "list" && kind != "check" {
                 return Ok(classify_mutation_error(caps, &id, activating, e.as_ref()));
             }
             return Err(e);

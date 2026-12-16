@@ -216,8 +216,14 @@ fn sieve_unknown_isolated() {
 }
 #[test]
 fn sieve_check_preserves_active() {
-    let e = sieve(SIMPLE, "update").unwrap_err();
-    assert!(e.to_string().contains("invalid test"), "{e}");
+    let val = sieve(SIMPLE, "update")
+        .expect("refused CHECKSCRIPT must return typed notApplied JSON");
+    assert_eq!(val["notApplied"], true, "{val}");
+    assert!(val.get("error").is_none(), "{val}");
+    assert!(
+        val["detail"].as_str().unwrap_or("").contains("invalid test"),
+        "{val}"
+    );
 }
 #[test]
 fn local_unchanged() {
@@ -1661,11 +1667,12 @@ fn r12_managesieve_create_update_delete_post_write_wrap_outcome_unknown() {
         };
         let res = request(config, change);
         if fail_no {
-            let is_unknown = res
-                .as_ref()
-                .ok()
-                .is_some_and(|v| v["outcomeUnknown"] == true);
-            assert!(!is_unknown, "{label}: explicit NO must NOT become outcomeUnknown: {res:?}");
+            let val = res.unwrap_or_else(|e| {
+                panic!("{label}: explicit NO on delete must return typed notApplied JSON, got Err({e})")
+            });
+            assert_eq!(val["notApplied"], true, "{label}: {val}");
+            assert_ne!(val["outcomeUnknown"], true, "{label}: {val}");
+            assert!(val.get("error").is_none(), "{label}: {val}");
         } else {
             let val = res.unwrap_or_else(|e| {
                 panic!("{label}: post-write failure must return Ok(outcomeUnknown), got Err({e})")
@@ -1683,5 +1690,69 @@ fn r12_managesieve_create_update_delete_post_write_wrap_outcome_unknown() {
             };
             assert_eq!(val["scriptId"], expected_id, "{label}: {val}");
         }
+    }
+}
+
+#[test]
+fn r13_managesieve_create_refusal_returns_not_applied_not_err() {
+    for (label, fail_at) in [("checkscript_no", "CHECKSCRIPT"), ("putscript_no", "PUTSCRIPT")] {
+        let cert = cert();
+        let port = serve(cert.server.clone(), false, move |mut c| {
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"STARTTLS\"");
+            c.say("OK");
+            if c.line().is_none() {
+                return;
+            }
+            c.say("OK");
+            c.secure();
+            c.say("\"IMPLEMENTATION\" \"MockSieve\"");
+            c.say("\"VERSION\" \"1.0\"");
+            c.say("\"SIEVE\" \"fileinto\"");
+            c.say("\"SASL\" \"PLAIN\"");
+            c.say("OK");
+            while let Some(line) = c.line() {
+                let cmd = line.split_whitespace().next().unwrap_or("");
+                match cmd {
+                    "AUTHENTICATE" => c.say("OK"),
+                    "LISTSCRIPTS" => {
+                        c.say("\"main\" ACTIVE");
+                        c.say("OK");
+                    }
+                    "CHECKSCRIPT" => {
+                        c.line();
+                        if fail_at == "CHECKSCRIPT" {
+                            c.say("NO \"line 3: unknown extension\"");
+                        } else {
+                            c.say("OK");
+                        }
+                    }
+                    "PUTSCRIPT" => {
+                        c.line();
+                        c.say("NO \"line 3: unknown extension\"");
+                    }
+                    _ => c.say("OK"),
+                }
+            }
+        });
+        let mut config = proton(&cert, port, port);
+        config["testEnv"] = json!({"sievePort": port});
+        let change = json!({
+            "kind": "create",
+            "patch": {"id": "newrule", "script": "keep;"}
+        });
+        let val = request(config, change)
+            .unwrap_or_else(|e| panic!("{label}: refused create must return typed notApplied JSON, got Err({e})"));
+        assert_eq!(val["notApplied"], true, "{label}: {val}");
+        assert_ne!(val["outcomeUnknown"], true, "{label}: {val}");
+        assert!(val.get("error").is_none(), "{label}: {val}");
+        assert!(
+            val["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("line 3: unknown extension"),
+            "{label}: {val}"
+        );
     }
 }

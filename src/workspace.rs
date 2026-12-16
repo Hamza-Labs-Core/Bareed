@@ -10901,11 +10901,17 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let idx = v.ui.get_rows().iter().position(|r| r.title == "VIP Invoices").unwrap();
         v.w.pick(idx, &v.ui).unwrap();
         let _ = v.command("Toggle").unwrap().unwrap();
+        let typed_consent: Box<dyn std::error::Error> =
+            crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+        let decoded_consent = crate::jobs::checked_reply(crate::provider::provider_error(
+            typed_consent.as_ref(),
+        ))
+        .map_err(|e| e.to_string());
         let follow_consent = v.w.finish_server_rule(
             "a",
             None,
             true,
-            Err(crate::server_rules::CONSENT.into()),
+            decoded_consent,
             &v.ui,
         );
         assert!(follow_consent.is_none(), "CONSENT must not queue blind refresh");
@@ -11767,6 +11773,295 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 "rule_checked must treat typed failure envelopes as check failure, not clear error"
             );
         }
+    }
+    #[test]
+    fn r13_managesieve_create_refusal_sets_line_error_and_keeps_save() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = "require \"fileinto\";\r\nif header :contains \"Subject\" \"invoice\" {\r\n  fileinto \"Archive\";\r\n}";
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "base", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "base").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "create");
+        let reply = crate::jobs::checked_reply(json!({
+            "notApplied": true,
+            "detail": r#"NO "line 3: unknown extension""#,
+            "needsConsent": false,
+            "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+            "conflict": false
+        }))
+        .map_err(|e| e.to_string());
+        assert!(reply.is_ok());
+        let follow = v.w.finish_server_rule("a", None, true, reply, &v.ui);
+        assert!(follow.is_none(), "refused ManageSieve create must NOT trigger background reconcile");
+        assert!(
+            v.ui.get_rule_error_index() >= 0,
+            "line 3 refusal must highlight the offending field, got index {}",
+            v.ui.get_rule_error_index()
+        );
+        assert!(
+            !v.ui.get_rule_error().is_empty(),
+            "line 3 refusal must set inline rule error"
+        );
+        let actions: Vec<String> = v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            actions.iter().any(|a| a == "Save"),
+            "Save must remain available after a refused create: {actions:?}"
+        );
+        assert!(
+            !v.ui.get_rule_conflict_active(),
+            "refused create must not lock fields read-only"
+        );
+        assert!(
+            !v.ui.get_status().contains("may have been created"),
+            "refused create must not claim it may have been created: {}",
+            v.ui.get_status()
+        );
+    }
+    #[test]
+    fn r13_pending_create_refresh_clears_busy_handles_failure_timeout_locks_edits_clears_details_and_consent() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        let mut cfg = v.store.config("a").unwrap();
+        cfg["provider"] = json!("outlook");
+        v.store.save_config("a", &cfg).unwrap();
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let existing = json!({
+            "id": "r-old",
+            "displayName": "Existing",
+            "isEnabled": true,
+            "sequence": 1,
+            "conditions": {"subjectContains": ["old"]},
+            "actions": {"markAsRead": true}
+        });
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(hdr_idx, &v.ui).unwrap();
+        v.command("New").unwrap();
+        let name_idx = v.w.fields.iter().position(|f| f.label.contains("Rule name")).unwrap();
+        v.w.edit_field(name_idx, "VIP Invoices".into(), &v.ui);
+        if let Some(subj_idx) = v.w.fields.iter().position(|f| f.label.contains("Subject")) {
+            v.w.edit_field(subj_idx, "invoice".into(), &v.ui);
+        }
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let init_bg = v
+            .w
+            .finish_server_rule(
+                "a",
+                None,
+                true,
+                Ok(json!({
+                    "outcomeUnknown": true,
+                    "singleActive": false,
+                    "scriptId": "",
+                    "detail": "Microsoft Graph returned HTTP 504.",
+                    "needsConsent": false,
+                    "capabilities": {"graph": true, "reorder": true},
+                    "conflict": false
+                })),
+                &v.ui,
+            )
+            .expect("unknown create must request background refresh");
+        let init_token = init_bg["reconcileToken"].as_u64().expect("must include reconcileToken");
+
+        // Item 4: Fields are locked read-only during reconcile so edits cannot be lost.
+        assert!(
+            v.ui.get_rule_conflict_active(),
+            "pending-create reconcile must lock editor fields read-only"
+        );
+        v.w.edit_field(name_idx, "Unsaved Edit During Reconcile".into(), &v.ui);
+        assert_eq!(
+            v.w.fields[name_idx].value.as_str(),
+            "VIP Invoices",
+            "edits while reconciling must be blocked so nothing can be thrown away"
+        );
+
+        // Item 2 & 3: Manual Refresh + failed background list driven through complete_server_rules_job
+        // with busy set beforehand must clear busy, show retryable error, and keep duplicate protection.
+        let retry_req = v
+            .w
+            .submit_server("Refresh", &v.ui)
+            .unwrap()
+            .expect("Refresh during reconcile must emit background list request");
+        assert_eq!(retry_req["backgroundRefresh"], true);
+        let retry_token = retry_req["reconcileToken"].as_u64().expect("Refresh must carry fresh reconcileToken");
+        assert_ne!(retry_token, init_token);
+        let bg_op = ServerRuleOp {
+            kind: "list".into(),
+            enabled: None,
+            id: String::new(),
+            label: String::new(),
+            single_active: false,
+            background: true,
+            token: None,
+        };
+        v.ui.set_busy(true);
+        let (view, form) = (v.w.view_version, v.w.form_version);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&bg_op),
+            Err("Network offline".into()),
+        );
+        assert!(
+            !v.ui.get_busy(),
+            "complete_server_rules_job must clear busy when pending-create reconcile fails"
+        );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Couldn't check whether the rule was created. Try again.",
+            "failed reconcile must leave Refreshing… and show failure message"
+        );
+        assert!(
+            v.ui.get_status_details().contains("Network offline"),
+            "failed reconcile must preserve failure details"
+        );
+        assert!(
+            !v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"),
+            "failed reconcile must keep Save blocked"
+        );
+        assert!(
+            v.ui.get_form_actions().iter().any(|a| a.as_str() == "Refresh"),
+            "failed reconcile must keep Refresh available to retry"
+        );
+
+        // Item 3: Missing completion (timeout) must also recover cleanly and clear busy.
+        let retry_req2 = v.w.submit_server("Refresh", &v.ui).unwrap().unwrap();
+        let timeout_token = retry_req2["reconcileToken"].as_u64().unwrap();
+        assert!(
+            !v.w.timeout_pending_create_reconcile("a", init_token, &v.ui),
+            "stale reconcile token must be ignored"
+        );
+        v.ui.set_busy(true);
+        assert!(
+            v.w.timeout_pending_create_reconcile("a", timeout_token, &v.ui),
+            "matching reconcile timeout must fire"
+        );
+        assert!(!v.ui.get_busy(), "reconcile timeout must clear busy");
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Couldn't check whether the rule was created. Try again."
+        );
+        assert!(!v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+        // Item 2 & 5: Reconcile finds rule is NOT on server -> clears busy, unlocks fields,
+        // shows clear not-created message, clears BOTH status_details and status_details_open,
+        // and re-enables Save.
+        v.ui.set_busy(true);
+        v.ui.set_status_details("Stale 504 detail".into());
+        v.ui.set_status_details_open(true);
+        let (view, form) = (v.w.view_version, v.w.form_version);
+        let _ = crate::complete_server_rules_job(
+            &mut v.w,
+            &v.ui,
+            "a",
+            view,
+            form,
+            Some(&bg_op),
+            Ok(json!({
+                "capabilities": {"graph": true, "reorder": true, "singleActive": false},
+                "rules": [existing]
+            })),
+        );
+        assert!(!v.ui.get_busy(), "missing-rule reconcile must clear busy");
+        assert!(
+            !v.ui.get_rule_conflict_active(),
+            "missing-rule reconcile must unlock editor fields"
+        );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "The rule wasn't created. You can save again."
+        );
+        assert!(
+            v.ui.get_status_details().is_empty(),
+            "missing-rule reconcile must clear stale status_details"
+        );
+        assert!(
+            !v.ui.get_status_details_open(),
+            "missing-rule reconcile must close status_details_open"
+        );
+        assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
+
+        // Item 7: Consent during pending create hides Refresh and shows Reconnect.
+        let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        let consent_follow = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Ok(json!({
+                "outcomeUnknown": true,
+                "singleActive": false,
+                "scriptId": "",
+                "detail": crate::server_rules::CONSENT,
+                "needsConsent": true,
+                "capabilities": {"graph": true, "reorder": true},
+                "conflict": false
+            })),
+            &v.ui,
+        );
+        assert!(consent_follow.is_none(), "consent pending create must not launch doomed refresh");
+        let consent_actions: Vec<String> =
+            v.ui.get_form_actions().iter().map(|s| s.to_string()).collect();
+        assert!(
+            consent_actions.iter().any(|a| a == "Reconnect"),
+            "consent pending create must offer Reconnect: {consent_actions:?}"
+        );
+        assert!(
+            !consent_actions.iter().any(|a| a == "Refresh" || a == "Save"),
+            "consent pending create must hide Refresh and Save: {consent_actions:?}"
+        );
+        let reconnect_job = v
+            .w
+            .submit_server("Reconnect", &v.ui)
+            .unwrap()
+            .expect("Reconnect button must emit Outlook account reconnect request");
+        assert_eq!(reconnect_job["op"], "account");
+        assert_eq!(reconnect_job["body"]["provider"], "outlook");
+        v.w.submit("Cancel", &v.ui).unwrap();
+
+        // Item 6: Untyped raw Err matching CONSENT text does NOT spoof Reconnect dialog.
+        let r_idx = v.ui.get_rows().iter().position(|r| r.title == "Existing").unwrap();
+        v.w.pick(r_idx, &v.ui).unwrap();
+        let _ = v.command("Toggle").unwrap().unwrap();
+        let _ = v.w.finish_server_rule(
+            "a",
+            None,
+            true,
+            Err(crate::server_rules::CONSENT.into()),
+            &v.ui,
+        );
+        assert_ne!(
+            v.ui.get_form().as_str(),
+            "Server rules",
+            "untyped Err text matching CONSENT must NOT open Reconnect dialog"
+        );
     }
     #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {

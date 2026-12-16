@@ -4754,6 +4754,12 @@ msgstr "غير مؤكد — حدّث للتحقق"
 msgid "This rule may have been created. Refreshing…"
 msgstr "ربما تم إنشاء هذه القاعدة. جارٍ التحديث…"
 
+msgid "Couldn't check whether the rule was created. Try again."
+msgstr "تعذّر التحقق مما إذا كانت القاعدة قد أُنشئت. حاول مرة أخرى."
+
+msgid "The rule wasn't created. You can save again."
+msgstr "لم يتم إنشاء القاعدة. يمكنك الحفظ مرة أخرى."
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 
