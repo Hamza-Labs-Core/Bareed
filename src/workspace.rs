@@ -12652,6 +12652,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             .expect("HeaderPicker field must exist");
         let hdr_label = vh.w.fields[hdr_idx].label.to_string();
         vh.w.edit_field(hdr_idx, "S".into(), &vh.ui);
+        vh.ui.get_fields().set_row_data(hdr_idx, vh.w.fields[hdr_idx].clone());
         update_timers_and_animations();
         let _ = vh.ui.window().take_snapshot();
         let hdr_el = ElementHandle::find_by_accessible_label(&vh.ui, &hdr_label)
@@ -12666,6 +12667,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         );
 
         vh.w.edit_field(hdr_idx, "Subject".into(), &vh.ui);
+        vh.ui.get_fields().set_row_data(hdr_idx, vh.w.fields[hdr_idx].clone());
         update_timers_and_animations();
         let _ = vh.ui.window().take_snapshot();
         type_char(&vh.ui, "2");
