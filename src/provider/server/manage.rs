@@ -143,7 +143,8 @@ fn open_session(
                     ("client_id", client),
                 ],
             )?;
-            let mut fresh = oauth::credentials(&token, Some(refresh))?;
+            let prev_scope = config["oauth"]["scope"].as_str();
+            let mut fresh = oauth::credentials_with_scope(&token, Some(refresh), prev_scope)?;
             fresh["tokenEndpoint"] = json!(endpoint);
             Ok(fresh)
         })?;
