@@ -7962,6 +7962,7 @@ mod tests {
                         &on_ready,
                         probes.clone(),
                         &resolved,
+                        false,
                     );
                 }
             });
