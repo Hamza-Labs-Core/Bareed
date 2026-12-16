@@ -3056,6 +3056,7 @@ export component Desktop inherits Window {
                                 accessible-action-default => { root.toggle-sender-logos(!root.show-sender-logos); }
                                 forward-focus: bimi-keys;
                                 bimi-keys := FocusScope {
+                                    enabled: !Modal.open;
                                     key-pressed(e) => {
                                         if (e.text == Key.Return || e.text == " ") {
                                             root.toggle-sender-logos(!root.show-sender-logos);
@@ -3115,6 +3116,7 @@ export component Desktop inherits Window {
                                 accessible-action-default => { root.toggle-bimi-doh(!root.bimi-use-doh); }
                                 forward-focus: bimi-doh-keys;
                                 bimi-doh-keys := FocusScope {
+                                    enabled: !Modal.open;
                                     key-pressed(e) => {
                                         if (e.text == Key.Return || e.text == " ") {
                                             root.toggle-bimi-doh(!root.bimi-use-doh);

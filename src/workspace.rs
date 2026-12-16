@@ -20073,6 +20073,144 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.ui.hide().unwrap();
     }
     #[test]
+    fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+
+        let ask_toggled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ask_c = ask_toggled.clone();
+        v.ui.on_toggle_ask_pictures(move |_| ask_c.set(true));
+        let bimi_toggled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let bimi_c = bimi_toggled.clone();
+        v.ui.on_toggle_sender_logos(move |_| bimi_c.set(true));
+        let doh_toggled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let doh_c = doh_toggled.clone();
+        v.ui.on_toggle_bimi_doh(move |_| doh_c.set(true));
+
+        let add_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let add_c = add_hits.clone();
+        v.ui.on_add_alias(move |_| add_c.set(add_c.get() + 1));
+        let cancel_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let cancel_c = cancel_hits.clone();
+        let save_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let save_c = save_hits.clone();
+        v.ui.on_submit(move |a| match a.as_str() {
+            "Cancel" => cancel_c.set(cancel_c.get() + 1),
+            "Save" => save_c.set(save_c.get() + 1),
+            _ => {}
+        });
+
+        let press = |ui: &Desktop, text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // 1. Negative control (Modal.open == false): Backtab from shortcuts reaches and activates
+        //    all three Settings Privacy checkboxes (ask-keys, bimi-keys, bimi-doh-keys).
+        v.command("Settings").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_mode().as_str(), "Settings");
+        assert!(v.ui.get_form().is_empty());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        for _ in 0..25 {
+            press(&v.ui, Key::Backtab.into());
+            press(&v.ui, Key::Return.into());
+            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
+                break;
+            }
+        }
+        assert!(
+            ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
+            "negative control failed: Settings checkboxes must be keyboard-reachable when no modal is open (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+
+        // 2. Open Aliases modal from Settings (Modal.open == true): cycle Tab and Backtab past
+        //    multiple full cycles of the dialog and verify focus stays trapped inside Aliases.
+        ask_toggled.set(false);
+        bimi_toggled.set(false);
+        doh_toggled.set(false);
+        v.command("Aliases").unwrap();
+        assert_eq!(v.ui.get_mode().as_str(), "Settings");
+        assert_eq!(v.ui.get_form().as_str(), "Aliases");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        for _ in 0..15 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+        }
+        assert!(
+            add_hits.get() >= 2 && cancel_hits.get() >= 2 && save_hits.get() >= 2,
+            "Tab must cycle through Aliases modal controls (add={}, cancel={}, save={})",
+            add_hits.get(),
+            cancel_hits.get(),
+            save_hits.get()
+        );
+        assert!(
+            !ask_toggled.get() && !bimi_toggled.get() && !doh_toggled.get(),
+            "Tab escaped Aliases modal into background Settings checkboxes (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+
+        add_hits.set(0);
+        cancel_hits.set(0);
+        save_hits.set(0);
+        for _ in 0..15 {
+            press(&v.ui, Key::Backtab.into());
+            press(&v.ui, Key::Return.into());
+        }
+        assert!(
+            add_hits.get() >= 2 && cancel_hits.get() >= 2 && save_hits.get() >= 2,
+            "Backtab must cycle through Aliases modal controls (add={}, cancel={}, save={})",
+            add_hits.get(),
+            cancel_hits.get(),
+            save_hits.get()
+        );
+        assert!(
+            !ask_toggled.get() && !bimi_toggled.get() && !doh_toggled.get(),
+            "Backtab escaped Aliases modal into background Settings checkboxes (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+
+        // 3. Closing Aliases (Modal.open == false) restores keyboard reachability of BIMI checkboxes.
+        v.w.close_form(&v.ui);
+        assert!(v.ui.get_form().is_empty());
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        for _ in 0..25 {
+            press(&v.ui, Key::Backtab.into());
+            press(&v.ui, Key::Return.into());
+            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
+                break;
+            }
+        }
+        assert!(
+            ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
+            "closing Aliases must restore Settings checkbox keyboard focus (ask={}, bimi={}, doh={})",
+            ask_toggled.get(),
+            bimi_toggled.get(),
+            doh_toggled.get()
+        );
+        v.ui.hide().unwrap();
+    }
+    #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
         let mut v = View::new(false, &[]);
