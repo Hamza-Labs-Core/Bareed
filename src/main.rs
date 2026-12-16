@@ -27,6 +27,8 @@ mod search;
 mod security;
 mod shortcuts;
 mod signature;
+#[cfg(windows)]
+mod snap;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -194,7 +196,7 @@ fn chrome(ui: &Desktop, action: &str) {
     let hwnd = handle.hwnd.get() as _;
     match action {
         "minimize" => ui.window().set_minimized(true),
-        "maximize" => ui.window().set_maximized(!ui.window().is_maximized()),
+        "maximize" => snap::toggle_maximize(ui),
         "close" => unsafe {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         },
@@ -2761,6 +2763,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     #[cfg(windows)]
     let _tray = {
+        snap::install(&ui);
         // Startup can take several event turns under load. Wait for a native handle
         // without delaying the first paint or making the tray a startup requirement.
         let tray = Rc::new(RefCell::new(None));

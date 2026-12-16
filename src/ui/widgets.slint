@@ -139,16 +139,18 @@ export component Action inherits Rectangle {
     // thicker accent ring.
     border-color: root.enabled && keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
     border-width: root.enabled && keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
-    background: joined ? transparent : primary ? (root.enabled && hit.pressed ? Colors.accent.darker(0.18) : root.enabled && hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
-        : root.enabled && hit.pressed ? Colors.hover.darker(0.1) : root.enabled && hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    in property <bool> native-hovered;
+    in property <bool> native-pressed;
+    background: joined ? transparent : primary ? (down ? Colors.accent.darker(0.18) : hovered ? Colors.accent.darker(0.09) : Colors.accent)
+        : down ? Colors.hover.darker(0.1) : hovered ? Colors.hover : selected ? Colors.paper : transparent;
     horizontal-stretch: 0;
     clip: true;
     forward-focus: keys;
     in property <bool> ribbon;
     in property <bool> joined;
     in property <bool> chevron;
-    out property <bool> hovered: root.enabled && hit.has-hover;
-    out property <bool> down: root.enabled && hit.pressed;
+    out property <bool> hovered: root.enabled && (hit.has-hover || native-hovered);
+    out property <bool> down: root.enabled && (hit.pressed || native-pressed);
     // Match the icon, label and optional dropdown glyph with 6px gaps.
     out property <length> ribbon-width: Toolbar.button-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
     in property <bool> menu-indicator;
@@ -177,17 +179,19 @@ export component Action inherits Rectangle {
     in property <bool> show-tip: root.icon.width > 0;
     property <int> request: -1;
     function schedule() {
-        if (show-tip && hint != "" && !hit.pressed) {
+        if (show-tip && hint != "" && !down) {
             Tips.dismiss();
             request = Tips.generation;
         }
     }
     function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    changed hovered => { if (hovered) { schedule(); } else { cancel(); } }
+    changed native-pressed => { if (native-pressed) { Tips.dismiss(); } }
     Timer {
         interval: 500ms;
         running: root.request == Tips.generation && Tips.message == "";
         triggered => {
-            if (root.request == Tips.generation && (hit.has-hover || keys.has-focus)) {
+            if (root.request == Tips.generation && (root.hovered || keys.has-focus)) {
                 Tips.center = root.absolute-position.x + root.width / 2;
                 Tips.top = root.absolute-position.y;
                 Tips.bottom = Tips.top + root.height;
@@ -197,7 +201,7 @@ export component Action inherits Rectangle {
     }
     keys := FocusScope {
         enabled: root.enabled;
-        changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        changed has-focus => { if (self.has-focus && !root.hovered) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
         key-pressed(e) => {
             if (!root.enabled) { return reject; }
             if (e.text == Key.Escape) { Tips.dismiss(); }
@@ -209,7 +213,6 @@ export component Action inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
         clicked => { if (!root.enabled) { return; } if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
     }
