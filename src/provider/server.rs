@@ -12,7 +12,7 @@ pub(super) trait ServerRules {
             .find(|r| identity(r) == id)
             .ok_or_else(|| Changed.into())
     }
-    fn create(&mut self, rule: &Value) -> Result<()>;
+    fn create(&mut self, rule: &Value) -> Result<Option<String>>;
     fn update(&mut self, old: &Value, patch: &Value) -> Result<()>;
     fn delete(&mut self, id: &str) -> Result<()>;
     fn reorder(&mut self, id: &str, position: u64) -> Result<()>;
@@ -41,18 +41,28 @@ impl std::error::Error for Changed {}
 /// Outcome of `mutate`, distinguishing pre-write conflicts (nothing sent)
 /// from write-time conflicts (a write was attempted, e.g. a replayed DELETE
 /// returning 404 after an earlier attempt already succeeded).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MutateOutcome {
     Applied,
+    Created(Option<String>),
     PreWriteConflict,
     WriteConflict,
 }
 impl MutateOutcome {
-    pub(super) fn conflict(self) -> bool {
-        !matches!(self, Self::Applied)
+    pub(super) fn conflict(&self) -> bool {
+        matches!(self, Self::PreWriteConflict | Self::WriteConflict)
     }
-    pub(super) fn pre_write_conflict(self) -> bool {
+    pub(super) fn pre_write_conflict(&self) -> bool {
         matches!(self, Self::PreWriteConflict)
+    }
+    pub(super) fn is_created(&self) -> bool {
+        matches!(self, Self::Created(_))
+    }
+    pub(super) fn created_id(&self) -> Option<&str> {
+        match self {
+            Self::Created(id) => id.as_deref().filter(|s| !s.is_empty()),
+            _ => None,
+        }
     }
 }
 /// An explicit ManageSieve `NO` refusal — the server rejected the command and
@@ -116,6 +126,21 @@ pub(super) fn outcome_unknown_json(
         "singleActive": single_active_state,
         "deactivatedId": id,
         "scriptId": id,
+        "detail": detail,
+        "needsConsent": needs_consent,
+        "capabilities": caps,
+        "conflict": false,
+    })
+}
+pub(super) fn create_confirmed_json(
+    caps: Value,
+    created_id: Option<&str>,
+    detail: &str,
+    needs_consent: bool,
+) -> Value {
+    json!({
+        "createConfirmed": true,
+        "createdId": created_id.unwrap_or(""),
         "detail": detail,
         "needsConsent": needs_consent,
         "capabilities": caps,
@@ -303,6 +328,13 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
             let needs_consent = super::oauth::is_consent_required(reload_err.as_ref());
             if outcome.pre_write_conflict() {
                 Ok(not_applied_json(caps, &msg, needs_consent))
+            } else if outcome.is_created() {
+                Ok(create_confirmed_json(
+                    caps,
+                    outcome.created_id(),
+                    &msg,
+                    needs_consent,
+                ))
             } else {
                 Ok(outcome_unknown_json(
                     caps,
@@ -326,9 +358,15 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<MutateOutcome
     if kind == "list" {
         return Ok(MutateOutcome::Applied);
     }
-    let write_res = if kind == "create" {
-        p.create(patch)
-    } else {
+    if kind == "create" {
+        return match p.create(patch) {
+            Ok(created_id) => Ok(MutateOutcome::Created(created_id)),
+            Err(e) if e.is::<Changed>() => Ok(MutateOutcome::PreWriteConflict),
+            Err(e) if is_conflict_err(e.as_ref(), &kind) => Ok(MutateOutcome::WriteConflict),
+            Err(e) => Err(e),
+        };
+    }
+    let write_res = {
         if id.is_empty() {
             return Err(PreWriteError("Missing rule ID".into()).into());
         }
@@ -421,9 +459,10 @@ impl ServerRules for Microsoft<'_> {
         }
         Ok(r)
     }
-    fn create(&mut self, r: &Value) -> Result<()> {
-        self.0.req("POST", BASE, &[], Some(r))?;
-        Ok(())
+    fn create(&mut self, r: &Value) -> Result<Option<String>> {
+        let created = self.0.req("POST", BASE, &[], Some(r))?;
+        let id = identity(&created).to_owned();
+        Ok((!id.is_empty()).then_some(id))
     }
     fn update(&mut self, old: &Value, patch: &Value) -> Result<()> {
         let mut delta = json!({});
@@ -499,7 +538,7 @@ pub(crate) fn test_sieve_create_refusal(raw_no: &str, change: &Value) -> Result<
         fn list(&mut self) -> Result<Vec<Value>> {
             Ok(vec![])
         }
-        fn create(&mut self, _: &Value) -> Result<()> {
+        fn create(&mut self, _: &Value) -> Result<Option<String>> {
             Err(ExplicitNo(self.0.clone()).into())
         }
         fn update(&mut self, _: &Value, _: &Value) -> Result<()> {
@@ -516,6 +555,46 @@ pub(crate) fn test_sieve_create_refusal(raw_no: &str, change: &Value) -> Result<
         }
     }
     let mut p = RefusingSieve(raw_no.to_owned());
+    execute(&mut p, change)
+}
+
+#[cfg(test)]
+pub(crate) fn test_create_confirmed_reload_fail(
+    created_id: Option<&str>,
+    reload_err: &str,
+    change: &Value,
+) -> Result<Value> {
+    struct ConfirmedThenFailReload {
+        created_id: Option<String>,
+        reload_err: String,
+    }
+    impl ServerRules for ConfirmedThenFailReload {
+        fn capabilities(&self) -> Value {
+            json!({"graph": true, "reorder": true})
+        }
+        fn list(&mut self) -> Result<Vec<Value>> {
+            Err(self.reload_err.clone().into())
+        }
+        fn create(&mut self, _: &Value) -> Result<Option<String>> {
+            Ok(self.created_id.clone())
+        }
+        fn update(&mut self, _: &Value, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reorder(&mut self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn set_enabled(&mut self, _: &str, _: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut p = ConfirmedThenFailReload {
+        created_id: created_id.map(str::to_owned),
+        reload_err: reload_err.to_owned(),
+    };
     execute(&mut p, change)
 }
 
@@ -543,8 +622,8 @@ mod tests {
                 .map(|(id, on, s)| json!({"id":id,"enabled":on,"script":s}))
                 .collect())
         }
-        fn create(&mut self, _: &Value) -> Result<()> {
-            Ok(())
+        fn create(&mut self, _: &Value) -> Result<Option<String>> {
+            Ok(None)
         }
         fn update(&mut self, _: &Value, _: &Value) -> Result<()> {
             Ok(())

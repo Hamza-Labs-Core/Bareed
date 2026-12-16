@@ -12,7 +12,7 @@ pub mod oauth;
 mod proton;
 mod server;
 #[cfg(test)]
-pub(crate) use server::test_sieve_create_refusal;
+pub(crate) use server::{test_create_confirmed_reload_fail, test_sieve_create_refusal};
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
@@ -783,6 +783,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             let needs_consent = oauth::is_consent_required(reload_err.as_ref());
                             let out = if outcome.pre_write_conflict() {
                                 server::not_applied_json(caps, &msg, needs_consent)
+                            } else if outcome.is_created() {
+                                server::create_confirmed_json(
+                                    caps,
+                                    outcome.created_id(),
+                                    &msg,
+                                    needs_consent,
+                                )
                             } else {
                                 server::outcome_unknown_json(
                                     caps,

@@ -397,6 +397,7 @@ pub(crate) fn checked_reply(v: Value) -> Result<Value> {
 fn checked(v: Value) -> Result<Value> {
     if v["notApplied"] == true
         || v["outcomeUnknown"] == true
+        || v["createConfirmed"] == true
         || v["deactivatedButDeleteFailed"] == true
     {
         return Ok(v);

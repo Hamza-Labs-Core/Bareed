@@ -1202,11 +1202,13 @@ pub(crate) fn complete_server_rules_job(
     let is_bg = server_op.is_some_and(|o| o.background);
     let clearing_pending_create = is_bg
         && same_context
-        && (w.accepts_pending_create_reconcile(account, server_op)
-            || result
-                .as_ref()
-                .ok()
-                .is_some_and(|v| w.pending_create_list_finds_rule(account, v)));
+        && match &result {
+            Ok(v) if v["notApplied"] != true && v["outcomeUnknown"] != true => {
+                w.accepts_pending_create_reconcile_missing(account, server_op)
+                    || w.pending_create_list_finds_rule(account, v)
+            }
+            _ => w.accepts_pending_create_reconcile_failure(account, server_op),
+        };
     if (!is_bg || clearing_pending_create) && same_context && !ui.get_cat_manage_open() {
         ui.set_busy(false);
     }

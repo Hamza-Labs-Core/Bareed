@@ -4763,6 +4763,30 @@ msgstr "لم يتم إنشاء القاعدة. يمكنك الحفظ مرة أخ
 msgid "Editing is paused while Bareed checks whether the rule was created."
 msgstr "التعديل متوقف مؤقتًا بينما يتحقق بريد مما إذا كانت القاعدة قد أُنشئت."
 
+msgid "Rule created. Waiting for it to appear on the server…"
+msgstr "تم إنشاء القاعدة. بانتظار ظهورها على الخادم…"
+
+msgid "Rule created, but it hasn't appeared on the server yet. Refresh to check again."
+msgstr "تم إنشاء القاعدة، لكنها لم تظهر على الخادم بعد. حدّث للتحقق مرة أخرى."
+
+msgid "Rule created, but Bareed couldn't refresh the server list. Try again."
+msgstr "تم إنشاء القاعدة، لكن تعذّر على بريد تحديث قائمة الخادم. حاول مرة أخرى."
+
+msgid "Editing is paused while Bareed waits for the new rule to appear on the server."
+msgstr "التعديل متوقف مؤقتًا ريثما ينتظر بريد ظهور القاعدة الجديدة على الخادم."
+
+msgid "Editing is paused until Refresh confirms whether the rule was created."
+msgstr "التعديل متوقف مؤقتًا حتى يؤكد التحديث ما إذا كانت القاعدة قد أُنشئت."
+
+msgid "Editing is paused until Refresh loads the updated server list."
+msgstr "التعديل متوقف مؤقتًا حتى يحمّل التحديث قائمة الخادم المحدّثة."
+
+msgid "Editing is paused until you reconnect and Bareed checks whether the rule was created."
+msgstr "التعديل متوقف مؤقتًا حتى تعيد التوصيل ويتحقق بريد مما إذا كانت القاعدة قد أُنشئت."
+
+msgid "Editing is paused until you reconnect and Bareed refreshes the server list."
+msgstr "التعديل متوقف مؤقتًا حتى تعيد التوصيل ويحدّث بريد قائمة الخادم."
+
 msgid "Update ready"
 msgstr "التحديث جاهز"
 

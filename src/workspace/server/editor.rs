@@ -54,10 +54,13 @@ pub(in crate::workspace) struct Editor {
     reenable: Option<ReenableState>,
     pub(super) editor_gen: u64,
     pub(super) pending_create_reconcile: Option<String>,
+    pub(super) pending_create_confirmed: bool,
+    pub(super) pending_create_id: Option<String>,
     pub(super) pending_create_needs_consent: bool,
     pub(super) reconcile_floor: Option<u64>,
     pub(super) reconcile_token: Option<u64>,
     known_ids: std::collections::HashSet<String>,
+    known_ids_valid: bool,
 }
 impl Editor {
     pub(super) fn is_confirmation(&self) -> bool {
@@ -72,7 +75,11 @@ impl Editor {
     pub(super) fn account(&self) -> &str {
         &self.account
     }
-    pub(super) fn accepts_reconcile_op(&self, account: &str, op: Option<&ServerRuleOp>) -> bool {
+    pub(super) fn accepts_reconcile_missing(
+        &self,
+        account: &str,
+        op: Option<&ServerRuleOp>,
+    ) -> bool {
         if !self.is_pending_create(account) || self.pending_create_reconcile.is_none() {
             return false;
         }
@@ -85,11 +92,30 @@ impl Editor {
         o.reconcile_gen == Some(self.editor_gen)
             && o.reconcile_token.is_some_and(|tok| tok >= floor)
     }
+    pub(super) fn accepts_reconcile_failure(
+        &self,
+        account: &str,
+        op: Option<&ServerRuleOp>,
+    ) -> bool {
+        if !self.is_pending_create(account) || self.pending_create_reconcile.is_none() {
+            return false;
+        }
+        let Some(active) = self.reconcile_token else {
+            return false;
+        };
+        let Some(o) = op else {
+            return false;
+        };
+        o.reconcile_gen == Some(self.editor_gen) && o.reconcile_token == Some(active)
+    }
     pub(super) fn submitted_name(&self) -> String {
         label(&self.draft)
     }
     pub(super) fn known_ids_clone(&self) -> std::collections::HashSet<String> {
         self.known_ids.clone()
+    }
+    pub(super) fn known_ids_valid(&self) -> bool {
+        self.known_ids_valid
     }
     pub(super) fn editor_actions(&self) -> &'static [&'static str] {
         if self.pending_create_reconcile.is_some() {
@@ -1808,7 +1834,7 @@ impl Workspace {
         ui.set_status_details_open(false);
         Some(self.server.revision)
     }
-    pub(super) fn show_rule_line_error(&self, error: &str, ui: &Desktop) -> bool {
+    pub(super) fn show_rule_line_error(&self, error: &str, focus: bool, ui: &Desktop) -> bool {
         let Some(line) = extract_error_line(error) else {
             return false;
         };
@@ -1943,6 +1969,9 @@ impl Workspace {
         ui.set_rule_error_index(field_idx as i32);
         ui.set_rule_error(friendly_msg.into());
         ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+        if focus {
+            ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
+        }
         true
     }
     #[cfg(test)]
@@ -2001,7 +2030,7 @@ impl Workspace {
                 ed.last_checked = snapshot;
             }
             let msg = err.to_string();
-            if !self.show_rule_line_error(&msg, ui) {
+            if !self.show_rule_line_error(&msg, false, ui) {
                 ui.set_rule_error_index(-1);
                 ui.set_rule_error_rule_index(-1);
                 ui.set_rule_error(tr(ui, &msg).into());
@@ -2097,7 +2126,7 @@ impl Workspace {
             ui.set_rule_error_rule_index(-1);
             return false;
         }
-        if !self.show_rule_line_error(&error, ui) {
+        if !self.show_rule_line_error(&error, false, ui) {
             let (friendly_msg, _) = friendly_server_error(&error, ui);
             ui.set_rule_error(friendly_msg.into());
         }
@@ -2223,10 +2252,13 @@ impl Workspace {
             reenable: None,
             editor_gen,
             pending_create_reconcile: None,
+            pending_create_confirmed: false,
+            pending_create_id: None,
             pending_create_needs_consent: false,
             reconcile_floor: None,
             reconcile_token: None,
             known_ids,
+            known_ids_valid: create,
             draft,
             before,
             kind: if create {
@@ -2268,10 +2300,13 @@ impl Workspace {
             reenable: None,
             editor_gen: 0,
             pending_create_reconcile: None,
+            pending_create_confirmed: false,
+            pending_create_id: None,
             pending_create_needs_consent: false,
             reconcile_floor: None,
             reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
+            known_ids_valid: false,
             draft: before.clone(),
             before,
             kind: if turning_on { "activate" } else { "deactivate" }.into(),
@@ -2312,10 +2347,13 @@ impl Workspace {
             reenable: Some(state),
             editor_gen: 0,
             pending_create_reconcile: None,
+            pending_create_confirmed: false,
+            pending_create_id: None,
             pending_create_needs_consent: false,
             reconcile_floor: None,
             reconcile_token: None,
             known_ids: std::collections::HashSet::new(),
+            known_ids_valid: false,
             draft: rule.clone(),
             before: rule,
             kind: "re-enable".into(),
@@ -2727,6 +2765,7 @@ impl Workspace {
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
         ui.set_rule_error_rule_index(-1);
+        ui.set_rule_error_focus(0);
         ui.set_rule_preview_open(false);
         ui.set_rule_preview_summary("".into());
         ui.set_rule_preview_note("".into());
@@ -2826,8 +2865,7 @@ impl Workspace {
                     ed.reconcile_floor = Some(token);
                     ed.reconcile_token = Some(token);
                 }
-                let text = tr(ui, "This rule may have been created. Refreshing…");
-                self.set_reconcile_banner("progress", &text, ui);
+                let text = self.set_reconcile_progress_banner(e.pending_create_confirmed, ui);
                 ui.set_status(text.into());
                 ui.set_status_details("".into());
                 ui.set_status_details_open(false);
@@ -2938,6 +2976,7 @@ impl Workspace {
                     ui.set_rule_error_rule_index(rule_idx as i32);
                     ui.set_rule_error(msg.clone().into());
                     ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
                     return Err(msg.into());
                 }
                 return Err(err);
@@ -2984,6 +3023,7 @@ impl Workspace {
                 ui.set_rule_error_rule_index(-1);
                 ui.set_rule_error(msg.clone().into());
                 ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
             }
             return Err(msg.into());
         }
@@ -3017,6 +3057,7 @@ impl Workspace {
                     ui.set_rule_error_rule_index(-1);
                     ui.set_rule_error(msg.clone().into());
                     ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
                     return Err(msg.into());
                 }
             }
@@ -3046,27 +3087,29 @@ impl Workspace {
                     ui.set_rule_error_rule_index(rule_idx as i32);
                     ui.set_rule_error(msg.clone().into());
                     ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
                 }
                 return Err(msg.into());
             }
         }
-        let known_ids: std::collections::HashSet<String> = if e.kind == "create" {
+        let fresh_known_ids: Option<Vec<String>> = if e.kind == "create" {
             self.server
                 .cache
                 .get(&e.account)
+                .filter(|(at, _)| at.elapsed().as_secs() < 300)
                 .and_then(|(_, d)| d["rules"].as_array())
-                .into_iter()
-                .flatten()
-                .map(|r| rid(r).to_owned())
-                .collect()
+                .map(|rs| rs.iter().map(|r| rid(r).to_owned()).collect())
         } else {
-            std::collections::HashSet::new()
+            None
         };
         if let Some(ed) = self.server.editor.as_mut() {
             ed.last_checked = snapshot;
             if ed.kind == "create" {
                 ed.draft = e.draft.clone();
-                ed.known_ids = known_ids;
+                if let Some(ids) = fresh_known_ids {
+                    ed.known_ids.extend(ids);
+                    ed.known_ids_valid = true;
+                }
             }
         }
         let mut patch = e.draft;

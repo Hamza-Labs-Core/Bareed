@@ -445,7 +445,7 @@ impl ServerRules for Session {
         self.command(&format!("CHECKSCRIPT {{{}+}}\r\n{s}", s.len()))?;
         Ok(())
     }
-    fn create(&mut self, r: &Value) -> Result<()> {
+    fn create(&mut self, r: &Value) -> Result<Option<String>> {
         let name = val(r, "/id");
         if self
             .names()
@@ -455,7 +455,8 @@ impl ServerRules for Session {
         {
             return Err(Changed.into());
         }
-        self.put(&name, &val(r, "/script"))
+        self.put(&name, &val(r, "/script"))?;
+        Ok((!name.is_empty()).then_some(name))
     }
     fn update(&mut self, old: &Value, patch: &Value) -> Result<()> {
         let script = patch["script"]

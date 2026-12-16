@@ -787,6 +787,7 @@ export component Desktop inherits Window {
     in property <int> rule-error-index: -1;
     in property <int> rule-error-rule-index: -1;
     in property <int> rule-error-reveal: 0;
+    in property <int> rule-error-focus: 0;
     in-out property <int> rule-picker-open-index: -1;
     in-out property <bool> rule-preview-open: false;
     in property <string> rule-preview-summary;
@@ -2578,6 +2579,9 @@ export component Desktop inherits Window {
     if root.form!="" && !root.inspecting: form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         property <string> conflict-banner: root.rule-conflict;
         property <bool> conflict-locked: root.rule-conflict-active;
+        property <string> reconcile-announcement: root.rule-reconcile-kind != ""
+            ? (root.rule-reconcile-hint != "" ? root.rule-reconcile-text + " " + root.rule-reconcile-hint : root.rule-reconcile-text)
+            : "";
         init => { self.focus(); }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
         capture-key-pressed(e) => {
@@ -2677,13 +2681,13 @@ export component Desktop inherits Window {
                                 text:self.shown-value;
                                 changed shown-value => { self.text = self.shown-value; }
                                 property <int> focus-tick: root.form-focus-tick;
-                                property <int> err-focus-tick: root.rule-error-reveal;
+                                property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
-                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); }
                                     else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
                                 }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
-                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 accessible-label:field.label;
                                 accessible-description: is-err ? root.rule-error : "";
                                 input-type:field.secret?InputType.password:InputType.text;edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
@@ -2695,13 +2699,13 @@ export component Desktop inherits Window {
                                     text:self.shown-value;
                                     changed shown-value => { self.text = self.shown-value; }
                                     property <int> focus-tick: root.form-focus-tick;
-                                    property <int> err-focus-tick: root.rule-error-reveal;
+                                    property <int> err-focus-tick: root.rule-error-focus;
                                     init => {
-                                        if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                        if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); }
                                         else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
                                     }
                                     changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
-                                    changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                    changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); } }
                                     accessible-label:field.label;
                                     accessible-description: is-err ? root.rule-error : "";
                                     edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }}
@@ -2719,13 +2723,13 @@ export component Desktop inherits Window {
                                 locked: form-modal.conflict-locked;
                                 error-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
-                                property <int> err-focus-tick: root.rule-error-reveal;
+                                property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
-                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); }
                                     else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
                                 }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
-                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 toggle => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = root.rule-picker-open-index == i ? -1 : i; } }
                                 edited(s) => { if (!form-modal.conflict-locked) { root.change-field(i, s); } }
                                 picked(s) => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = -1; root.change-field(i, s); } }
@@ -2765,13 +2769,13 @@ export component Desktop inherits Window {
                             if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked;accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
                                 accessible-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
-                                property <int> err-focus-tick: root.rule-error-reveal;
+                                property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
-                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); }
                                     else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
                                 }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
-                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }
                             }
                             if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
@@ -2787,13 +2791,13 @@ export component Desktop inherits Window {
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
                                 property <int> focus-tick: root.form-focus-tick;
-                                property <int> err-focus-tick: root.rule-error-reveal;
+                                property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
-                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); }
                                     else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
                                 }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
-                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
+                                changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus > 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 selected(s) => {
                                     if (!form-modal.conflict-locked) {
                                         root.change-field(i, self.current-index >= 0 && self.current-index < field.choice-keys.length
@@ -2929,28 +2933,38 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.rule-reconcile-kind != "": reconcile-bar := Rectangle {
-                    background: root.rule-reconcile-kind == "error"
-                        ? (Colors.dark ? #3d222c : #fff0f3)
-                        : root.rule-reconcile-kind == "warning"
-                            ? (Colors.dark ? #3c3219 : #fff8e6)
-                            : Colors.list;
-                    border-width: 1px;
+                if root.mode == "Rules" && root.fields.length > 0: rule-status-slot := Rectangle {
+                    height: 84px;
+                    background: root.rule-reconcile-kind == ""
+                        ? transparent
+                        : root.rule-reconcile-kind == "error"
+                            ? (Colors.dark ? #3d222c : #fff0f3)
+                            : root.rule-reconcile-kind == "warning"
+                                ? (Colors.dark ? #3c3219 : #fff8e6)
+                                : Colors.list;
+                    border-width: root.rule-reconcile-kind == "" ? 0px : 1px;
                     border-color: root.rule-reconcile-kind == "error"
                         ? (Colors.dark ? #7a3b49 : #f5c2c7)
                         : root.rule-reconcile-kind == "warning"
                             ? (Colors.dark ? #7c6426 : #f0d78c)
                             : Colors.edge;
                     border-radius: 6px;
-                    min-height: 52px;
-                    accessible-role: text;
-                    accessible-label: root.rule-reconcile-hint != ""
-                        ? root.rule-reconcile-text + " " + root.rule-reconcile-hint
-                        : root.rule-reconcile-text;
                     HorizontalLayout {
-                        padding: 8px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
                         spacing: 8px;
-                        if !root.rtl: VerticalLayout {
+                        if root.rtl && root.status-details != "": VerticalLayout {
+                            alignment: center;
+                            Action {
+                                modal: true;
+                                height: 24px;
+                                text: root.status-details-open ? @tr("Hide details") : @tr("Details");
+                                trigger => { root.status-details-open = !root.status-details-open; }
+                            }
+                        }
+                        if !root.rtl && root.rule-reconcile-kind != "": VerticalLayout {
                             alignment: center;
                             Image {
                                 width: 16px;
@@ -2968,26 +2982,44 @@ export component Desktop inherits Window {
                                         : Colors.accent;
                             }
                         }
-                        VerticalLayout {
+                        rule-status-live := Rectangle {
                             horizontal-stretch: 1;
-                            spacing: 2px;
-                            Label {
-                                text: root.rule-reconcile-text;
-                                color: Colors.ink;
-                                font-size: 12.5px;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                                horizontal-alignment: Dir.start;
-                            }
-                            if root.rule-reconcile-hint != "": Label {
-                                text: root.rule-reconcile-hint;
-                                color: Colors.muted;
-                                font-size: 11.5px;
-                                wrap: word-wrap;
-                                horizontal-alignment: Dir.start;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                            accessible-label: root.rule-reconcile-kind != ""
+                                ? form-modal.reconcile-announcement
+                                : (root.sign-in-status != "" ? root.sign-in-status : root.status);
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                if root.rule-reconcile-kind != "": Label {
+                                    accessible-role: none;
+                                    text: root.rule-reconcile-text;
+                                    color: Colors.ink;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Dir.start;
+                                }
+                                if root.rule-reconcile-kind != "" && root.rule-reconcile-hint != "": Label {
+                                    accessible-role: none;
+                                    text: root.rule-reconcile-hint;
+                                    color: Colors.muted;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Dir.start;
+                                }
+                                if root.rule-reconcile-kind == "" && (root.sign-in-status != "" || root.status != ""): Label {
+                                    accessible-role: none;
+                                    text: root.sign-in-status != "" ? root.sign-in-status : root.status;
+                                    color: Colors.muted;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Dir.start;
+                                }
                             }
                         }
-                        if root.rtl: VerticalLayout {
+                        if root.rtl && root.rule-reconcile-kind != "": VerticalLayout {
                             alignment: center;
                             Image {
                                 width: 16px;
@@ -3003,14 +3035,22 @@ export component Desktop inherits Window {
                                     : root.rule-reconcile-kind == "warning"
                                         ? (Colors.dark ? #ffd27d : #8a5a00)
                                         : Colors.accent;
+                            }
+                        }
+                        if !root.rtl && root.status-details != "": VerticalLayout {
+                            alignment: center;
+                            Action {
+                                modal: true;
+                                height: 24px;
+                                text: root.status-details-open ? @tr("Hide details") : @tr("Details");
+                                trigger => { root.status-details-open = !root.status-details-open; }
                             }
                         }
                     }
                 }
-                if root.sign-in-status!="" || (root.status!="" && root.rule-reconcile-kind=="") || root.status-details!="" || (root.mode=="Rules" && root.fields.length>0 && root.rule-reconcile-kind==""): VerticalLayout {
+                if !(root.mode == "Rules" && root.fields.length > 0) && (root.sign-in-status!="" || root.status!="" || root.status-details!=""): VerticalLayout {
                     spacing: 4px;
-                    min-height: (root.mode=="Rules" && root.fields.length>0 && root.rule-reconcile-kind=="") ? 22px : 0px;
-                    if root.sign-in-status!="" || (root.status!="" && root.rule-reconcile-kind==""): Label {
+                    if root.sign-in-status!="" || root.status!="": Label {
                         text: root.sign-in-status!="" ? root.sign-in-status : root.status;
                         color: Colors.muted;
                         wrap: word-wrap;
@@ -3029,15 +3069,15 @@ export component Desktop inherits Window {
                             trigger => { root.status-details-open = !root.status-details-open; }
                         }
                     }
-                    if root.status-details != "" && root.status-details-open: formdetails := TextEdit {
-                        height: 76px;
-                        text: root.status-details;
-                        read-only: true;
-                        wrap: word-wrap;
-                        accessible-label: @tr("Details");
-                    }
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.status-details != "" && root.status-details-open: formdetails := TextEdit {
+                    height: 76px;
+                    text: root.status-details;
+                    read-only: true;
+                    wrap: word-wrap;
+                    accessible-label: @tr("Details");
+                }
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:!(action=="Cancel" && root.busy && root.form-lock-dismiss);text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (!root.busy || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

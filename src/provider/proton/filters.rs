@@ -39,16 +39,21 @@ impl ServerRules for Client {
         )?;
         Ok(())
     }
-    fn create(&mut self, r: &Value) -> Result<()> {
+    fn create(&mut self, r: &Value) -> Result<Option<String>> {
         let script = required(r, "/Sieve").map_err(PreWriteError)?;
         self.check(&script).map_err(PreWriteError)?;
         let name = required(r, "/Name").map_err(PreWriteError)?;
-        self.request(
+        let res = self.request(
             "POST",
             FILTERS,
             json!({"Name":name,"Sieve":script,"Version":2,"Status":1}),
         )?;
-        Ok(())
+        let id = res["Filter"]["ID"]
+            .as_str()
+            .or_else(|| res["ID"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(id)
     }
     fn update(&mut self, r: &Value, patch: &Value) -> Result<()> {
         let mut data = json!({});
