@@ -6,6 +6,30 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Fourteenth review
+
+Both reviewers said FIX on `748bc16`. What changed, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| 1 | Text over a background picture of its own colour, or faint on the author's surface, hides the end of a name | Each link has a third set of words, `Anchor.parts`, parted wherever colour, size, letter-spacing or "over a picture" changes, and it is checked too. Text between 1.35 and 1.6 to 1 against a known background is left out of the legible words | `mail::shown::fourteenth_01_words_that_their_look_can_make_vanish_are_read_alone` |
+| 2 | A host written after right-to-left text can be drawn before it | Every strongly right-to-left letter is also read as a break between words, in host extraction, so in every reading | `pictures::tests::fourteenth_02_*`, and `mail::shown::fourteenth_02_*`, which lays the link out and checks the line as drawn |
+| 3 | The page jumps when a wrapped warning bar goes | The window keeps the measured height of the bar; the room left for it and what the pane gives back are that high | `fourteenth_03_a_warning_of_several_lines_leaves_and_gives_back_the_room_it_took` (English and Arabic) |
+| 4 | A new layout gives the keyboard's tip to the pointer | `repoint()` puts the pointer's tip again only if the pointer had it | the inverse case at the end of `twelfth_04_*` |
+| 5 | Honest link text over 2 KiB warned | The written reading checks up to the last space and carries the unfinished word | `pictures::tests::fourteenth_05_*` |
+| 6 | A nested anchor without a host closed the outer link | The written reading keeps a stack of open anchors | `pictures::tests::fourteenth_06_*` |
+| 7 | The page was parsed for every judging | The reader hands over the links of its own layout in `PolicyInput.page` | `pictures::tests::fourteenth_07_*`, `thirteenth_07_the_reader_hands_the_check_the_page_it_laid_out` |
+| 8 | The over-long path fired without links, before trust, with a vague bar | Only with `<a` in the copy, after own mail and trusted senders, with its own message | `pictures::tests::fourteenth_08_*`, `fourteenth_08_a_message_too_long_to_check_says_so_on_its_bar` |
+| 9 | Tests that set the bar by hand | The bar is made by the store, the verdict and `install_with_banner`, found by its accessible label and measured | `fourteenth_09_the_bar_that_warns_of_a_link_holds_its_words_and_its_buttons_apart` |
+
+Limits, said plainly:
+
+- The layout test for item 2 does not assert which order the line is drawn in. It asserts that the check finds the other site in the order written and in the order drawn, whichever that is.
+- The picture worker's thread is not run in tests. `render_judged_fixture` reads the store and judges as the worker does, and installs through the same `install_with_banner`.
+- When late headers arrive, the message is judged again without the reader's layout, and is parsed once more for that.
+- A copy over 512 KiB has no picture copy, so no such message reaches the picture check from the reader today. Its bar message is tested by setting the reason as the check would. Messages shown as plain text show each link as `text (address)` (`rich::plain`); this was read in the source and not run.
+- The contrast of the words on the warning bar is measured from painted pixels, where thin letters never reach their full colour, so the test asks 3 to 1 of the darkest pixel and not 4.5 to 1 of the colour itself.
+
 ## Thirteenth review of `0c792d7`: a link is checked by what the page shows of it
 
 Two reviewers read `0c792d7` and both said fix, mostly because the warning for a link that names another site could still be got around. Written without building or running anything on the author's machine: Desktop CI is the only place its tests have run.

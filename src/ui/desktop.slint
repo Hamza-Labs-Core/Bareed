@@ -309,8 +309,10 @@ component MailCanvas inherits Rectangle {
     // Another page under a pointer that has not moved: what is under it
     // now is asked again, and its tip stays the pointer's if it is a link.
     changed page => { root.repoint(); }
+    // Only a tip the pointer had is put again: one the keyboard has
+    // since taken is the keyboard's, and a new page does not take it back.
     function repoint() {
-        if (hit.has-hover && !hit.pressed) { root.point(); } else { root.unpoint(); }
+        if (root.tipped && Tips.owner == 1 && hit.has-hover && !hit.pressed) { root.point(); } else { root.unpoint(); }
     }
     function unpoint() { root.untip(); root.hover = { link: "", host: "", tip: "", text: false }; }
     // Only the pointer's own tip is taken away, not one put up since:
@@ -599,6 +601,9 @@ export component Desktop inherits Window {
     // Room where the picture bar was, kept while the message stays open so
     // that allowing pictures moves nothing.
     in property <bool> picture-room;
+    // How high the bar of blocked pictures was when it was last shown. The
+    // room kept for it when it goes is as high, however many lines it said.
+    in-out property <length> picture-bar-height: 30px;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
     out property <string> picture-menu-command: flyout.length > 0 && menu-name == "More"
@@ -612,6 +617,7 @@ export component Desktop inherits Window {
         root.picture-warning.kind == "auth" ? @tr("Pictures blocked. The sender failed authentication.")
         : root.picture-warning.kind == "display-name" ? @tr("Pictures blocked. The display name shows a different email address.")
         : root.picture-warning.kind == "link" ? @tr("Pictures blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
+        : root.picture-warning.kind == "unchecked" ? @tr("Pictures blocked. This message is too long for all its links to be checked.")
         : root.picture-warning.kind == "spam" ? @tr("Pictures blocked. Your email provider marked this message as spam.")
         : root.picture-warning.kind == "relay" ? @tr("Pictures blocked. An organization unrelated to {} relayed this message through Microsoft 365.", root.picture-warning.target)
         : root.picture-warning.kind == "tenant-relay" ? @tr("Pictures blocked. An unrelated Microsoft 365 organization ({}) relayed this message as if it came from {}.", root.picture-warning.shown, root.picture-warning.target)
@@ -2229,6 +2235,7 @@ export component Desktop inherits Window {
                                 icon: @image-url("icons/junk.svg");
                                 emphasized: true;
                                 message: @tr("This message was identified as junk. Pictures and links are disabled.");
+                                init => { root.picture-bar-height = self.height; }
                                 rtl: root.rtl;
                                 action1-text: @tr("Not junk");
                                 action1-hint: @tr("Move this message out of Junk to Inbox");
@@ -2238,6 +2245,7 @@ export component Desktop inherits Window {
                                 icon: @image-url("icons/junk.svg");
                                 emphasized: true;
                                 message: @tr("This sender is blocked. Pictures were blocked to help protect your privacy.");
+                                init => { root.picture-bar-height = self.height; }
                                 rtl: root.rtl;
                                 action1-text: root.known-sender ? @tr("Unblock sender") : "";
                                 action1-hint: root.picture-sender != ""
@@ -2249,6 +2257,8 @@ export component Desktop inherits Window {
                                 emphasized: true;
                                 wrap: true;
                                 message: root.suspicious-picture-message;
+                                init => { root.picture-bar-height = self.height; }
+                                changed height => { root.picture-bar-height = self.height; }
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
@@ -2270,6 +2280,8 @@ export component Desktop inherits Window {
                                 emphasized: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
                                 wrap: root.picture-block-reason == "picture-blocked" && root.picture-warning.kind == "link";
                                 message: root.blocked-picture-message;
+                                init => { root.picture-bar-height = self.height; }
+                                changed height => { root.picture-bar-height = self.height; }
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
@@ -2280,7 +2292,7 @@ export component Desktop inherits Window {
                                 action1 => { root.cmd("Download pictures"); }
                                 action2 => { root.cmd("Always allow pictures"); }
                             }
-                            if root.focus-open && root.picture-room && !root.blocked-pictures && !root.failed-pictures: Rectangle { height:30px; }
+                            if root.focus-open && root.picture-room && !root.blocked-pictures && !root.failed-pictures: Rectangle { height: max(30px, root.picture-bar-height); }
                             if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: InfoBar {
                                 message: @tr("Some pictures couldn't be downloaded");
                                 rtl: root.rtl;

@@ -483,6 +483,8 @@ fn read_selected(
                             // Install the text in the same event-loop turn as the
                             // detail. Never wait for permission I/O or a decoder.
                             if let Some(prepared) = crate::pictures::layout(&html) {
+                                // The links of this one layout serve every judging of the message.
+                                policy.page = prepared.page();
                                 fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                                 interim = prepared.interim();
                                 // The banner belongs to the first frame, not to the

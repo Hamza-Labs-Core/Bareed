@@ -3727,3 +3727,6 @@ msgstr "وقت نشر الإصدار مفقود"
 
 msgid "Pictures from this sender are blocked. A link shows {} but opens {}."
 msgstr "الصور من هذا المرسِل محظورة. يظهر في أحد الروابط {} لكنه يفتح {}."
+
+msgid "Pictures blocked. This message is too long for all its links to be checked."
+msgstr "حُظرت الصور. هذه الرسالة أطول من أن تُفحص كل روابطها."

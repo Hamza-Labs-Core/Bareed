@@ -965,14 +965,43 @@ pub(crate) struct Anchor {
     /// The words shown in it, with runs of space as one. Hidden text is
     /// not in them. Boxes and pictures part the words.
     pub(crate) words: String,
-    /// The same without text too small to read, which is as good as hidden.
+    /// The same without text too small or too faint to read, which is as
+    /// good as hidden.
     pub(crate) legible: String,
+    /// The same parted wherever the look of the text changes: its colour,
+    /// its size, the space between its letters, or whether it lies over a
+    /// picture. Text can be made to vanish by its look alone, by a picture
+    /// of its own colour behind it, and what is left is then read as it
+    /// stands. So each stretch of one look is also read alone.
+    pub(crate) parts: String,
+    /// The look of the last text added.
+    look: Option<(Option<u32>, Option<u32>, u32, u32, bool)>,
     /// What each picture in it says, which stands for a blocked picture.
     pub(crate) said: Vec<String>,
 }
 
 /// Text under this size is not read: it can only be there to be scanned.
 const LEGIBLE: f32 = 6.;
+/// Nor is text this faint on the author's own surface. Fainter than
+/// `UNSEEN` it is painted in black or white instead, and is read.
+const FAINT: f64 = 1.6;
+const UNSEEN: f64 = 1.35;
+
+impl Style {
+    /// Text of this style can be read where it is painted.
+    fn legible(&self) -> bool {
+        if self.size < LEGIBLE {
+            return false;
+        }
+        match self.bg {
+            Some(bg) => {
+                let seen = contrast(self.fg.unwrap_or(0), bg);
+                !(UNSEEN..FAINT).contains(&seen)
+            }
+            None => true,
+        }
+    }
+}
 
 /// Add shown text to the words of a link the way the page sets it: any
 /// run of space is one space, and marks that take no room are not there.
@@ -1253,7 +1282,7 @@ impl Flow {
                         self.run_anchor = self.anchor;
                     }
                     self.verbatim = true;
-                    self.tell(&t, style.size);
+                    self.tell(&t, &style);
                     self.raw.push_str(&t);
                     return Some(());
                 }
@@ -1319,7 +1348,7 @@ impl Flow {
                 } else if !t.is_empty() {
                     self.space = true;
                 }
-                self.tell(&t, style.size);
+                self.tell(&t, &style);
                 self.html
                     .push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
             }
@@ -1342,6 +1371,7 @@ impl Flow {
                         }
                         say(&mut anchor.words, " ");
                         say(&mut anchor.legible, " ");
+                        say(&mut anchor.parts, " ");
                     }
                     if let Some(src) = super::super::source(&tag).filter(|_| self.images < super::super::COUNT) {
                         self.images += 1;
@@ -1507,12 +1537,19 @@ impl Flow {
     }
 
     /// Shown text is among the words of the link it is in.
-    fn tell(&mut self, text: &str, size: f32) {
+    fn tell(&mut self, text: &str, style: &Style) {
         if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
             say(&mut anchor.words, text);
-            if size >= LEGIBLE {
+            if style.legible() {
                 say(&mut anchor.legible, text);
             }
+            if text.chars().any(|c| !c.is_whitespace()) {
+                let look = (style.fg, style.bg, style.size.to_bits(), style.tracking.to_bits(), style.over_image);
+                if anchor.look.replace(look).is_some_and(|last| last != look) {
+                    say(&mut anchor.parts, " ");
+                }
+            }
+            say(&mut anchor.parts, text);
         }
     }
 
@@ -1521,6 +1558,7 @@ impl Flow {
         if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
             say(&mut anchor.words, " ");
             say(&mut anchor.legible, " ");
+            say(&mut anchor.parts, " ");
         }
     }
 

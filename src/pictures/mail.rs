@@ -26,12 +26,19 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-pub(crate) use tree::{reader_tokens, Style};
+pub(crate) use tree::{reader_tokens, Anchor, Style};
 
 /// One parsed message. Every block made from it shares it.
 pub(crate) struct Document {
     tree: tree::Tree,
     leaves: Vec<tree::Leaf>,
+}
+
+impl Document {
+    /// What every link of the page says, as the page shows it.
+    pub(crate) fn anchors(&self) -> &[Anchor] {
+        &self.tree.anchors
+    }
 }
 
 pub(crate) fn structured(html: &str) -> bool {
@@ -409,6 +416,8 @@ const TWICE: std::time::Duration = std::time::Duration::from_millis(500);
 const SLOP: f32 = 4.;
 /// The room the picture bar leaves, and the gap under it.
 const STRIP: f32 = 45.;
+/// How high that bar is when it says one line.
+const BAR: f32 = 30.;
 
 /// A layout that takes long is not started again for every pixel of a
 /// drag: the pane rests for a few times what the last one took, and then
@@ -660,7 +669,10 @@ pub(crate) fn wire(ui: &crate::Desktop) {
         // update, so nothing in view moves.
         if offset > 0. && ui.get_picture_room() {
             ui.set_picture_room(false);
-            shift(&ui, -STRIP);
+            // The bar may have said more than one line: the room is as
+            // high as the bar was, and so is what the pane gives back.
+            let bar = ui.get_picture_bar_height();
+            shift(&ui, -(STRIP - BAR + if bar > 0. { bar } else { BAR }));
         }
         // A selection is painted for what is in view, and follows the view.
         if selecting {
@@ -2220,6 +2232,64 @@ mod shown {
         let (_, leaves) = tree::parse(apart).unwrap();
         let picture = leaves.iter().find(|leaf| !leaf.src.is_empty()).unwrap();
         assert!(picture.anchor == 2 && !picture.worded, "anchor {} worded {}", picture.anchor, picture.worded);
+    }
+
+    #[test]
+    fn fourteenth_01_words_that_their_look_can_make_vanish_are_read_alone() {
+        let copy = |html: &str| {
+            let copy = crate::provider::mime::picture_html(html);
+            assert!(!copy.is_empty(), "{html}");
+            copy
+        };
+        let flagged = |html: &str| super::super::shown_link_mismatch(&copy(html), None).map(|found| (found.shown, found.target));
+        let warned = Some(("www.bank-example.com".to_owned(), "evil.x.io".to_owned()));
+        // Over a picture of the colour of its last letters, the name ends where another site's does.
+        let over = r#"<table><tr><td background="https://cdn.x.io/white.png"><a href="https://evil.x.io/" style="color:#000000">www.bank-example.com<span style="color:#ffffff">.x.io</span></a></td></tr></table><img src="https://cdn.x.io/a.png">"#;
+        let said = anchors(&copy(over)).expect("the page is laid out");
+        assert_eq!(said[0].words, "www.bank-example.com.x.io");
+        assert_eq!(said[0].parts, "www.bank-example.com .x.io");
+        assert_eq!(flagged(over), warned);
+        // As written it reads as the site the link leads to: only the look gives it away.
+        assert!(super::super::written_link_mismatch(&copy(over), None).is_none());
+        // The same by size, and by the space between the letters.
+        for look in ["font-size:7px", "letter-spacing:-0.5em"] {
+            let html = over.replace(r#"<span style="color:#ffffff">"#, &format!(r#"<span style="{look}">"#));
+            let found = super::super::shown_link_mismatch(&html, None).map(|found| (found.shown, found.target));
+            assert_eq!(found, warned, "{look}");
+        }
+        // Faint on the author's own surface, with no picture: not among the words that can be read.
+        let faint = r#"<table><tr><td bgcolor="#ffffff" style="background-color:#ffffff"><a href="https://evil.x.io/" style="color:#000000">www.bank-example.com<span style="color:#d0d0d0">.x.io</span></a></td></tr></table><img src="https://cdn.x.io/a.png">"#;
+        let said = anchors(&copy(faint)).expect("the page is laid out");
+        assert_eq!(said[0].legible, "www.bank-example.com", "faint text is read as if it could be seen");
+        assert_eq!(flagged(faint), warned);
+        // One look from end to end is one stretch, and an honest name in two colours is no warning.
+        let plain = r#"<table><tr><td bgcolor="#ffffff"><a href="https://www.bank-example.com/" style="color:#000000">www.bank-example.com</a></td></tr></table><img src="https://cdn.x.io/a.png">"#;
+        let said = anchors(&copy(plain)).expect("the page is laid out");
+        assert_eq!((said[0].parts.as_str(), said[0].legible.as_str()), ("www.bank-example.com", "www.bank-example.com"));
+        assert_eq!(flagged(plain), None);
+        let two = r#"<table><tr><td><a href="https://book.bank-example.com/" style="color:#000000">Book<span style="color:#ff6600">ing</span> at bank-example.com</a></td></tr></table><img src="https://cdn.x.io/a.png">"#;
+        assert_eq!(flagged(two), None);
+    }
+
+    #[test]
+    fn fourteenth_02_the_check_reads_a_right_to_left_link_in_the_order_it_is_drawn_too() {
+        i_slint_backend_testing::init_no_event_loop();
+        SCREEN.with(|screen| screen.borrow_mut().width = 680.);
+        let words = "x.io/\u{5f3}www.bank-example.com";
+        let html = format!(r#"<table><tr><td style="font-size:16px"><a href="https://x.io/" dir="rtl" style="text-align:left">{words}</a></td></tr></table><img src="https://cdn.x.io/a.png" width="40" height="20">"#);
+        let copy = crate::provider::mime::picture_html(&html);
+        let row = &rows(layout(&copy).unwrap())[0];
+        let (map, _) = mapped(row.doc).expect("the message is shown");
+        // The line as it is drawn, its letters from left to right.
+        let drawn = map.drawn().into_iter().find(|line| line.contains("bank-example")).expect("the link is drawn");
+        assert!(drawn.contains("www.bank-example.com") && drawn.contains("x.io"), "{drawn:?}");
+        // Whichever order that is here, the other site is read in it, as it is in the order written.
+        for reading in [words, drawn.as_str()] {
+            let found = super::super::link_text_mismatch("x.io".into(), reading, None).unwrap_or_else(|| panic!("no warning for {reading:?}"));
+            assert_eq!(found.shown, "www.bank-example.com", "{reading:?}");
+        }
+        let found = super::super::shown_link_mismatch(&copy, None).expect("the page is not warned of");
+        assert_eq!((found.shown.as_str(), found.target.as_str()), ("www.bank-example.com", "x.io"));
     }
 
     #[test]

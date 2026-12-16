@@ -8998,6 +8998,18 @@ mod view_tests {
         assert_eq!(tip(same).0, 1);
         assert_eq!(keyed(&v, Key::Tab).as_deref(), Some("https://shop.example.test/offer"));
         assert_eq!(tip(same), (2, "https://shop.example.test/offer".to_owned()));
+        // The inverse: the keyboard's tip is up and the pointer rests on a link. The page is laid
+        // out again under both, and the tip stays the keyboard's: at once, and when all is settled.
+        assert!(crate::pictures::mail::resize(&v.ui, 600.));
+        assert_ne!(tips.get_owner(), 1, "laying the page out again gave the keyboard's tip to the pointer");
+        settled(&v);
+        let (_, again) = canvas(&v);
+        let under = again.iter().find(|i| i.kind == 6 && i.label == "the same offer").expect("the link is on the new page");
+        assert!((under.x - links[1].x).abs() < 1. && (under.y - links[1].y).abs() < 1., "the link moved from under the pointer, and the test tests nothing");
+        assert_eq!(tip(same), (2, "https://shop.example.test/offer".to_owned()), "the new page gave the keyboard's tip to the pointer, which had not moved");
+        // The pointer moves: that is its own doing, and the tip is its own again.
+        moved_to(&v, terms);
+        assert_eq!(tip(terms), (1, "https://other.example.test/terms".to_owned()));
     }
 
     #[test]
@@ -9096,66 +9108,249 @@ mod view_tests {
         assert_ne!(tips.get_message(), "https://other.example.test/terms", "the pointer's tip came back when its menu closed");
     }
 
+    /// The reader lays the message out once, and hands the check the links
+    /// of that layout with the copy that has the pictures. The first frame
+    /// already says what the check found.
     #[test]
-    fn thirteenth_05_a_link_that_names_another_site_is_warned_of_though_the_sender_is_blocked() {
-        use crate::pictures::{BlockReason, Decision};
-        let html = r#"<div style="font-size:14px;padding:16px"><table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a></div>"#;
-        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
-            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-            let mut v = reading(html, (1200, 800));
-            crate::i18n::apply_ui_lang(&v.ui);
-            let mut job = v.picture_job.take().unwrap();
-            // The reader blocked the pictures of this sender, as the worker finds in the store.
-            job.policy.picture_blocked = true;
-            let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| true);
-            assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked), "the block is kept");
-            assert!(link.is_some(), "the link is not warned of");
-            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), link);
-            v.ui.set_blocked_pictures(true);
-            settled(&v);
-            assert_eq!(v.ui.get_picture_block_reason(), "picture-blocked");
-            let warning = v.ui.get_picture_warning();
-            assert_eq!(warning.kind, "link");
-            // The bar says both: the pictures are blocked, and where the link really leads.
-            let said = v.ui.get_blocked_picture_message().to_string();
-            assert!(said.contains("www.bank-example.test") && said.contains("login.evil-example.test"), "{said:?}");
-            let plain = {
-                crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), None);
-                v.ui.get_blocked_picture_message().to_string()
-            };
-            assert!(said.chars().count() > plain.chars().count() + 30 && !plain.contains("evil-example"), "{said:?} and {plain:?}");
-            if lang == crate::i18n::Lang::En {
-                assert_eq!(plain, "Pictures from this sender are blocked.");
-                assert!(said.starts_with("Pictures from this sender are blocked. A link shows "), "{said:?}");
-            } else {
-                assert!(!said.starts_with("Pictures") && !plain.is_ascii(), "the bar is not translated: {said:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn thirteenth_07_the_copy_with_the_pictures_reaches_the_check_from_the_reader() {
-        use crate::pictures::{BlockReason, Decision};
+    fn thirteenth_07_the_reader_hands_the_check_the_page_it_laid_out() {
+        use crate::pictures::{BlockReason, Decision, PageLinks};
         // The plain copy has no picture in it. Only the picture copy says what the picture claims.
         let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
-        let plain = r#"<p>Hello there</p><a href="https://login.evil-example.test/x"></a>"#;
-        let pictures = r#"<p>Hello there</p><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a>"#;
-        assert!(!plain.contains("<img") && !plain.contains("bank-example"));
+        let plain = r#"<table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"></a>"#;
+        let pictures = r#"<table><tr><td>Hello there</td></tr></table><a href="https://login.evil-example.test/x"><img src="https://cdn.x.test/hero.png" alt="https://www.bank-example.test/signin"></a>"#;
         mail["html"] = json!(plain);
         mail["pictureHtml"] = json!(pictures);
         let mut v = View::new(false, &[("a", mail)]);
+        // Before the worker has answered: the bar is the reader's own finding.
+        assert!(v.ui.get_blocked_pictures(), "the first frame shows no bar");
+        assert_eq!(v.ui.get_picture_block_reason(), "suspicious", "the first frame does not warn of the link");
         let job = v.picture_job.take().expect("the message reaches the picture worker");
         assert!(!job.policy.html.contains("<img") && !job.policy.html.contains("bank-example"), "{}", job.policy.html);
         assert!(job.policy.picture_html.contains("bank-example"), "the reader did not hand the picture copy to the check");
-        let (decision, link) = crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false);
-        assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
-        crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), link);
-        let warning = v.ui.get_picture_warning();
-        assert!(warning.kind == "link" && warning.target.contains("login.evil-example.test"), "{:?} {:?}", warning.kind, warning.target);
-        // Without the picture copy the same message says nothing against itself.
-        let mut blind = job.policy.clone();
-        blind.picture_html.clear();
-        assert_ne!(crate::pictures::decide_pictures_with_link(&blind, |_, _| false).0, Decision::Block(BlockReason::LinkDomainMismatch));
+        assert!(matches!(job.policy.page, PageLinks::Laid(_)), "the reader did not hand the links of its layout to the check: {:?}", job.policy.page);
+        let warned = Decision::Block(BlockReason::LinkDomainMismatch);
+        assert_eq!(crate::pictures::decide_pictures_with_link(&job.policy, |_, _| false).0, warned);
+        // The links judged are those of that layout: the copy is not read for them again.
+        let mut kept = job.policy.clone();
+        kept.picture_html = plain.to_owned();
+        assert_eq!(crate::pictures::decide_pictures_with_link(&kept, |_, _| false).0, warned, "the page was parsed again for its links");
+        // With neither the layout nor the copy, the same message says nothing against itself.
+        let mut blind = kept.clone();
+        blind.page = PageLinks::Unread;
+        assert_ne!(crate::pictures::decide_pictures_with_link(&blind, |_, _| false).0, warned);
+    }
+
+    // Fourteenth review.
+
+    /// A link that says one site and leads to another, under a picture.
+    const SPOOF: &str = r#"<div style="font-family:Arial;font-size:16px;line-height:22px;padding:16px"><p>Studio news</p><img width="360" height="180" style="display:block" src="https://img.example.test/hero.png"><table><tr><td style="padding:8px 0"><a href="https://login.accounts.evil-example.test/x">https://signin.accounts.bank-example.test/</a></td></tr>ROWS</table></div>"#;
+    const SHOWN: &str = "signin.accounts.bank-example.test";
+    const TARGET: &str = "login.accounts.evil-example.test";
+
+    /// A bar over the message, found by what it tells a screen reader, and
+    /// the buttons on it from left to right.
+    fn bar_saying(v: &View, says: &str) -> (i_slint_backend_testing::ElementHandle, Vec<i_slint_backend_testing::ElementHandle>) {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        settled(v);
+        // The words inside the bar say the same: the bar is the wider of the two.
+        let bar = ElementHandle::find_by_accessible_label(&v.ui, says)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Text))
+            .max_by(|a, b| a.size().width.total_cmp(&b.size().width))
+            .unwrap_or_else(|| panic!("no bar says {says:?}"));
+        let (at, size) = (bar.absolute_position(), bar.size());
+        let mut links: Vec<ElementHandle> = ElementHandle::find_by_element_type_name(&v.ui, "InfoLink")
+            .filter(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                s.width > 1. && p.y >= at.y - 0.5 && p.y + s.height <= at.y + size.height + 0.5 && p.x >= at.x - 0.5 && p.x + s.width <= at.x + size.width + 0.5
+            })
+            .collect();
+        links.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+        (bar, links)
+    }
+
+    /// The window in a theme, a direction and the language that goes with it.
+    fn dressed(v: &View, dark: bool, rtl: bool) {
+        use slint::ComponentHandle;
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.set_dark(dark);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        v.ui.set_rtl(rtl);
+        settled(v);
+    }
+
+    /// The warning of a link though the sender's pictures are blocked, as
+    /// the store, the verdict and the window make it: the bar is found by
+    /// what it says, and measured where it is drawn.
+    #[test]
+    fn fourteenth_09_the_bar_that_warns_of_a_link_holds_its_words_and_its_buttons_apart() {
+        use crate::pictures::{BlockReason, Decision, WarningDetail};
+        use slint::ComponentHandle;
+        let html = SPOOF.replace("ROWS", "");
+        for (dark, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 800));
+            dressed(&v, dark, rtl);
+            let job = v.picture_job.take().unwrap();
+            assert!(!job.sender.is_empty());
+            // From a stranger the message is warned of.
+            let (decision, detail) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            assert!(matches!(detail, Some(WarningDetail::Link(_))), "{detail:?}");
+            // The reader blocks the pictures of this sender. The store says so, and the verdict keeps both.
+            v.store.picture_permission("a", &job.sender, Some(false)).unwrap();
+            let (decision, detail) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::PictureBlocked), "the block is kept");
+            assert!(matches!(detail, Some(WarningDetail::Link(_))), "the link is not warned of: {detail:?}");
+            assert_eq!(v.ui.get_picture_block_reason(), "picture-blocked");
+            let said = v.ui.get_blocked_picture_message().to_string();
+            assert!(said.contains(SHOWN) && said.contains(TARGET), "{said:?}");
+            if rtl {
+                assert!(!said.starts_with("Pictures"), "the bar is not translated: {said:?}");
+            } else {
+                assert!(said.starts_with("Pictures from this sender are blocked. A link shows "), "{said:?}");
+            }
+            let what = format!("dark {dark}, right to left {rtl}");
+            let (bar, links) = bar_saying(&v, &said);
+            let (at, size) = (bar.absolute_position(), bar.size());
+            // It says more than one line holds here, and grows to hold it.
+            assert!(size.height > 40., "{what}: the bar is {} high for {said:?} in {} of width", size.height, size.width);
+            assert!((v.ui.get_picture_bar_height() - size.height).abs() < 0.5, "{what}: the window knows the bar as {} high and it is {}", v.ui.get_picture_bar_height(), size.height);
+            // Both buttons are on it, whole, apart from each other, and at its far edge.
+            assert_eq!(links.len(), 2, "{what}: {} buttons are on the bar", links.len());
+            let edges: Vec<(f32, f32)> = links.iter().map(|l| (l.absolute_position().x, l.absolute_position().x + l.size().width)).collect();
+            assert!(edges.iter().all(|(from, to)| to - from > 40.), "{what}: {edges:?}");
+            assert!(edges[1].0 - edges[0].1 >= 3., "{what}: the buttons are {} apart", edges[1].0 - edges[0].1);
+            if rtl {
+                assert!((edges[0].0 - (at.x + 8.)).abs() < 1.5, "{what}: the buttons start at {} on a bar from {}", edges[0].0, at.x);
+            } else {
+                assert!((edges[1].1 - (at.x + size.width - 8.)).abs() < 1.5, "{what}: the buttons end at {} on a bar to {}", edges[1].1, at.x + size.width);
+            }
+            let labels: Vec<String> = links.iter().map(|l| l.accessible_label().unwrap_or_default().to_string()).collect();
+            assert!(labels.iter().all(|l| !l.is_empty()) && labels[0] != labels[1], "{what}: {labels:?}");
+            if !rtl {
+                assert_eq!(labels, ["Download pictures for this message".to_owned(), format!("Always allow pictures from {}", v.ui.get_picture_sender())]);
+            }
+            // The words are beside the buttons and not under them.
+            let words = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &said)
+                .filter(|e| e.size().width > 1. && e.size().width < size.width - 1.)
+                .min_by(|a, b| a.size().width.total_cmp(&b.size().width))
+                .unwrap_or_else(|| panic!("{what}: the words of the bar are not found"));
+            let (from, to) = (words.absolute_position().x, words.absolute_position().x + words.size().width);
+            assert!(to - from > 80., "{what}: the words have {} of width", to - from);
+            assert!(to <= edges[0].0 - 3. || from >= edges[1].1 + 3., "{what}: the words run from {from} to {to} and the buttons are at {edges:?}");
+            // And they can be read on the bar, in this theme.
+            slint::platform::update_timers_and_animations();
+            let frame = v.ui.window().take_snapshot().unwrap();
+            let pixel = |x: f32, y: f32| {
+                let px = &frame.as_bytes()[((y as u32 * frame.width() + x as u32) * 4) as usize..][..3];
+                [px[0], px[1], px[2]]
+            };
+            // Between the words and the nearer button only the bar is painted.
+            let ground = pixel(if to <= edges[0].0 { to + 2. } else { from - 2. }, at.y + size.height / 2.);
+            let mut best = 1f32;
+            let (mut y, bottom) = (at.y + 3., at.y + size.height - 3.);
+            while y < bottom {
+                let mut x = from;
+                while x < to {
+                    best = best.max(contrast(pixel(x, y), ground));
+                    x += 1.;
+                }
+                y += 1.;
+            }
+            // Thin letters are never painted at their full colour: 3 to 1 at the least is asked of the darkest of them.
+            assert!(best >= 3., "{what}: the words are {best:.2} to 1 against the bar, {ground:?}");
+            shot(&v, &format!("fourteenth-bar-{}-{}", if dark { "dark" } else { "light" }, if rtl { "rtl" } else { "ltr" }));
+            // Without the warning the same bar says one line, and the window knows it.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::PictureBlocked), None);
+            let plain = v.ui.get_blocked_picture_message().to_string();
+            assert!(!plain.contains("evil-example") && plain.chars().count() + 30 < said.chars().count(), "{plain:?}");
+            let (bar, _) = bar_saying(&v, &plain);
+            assert!((bar.size().height - 30.).abs() < 0.5 && (v.ui.get_picture_bar_height() - 30.).abs() < 0.5, "{what}: {} and {}", bar.size().height, v.ui.get_picture_bar_height());
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A warning of several lines takes more room than a bar of one. When
+    /// the pictures are allowed the room it leaves is as high as it was,
+    /// and what the pane gives back out of sight is as much.
+    #[test]
+    fn fourteenth_03_a_warning_of_several_lines_leaves_and_gives_back_the_room_it_took() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let rows: String = (1..=40).map(|n| format!(r#"<tr><td style="padding:8px 0">Row number {n}</td></tr>"#)).collect();
+        let html = SPOOF.replace("ROWS", &rows);
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+            let said = v.ui.get_suspicious_picture_message().to_string();
+            assert!(said.contains(SHOWN) && said.contains(TARGET), "{said:?}");
+            assert_eq!(said.starts_with("Pictures blocked. A link shows "), !rtl, "{said:?}");
+            let (bar, links) = bar_saying(&v, &said);
+            let high = bar.size().height;
+            assert!(high > 40., "the warning is {high} high: it says one line, and the test tests nothing");
+            assert_eq!(links.len(), 1);
+            assert!((v.ui.get_picture_bar_height() - high).abs() < 0.5);
+            // The pictures are allowed: the bar goes, and nothing under it moves.
+            let before = place_of(&v, "Row number 3");
+            crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
+            assert!(!v.ui.get_blocked_pictures() && v.ui.get_picture_room());
+            let after = place_of(&v, "Row number 3");
+            assert!((after - before).abs() < 0.5, "right to left {rtl}: the text was at {before} and is at {after}, under a bar {high} high");
+            // The reader scrolls on, and the room is given back without a jump.
+            let start = place_of(&v, "Row number 20");
+            // The pane is wherever the row is: the wheel turns over it.
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            for _ in 0..3 {
+                v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            }
+            let scrolled = place_of(&v, "Row number 20");
+            assert!(!v.ui.get_picture_room(), "the empty strip is still kept");
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            let fourth = place_of(&v, "Row number 20");
+            let notch = scrolled - fourth;
+            assert!(notch > 20., "a notch scrolls {notch}");
+            assert!((start - scrolled - 3. * notch).abs() < 1.5, "right to left {rtl}: {start} then {scrolled}, a notch is {notch}, and the bar was {high} high");
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A message too long for its links to be read says that, and not that
+    /// it may be suspicious. No message of that length reaches the picture
+    /// check from the reader today, so the bar is set as the check would.
+    #[test]
+    fn fourteenth_08_a_message_too_long_to_check_says_so_on_its_bar() {
+        use crate::pictures::{BlockReason, WarningDetail};
+        use slint::ComponentHandle;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let v = reading(&SPOOF.replace("ROWS", ""), (1200, 800));
+            crate::i18n::apply_ui_lang(&v.ui);
+            v.ui.set_blocked_pictures(true);
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            let vague = v.ui.get_suspicious_picture_message().to_string();
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked));
+            assert_eq!(v.ui.get_picture_warning().kind, "unchecked");
+            let said = v.ui.get_suspicious_picture_message().to_string();
+            assert!(!said.is_empty() && said != vague, "{said:?}");
+            if lang == crate::i18n::Lang::En {
+                assert_eq!(said, "Pictures blocked. This message is too long for all its links to be checked.");
+            } else {
+                assert!(!said.is_ascii(), "the bar is not translated: {said:?}");
+            }
+            let (bar, links) = bar_saying(&v, &said);
+            assert!(bar.size().height >= 30. && links.len() == 1);
+            v.ui.hide().unwrap();
+        }
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";

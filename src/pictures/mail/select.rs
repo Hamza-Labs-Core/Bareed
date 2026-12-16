@@ -379,6 +379,21 @@ impl Map {
         self.stops.push(stop);
     }
 
+    /// The text of every line as it is drawn: its letters from left to
+    /// right, whatever order they were written in.
+    #[cfg(test)]
+    pub(crate) fn drawn(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for run in &self.runs {
+            for line in 0..run.lines as u32 {
+                let mut letters: Vec<&Char> = run.chars.iter().filter(|c| c.line == line).collect();
+                letters.sort_by(|a, b| a.from.total_cmp(&b.from));
+                lines.push(letters.into_iter().map(|c| c.c).collect());
+            }
+        }
+        lines
+    }
+
     /// Where the keyboard stops: every link of the page, in reading order.
     pub(crate) fn stops(&self) -> &[Stop] {
         &self.stops
