@@ -35,6 +35,14 @@ Both reviewers said FIX on `dfa0013`, whose run 49801269247 was green on all thr
 
 Run 49809314909 built the program and did not build its tests, on Ubuntu and macOS: `missing field enrichment_pending in initializer of BannerState`, five times. **A fault of the merge.** `main` gave `BannerState` that field, and five places that make one in tests of this branch, four fixtures in `src/pictures.rs` and one in the window tests of `src/workspace.rs`, did not have it. They were in no conflict, so the merge did not show them. Each now says `enrichment_pending: false`, as `main`'s own fixtures do. No test ran in that run, so nothing of round 25 is measured by it.
 
+### The run of `fc5dfd3`
+
+Run 49811000215 built the tests and ran them on Ubuntu: 1390 passed and one failed.
+
+| Test | Measured | Cause | Change |
+|---|---|---|---|
+| `fourteenth_08_a_message_too_long_to_read_is_held_only_for_links_and_only_from_a_stranger`, `src/pictures.rs:7522` | `(Block(LinkDomainMismatch), Some(Unchecked))` where `(Allow, None)` was expected | **Wrong test expectation.** The test called a message the reader's own because its folder has the role `sent`. `main` at v0.6.38 made that rule stricter, and the merge keeps it: mail is the reader's own only when the reader wrote it (`own_sender`) and the server or the provider, not the folder's name, says the folder is Sent, Drafts or Outbox. The fixture said neither, so the policy held its unread links, as it should for a stranger's message in a folder merely called Sent. | No code changed. The fixture now says `own_sender: true` and `RoleSource::Provider` and is allowed; two cases are added, one with the role taken from the name and one from another sender, and both must be held. |
+
 ### Limits that are known and stay
 
 - A link that has words in a run painted plain is never cleared by that run: only what lies over it is known, not which of its words are the link's.

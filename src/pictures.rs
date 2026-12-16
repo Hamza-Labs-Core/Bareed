@@ -7518,8 +7518,22 @@ mod tests {
         assert_eq!(decide_pictures_with_link(&input(&filler), |_, _| false), (Decision::Allow, None));
         // From a sender the reader trusts, and in the reader's own mail, it is not held.
         assert_eq!(decide_pictures_with_link(&input(&linked), |_, _| true), (Decision::Allow, None));
-        let sent = PolicyInput { folder: "Sent".into(), folder_role: "sent".into(), ..input(&linked) };
+        // The reader's own mail is what the reader wrote, in a folder the server
+        // or the provider names as Sent. A folder only called Sent, or a message
+        // there from somebody else, is a stranger's still.
+        let sent = PolicyInput {
+            folder: "Sent".into(),
+            folder_role: "sent".into(),
+            folder_role_source: RoleSource::Provider,
+            own_sender: true,
+            ..input(&linked)
+        };
         assert_eq!(decide_pictures_with_link(&sent, |_, _| false), (Decision::Allow, None));
+        let held = (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked));
+        let named = PolicyInput { folder_role_source: RoleSource::NameInferred, ..sent.clone() };
+        assert_eq!(decide_pictures_with_link(&named, |_, _| false), held);
+        let another = PolicyInput { own_sender: false, ..sent.clone() };
+        assert_eq!(decide_pictures_with_link(&another, |_, _| false), held);
         // A link that names another site within what was read is named, long message or not.
         let deceptive = format!(r#"<a href="https://evil-example.test/x">www.bank-example.test</a>{linked}"#);
         assert!(matches!(
