@@ -12058,19 +12058,38 @@ fn r10_01_foreign_mail_in_sent_or_drafts_or_user_named_sent_stays_denied() {
         )
         .unwrap();
 
-    // 3. Message in user-made folder named "Sent" (role == "") even if From is me@example.test or foreign
+    // 3. Foreign PathOnly phish filed by a Sieve/IMAP rule into a user-made folder named "Sent" (role == "")
+    let mut m_usersent = json!({
+        "folder": "Sent",
+        "subject": "Filed by Sieve into custom Sent",
+        "from": {"emailAddress": {"name": "Attacker Z", "address": "z@attacker.test"}},
+        "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+        "receivedDateTime": "2026-06-12T10:02:00Z",
+        "body": {"content": "Custom Sent folder phish"},
+        "internetMessageId": "<m-r10-01-usersent@attacker.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_usersent,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.attacker.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r10-01-usersent", m_usersent, &[]).unwrap();
+
+    // 3b. Even own-From unsigned mail in a user-made "Sent" folder (role == "") must NOT get the role exemption
     store
         .ingest(
             acct,
-            "m-r10-01-usersent",
+            "m-r10-01-usersent-own",
             json!({
                 "folder": "Sent",
-                "subject": "Filed by Sieve into custom Sent",
+                "subject": "Own From in custom Sent",
                 "from": {"emailAddress": {"name": "Me", "address": "me@example.test"}},
-                "toRecipients": [{"emailAddress": {"name": "Target Z", "address": "z@attacker.test"}}],
-                "receivedDateTime": "2026-06-12T10:02:00Z",
-                "body": {"content": "Custom Sent folder"},
-                "internetMessageId": "<m-r10-01-usersent@example.test>"
+                "toRecipients": [{"emailAddress": {"name": "Target W", "address": "w@attacker.test"}}],
+                "receivedDateTime": "2026-06-12T10:02:30Z",
+                "body": {"content": "No server role"},
+                "internetMessageId": "<m-r10-01-usersent-own@example.test>"
             }),
             &[],
         )
@@ -12113,7 +12132,8 @@ fn r10_01_foreign_mail_in_sent_or_drafts_or_user_named_sent_stays_denied() {
     for (name, addr) in [
         ("Attacker", "x@attacker.test"),
         ("Attacker Y", "y@attacker.test"),
-        ("Target Z", "z@attacker.test"),
+        ("Attacker Z", "z@attacker.test"),
+        ("Target W", "w@attacker.test"),
         ("Other Colleague", "other@example.test"),
     ] {
         w.apply_avatar(acct, addr, cached_av(name, addr), &ui);
@@ -12156,6 +12176,29 @@ fn r10_01_foreign_mail_in_sent_or_drafts_or_user_named_sent_stays_denied() {
             }
             w.close_form(&ui);
         }
+    }
+
+    // Also verify Reply all on own-From unsigned message in custom "Sent" (role == "") stays denied.
+    {
+        let entries = store.mail(acct, "Sent", "", 0, false, false, &|| false).unwrap();
+        w.section = "Mail".into();
+        w.present(entries.clone(), accounts.clone(), vec![], (0, 0), &ui).unwrap();
+        let idx = entries.iter().position(|e| e.id == "m-r10-01-usersent-own").unwrap();
+        let rec = store.record(acct, "Mail", "m-r10-01-usersent-own").unwrap();
+        w.detail_arrived(u64::MAX, idx, rec, &ui).unwrap();
+        let _ = w.command("Reply all", &ui).unwrap();
+        assert!(
+            ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+            "R10-1: Reply all on user-named 'Sent' (empty server role) must NOT grant own-mail exemption"
+        );
+        w.set_autocomplete(0, vec![("Target W".into(), "w@attacker.test".into())], &ui);
+        assert!(
+            ui.get_autocomplete_items()
+                .row_data(0)
+                .is_some_and(|s| !s.has_avatar_photo),
+            "R10-1: autocomplete on user-named 'Sent' (empty server role) must NOT show cached photo"
+        );
+        w.close_form(&ui);
     }
 
     // Reopen saved drafts on LIVE workspace AND on FRESH restart workspace -> 0 lookups & 0 cached photos!
