@@ -20211,6 +20211,230 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.ui.hide().unwrap();
     }
     #[test]
+    fn r22_stale_modal_opener_cleared_and_real_opener_restores_focus() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+
+        let allow_open = std::rc::Rc::new(std::cell::Cell::new(false));
+        let next_period_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let new_event_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let new_rule_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let shortcut_n_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let shortcut_r_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+
+        let allow_open_c = allow_open.clone();
+        let next_c = next_period_hits.clone();
+        let event_c = new_event_hits.clone();
+        let rule_c = new_rule_hits.clone();
+        let weak_cmd = v.ui.as_weak();
+        v.ui.on_cmd(move |name| match name.as_str() {
+            "Next period" => next_c.set(next_c.get() + 1),
+            "New event" => {
+                event_c.set(event_c.get() + 1);
+                if allow_open_c.get() {
+                    if let Some(u) = weak_cmd.upgrade() {
+                        u.set_form("New event".into());
+                        u.set_form_actions(strings(&["Cancel", "Save"]));
+                    }
+                }
+            }
+            "New" => {
+                rule_c.set(rule_c.get() + 1);
+                if allow_open_c.get() {
+                    if let Some(u) = weak_cmd.upgrade() {
+                        u.set_form("New task".into());
+                        u.set_form_actions(strings(&["Cancel", "Save"]));
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        let weak_submit = v.ui.as_weak();
+        v.ui.on_submit(move |a| {
+            if a == "Cancel" {
+                if let Some(u) = weak_submit.upgrade() {
+                    u.set_form("".into());
+                }
+            }
+        });
+
+        let sc_n = shortcut_n_hits.clone();
+        let sc_r = shortcut_r_hits.clone();
+        let weak_sc = v.ui.as_weak();
+        v.ui.on_shortcut(move |text, _, _, _, typing| {
+            if !typing && text == "n" {
+                sc_n.set(sc_n.get() + 1);
+                if let Some(u) = weak_sc.upgrade() {
+                    u.set_form("New event".into());
+                    u.set_form_actions(strings(&["Cancel", "Save"]));
+                }
+                return "Handled".into();
+            }
+            if !typing && text == "r" {
+                sc_r.set(sc_r.get() + 1);
+                return "Handled".into();
+            }
+            "".into()
+        });
+
+        let press = |ui: &Desktop, text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            update_timers_and_animations();
+            let _ = ui.window().take_snapshot();
+        };
+
+        // 1. Calendar: activate Next period (has focus-id, does NOT open a dialog), then
+        //    activate New event (focus-id == "", opens dialog), Cancel, and press Return.
+        //    Next period must NOT regain focus or advance the period.
+        v.command("Calendar").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_mode().as_str(), "Calendar");
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if next_period_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            next_period_hits.get(),
+            1,
+            "Tab + Return must reach and activate Calendar Next period"
+        );
+
+        next_period_hits.set(0);
+        new_event_hits.set(0);
+        allow_open.set(true);
+        // DOM order: New event -> Today -> Previous period -> Next period (3 Backtabs).
+        for _ in 0..3 {
+            press(&v.ui, Key::Backtab.into());
+        }
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            new_event_hits.get(),
+            1,
+            "3 Backtabs from Next period must reach and activate New event"
+        );
+        assert_eq!(v.ui.get_form().as_str(), "New event");
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel New event dialog");
+
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            next_period_hits.get(),
+            0,
+            "cancelling New event must not restore stale Modal.opener focus to Next period"
+        );
+        press(&v.ui, "r".into());
+        assert_eq!(
+            shortcut_r_hits.get(),
+            1,
+            "focus must stay on main shortcuts after cancelling a dialog without a focus-id opener"
+        );
+
+        // 2. Calendar: activate Next period, then open a dialog via keyboard shortcut (non-Action),
+        //    Cancel, and press Return. Next period must NOT regain focus.
+        allow_open.set(false);
+        next_period_hits.set(0);
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if next_period_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(next_period_hits.get(), 1, "must re-reach Calendar Next period");
+
+        next_period_hits.set(0);
+        press(&v.ui, "n".into());
+        assert_eq!(shortcut_n_hits.get(), 1, "shortcut 'n' must open New event dialog");
+        assert_eq!(v.ui.get_form().as_str(), "New event");
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel shortcut-opened dialog");
+
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            next_period_hits.get(),
+            0,
+            "cancelling a shortcut-opened dialog must not restore stale focus to Next period"
+        );
+
+        // 3. Positive control: an Action with a focus-id that DOES open a dialog (Tasks "New"
+        //    IconAction) still gets focus restored on Cancel so Return re-opens it.
+        v.command("Tasks").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_mode().as_str(), "Tasks");
+        assert!(
+            v.ui.get_tools().iter().any(|t| t == "New"),
+            "Tasks mode must mount the New IconAction"
+        );
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        allow_open.set(true);
+        new_rule_hits.set(0);
+        for _ in 0..80 {
+            press(&v.ui, Key::Tab.into());
+            press(&v.ui, Key::Return.into());
+            if new_rule_hits.get() > 0 {
+                break;
+            }
+        }
+        assert_eq!(new_rule_hits.get(), 1, "Tab + Return must reach Tasks New IconAction");
+        assert_eq!(v.ui.get_form().as_str(), "New task");
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty(), "Escape must cancel New task dialog");
+
+        // Pressing Return immediately without Tab must re-trigger the restored opener ("New").
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            new_rule_hits.get(),
+            2,
+            "cancelling a dialog opened by a focus-id Action must restore focus to that Action"
+        );
+        assert_eq!(v.ui.get_form().as_str(), "New task");
+
+        // 4. Unmounted opener must not leak Modal.opener across a subsequent non-Action modal.
+        v.ui.set_tools(strings(&[]));
+        update_timers_and_animations();
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty());
+
+        v.ui.set_tools(strings(&["New"]));
+        update_timers_and_animations();
+        v.ui.set_form("New event".into());
+        v.ui.set_form_actions(strings(&["Cancel", "Save"]));
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+
+        press(&v.ui, Key::Escape.into());
+        assert!(v.ui.get_form().is_empty());
+
+        new_rule_hits.set(0);
+        press(&v.ui, Key::Return.into());
+        assert_eq!(
+            new_rule_hits.get(),
+            0,
+            "an opener that was unmounted on close must not leak into a later non-Action modal"
+        );
+        v.ui.hide().unwrap();
+    }
+    #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
         let mut v = View::new(false, &[]);

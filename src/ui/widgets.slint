@@ -18,8 +18,10 @@ export global Colors {
     out property <color> chip-disabled: dark ? #aba2d2 : #5d5480;
 }
 export global Modal {
-    in-out property <bool> open;
+    in-out property <string> form;
+    out property <bool> open: form != "";
     in-out property <string> opener;
+    in-out property <string> pending-restore;
     in-out property <int> restore-seq;
 }
 export global Dir {
@@ -221,17 +223,18 @@ export component Action inherits Rectangle {
     in property <string> focus-id;
     property <int> modal-restore: Modal.restore-seq;
     changed modal-restore => {
-        if (!Modal.open && !root.modal && root.focus-id != "" && Modal.opener == root.focus-id) {
+        if (!Modal.open && !root.modal && root.focus-id != "" && Modal.pending-restore == root.focus-id) {
             keys.focus();
-            Modal.opener = "";
+            Modal.pending-restore = "";
         }
     }
     function activate(focus-self: bool) {
         if (!root.enabled) { return; }
         Tips.dismiss();
         if (focus-self && !root.preserve-focus) { keys.focus(); }
-        if (!root.modal && root.focus-id != "") { Modal.opener = root.focus-id; }
+        if (!root.modal) { Modal.opener = root.focus-id; }
         root.trigger();
+        if (!root.modal && !Modal.open) { Modal.opener = ""; }
     }
     keys := FocusScope {
         enabled: root.enabled && (root.modal || !Modal.open);

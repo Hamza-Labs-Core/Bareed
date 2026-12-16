@@ -879,7 +879,7 @@ export component Desktop inherits Window {
         root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 : 16);
     in-out property <[string]> flyout;
     changed flyout => {
-        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && Modal.opener == "") { shortcuts.focus(); }
+        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -916,6 +916,7 @@ export component Desktop inherits Window {
         }
         else {
             root.cat-from-reader = item == "Categorize" && menu-name == "Reader" && !root.cat-menu-open;
+            Modal.opener = "";
             root.cmd(item);
             if (!root.cat-menu-open) { root.cat-from-reader = false; }
             root.flyout = [];
@@ -1045,7 +1046,7 @@ export component Desktop inherits Window {
     in property <string> language-override-note;
     in-out property <bool> hijri-dates: false;
     in-out property <string> search;
-    in property <string> form; in property <[Field]> fields; in property <bool> has-body;
+    in-out property <string> form <=> Modal.form; in property <[Field]> fields; in property <bool> has-body;
     in property <[string]> message-fields;
     in property <string> message-bytes;
     in property <[AuthChip]> message-auth;
@@ -1269,7 +1270,6 @@ export component Desktop inherits Window {
     }
     changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
     changed form => {
-        Modal.open = root.form != "";
         if (flyout.length > 0) { flyout = []; }
         root.kb-nav = false;
         Tips.dismiss();
@@ -1277,9 +1277,17 @@ export component Desktop inherits Window {
             root.recipient-focused = false;
             root.focused-recipient-field = -1;
         }
-        if (root.form == "") {
+        if (root.form != "") {
+            Modal.pending-restore = "";
+        } else {
             shortcuts.focus();
-            if (Modal.opener != "") { Modal.restore-seq += 1; }
+            if (Modal.opener != "") {
+                Modal.pending-restore = Modal.opener;
+                Modal.opener = "";
+                Modal.restore-seq += 1;
+            } else {
+                Modal.pending-restore = "";
+            }
         }
     }
     changed mini-picker-open => {
@@ -1414,7 +1422,7 @@ export component Desktop inherits Window {
         changed has-focus => { if (!self.has-focus) { root.kb-nav = false; } }
         key-pressed(e) => {
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
-            if e.text == Key.Return { root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
+            if e.text == Key.Return { Modal.opener = ""; root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
             if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
             if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
         }
@@ -1436,6 +1444,7 @@ export component Desktop inherits Window {
                 || e.text == Key.End || e.text == Key.PageUp || e.text == Key.PageDown)) {
             root.kb-nav = true;
         }
+        Modal.opener = "";
         root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || (root.mini-picker-open && root.mini-year-focused));
         if (root.key-result == "") { return reject; }
         if (root.key-result == "Search") { search-input.focus(); search-input.select-all(); }
