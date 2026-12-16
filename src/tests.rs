@@ -18211,6 +18211,105 @@ fn inspection_source_does_not_block_send() {
 }
 
 #[test]
+fn native_maximize_hover_delays_the_tip_and_dismisses_on_press_or_leave() {
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    ui.show().unwrap();
+    let tick = |ms| i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+    let tip = || ui.global::<Tips>().get_message();
+    tick(1);
+    for press in [false, true] {
+        ui.set_maximize_hovered(true);
+        tick(1);
+        tick(400);
+        assert_eq!(tip(), "");
+        tick(120);
+        assert_eq!(tip(), "Maximize or restore");
+        if press {
+            ui.set_maximize_pressed(true);
+        } else {
+            ui.set_maximize_hovered(false);
+        }
+        tick(1);
+        assert_eq!(tip(), "");
+        tick(520);
+        assert_eq!(tip(), "");
+    }
+}
+
+#[test]
+fn maximize_hit_testing_yields_only_to_overlays_covering_the_caption() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    ui.show().unwrap();
+    assert!(!ui.get_maximize_covered());
+
+    let menu = slint::ModelRc::new(slint::VecModel::from(vec![slint::SharedString::from("Move")]));
+    ui.set_flyout(menu.clone());
+    assert!(ui.get_maximize_covered());
+    ui.set_mode("Calendar".into());
+    ui.set_flyout(menu.clone());
+    assert!(!ui.get_maximize_covered());
+    ui.set_mode("Mail".into());
+    ui.set_form("Compose".into());
+    ui.set_flyout(menu);
+    assert!(!ui.get_maximize_covered());
+    ui.set_flyout(Default::default());
+
+    ui.set_cat_menu_open(true);
+    assert!(!ui.get_maximize_covered());
+    ui.set_form("".into());
+    assert!(ui.get_maximize_covered());
+    ui.set_cat_manage_open(true);
+    assert!(!ui.get_maximize_covered());
+    ui.set_cat_menu_open(false);
+    ui.set_cat_manage_open(false);
+
+    ui.set_help_open(true);
+    ui.set_notices_open(true);
+    assert!(!ui.get_maximize_covered());
+    ui.set_available("0.7".into());
+    assert!(!ui.get_maximize_covered());
+    ui.set_update_busy(true);
+    assert!(ui.get_maximize_covered());
+    ui.set_update_busy(false);
+    assert!(!ui.get_maximize_covered());
+}
+
+#[test]
+fn maximize_bounds_follow_the_caption_button_on_resize_and_direction_change() {
+    use i_slint_backend_testing::ElementHandle;
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    let activated = Rc::new(Cell::new(false));
+    ui.on_chrome({
+        let activated = activated.clone();
+        move |action| activated.set(action == "maximize")
+    });
+    ui.show().unwrap();
+    for (width, rtl) in [(1180., false), (1440., false), (1440., true), (1180., true)] {
+        ui.window().set_size(slint::LogicalSize::new(width, 800.));
+        ui.global::<Dir>().set_rtl(rtl);
+        ui.set_rtl(rtl);
+        let button = ElementHandle::find_by_accessible_label(&ui, "Maximize or restore")
+            .next().unwrap();
+        let bounds = ui.get_maximize_bounds();
+        let pos = button.absolute_position();
+        let size = button.size();
+        assert_eq!((bounds.x, bounds.y), (pos.x, pos.y));
+        assert_eq!((bounds.width, bounds.height), (size.width, size.height));
+        assert!(bounds.width > 0. && bounds.height > 0.);
+        assert!(if rtl { bounds.x < 100. } else { bounds.x > width - 100. });
+        button.invoke_accessible_default_action();
+        assert!(activated.replace(false));
+    }
+}
+
+#[test]
 fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     use i_slint_backend_testing::ElementHandle;
     use slint::Model;
