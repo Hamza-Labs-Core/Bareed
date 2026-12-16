@@ -3455,6 +3455,15 @@ msgstr "{}، علامة تجارية موثّقة باسم {}"
 msgid "{}, verified sender"
 msgstr "{}، مرسِل موثّق"
 
+msgid "Sender header: {}, verified brand {}"
+msgstr "ترويسة المرسِل: {}، علامة تجارية موثّقة باسم {}"
+
+msgid "Sender header: {}, verified sender"
+msgstr "ترويسة المرسِل: {}، مرسِل موثّق"
+
+msgid "Sender header: {}"
+msgstr "ترويسة المرسِل: {}"
+
 msgid "{}, verified brand {}, {}"
 msgstr "{}، علامة تجارية موثّقة باسم {}، {}"
 

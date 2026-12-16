@@ -4895,14 +4895,16 @@ impl Worker {
         ) {
             return ProbeEligibility::Ineligible { folder_junk: true };
         }
-        // Reject stale non-virtual folder context (e.g. probe queued for Inbox
-        // after message moved to another folder whose role/name differs).
+        // Reject stale folder context whenever the stored folder changed and is
+        // either unknown to the Store (`resolved_role.is_none()` — even for
+        // virtual views, so an unindexed opaque Graph Junk subfolder can never
+        // verify) or the probe came from a physical non-virtual folder.
         let probe_is_virtual = probe_folder.starts_with('@')
             || matches!(
                 probe.folder_role.trim().to_ascii_lowercase().as_str(),
                 "starred" | "flagged" | "all" | "snoozed"
             );
-        if folder_changed && !probe_is_virtual {
+        if folder_changed && (resolved_role.is_none() || !probe_is_virtual) {
             return ProbeEligibility::StaleContext;
         }
         policy.trusted_auth_host = store
@@ -18651,20 +18653,41 @@ mod tests {
                 false
             };
 
-            // 1. Keyboard-only Tab reaches verified row -> reveals org tooltip -> Escape dismisses.
-            assert!(
-                tab_until_tip(want_row_tip),
-                "{lang:?}: keyboard Tab must reveal row verified tooltip {want_row_tip:?}"
+            // 1. Keyboard arrow navigation on the list reveals the picked verified row's
+            //    org tooltip without per-row Tab stops -> Escape dismisses.
+            press(Key::DownArrow);
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                want_row_tip,
+                "{lang:?}: keyboard arrow nav must reveal picked row verified tooltip {want_row_tip:?}"
             );
             press(Key::Escape);
             update_timers_and_animations();
             assert_eq!(
                 ui.global::<Tips>().get_message().as_str(),
                 "",
-                "{lang:?}: Escape must dismiss keyboard-focused row verified tooltip"
+                "{lang:?}: Escape must dismiss keyboard-selected row verified tooltip"
             );
 
-            // 2. Keyboard-only Tab reaches verified reader header -> reveals org tooltip -> Escape dismisses.
+            // 2. Re-revealing via arrow then Tabbing out of list (focus loss, NO Escape) dismisses immediately.
+            press(Key::UpArrow);
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            assert_eq!(ui.global::<Tips>().get_message().as_str(), want_row_tip);
+            press(Key::Tab);
+            mock_elapsed_time(Duration::from_millis(1));
+            update_timers_and_animations();
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: list focus loss (Tab away) must dismiss row verified tooltip immediately"
+            );
+
+            // 3. Keyboard-only Tab reaches verified reader header -> reveals org tooltip -> Escape dismisses.
             assert!(
                 tab_until_tip(want_reader_tip),
                 "{lang:?}: keyboard Tab must reveal reader header verified tooltip {want_reader_tip:?}"
@@ -18675,20 +18698,6 @@ mod tests {
                 ui.global::<Tips>().get_message().as_str(),
                 "",
                 "{lang:?}: Escape must dismiss keyboard-focused reader verified tooltip"
-            );
-
-            // 3. Tabbing back to row then Tabbing away (focus loss, NO Escape) dismisses immediately.
-            assert!(
-                tab_until_tip(want_row_tip),
-                "{lang:?}: keyboard Tab must reach row verified tooltip on second pass"
-            );
-            press(Key::Tab);
-            mock_elapsed_time(Duration::from_millis(1));
-            update_timers_and_animations();
-            assert_eq!(
-                ui.global::<Tips>().get_message().as_str(),
-                "",
-                "{lang:?}: focus loss (Tab away) must dismiss row verified tooltip immediately"
             );
 
             // 4. Tabbing to reader header then Tabbing away (focus loss, NO Escape) dismisses immediately.
@@ -18707,5 +18716,967 @@ mod tests {
 
             ui.hide().unwrap();
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 16 regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tdd_r16_1_keyboard_list_arrows_open_picked_row_no_extra_tab_stops_and_help_gate() {
+        use crate::{Desktop, Row, Tips};
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle, ModelRc,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+
+        let cases = [
+            (
+                crate::i18n::Lang::En,
+                false,
+                "Alpha Corp",
+                "Verified brand: Alpha Corp",
+                "Gamma Corp",
+                "Verified brand: Gamma Corp",
+                "Delta Corp",
+                "Verified brand: Delta Corp",
+                "Reader Corp",
+                "Verified brand: Reader Corp",
+            ),
+            (
+                crate::i18n::Lang::Ar,
+                true,
+                "شركة ألفا",
+                "علامة تجارية موثّقة: شركة ألفا",
+                "شركة غاما",
+                "علامة تجارية موثّقة: شركة غاما",
+                "شركة دلتا",
+                "علامة تجارية موثّقة: شركة دلتا",
+                "شركة القارئ",
+                "علامة تجارية موثّقة: شركة القارئ",
+            ),
+        ];
+
+        let mk_row = |title: &str, verified: bool, org: &str, img: &slint::Image| Row {
+            title: title.into(),
+            subtitle: "Sender".into(),
+            meta: "10:00".into(),
+            unread: false,
+            preview: "Preview".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: crate::workspace::model(vec![]),
+            initials: "SE".into(),
+            avatar_hue: 0,
+            logo: if verified { img.clone() } else { slint::Image::default() },
+            has_logo: verified,
+            verified,
+            verified_org: if verified { org.into() } else { "".into() },
+        };
+
+        for (lang, rtl, org0, tip0, org2, tip2, org3, tip3, reader_org, reader_tip) in cases {
+            let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+            let ui = Desktop::new().unwrap();
+            crate::i18n::apply_ui_lang(&ui);
+            ui.global::<Tips>().invoke_dismiss();
+            ui.set_rtl(rtl);
+            ui.global::<crate::Dir>().set_rtl(rtl);
+            ui.set_profile_loaded(true);
+            ui.set_show_folders(true);
+            ui.set_has_account(true);
+            ui.set_mode("Mail".into());
+            ui.set_heading("Inbox".into());
+            ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+            ui.set_show_sender_logos(true);
+
+            let rows = vec![
+                mk_row("Row 0", true, org0, &img),
+                mk_row("Row 1", false, "", &img),
+                mk_row("Row 2", true, org2, &img),
+                mk_row("Row 3", true, org3, &img),
+            ];
+            let row_count = rows.len() as i32;
+            ui.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(rows))));
+            ui.set_picked(0);
+            ui.set_subject("Statement".into());
+            ui.set_sender("Reader".into());
+            ui.set_info("r@reader.example".into());
+            ui.set_sender_initials("RE".into());
+            ui.set_sender_logo(img.clone());
+            ui.set_sender_has_logo(true);
+            ui.set_sender_verified(true);
+            ui.set_sender_verified_org(reader_org.into());
+
+            let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+            let opened_cb = opened.clone();
+            let selected_clicks = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+            let selected_cb = selected_clicks.clone();
+            ui.on_select_row(move |i| selected_cb.borrow_mut().push(i));
+
+            let weak = ui.as_weak();
+            ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+                let ui = weak.unwrap();
+                let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+                let ctx = crate::shortcuts::Context {
+                    mode: &mode,
+                    form: &form,
+                    typing,
+                    searching: !search.is_empty(),
+                    help: ui.get_help_open(),
+                    mac: false,
+                };
+                let Some(cmd) = crate::shortcuts::command(
+                    crate::shortcuts::Press {
+                        text: &text,
+                        ctrl,
+                        shift,
+                        alt,
+                    },
+                    &ctx,
+                ) else {
+                    return "".into();
+                };
+                match cmd {
+                    "Next item" => {
+                        let next = (ui.get_picked() + 1).min(row_count - 1);
+                        ui.set_picked(next);
+                    }
+                    "Previous item" => {
+                        let prev = (ui.get_picked() - 1).max(0);
+                        ui.set_picked(prev);
+                    }
+                    "Open item" => opened_cb.borrow_mut().push(ui.get_picked()),
+                    "Help" => ui.set_help_open(true),
+                    "Close help" => ui.set_help_open(false),
+                    _ => {}
+                }
+                cmd.into()
+            });
+
+            ui.show().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+            update_timers_and_animations();
+
+            let press = |text: slint::SharedString| {
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            };
+
+            // 1. Down, Down, Return opens picked row 2 (NEVER row 0), and tooltip follows arrows.
+            press(Key::DownArrow.into());
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            assert_eq!(ui.get_picked(), 1);
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: unverified picked row 1 must show no tooltip"
+            );
+
+            press(Key::DownArrow.into());
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            assert_eq!(ui.get_picked(), 2);
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                tip2,
+                "{lang:?}: arrowing to verified row 2 must reveal {tip2:?}"
+            );
+
+            press(Key::Return.into());
+            update_timers_and_animations();
+            assert_eq!(
+                *opened.borrow(),
+                vec![2],
+                "{lang:?}: Return after Down Down must open picked row 2 via Open item"
+            );
+            assert!(
+                selected_clicks.borrow().is_empty(),
+                "{lang:?}: Return must stay with Open item, not per-row FocusScope select_row"
+            );
+
+            // Arrow to row 3 -> tip updates to org3; arrow up to row 1 (unverified) -> clears;
+            // arrow up to row 0 -> shows org0; Escape -> clears.
+            press(Key::DownArrow.into());
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            assert_eq!(ui.get_picked(), 3);
+            assert_eq!(ui.global::<Tips>().get_message().as_str(), tip3);
+
+            press(Key::UpArrow.into());
+            press(Key::UpArrow.into());
+            mock_elapsed_time(Duration::from_millis(1));
+            update_timers_and_animations();
+            assert_eq!(ui.get_picked(), 1);
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: moving to unverified row must clear prior tooltip immediately"
+            );
+
+            press(Key::UpArrow.into());
+            mock_elapsed_time(Duration::from_millis(1));
+            mock_elapsed_time(Duration::from_millis(300));
+            update_timers_and_animations();
+            assert_eq!(ui.get_picked(), 0);
+            assert_eq!(ui.global::<Tips>().get_message().as_str(), tip0);
+
+            // 2. F1 opens Help, dismisses tooltip, and Enter/Space do NOTHING beneath Help.
+            press(Key::F1.into());
+            update_timers_and_animations();
+            assert!(ui.get_help_open(), "{lang:?}: F1 must open Help overlay");
+            assert_eq!(
+                ui.global::<Tips>().get_message().as_str(),
+                "",
+                "{lang:?}: opening Help must dismiss active row tooltip"
+            );
+            press(Key::Return.into());
+            press(" ".into());
+            update_timers_and_animations();
+            assert_eq!(
+                *opened.borrow(),
+                vec![2],
+                "{lang:?}: Return/Space beneath Help must not open a row"
+            );
+            assert!(
+                selected_clicks.borrow().is_empty(),
+                "{lang:?}: Return/Space beneath Help must not select a row"
+            );
+            press(Key::Escape.into());
+            update_timers_and_animations();
+            assert!(!ui.get_help_open());
+            ui.hide().unwrap();
+
+            // 3. No extra Tab stops per row: Tab presses from initial shortcuts focus to
+            //    reach reader header MUST be identical with 1 row vs 10 rows.
+            let tabs_to_reader = |n_rows: usize| -> usize {
+                let ui2 = Desktop::new().unwrap();
+                crate::i18n::apply_ui_lang(&ui2);
+                ui2.global::<Tips>().invoke_dismiss();
+                ui2.set_rtl(rtl);
+                ui2.global::<crate::Dir>().set_rtl(rtl);
+                ui2.set_profile_loaded(true);
+                ui2.set_show_folders(true);
+                ui2.set_has_account(true);
+                ui2.set_mode("Mail".into());
+                ui2.set_heading("Inbox".into());
+                ui2.set_tools(crate::workspace::model(vec!["Reply".into()]));
+                ui2.set_show_sender_logos(true);
+                let rs: Vec<Row> = (0..n_rows)
+                    .map(|k| mk_row(&format!("R{k}"), true, org0, &img))
+                    .collect();
+                ui2.set_rows(ModelRc::from(std::rc::Rc::new(slint::VecModel::from(rs))));
+                ui2.set_picked(0);
+                ui2.set_subject("Statement".into());
+                ui2.set_sender("Reader".into());
+                ui2.set_info("r@reader.example".into());
+                ui2.set_sender_initials("RE".into());
+                ui2.set_sender_logo(img.clone());
+                ui2.set_sender_has_logo(true);
+                ui2.set_sender_verified(true);
+                ui2.set_sender_verified_org(reader_org.into());
+                ui2.show().unwrap();
+                ui2.window().set_size(slint::LogicalSize::new(1180., 740.));
+                update_timers_and_animations();
+
+                let mut count = 0usize;
+                for step in 1..=60 {
+                    let t: slint::SharedString = Key::Tab.into();
+                    ui2.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+                    ui2.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+                    mock_elapsed_time(Duration::from_millis(1));
+                    mock_elapsed_time(Duration::from_millis(300));
+                    update_timers_and_animations();
+                    if ui2.global::<Tips>().get_message().as_str() == reader_tip {
+                        count = step;
+                        break;
+                    }
+                }
+                ui2.hide().unwrap();
+                count
+            };
+            let tabs_1 = tabs_to_reader(1);
+            let tabs_10 = tabs_to_reader(10);
+            assert!(tabs_1 > 0, "{lang:?}: Tab must reach reader header");
+            assert_eq!(
+                tabs_1, tabs_10,
+                "{lang:?}: list rows must not add per-row Tab stops (1 row={tabs_1}, 10 rows={tabs_10})"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_r16_2_reader_header_accessible_label_focus_ring_and_modal_gating() {
+        use crate::{Desktop, Tips};
+        use i_slint_backend_testing::{mock_elapsed_time, AccessibleRole, ElementHandle};
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        crate::i18n::register_bundled_fonts();
+
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let img = decode_png_to_slint_image(&png).unwrap();
+
+        let cases = [
+            (
+                crate::i18n::Lang::En,
+                false,
+                "Acme",
+                "Acme Corp",
+                "Sender header: Acme, verified brand Acme Corp",
+                "Acme, verified brand Acme Corp",
+                "Verified brand: Acme Corp",
+            ),
+            (
+                crate::i18n::Lang::Ar,
+                true,
+                "شركة أكمي",
+                "شركة أكمي الدولية",
+                "ترويسة المرسِل: شركة أكمي، علامة تجارية موثّقة باسم شركة أكمي الدولية",
+                "شركة أكمي، علامة تجارية موثّقة باسم شركة أكمي الدولية",
+                "علامة تجارية موثّقة: شركة أكمي الدولية",
+            ),
+        ];
+
+        for (lang, rtl, sender, org, want_hdr_label, want_sender_label, want_tip) in cases {
+            let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+            let ui = Desktop::new().unwrap();
+            crate::i18n::apply_ui_lang(&ui);
+            ui.global::<Tips>().invoke_dismiss();
+            ui.set_rtl(rtl);
+            ui.global::<crate::Dir>().set_rtl(rtl);
+            ui.set_profile_loaded(true);
+            ui.set_show_folders(true);
+            ui.set_has_account(true);
+            ui.set_mode("Mail".into());
+            ui.set_heading("Inbox".into());
+            ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
+            ui.set_show_sender_logos(true);
+            ui.set_thread_focus(1);
+            ui.set_subject("Thread".into());
+            ui.set_sender(sender.into());
+            ui.set_info("a@acme.example".into());
+            ui.set_sender_initials("AC".into());
+            ui.set_sender_logo(img.clone());
+            ui.set_sender_has_logo(true);
+            ui.set_sender_verified(true);
+            ui.set_sender_verified_org(org.into());
+
+            let picks = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let picks_cb = picks.clone();
+            ui.on_thread_pick(move |_| picks_cb.set(picks_cb.get() + 1));
+
+            ui.show().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(1180., 740.));
+            update_timers_and_animations();
+
+            // 1. Accessible role + label (with org/verification) on reader-hdr-keys,
+            //    while keeping the inner sender Label unique.
+            let hdr_els: Vec<_> =
+                ElementHandle::find_by_accessible_label(&ui, want_hdr_label).collect();
+            assert_eq!(
+                hdr_els.len(),
+                1,
+                "{lang:?}: reader-hdr-keys must expose accessible label {want_hdr_label:?}"
+            );
+            assert_eq!(
+                hdr_els[0].accessible_role(),
+                Some(AccessibleRole::Button),
+                "{lang:?}: reader-hdr-keys must expose Button accessible role"
+            );
+            assert_eq!(
+                ElementHandle::find_by_accessible_label(&ui, want_sender_label).count(),
+                1,
+                "{lang:?}: inner sender Label must stay unique"
+            );
+
+            let press = |text: slint::SharedString| {
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            };
+
+            // 2. Tab to reader header -> reveals tooltip and Return activates thread_pick.
+            let mut reached = false;
+            for _ in 0..80 {
+                press(Key::Tab.into());
+                mock_elapsed_time(Duration::from_millis(1));
+                mock_elapsed_time(Duration::from_millis(300));
+                update_timers_and_animations();
+                if ui.global::<Tips>().get_message().as_str() == want_tip {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "{lang:?}: Tab must reach reader header and reveal {want_tip:?}");
+            press(Key::Return.into());
+            update_timers_and_animations();
+            assert_eq!(picks.get(), 1, "{lang:?}: Return on focused reader header must activate thread_pick");
+
+            // 3. Modal gating: when Help or a modal form is open, Return/Space MUST NOT
+            //    activate reader-hdr-keys and tooltip stays dismissed.
+            ui.set_help_open(true);
+            update_timers_and_animations();
+            assert_eq!(ui.global::<Tips>().get_message().as_str(), "");
+            press(Key::Return.into());
+            press(" ".into());
+            update_timers_and_animations();
+            assert_eq!(
+                picks.get(),
+                1,
+                "{lang:?}: reader-hdr-keys must not activate beneath Help overlay"
+            );
+            ui.set_help_open(false);
+            ui.set_form("New message".into());
+            update_timers_and_animations();
+            press(Key::Return.into());
+            press(" ".into());
+            update_timers_and_animations();
+            assert_eq!(
+                picks.get(),
+                1,
+                "{lang:?}: reader-hdr-keys must not activate beneath modal form"
+            );
+
+            ui.hide().unwrap();
+        }
+    }
+
+    #[test]
+    fn tdd_r16_3_virtual_view_probe_rejects_unknown_graph_junk_subfolder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("R16UnknownSubJunkMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-r16-3";
+        let unknown_subjunk_id = "AAMkSUBJUNK99==";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@outlook.com",
+                    "provider": "outlook",
+                    "folders": [
+                        { "id": "INBOX", "name": "Inbox", "role": "inbox" }
+                    ]
+                }),
+            )
+            .unwrap();
+        let ingest_msg = |id: &str| {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id,
+                        "remote": format!("rem-{id}"),
+                        "folder": "INBOX",
+                        "subject": "Alert",
+                        "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                        "authHeaders": [{
+                            "kind": "auth",
+                            "value": "mail.protection.outlook.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                            "aboveBoundary": true
+                        }]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        };
+        ingest_msg("m-star-unk");
+        ingest_msg("m-flag-unk");
+        ingest_msg("m-star-ok");
+
+        let clean_crl = ca.sign_crl(&[999], (2024, 1, 1), (2030, 1, 1));
+        let mut crl_routes = HashMap::new();
+        crl_routes.insert("/clean.crl".into(), clean_crl);
+        let crl_server = Arc::new(MockHttpsServer::start(crl_routes));
+        let vmc_pem = ca.issue_leaf_with_crl(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+            1603,
+            Some(&crl_server.url("/clean.crl")),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/acme.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        struct DualServer(Arc<MockHttpsServer>, Arc<MockHttpsServer>);
+        impl HttpFetcher for DualServer {
+            fn get_https(
+                &self,
+                url: &str,
+                max_bytes: usize,
+                cancelled: &dyn Fn() -> bool,
+            ) -> std::result::Result<Vec<u8>, FetchError> {
+                if url.contains(&format!(":{}", self.0.port)) {
+                    self.0.get_https(url, max_bytes, cancelled)
+                } else {
+                    self.1.get_https(url, max_bytes, cancelled)
+                }
+            }
+        }
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!(
+                "v=BIMI1; l=https://cdn.acme.example/l.svg; a={}",
+                server.url("/acme.pem")
+            ),
+            86400,
+        );
+
+        let batches: Arc<Mutex<Vec<(Vec<UiLogoUpdate>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = batches.clone();
+        let worker = Arc::new(Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            Arc::new(DualServer(server.clone(), crl_server)),
+            anchors,
+            Arc::new(move |u, g| batches_cb.lock().unwrap().push((u, g))),
+        ));
+
+        // Queue @star and @flagged virtual-view probes, then move both messages into an
+        // unknown opaque Graph Junk subfolder (not in Store's folders list -> folder_role == None).
+        worker.set_test_pause_dequeue(true);
+        worker.enqueue(vec![
+            RowProbe {
+                account: acct.into(),
+                message_id: "m-star-unk".into(),
+                folder: "@star".into(),
+                folder_name: "Starred".into(),
+                folder_role: "starred".into(),
+                provider: ReceivingProvider::Microsoft,
+                sender_address: "a@acme.example".into(),
+            },
+            RowProbe {
+                account: acct.into(),
+                message_id: "m-flag-unk".into(),
+                folder: "@flagged".into(),
+                folder_name: "Flagged".into(),
+                folder_role: "flagged".into(),
+                provider: ReceivingProvider::Microsoft,
+                sender_address: "a@acme.example".into(),
+            },
+        ]);
+        let moved = store
+            .move_sender_mail(
+                acct,
+                "a@acme.example",
+                &["m-star-unk".into(), "m-flag-unk".into()],
+                "INBOX",
+                unknown_subjunk_id,
+            )
+            .unwrap();
+        assert_eq!(moved, 2);
+        assert_eq!(store.folder_role(acct, unknown_subjunk_id).unwrap(), None);
+
+        worker.set_test_pause_dequeue(false);
+        assert!(worker.wait_processed_at_least(2, Duration::from_secs(3)));
+
+        assert_eq!(
+            server.fetch_count(),
+            0,
+            "virtual-view probes moved into an unknown folder must not fetch VMC"
+        );
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-star-unk", "a@acme.example")
+            .is_none());
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-flag-unk", "a@acme.example")
+            .is_none());
+        assert!(
+            batches
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(u, _)| u.iter().all(|upd| upd.rgba_png.is_none())),
+            "no positive UiLogoUpdate may be emitted for unknown-folder moves"
+        );
+
+        // Positive control: a @star probe for a message in KNOWN Inbox still verifies cleanly.
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-star-ok".into(),
+            folder: "@star".into(),
+            folder_name: "Starred".into(),
+            folder_role: "starred".into(),
+            provider: ReceivingProvider::Microsoft,
+            sender_address: "a@acme.example".into(),
+        }]);
+        assert!(worker.wait_processed_at_least(3, Duration::from_secs(3)));
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-star-ok", "a@acme.example")
+                .is_some(),
+            "@star probe for a message in known INBOX must still verify"
+        );
+    }
+
+    #[test]
+    fn tdd_r16_4_bulk_delete_via_remove_and_remove_remote_preserves_unrelated_logos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r16-4";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@gmail.com",
+                    "provider": "imap",
+                    "folders": [
+                        { "id": "INBOX", "name": "Inbox", "role": "inbox" },
+                        { "id": "TRASH", "name": "Trash", "role": "trash" }
+                    ]
+                }),
+            )
+            .unwrap();
+
+        let mut bulk: Vec<(String, serde_json::Value)> = Vec::with_capacity(201);
+        for i in 0..200usize {
+            bulk.push((
+                format!("m-tr-{i}"),
+                serde_json::json!({
+                    "folder": "TRASH",
+                    "remote": format!("r-tr-{i}"),
+                    "subject": "Trash",
+                    "from": { "emailAddress": { "name": "Trash", "address": "t@trash.example" } },
+                    "receivedDateTime": "2026-01-01T00:00:00Z"
+                }),
+            ));
+        }
+        bulk.push((
+            "m-inbox-survive".into(),
+            serde_json::json!({
+                "folder": "INBOX",
+                "remote": "r-inbox-survive",
+                "subject": "Keep",
+                "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                "receivedDateTime": "2026-12-10T10:00:00Z"
+            }),
+        ));
+        store.ingest_many(acct, bulk).unwrap();
+        for i in 0..100usize {
+            store
+                .bind_remote_for_test(acct, &format!("r-tr-{i}"), &format!("m-tr-{i}"))
+                .unwrap();
+        }
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let exp = now_unix_secs() + 3600;
+        let epoch_before = store.bimi_policy_epoch();
+
+        let inbox_stamp = store.bimi_effective_stamp(acct, "m-inbox-survive", "a@acme.example");
+        let tr42_stamp = store.bimi_effective_stamp(acct, "m-tr-42", "t@trash.example");
+        let tr143_stamp = store.bimi_effective_stamp(acct, "m-tr-143", "t@trash.example");
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            for (id, addr, st) in [
+                ("m-inbox-survive", "a@acme.example", inbox_stamp),
+                ("m-tr-42", "t@trash.example", tr42_stamp),
+                ("m-tr-143", "t@trash.example", tr143_stamp),
+            ] {
+                mc.insert(
+                    (acct.into(), id.into()),
+                    CachedUiLogo {
+                        png_digest: png_digest(&png),
+                        rgba_png: Some(png.clone()),
+                        verified: true,
+                        verified_org: "Acme Corp".into(),
+                        sender_address: addr.into(),
+                        folder_junk: false,
+                        expires_at: exp,
+                        invalidation_gen: worker.invalidation_generation(),
+                        policy_epoch: epoch_before,
+                        message_stamp: st,
+                    },
+                );
+            }
+        }
+
+        // Delete 100 Trash messages via `remove_remote` and 100 via `remove`.
+        // Only the 2 observed messages (`m-tr-42`, `m-tr-143`) may allocate stamp entries;
+        // unobserved deletes must never accumulate toward the 16,384 stamp cap.
+        for i in 0..100usize {
+            store
+                .remove_remote(acct, "TRASH", &format!("r-tr-{i}"))
+                .unwrap();
+        }
+        for i in 100..200usize {
+            store.remove(acct, "Mail", &format!("m-tr-{i}")).unwrap();
+        }
+
+        assert_eq!(
+            store.bimi_policy_epoch(),
+            epoch_before,
+            "bulk delete via remove/remove_remote must not bump bimi_policy_epoch"
+        );
+        assert_eq!(
+            store.bimi_message_stamp_count(),
+            2,
+            "only the 2 observed deleted Trash messages should be stamped (not all 200)"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-inbox-survive", "a@acme.example")
+                .is_some(),
+            "unrelated cached Inbox logo must survive bulk Trash delete"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-tr-42", "t@trash.example")
+                .is_none(),
+            "observed Trash message deleted via remove_remote must be invalidated"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-tr-143", "t@trash.example")
+                .is_none(),
+            "observed Trash message deleted via remove must be invalidated"
+        );
+    }
+
+    #[test]
+    fn tdd_r16_5_late_observed_delete_during_commit_never_returns_cached_positive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r16-5";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@gmail.com",
+                    "provider": "imap",
+                    "folders": [{ "id": "INBOX", "name": "Inbox", "role": "inbox" }]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-late-del",
+                serde_json::json!({
+                    "id": "m-late-del",
+                    "remote": "rem-late-del",
+                    "folder": "INBOX",
+                    "subject": "Late",
+                    "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z"
+                }),
+                &[],
+            )
+            .unwrap();
+        store
+            .bind_remote_for_test(acct, "rem-late-del", "m-late-del")
+            .unwrap();
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        // Seed `message_cache` directly WITHOUT calling `bimi_effective_stamp` first so
+        // `m-late-del` is NOT yet in `bimi_observed_messages` before `remove_remote` commits.
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-late-del".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: now_unix_secs() + 3600,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: 0,
+                },
+            );
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store_w = store.clone();
+        let writer = std::thread::spawn(move || {
+            Store::set_after_bimi_commit_before_bump_hook(entered_tx, release_rx);
+            store_w.remove_remote(acct, "INBOX", "rem-late-del").unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("delete commit must enter post-commit pending window even when initially unobserved");
+
+        // During the post-commit-before-bump window: delete MUST already be pending,
+        // so cache lookups MUST miss (never briefly returning a cached positive).
+        assert!(
+            store.is_bimi_message_pending(acct, "m-late-del"),
+            "initially-unobserved delete must still be marked pending across inner.commit()"
+        );
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-late-del", "a@acme.example")
+                .is_none(),
+            "cache lookup during delete commit window must miss even if message was unobserved pre-commit"
+        );
+        // Simulate observing the message concurrently during the commit window.
+        let stamp_during = store.bimi_effective_stamp(acct, "m-late-del", "a@acme.example");
+
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+
+        assert!(
+            store.bimi_effective_stamp(acct, "m-late-del", "a@acme.example") > stamp_during,
+            "late-observed delete must bump its stamp before pending guard drops"
+        );
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-late-del", "a@acme.example")
+            .is_none());
+    }
+
+    #[test]
+    fn tdd_r16_6_observed_set_cap_overflow_invalidates_earlier_observed_deleted_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r16-6";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct,
+                    "email": "me@gmail.com",
+                    "provider": "imap",
+                    "folders": [{ "id": "INBOX", "name": "Inbox", "role": "inbox" }]
+                }),
+            )
+            .unwrap();
+        for (id, rem) in [("m-early", "rem-early"), ("m-after-cap", "rem-after-cap")] {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id,
+                        "remote": rem,
+                        "folder": "INBOX",
+                        "subject": "Cap",
+                        "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+                        "receivedDateTime": "2026-12-10T10:00:00Z"
+                    }),
+                    &[],
+                )
+                .unwrap();
+            store.bind_remote_for_test(acct, rem, id).unwrap();
+        }
+
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let exp = now_unix_secs() + 3600;
+        let epoch_0 = store.bimi_policy_epoch();
+        let early_stamp = store.bimi_effective_stamp(acct, "m-early", "a@acme.example");
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-early".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: epoch_0,
+                    message_stamp: early_stamp,
+                },
+            );
+        }
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-early", "a@acme.example")
+            .is_some());
+
+        // Fill `bimi_observed_messages` past its 16,384 cap.
+        for i in 0..16_385usize {
+            let _ = store.bimi_effective_stamp(acct, &format!("m-cap-{i}"), "a@acme.example");
+        }
+        let epoch_1 = store.bimi_policy_epoch();
+        assert!(
+            epoch_1 > epoch_0,
+            "overflowing bimi_observed_messages past 16,384 must bump bimi_policy_epoch"
+        );
+
+        // Delete the earlier-observed message -> cache MUST miss (never stale-hit).
+        store.remove_remote(acct, "INBOX", "rem-early").unwrap();
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-early", "a@acme.example")
+                .is_none(),
+            "earlier-observed message deleted after observed-set cap overflow must miss cache"
+        );
+
+        // A message observed AFTER the overflow is tracked in the fresh set and invalidated on delete.
+        let after_stamp = store.bimi_effective_stamp(acct, "m-after-cap", "a@acme.example");
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-after-cap".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: epoch_1,
+                    message_stamp: after_stamp,
+                },
+            );
+        }
+        assert!(worker
+            .cached_for_message_with_sender(acct, "m-after-cap", "a@acme.example")
+            .is_some());
+        store.remove_remote(acct, "INBOX", "rem-after-cap").unwrap();
+        assert!(
+            worker
+                .cached_for_message_with_sender(acct, "m-after-cap", "a@acme.example")
+                .is_none(),
+            "post-overflow observed message deleted via remove_remote must miss cache"
+        );
     }
 }

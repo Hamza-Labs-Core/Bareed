@@ -827,17 +827,20 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
+    property <bool> kb-nav;
+    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0;
     in-out property <bool> show-undo;
     changed account-name => { show-undo = false; flyout = []; }
     changed rows => { if (Tips.badge-kind == 1) { Tips.dismiss(); } }
     changed sender => { if (root.sender == "" && Tips.badge-kind == 2) { Tips.dismiss(); } }
     changed tools => { Tips.dismiss(); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { flyout = []; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
-    changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
+    changed mode => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed help-open => { root.kb-nav = false; Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
+    changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
+    changed form => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -944,9 +947,11 @@ export component Desktop inherits Window {
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
-    shortcuts := FocusScope { key-pressed(e) => {
+    shortcuts := FocusScope {
+        changed has-focus => { if (!self.has-focus) { root.kb-nav = false; } }
+        key-pressed(e) => {
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
-        if (e.text == Key.Escape) { Tips.dismiss(); }
+        if (e.text == Key.Escape) { root.kb-nav = false; Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
             root.mini-toggle-picker();
@@ -956,6 +961,12 @@ export component Desktop inherits Window {
         if (root.cat-manage-open) {
             if (e.text == Key.Escape) { root.close-category-dialog(); }
             return accept;
+        }
+        if (root.mode == "Mail" && !root.modal-open && !search-input.has-focus
+            && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
+            && (e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Home
+                || e.text == Key.End || e.text == Key.PageUp || e.text == Key.PageDown)) {
+            root.kb-nav = true;
         }
         root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || (root.mini-picker-open && root.mini-year-focused));
         if (root.key-result == "") { return reject; }
@@ -1256,15 +1267,7 @@ export component Desktop inherits Window {
                         VerticalLayout { alignment:start;
                             for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px)) + (r.chips.length > 0 ? (Dir.rtl ? 26px : 22px) : 0px)) : (Dir.rtl ? 68px : 60px);background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
-                                row-keys := FocusScope {
-                                    enabled: root.mode == "Mail";
-                                    key-pressed(e) => {
-                                        if (e.text == Key.Escape) { Tips.dismiss(); }
-                                        if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); shortcuts.focus(); root.select-row(i); return accept; }
-                                        return reject;
-                                    }
-                                }
-                                rh:=TouchArea{mouse-cursor:pointer;clicked=>{shortcuts.focus();root.select-row(i);}}
+                                rh:=TouchArea{mouse-cursor:pointer;clicked=>{root.kb-nav = false;shortcuts.focus();root.select-row(i);}}
                                 FlexboxLayout {
                                     flex-direction: Dir.row;
                                     flex-wrap: no-wrap;
@@ -1288,14 +1291,14 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: r.verified;
-                                            focused: row-keys.has-focus;
+                                            focused: shortcuts.has-focus && i == root.picked && root.kb-nav && !root.modal-open;
                                             badge-kind: 1;
                                             x: Dir.rtl ? 0px : parent.width - self.width;
                                             y: (r.child ? 28px : 34px) - self.height;
                                             org: r.verified-org;
                                             badge-size: r.child ? 12px : 14px;
                                             ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
-                                            clicked => { shortcuts.focus(); root.select-row(i); }
+                                            clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
                                         }
                                     }
                                     VerticalLayout { horizontal-stretch: 1; spacing: 2px;
@@ -1903,12 +1906,27 @@ export component Desktop inherits Window {
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
-                            Rectangle { border-radius:6px; background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
+                            Rectangle {
+                                border-radius: 6px;
+                                border-width: reader-hdr-keys.has-focus && !root.modal-open ? 2px : 0px;
+                                border-color: Colors.accent;
+                                background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
                                 reader-hdr-keys := FocusScope {
-                                    enabled: root.mode == "Mail" && root.sender != "";
+                                    enabled: root.mode == "Mail" && root.sender != "" && !root.modal-open;
+                                    accessible-role: button;
+                                    accessible-label: root.sender-verified ? (
+                                        root.sender-verified-org != "" ? @tr("Sender header: {}, verified brand {}", root.sender, root.sender-verified-org)
+                                                                       : @tr("Sender header: {}, verified sender", root.sender)
+                                    ) : @tr("Sender header: {}", root.sender);
+                                    accessible-action-default => {
+                                        if (!root.modal-open && root.thread-focus >= 0) {
+                                            Tips.dismiss();
+                                            root.thread-pick(root.thread-focus);
+                                        }
+                                    }
                                     key-pressed(e) => {
                                         if (e.text == Key.Escape) { Tips.dismiss(); }
-                                        if ((e.text == Key.Return || e.text == " ") && root.thread-focus >= 0) {
+                                        if (!root.modal-open && (e.text == Key.Return || e.text == " ") && root.thread-focus >= 0) {
                                             Tips.dismiss();
                                             root.thread-pick(root.thread-focus);
                                             return accept;
@@ -1935,7 +1953,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: root.sender-verified;
-                                            focused: reader-hdr-keys.has-focus;
+                                            focused: reader-hdr-keys.has-focus && !root.modal-open;
                                             badge-kind: 2;
                                             x: parent.width - self.width;
                                             y: parent.height - self.height;
@@ -1987,7 +2005,7 @@ export component Desktop inherits Window {
                                         }
                                         VerifiedBadge {
                                             shown: root.sender-verified;
-                                            focused: reader-hdr-keys.has-focus;
+                                            focused: reader-hdr-keys.has-focus && !root.modal-open;
                                             badge-kind: 2;
                                             x: 0px;
                                             y: parent.height - self.height;

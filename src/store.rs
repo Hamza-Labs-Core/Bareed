@@ -1210,45 +1210,44 @@ impl<'a> Tx<'a> {
     fn commit(self) -> std::result::Result<(), rocksdb::Error> {
         let mut stamps = self.pending_bimi_stamps.into_inner();
         let deletes = self.pending_bimi_deletes.into_inner();
+        let mut pending_keys = stamps.clone();
         for (account, id) in &deletes {
+            let key = (account.clone(), id.clone());
+            pending_keys.insert(key.clone());
             if self.store.is_bimi_message_observed(account, id) {
-                stamps.insert((account.clone(), id.clone()));
+                stamps.insert(key);
             }
         }
         #[cfg(test)]
-        if !stamps.is_empty() {
+        if !pending_keys.is_empty() {
             if let Some((entered, release)) = BEFORE_TX_COMMIT_HOOK.take() {
                 let _ = entered.send(());
                 let _ = release.recv();
             }
         }
-        // Mark stamps pending BEFORE `inner.commit()` and hold until AFTER
-        // `bump_bimi_message_stamps_batch` completes: cache reads miss throughout the
-        // commit-to-bump window without exposing the new stamp pre-commit.
-        let _pending = PendingBimiGuard::enter(self.store, &stamps);
+        // Mark ALL modified and deleted message keys pending BEFORE `inner.commit()`
+        // and hold until AFTER `bump_bimi_message_stamps_batch` completes, so even
+        // a delete that becomes observed concurrently during `inner.commit()` can
+        // never briefly return a stale cached positive before its stamp bumps.
+        let _pending = PendingBimiGuard::enter(self.store, &pending_keys);
         self.inner.commit()?;
         #[cfg(test)]
-        if !stamps.is_empty() {
+        if !pending_keys.is_empty() {
             if let Some((entered, release)) = AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.take() {
                 let _ = entered.send(());
                 let _ = release.recv();
             }
         }
         // Re-check bulk deletes in case another thread observed `(account, id)`
-        // concurrently during `inner.commit()`, without mutating `stamps` while
-        // `_pending` holds its borrow.
-        let mut late_observed = BTreeSet::new();
+        // concurrently during `inner.commit()`.
         for (account, id) in &deletes {
             let key = (account.clone(), id.clone());
             if !stamps.contains(&key) && self.store.is_bimi_message_observed(account, id) {
-                late_observed.insert(key);
+                stamps.insert(key);
             }
         }
         if !stamps.is_empty() {
             self.store.bump_bimi_message_stamps_batch(&stamps);
-        }
-        if !late_observed.is_empty() {
-            self.store.bump_bimi_message_stamps_batch(&late_observed);
         }
         Ok(())
     }
@@ -8934,7 +8933,7 @@ impl Store {
             }
             tx.delete(k)?;
             if kind == "Mail" {
-                tx.queue_bimi_stamp(account, id);
+                tx.queue_bimi_delete_stamp(account, id);
             }
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, id, Some(&stored), None)?;
@@ -9674,7 +9673,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
-        tx.queue_bimi_stamp(account, &id);
+        tx.queue_bimi_delete_stamp(account, &id);
         tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(key(&["focused-reindex", account, &id]))?;
@@ -10850,7 +10849,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(Self::record_key(account, "Mail", id))?;
-        tx.queue_bimi_stamp(account, id);
+        tx.queue_bimi_delete_stamp(account, id);
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["recheck", account, id]))?;
