@@ -2860,7 +2860,8 @@ mod shown {
         let cover_of = |pull: &str| format!(r##"<div style="{pull};width:300px;height:26px;background:#ffffff"></div>"##);
         let cells = |n: usize| format!(r#"<table cellpadding="0" cellspacing="0"><tr>{}</tr></table>"#, r#"<td width="150" height="300" style="width:150px;height:300px">&nbsp;</td>"#.repeat(n));
         let shapes = [
-            ("a long paragraph", format!(r##"{} <span style="display:inline-block;margin-top:-80px;margin-left:-600px;width:300px;height:20px;background:#ffffff"></span>"##, "word ".repeat(200))),
+            // The paragraph ends 290 under the line of the link, give or take a line: the cover is pulled up that far.
+            ("a long paragraph", format!("{} {}", "word ".repeat(200), cover_of("margin-top:-290px"))),
             ("two cells side by side", format!("{}{}", cells(2), cover_of("margin-top:-330px"))),
             ("four cells side by side", format!("{}{}", cells(4), cover_of("margin-top:-330px"))),
             ("lines one pixel high", format!(r#"<span style="font-size:1px;line-height:1px">{}</span>{}"#, "<br>".repeat(20), cover_of("margin-top:-40px"))),
@@ -2869,6 +2870,7 @@ mod shown {
             ("a picture with only a height", r##"<img height="20" src="cid:none"><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##.to_owned()),
             ("a box no wider than its max-width", r##"<span style="display:inline-block;width:400px;max-width:4px;height:20px"></span><span style="display:inline-block;margin-left:-60px;width:60px;height:20px;background:#ffffff"></span>"##.to_owned()),
         ];
+        let mut missed = Vec::new();
         for (what, after) in &shapes {
             let html = page(after);
             let row = &rows(layout(&html).unwrap())[0];
@@ -2882,10 +2884,16 @@ mod shown {
             // The fixture has to do what it is there for: a shape whose cover is drawn
             // elsewhere would pass whatever the check made of it.
             let boxes: Vec<String> = all.iter().filter(|i| i.kind == 0 && i.link.is_empty()).map(|i| format!("{}x{} at {},{}", i.w, i.h, i.x, i.y)).collect();
-            assert!(over, "{what}: the fixture does not cover the link, which is {}x{} at {},{}; the boxes are {boxes:?}", link.w, link.h, link.x, link.y);
-            assert!(known, "{what}: the cover is drawn over the link, and the link is not known as covered");
-            assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{what}");
+            // Every shape is tried before any is complained of.
+            if !over {
+                missed.push(format!("{what}: the fixture does not cover the link, which is {}x{} at {},{}; the boxes are {boxes:?}", link.w, link.h, link.x, link.y));
+            } else if !known {
+                missed.push(format!("{what}: the cover is drawn over the link, and the link is not known as covered"));
+            } else if found(&html) != Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())) {
+                missed.push(format!("{what}: the covered link is read as {:?}", found(&html)));
+            }
         }
+        assert!(missed.is_empty(), "{missed:#?}");
         // Honest mail: a site with a hyphen in its name, words after it, and a badge further
         // down with a small margin of its own that is drawn nowhere near the link.
         let badge = r##"<p>Visit <a href="https://shop.net-a-porter.com/">shop.net-a-porter.com</a> for the new season.</p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-6px;margin-left:200px;width:60px;height:18px;background:#cc0000;color:#ffffff">NEW</div>"##;
@@ -3221,7 +3229,10 @@ mod twentieth {
         }
         // With a doctype the same markup is centred, as in a browser.
         let standard = items(&row_at(&format!("<!DOCTYPE html>{SOCIAL}"), 900.));
-        assert_eq!(text(&standard, "Hi Sam").align, 1, "by the standard the table takes the alignment");
+        // A run that fits on one line is a word on a line that is centred: it is in the
+        // middle of the column, which runs from 182 to 718, and is not told as centred text.
+        let centred = text(&standard, "Hi Sam");
+        assert!(((centred.x + centred.w / 2.) - 450.).abs() <= 3. && centred.x > 200., "by the standard the table takes the alignment: the words are {} wide at {}", centred.w, centred.x);
         // The foot is in a bold cell and in a `<b>`. Neither reaches into
         // the table, and its own cells say nothing of weight.
         let shown = items(&row_at(GAMES, 900.));

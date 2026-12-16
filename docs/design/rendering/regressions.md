@@ -42,7 +42,24 @@ Limits, said plainly:
 - P1-1 marks more than before: any pulled picture without both sizes keeps every link before it marked. Only a link that also shows one site and leads to another is warned of.
 - P1-2: a light button on a dark message turns dark with the rest. Strong colours stay.
 - P2-8: the test does not prove that one of its widths is on the boundary where the button goes under the words.
-- Not done: links matched by which anchor they are and not by their address in `uncover`; the order a screen reader goes through the toolbar in `sixteenth_05`; Arabic keyboard traversal of the colour bar; a message opened directly in the dark theme as a test of its own (the first dark frame is tested by turning the theme).
+- P2-8: the window never gets narrow enough for a bar with one button to put it under its words, so the boundary is tested where a bar can be given any width, on the probe (below).
+
+Done after the first push of this round (`cfa996d`):
+
+| Finding | Change | Test |
+|---------|--------|------|
+| `uncover` told links apart by their address | A covered link is cleared, or kept, for itself (`covered`, by its place among the anchors). A run that is one link says which link it is. Words of a link inside a sentence are matched in order among the links of their address; when there are not as many of the one as of the other, all links of that address are taken as covered if any is. The pane's own look at its width does the same | `twenty_first_p3_a_link_is_cleared_for_itself_*`: two links to one address, the second covered, in three shapes |
+| The order a screen reader goes through the buttons of a bar | Checked on the window, where there is a tree of elements: `warning_bar_holds`, which `fourteenth_09` and `fifteenth_04` run in both languages and themes and at four widths. The probe of `sixteenth_05` has no tree to look in | `view_tests::fourteenth_09_*`, `fifteenth_04_*` |
+| The colour bar on its boundary, and the keys | The width where the button goes under the words is reckoned from the measured widths of the two captions. On it, half a pixel over and under, and further off, both states are one size; without the room kept they differ, which the test also asks. Tab and Enter take the button, and Space and Enter still do after the bar turned and after its button moved. Not tested: Tab away and Shift+Tab back | `tests::toolbar::twenty_first_08_*`, English and Arabic |
+| A message opened in the dark theme | The newsletter is opened while the theme is dark: no white surface on its first frame, and the bar is there | `view_tests::twenty_first_p3_a_message_opened_in_the_dark_theme_*` |
+
+The run of `cfa996d`, 49733156923, failed with two tests on every system and a third on Windows. Every other test of rounds 20 and 21 passed as written, the hand-reckoned geometry too.
+
+| Test | Why it failed | What was done |
+|------|---------------|---------------|
+| `mail::shown::fifteenth_08_*`, "a long paragraph" | **The fixture `assert!(over)` exposed.** Its cover was an inline box pulled up 80 px at the end of a paragraph some 290 px high: it was drawn at 286 and the link at 11. The shape had passed since round 19 with nothing over the link | The fixture: a block cover pulled up 290 px, as the cells' shapes pull theirs. Every shape is now tried before any is complained of, so one run says all that are wrong |
+| `mail::twentieth::twentieth_03_*` | **Wrong test expectation.** By the standard the paragraph is centred, and the test asked that the run be told as centred text (`align == 1`). A run that fits on one line is a word on a centred line: it has `align` 0 and stands in the middle. Measured: `align` 0 | The test asks where the words are: in the middle of a column from 182 to 718 |
+| `mail::tests::the_largest_newsletter_*` (Windows only, since round 19) | **A fault of the code.** A copy over the limit is refused only after it was read for crowded tags, and reading 1.5 MB took 57 ms on Windows where the test allows 50. Round 19 brought it and nobody had looked at the Windows log | What each byte does to each state of a tag is worked out once and looked up (`crowded_starts`): the same reckoning, without a branch for every state of every byte. Not measured here |
 
 ## Twentieth review — Outlook parity
 

@@ -3604,13 +3604,28 @@ fn crowded_starts(html: &str, mut found: impl FnMut(usize) -> bool) {
     if bytes.len() <= 2 * TAG_PARTS {
         return;
     }
+    // What each byte does to each state is worked out once: a long copy
+    // is then read by looking that up, a byte at a time.
+    static STEPS: std::sync::OnceLock<Vec<[(u8, u8); END]>> = std::sync::OnceLock::new();
+    let steps = STEPS.get_or_init(|| {
+        (0..=255u8)
+            .map(|b| {
+                let mut row = [(0u8, 0u8); END];
+                for (state, to) in row.iter_mut().enumerate() {
+                    let (next, begins) = step(state, b);
+                    *to = (next as u8, begins as u8);
+                }
+                row
+            })
+            .collect()
+    });
     let mut names = [0u32; END + 1];
     for at in (0..bytes.len()).rev() {
         let b = bytes[at];
+        let row = &steps[b as usize];
         let mut here = [0u32; END + 1];
-        for (state, count) in here.iter_mut().enumerate().take(END) {
-            let (next, begins) = step(state, b);
-            *count = names[next].saturating_add(begins);
+        for (count, (next, begins)) in here.iter_mut().zip(row) {
+            *count = names[*next as usize].saturating_add(u32::from(*begins));
         }
         names = here;
         // A letter after `<` or `</` is the first of a tag's name.
