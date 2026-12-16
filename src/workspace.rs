@@ -699,6 +699,8 @@ pub struct Workspace {
     /// replacement, removal, and dialog open/close so late completions never leak into
     /// another contact's editor.
     contact_photo_gen: u64,
+    /// True while an async contact-photo file pick or decode is in flight for the open Contact dialog.
+    contact_photo_picking: bool,
     /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
     autocomplete_field: i32,
     /// Trailing query token that produced the currently shown autocomplete suggestions.
@@ -878,6 +880,7 @@ impl Workspace {
             message_verdicts: std::collections::HashMap::new(),
             contact_photo_png: None,
             contact_photo_gen: 0,
+            contact_photo_picking: false,
             autocomplete_field: -1,
             autocomplete_query: String::new(),
             autocomplete_stale: false,
@@ -2661,13 +2664,32 @@ impl Workspace {
         self.refresh_recipient_chips(ui);
     }
     /// Captures `(form_version, contact_photo_gen)` when launching an async contact-photo pick,
-    /// invalidating any earlier in-flight pick for the Contact dialog.
-    pub fn begin_contact_photo_pick(&mut self) -> (u64, u64) {
+    /// invalidating any earlier in-flight pick and disabling Save until the pick/decode finishes
+    /// or is cancelled. Returns `None` while the Contact dialog is busy saving or not open.
+    pub fn begin_contact_photo_pick(&mut self, ui: &Desktop) -> Option<(u64, u64)> {
+        if ui.get_busy() || !ui.get_form_contact_photo() {
+            return None;
+        }
         self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
-        (self.form_version, self.contact_photo_gen)
+        self.contact_photo_picking = true;
+        ui.set_form_contact_photo_busy(true);
+        Some((self.form_version, self.contact_photo_gen))
+    }
+    /// Clears pending photo-pick state when the user cancels the OS file picker,
+    /// only if `(form_version, photo_gen)` is still the active pick (so Save never gets stuck).
+    pub fn cancel_contact_photo_pick(
+        &mut self,
+        form_version: u64,
+        photo_gen: u64,
+        ui: &Desktop,
+    ) {
+        if self.form_version == form_version && self.contact_photo_gen == photo_gen {
+            self.contact_photo_picking = false;
+            ui.set_form_contact_photo_busy(false);
+        }
     }
     /// Applies an async contact-photo decode completion only if the same Contact dialog and photo
-    /// generation are still active; drops stale success and error completions silently.
+    /// generation are still active (and not busy saving); drops stale success and error completions.
     pub fn finish_contact_photo_pick(
         &mut self,
         form_version: u64,
@@ -2678,9 +2700,12 @@ impl Workspace {
         if self.form_version != form_version
             || self.contact_photo_gen != photo_gen
             || !ui.get_form_contact_photo()
+            || ui.get_busy()
         {
             return false;
         }
+        self.contact_photo_picking = false;
+        ui.set_form_contact_photo_busy(false);
         match encoded {
             Some(b64) => self.set_contact_photo(Some(b64), ui),
             None => ui.set_status(
@@ -2690,8 +2715,14 @@ impl Workspace {
         true
     }
     /// Stages or clears a local contact photo in the open Contact dialog.
+    /// Ignored while Save is busy or when the Contact dialog is not open.
     pub fn set_contact_photo(&mut self, png_b64: Option<String>, ui: &Desktop) {
+        if ui.get_busy() || !ui.get_form_contact_photo() {
+            return;
+        }
         self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
+        self.contact_photo_picking = false;
+        ui.set_form_contact_photo_busy(false);
         match png_b64 {
             Some(b64) if !b64.is_empty() => {
                 if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64) {
@@ -5223,7 +5254,9 @@ impl Workspace {
         ui.set_autocomplete_items(model(vec![]));
         self.contact_photo_png = None;
         self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
+        self.contact_photo_picking = false;
         ui.set_form_contact_photo(false);
+        ui.set_form_contact_photo_busy(false);
         ui.set_contact_has_photo(false);
         ui.set_contact_photo_preview(slint::Image::default());
         ui.set_contact_photo_initials("".into());
@@ -5282,7 +5315,9 @@ impl Workspace {
         ui.set_autocomplete_items(model(vec![]));
         self.contact_photo_png = None;
         self.contact_photo_gen = self.contact_photo_gen.wrapping_add(1);
+        self.contact_photo_picking = false;
         ui.set_form_contact_photo(false);
+        ui.set_form_contact_photo_busy(false);
         ui.set_contact_has_photo(false);
         ui.set_contact_photo_preview(slint::Image::default());
         ui.set_contact_photo_initials("".into());
@@ -6715,6 +6750,9 @@ impl Workspace {
                 return Ok(Some(json!({"op":"rsvp","body":body})));
             }
             "Contact" => {
+                if self.contact_photo_picking || ui.get_form_contact_photo_busy() {
+                    return Err(crate::i18n::tr("Wait for the photo to finish loading.").into());
+                }
                 let email = f(1);
                 let mut body = json!({"name":f(0),"email":email,"company":f(2)});
                 if let Some(photo) = &self.contact_photo_png {

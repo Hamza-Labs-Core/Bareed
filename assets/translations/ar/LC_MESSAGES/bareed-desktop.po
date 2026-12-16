@@ -3820,6 +3820,9 @@ msgstr "تم حفظ العناوين البديلة."
 msgid "Wait for the previous aliases save to finish."
 msgstr "انتظر حتى يكتمل حفظ العناوين البديلة السابق."
 
+msgid "Wait for the photo to finish loading."
+msgstr "انتظر حتى يكتمل تحميل الصورة."
+
 msgid "alias@example.com"
 msgstr "alias@example.com"
 

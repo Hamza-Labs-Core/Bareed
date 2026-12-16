@@ -531,17 +531,30 @@ pub(crate) fn extract_graph_mailbox_aliases(me: &Value, primary_email: &str) -> 
     }
     out
 }
+/// Controls when `fetch_graph_me` falls back from `$select=mail,userPrincipalName,proxyAddresses`
+/// to the reduced `$select=mail,userPrincipalName` query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphMeFallback {
+    /// Fall back only on HTTP 400 (`proxyAddresses` unsupported), preserving existing aliases on
+    /// transient 5xx/429/timeout errors.
+    OnlyOn400,
+    /// Used solely when the sign-in ID token has no `@` address and `/me` must be read to recover
+    /// the account email: retry reduced `/me` on any non-401 error while marking the result partial.
+    AnyExcept401,
+}
 /// Reads Microsoft Graph `/me` for mailbox aliases. Returns `(payload, complete)`:
 /// - `(me, true)` ONLY when `$select=mail,userPrincipalName,proxyAddresses` returns 200 AND
 ///   `me["proxyAddresses"].is_array()` (including explicitly empty `[]`, which replaces stored
 ///   proxies). A 200 response with omitted or `null` `proxyAddresses` returns `(me, false)` so
 ///   callers merge rather than wiping known proxy aliases.
-/// - `(me, false)` when the complete request returns HTTP 400 (`proxyAddresses` unsupported)
-///   and the reduced `$select=mail,userPrincipalName` fallback succeeds (partial snapshot; callers
-///   must merge into existing `providerAliases` rather than replacing them).
-/// - `Err(e)` for every other error (5xx, 429, 401, 403, timeout, transport) without falling back,
-///   so transient failures never wipe known proxy aliases.
-pub(crate) fn fetch_graph_me(g: &super::graph::Graph) -> Result<(Value, bool)> {
+/// - `(me, false)` when `fallback` permits retrying `$select=mail,userPrincipalName` and the
+///   reduced call succeeds (partial snapshot; callers must merge into existing `providerAliases`
+///   rather than replacing them).
+/// - `Err(e)` otherwise without falling back.
+pub(crate) fn fetch_graph_me(
+    g: &super::graph::Graph,
+    fallback: GraphMeFallback,
+) -> Result<(Value, bool)> {
     match g.req(
         "GET",
         "/me",
@@ -552,11 +565,18 @@ pub(crate) fn fetch_graph_me(g: &super::graph::Graph) -> Result<(Value, bool)> {
             let complete = me["proxyAddresses"].is_array();
             Ok((me, complete))
         }
-        Err(e) if super::graph::status_of(e.as_ref()) == Some(400) => {
-            let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
-            Ok((me, false))
+        Err(e) => {
+            let allow_fallback = match fallback {
+                GraphMeFallback::OnlyOn400 => super::graph::status_of(e.as_ref()) == Some(400),
+                GraphMeFallback::AnyExcept401 => super::graph::status_of(e.as_ref()) != Some(401),
+            };
+            if allow_fallback {
+                let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
+                Ok((me, false))
+            } else {
+                Err(e)
+            }
         }
-        Err(e) => Err(e),
     }
 }
 /// Runs the browser sign-in and returns the account config with the
@@ -594,24 +614,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let mut email = val(&id, "/preferred_username");
     let me_opt = if !email.contains('@') {
         let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
-        let (me, complete) = match g.req(
-            "GET",
-            "/me",
-            &[("$select", "mail,userPrincipalName,proxyAddresses")],
-            None,
-        ) {
-            Ok(me) => {
-                let complete = me["proxyAddresses"].is_array();
-                (me, complete)
-            }
-            Err(e) if super::graph::status_of(e.as_ref()) != Some(401) => {
-                // ID token had no `@` address: retry reduced `/me` solely to recover the sign-in
-                // address, marking it partial (`false`) so stored proxies are never wiped.
-                let me = g.req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
-                (me, false)
-            }
-            Err(e) => return Err(e),
-        };
+        let (me, complete) = fetch_graph_me(&g, GraphMeFallback::AnyExcept401)?;
         email = [val(&me, "/mail"), val(&me, "/userPrincipalName")]
             .into_iter()
             .find(|e| e.contains('@'))
@@ -621,7 +624,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
         // Best-effort read of own mailbox aliases from `/me` (covered by existing `User.Read`
         // scope; never requests new scopes and never fails sign-in if unavailable).
         let g = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env);
-        fetch_graph_me(&g).ok()
+        fetch_graph_me(&g, GraphMeFallback::OnlyOn400).ok()
     };
     if email.is_empty() {
         return Err(crate::i18n::tr("Microsoft did not share this account's address.").into());

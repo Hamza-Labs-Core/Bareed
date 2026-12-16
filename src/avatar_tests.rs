@@ -15321,6 +15321,10 @@ slint::slint! {
     import { Action } from "src/ui/widgets.slint";
     export component DisabledActionProbe inherits Window {
         in-out property <bool> btn-enabled: true;
+        in-out property <bool> sim-native-hover: false;
+        in-out property <bool> sim-native-press: false;
+        out property <bool> btn-hovered: btn.hovered;
+        out property <bool> btn-down: btn.down;
         out property <int> trigger-count: 0;
         public function focus-btn() { btn.focus(); }
         btn := Action {
@@ -15328,6 +15332,8 @@ slint::slint! {
             y: 0px;
             text: "Save";
             enabled: root.btn-enabled;
+            native-hovered: root.sim-native-hover;
+            native-pressed: root.sim-native-press;
             trigger => { root.trigger-count += 1; }
         }
     }
@@ -15372,8 +15378,15 @@ fn r16_02_late_contact_photo_pick_a11y_checks_and_disabled_action_keys() {
             2,
             "R16 Item 4: enabled focused Action must fire on Enter and Space"
         );
-        // Disable while focus is held -> Enter, Space, and click must all be ignored!
+        // Disable while focus is held -> Enter, Space, click, and native hover/press must all be ignored!
+        probe.set_sim_native_hover(true);
+        probe.set_sim_native_press(true);
+        assert!(probe.get_btn_hovered() && probe.get_btn_down());
         probe.set_btn_enabled(false);
+        assert!(
+            !probe.get_btn_hovered() && !probe.get_btn_down(),
+            "R17: disabled Action must suppress hovered/down even with native-hovered/native-pressed"
+        );
         send_key(Key::Return);
         send_space();
         let pos = LogicalPosition::new(20.0, 16.0);
@@ -15475,10 +15488,41 @@ fn r16_02_late_contact_photo_pick_a11y_checks_and_disabled_action_keys() {
         assert_eq!(ui.get_form().as_str(), "Contact");
         assert!(ui.get_form_contact_photo());
         assert_eq!(ui.get_fields().row_data(0).unwrap().value.as_str(), "Alice A");
-        let (form_a, gen_a) = w.begin_contact_photo_pick();
+        let (form_a, gen_a) = w.begin_contact_photo_pick(&ui).expect("begin pick on Contact A");
+        assert!(ui.get_form_contact_photo_busy());
+
+        // R17 Item 2(b): While photo decode is in flight, Save is disabled in the UI (Cancel stays
+        // enabled) and Rust `submit("Save")` rejects with localized wait error.
+        let save_lbl = crate::i18n::tr("Save");
+        let cancel_lbl = crate::i18n::tr("Cancel");
+        let choose_lbl = crate::i18n::tr("Choose photo");
+        let remove_lbl = crate::i18n::tr("Remove photo");
+        let photo_wait = crate::i18n::tr("Wait for the photo to finish loading.");
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, save_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(false),
+            "R17 Item 2 ({lang:?}): Save must be disabled while contact photo decode is in flight"
+        );
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, cancel_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(true),
+            "R17 Item 2 ({lang:?}): Cancel must remain enabled while contact photo decode is in flight"
+        );
+        assert_eq!(
+            w.submit("Save", &ui).unwrap_err().to_string(),
+            photo_wait,
+            "R17 Item 2 ({lang:?}): Rust submit must reject Save while contact photo decode is in flight"
+        );
 
         // Cancel Contact A while photo decode is in flight, then open Contact B (index 1: Bob B)!
         w.close_form(&ui);
+        assert!(!ui.get_form_contact_photo_busy());
         w.pick(1, &ui).unwrap();
         drain_people(&mut w, &ui);
         w.command("Edit", &ui).unwrap();
@@ -15512,21 +15556,84 @@ fn r16_02_late_contact_photo_pick_a11y_checks_and_disabled_action_keys() {
             "R16 Item 2 ({lang:?}): stale decode error from Contact A must not overwrite Contact B status"
         );
 
-        // Same-contact removal invalidates an earlier in-flight pick on Contact B.
-        let (form_b1, gen_b1) = w.begin_contact_photo_pick();
+        // R17 Item 2(b): Cancelling the OS file picker clears `form_contact_photo_busy` and unblocks Save!
+        let (form_bc, gen_bc) = w.begin_contact_photo_pick(&ui).expect("begin pick to cancel");
+        assert!(ui.get_form_contact_photo_busy());
+        assert!(w.submit("Save", &ui).is_err());
+        w.cancel_contact_photo_pick(form_bc, gen_bc, &ui);
+        assert!(
+            !ui.get_form_contact_photo_busy(),
+            "R17 Item 2 ({lang:?}): cancelling file picker must clear form_contact_photo_busy"
+        );
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, save_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(true),
+            "R17 Item 2 ({lang:?}): cancelling file picker must re-enable Save"
+        );
+        assert!(w.submit("Save", &ui).unwrap().is_some());
+
+        // Same-contact removal invalidates an earlier in-flight pick on Contact B AND unblocks Save.
+        let (form_b1, gen_b1) = w.begin_contact_photo_pick(&ui).expect("begin pick b1");
+        assert!(ui.get_form_contact_photo_busy());
         w.set_contact_photo(None, &ui);
+        assert!(!ui.get_form_contact_photo_busy());
         assert!(
             !w.finish_contact_photo_pick(form_b1, gen_b1, Some(a_png_b64.clone()), &ui),
             "R16 Item 2 ({lang:?}): removing photo must invalidate earlier in-flight pick"
         );
         assert!(!ui.get_contact_has_photo());
 
-        // Same-contact replacement invalidates the earlier pick while allowing the newer pick.
-        let (form_b2, gen_b2) = w.begin_contact_photo_pick();
-        let (form_b3, gen_b3) = w.begin_contact_photo_pick();
+        // Same-contact replacement invalidates the earlier pick while allowing the newer pick,
+        // and finishing decode re-enables Save.
+        let (form_b2, gen_b2) = w.begin_contact_photo_pick(&ui).expect("begin pick b2");
+        let (form_b3, gen_b3) = w.begin_contact_photo_pick(&ui).expect("begin pick b3");
         assert!(!w.finish_contact_photo_pick(form_b2, gen_b2, Some(a_png_b64.clone()), &ui));
+        assert!(ui.get_form_contact_photo_busy());
         assert!(w.finish_contact_photo_pick(form_b3, gen_b3, Some(b_png_b64.clone()), &ui));
+        assert!(!ui.get_form_contact_photo_busy());
         assert!(ui.get_contact_has_photo());
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, save_lbl)
+                .next()
+                .unwrap()
+                .accessible_enabled(),
+            Some(true)
+        );
+
+        // R17 Item 2(a): While Save is busy (`ui.set_busy(true)`), Choose photo and Remove photo
+        // buttons are disabled, and Rust `begin_contact_photo_pick` / `set_contact_photo` ignore mutations.
+        ui.set_busy(true);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, choose_lbl)
+                .next()
+                .expect("Choose photo button")
+                .accessible_enabled(),
+            Some(false),
+            "R17 Item 2 ({lang:?}): Choose photo must be disabled while Save is busy"
+        );
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, remove_lbl)
+                .next()
+                .expect("Remove photo button")
+                .accessible_enabled(),
+            Some(false),
+            "R17 Item 2 ({lang:?}): Remove photo must be disabled while Save is busy"
+        );
+        assert!(
+            w.begin_contact_photo_pick(&ui).is_none(),
+            "R17 Item 2 ({lang:?}): begin_contact_photo_pick must refuse starting a pick while Save is busy"
+        );
+        w.set_contact_photo(None, &ui);
+        w.set_contact_photo(Some(a_png_b64.clone()), &ui);
+        assert!(
+            ui.get_contact_has_photo(),
+            "R17 Item 2 ({lang:?}): set_contact_photo must be ignored while Save is busy"
+        );
+        ui.set_busy(false);
+
         let save_b_with_photo = w.submit("Save", &ui).unwrap().expect("save Contact B with photo");
         assert_eq!(save_b_with_photo["body"]["photoPng"], json!(b_png_b64));
         w.close_form(&ui);

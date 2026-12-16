@@ -579,7 +579,7 @@ fn refresh_outlook_aliases(io: &mut Io, config: &mut Value, g: &graph::Graph) ->
     if last > 0 && last <= now_ts && now_ts - last < 86_400 {
         return Ok(());
     }
-    match oauth::fetch_graph_me(g) {
+    match oauth::fetch_graph_me(g, oauth::GraphMeFallback::OnlyOn400) {
         Ok((me, true)) => {
             let aliases = oauth::extract_graph_mailbox_aliases(&me, &val(config, "/email"));
             config["providerAliases"] = json!(aliases);

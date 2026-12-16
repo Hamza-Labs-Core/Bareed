@@ -1999,13 +1999,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |choose| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
             if !choose {
                 with_state(|w| w.set_contact_photo(None, &ui));
                 return;
             }
             let mut pick_token = None;
             with_state(|w| {
-                pick_token = Some(w.begin_contact_photo_pick());
+                pick_token = w.begin_contact_photo_pick(&ui);
             });
             let Some((form_ver, photo_gen)) = pick_token else { return };
             let dialog = rfd::AsyncFileDialog::new()
@@ -2017,7 +2020,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             std::thread::spawn(move || {
                 use base64::Engine;
                 use std::io::Read;
-                let Some(file) = attachments::block_on(dialog) else { return };
+                let Some(file) = attachments::block_on(dialog) else {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        with_state(|w| w.cancel_contact_photo_pick(form_ver, photo_gen, &ui));
+                    });
+                    return;
+                };
                 let mut bytes = Vec::new();
                 let encoded = std::fs::File::open(file.path())
                     .ok()

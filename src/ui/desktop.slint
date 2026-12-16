@@ -470,6 +470,7 @@ export component Desktop inherits Window {
     callback pick-autocomplete(int, string);
     callback dismiss-autocomplete();
     in property <bool> form-contact-photo;
+    in property <bool> form-contact-photo-busy;
     in property <bool> contact-has-photo;
     in property <image> contact-photo-preview;
     in property <string> contact-photo-initials;
@@ -2794,8 +2795,8 @@ export component Desktop inherits Window {
                                 label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
                             }
                             HorizontalLayout { spacing: 6px; alignment: center;
-                                Action { text: @tr("Choose photo"); trigger => { root.pick-contact-photo(true); } }
-                                if root.contact-has-photo: Action { text: @tr("Remove photo"); trigger => { root.pick-contact-photo(false); } }
+                                Action { text: @tr("Choose photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(true); } } }
+                                if root.contact-has-photo: Action { text: @tr("Remove photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(false); } } }
                             }
                             if root.rtl: Avatar {
                                 size: 48px;
@@ -2987,7 +2988,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;enabled:!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"));trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;enabled:(!root.busy && !root.form-contact-photo-busy) || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"));trigger=>{if ((!root.busy && !root.form-contact-photo-busy) || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }
