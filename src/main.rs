@@ -1245,6 +1245,54 @@ pub(crate) fn dispatch_for_test(
     dispatch(&queues, w, ui, req);
     provider_rx.try_recv().ok().map(|work| work.request)
 }
+fn shortcut_ignores_busy(ui: &Desktop, command: &str) -> bool {
+    if !ui.get_busy() {
+        return false;
+    }
+    if command != "Cancel" {
+        return true;
+    }
+    if ui.get_mode() == "Rules" {
+        ui.get_form_lock_dismiss()
+    } else {
+        ui.get_sign_in_status().is_empty()
+    }
+}
+pub(crate) fn handle_shortcut(
+    ui: &Desktop,
+    text: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    typing: bool,
+    on_submit: impl FnOnce(&str),
+    on_shortcut: impl FnOnce(&str),
+) -> slint::SharedString {
+    let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+    let context = shortcuts::Context {
+        mode: &mode,
+        form: &form,
+        typing,
+        searching: !search.is_empty(),
+        help: ui.get_help_open(),
+        mac: cfg!(target_os = "macos"),
+    };
+    let Some(command) = shortcuts::command(shortcuts::Press { text, ctrl, shift, alt }, &context) else {
+        return "".into();
+    };
+    match command {
+        "Help" => ui.set_help_open(true),
+        "Close help" => ui.set_help_open(false),
+        // The window moves the focus to the search box.
+        "Search" => {}
+        // A dialog busy with its last action ignores the keys, as its buttons do.
+        // In Rules mode, Cancel remains allowed unless form_lock_dismiss is set.
+        "Cancel" | "Send" if shortcut_ignores_busy(ui, command) => {}
+        "Cancel" | "Send" => on_submit(command),
+        _ => on_shortcut(command),
+    }
+    command.into()
+}
 /// Tells the user about new mail when Bareed is not the window they are using.
 fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
     let Some(fresh) = fresh.as_array().filter(|f| !f.is_empty()) else { return };
@@ -2674,30 +2722,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let theme_tx = theme_tx.clone();
         move |text, ctrl, shift, alt, typing| {
             let Some(ui) = weak.upgrade() else { return "".into() };
-            let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
-            let context = shortcuts::Context {
-                mode: &mode,
-                form: &form,
+            handle_shortcut(
+                &ui,
+                &text,
+                ctrl,
+                shift,
+                alt,
                 typing,
-                searching: !search.is_empty(),
-                help: ui.get_help_open(),
-                mac: cfg!(target_os = "macos"),
-            };
-            let Some(command) = shortcuts::command(shortcuts::Press { text: &text, ctrl, shift, alt }, &context) else {
-                return "".into();
-            };
-            match command {
-                "Help" => ui.set_help_open(true),
-                "Close help" => ui.set_help_open(false),
-                // The window moves the focus to the search box.
-                "Search" => {}
-                // A dialog busy with its last action ignores the keys, as its buttons do.
-                "Cancel" | "Send" if ui.get_busy() && (command != "Cancel" || ui.get_sign_in_status().is_empty()) => {}
-                "Cancel" | "Send" => with_state(|w| {
-                    let result = w.submit(command, &ui);
-                    dispatch(&send, w, &ui, result);
-                }),
-                _ => {
+                |command| {
+                    with_state(|w| {
+                        let result = w.submit(command, &ui);
+                        dispatch(&send, w, &ui, result);
+                    });
+                },
+                |command| {
                     with_state(|w| {
                         let result = w.shortcut(command, &ui);
                         dispatch(&send, w, &ui, result);
@@ -2708,9 +2746,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     ) {
                         let _ = theme_tx.send(format!("cal-view:{}", ui.get_cal_view()));
                     }
-                }
-            }
-            command.into()
+                },
+            )
         }
     });
     ui.on_search_filter({

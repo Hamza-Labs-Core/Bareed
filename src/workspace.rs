@@ -505,6 +505,7 @@ pub struct Workspace {
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
     setup_email: String,
+    reconnect_account: Option<String>,
     /// Settings behind the open setup form, and which config key each field edits.
     setup: Value,
     setup_keys: Vec<&'static str>,
@@ -663,6 +664,7 @@ impl Workspace {
             new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
+            reconnect_account: None,
             setup: Value::Null,
             setup_keys: vec![],
             compose_files: vec![],
@@ -2902,19 +2904,15 @@ impl Workspace {
             }
             Ok(val) => {
                 let expected = self.pending_create_consent_account().or_else(|| {
-                    (ui.get_form() == "Server rules" && !self.setup_email.is_empty()).then(|| {
-                        self.accounts
-                            .iter()
-                            .find(|a| {
-                                a.provider == "outlook"
-                                    && a.email.eq_ignore_ascii_case(&self.setup_email)
-                            })
-                            .map(|a| a.id.clone())
-                    })?
+                    (ui.get_form() == "Server rules")
+                        .then(|| self.reconnect_account.clone())
+                        .flatten()
                 });
-                if let Some(exp) = expected {
+                let expected_required =
+                    expected.is_some() || ui.get_form() == "Server rules";
+                if expected_required {
                     let returned = val["account"].as_str().filter(|s| !s.is_empty());
-                    if returned != Some(exp.as_str()) {
+                    if expected.as_deref().is_none() || returned != expected.as_deref() {
                         ui.set_sign_in_status(
                             crate::i18n::tr(
                                 "Sign-in matched a different account. Sign in with the original account.",
@@ -2958,6 +2956,7 @@ impl Workspace {
         self.form_version += 1;
         self.server.seed=None;
         self.server.editor=None;
+        self.reconnect_account = None;
         ui.set_form_message("".into());
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
@@ -3023,6 +3022,7 @@ impl Workspace {
         ui.set_rule_error_index(-1);
         self.server.editor = None;
         self.server.seed=None;
+        self.reconnect_account = None;
         ui.set_form_message("".into());
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
@@ -4021,10 +4021,23 @@ impl Workspace {
             return Ok(None);
         }
         if ui.get_form()=="Server rules" && action=="Reconnect" {
-            let mut body = json!({"provider":"outlook","loginHint":self.setup_email});
-            if let Some(a) = self.accounts.iter().find(|a| a.provider == "outlook" && a.email.eq_ignore_ascii_case(&self.setup_email)) {
-                body["expectedAccount"] = json!(a.id);
-            }
+            let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.id == id && a.provider == "outlook")
+            }) else {
+                return Err(crate::i18n::tr("Account not found").into());
+            };
+            let login_hint = if !a.email.is_empty() {
+                a.email.as_str()
+            } else {
+                self.setup_email.as_str()
+            };
+            let body = json!({
+                "provider": "outlook",
+                "loginHint": login_hint,
+                "expectedAccount": a.id
+            });
             return Ok(Some(json!({"op":"account","body":body})));
         }
         if self.server.editor.is_some() {
@@ -14268,6 +14281,11 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             v.w.row_id, "@rules/a/r-other",
             "late confirmed create reload failure after Cancel must NOT overwrite row_id"
         );
+        assert_eq!(
+            v.ui.get_status().as_str(),
+            "Rule created.",
+            "late confirmed create reload failure after Cancel on Rules must still emit Rule created."
+        );
 
         // Case 3: Navigate to Mail -> late replies (both reload ok and reload failed) must NOT leak
         // a server-rule id into Mail's shared selection state.
@@ -14607,129 +14625,174 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         use i_slint_backend_testing::ElementHandle;
         use slint::{ComponentHandle, platform::update_timers_and_animations};
         let en_msg = "Sign-in matched a different account. Sign in with the original account.";
-        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
-            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-            let mut v = View::new(false, &[]);
-            crate::i18n::apply_ui_lang(&v.ui);
-            let mut cfg = v.store.config("a").unwrap();
-            cfg["provider"] = json!("outlook");
-            cfg["email"] = json!("a@outlook.test");
-            cfg["homeId"] = json!("home-a");
-            v.store.save_config("a", &cfg).unwrap();
-            v.w.accounts[0].provider = "outlook".into();
-            v.w.accounts[0].email = "a@outlook.test".into();
-            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
-            v.ui.show().unwrap();
-            v.command("Rules").unwrap();
-            v.run(Lane::List);
-            let existing = json!({
-                "id": "r-old",
-                "displayName": "Existing",
-                "isEnabled": true,
-                "sequence": 1,
-                "conditions": {"subjectContains": ["old"]},
-                "actions": {"markAsRead": true}
-            });
-            v.w.server_result(
-                "a",
-                Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": [existing]})),
-                &v.ui,
-            );
-            v.run(Lane::List);
-            let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
-            v.w.pick(hdr_idx, &v.ui).unwrap();
-            v.command("New").unwrap();
-            v.w.edit_field(0, "Account A Rule".into(), &v.ui);
-            if v.w.fields.len() > 1 {
-                v.w.edit_field(1, "acct-a".into(), &v.ui);
+        for (lang, base_label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            for dark in [false, true] {
+                let label = format!("{base_label}/{}", if dark { "dark" } else { "light" });
+                let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+                let mut v = View::new(false, &[]);
+                crate::i18n::apply_ui_lang(&v.ui);
+                v.ui.set_dark(dark);
+                let mut cfg = v.store.config("a").unwrap();
+                cfg["provider"] = json!("outlook");
+                cfg["email"] = json!("a@outlook.test");
+                cfg["homeId"] = json!("home-a");
+                v.store.save_config("a", &cfg).unwrap();
+                v.w.accounts[0].provider = "outlook".into();
+                v.w.accounts[0].email = "a@outlook.test".into();
+                let win_size = if lang == crate::i18n::Lang::Ar {
+                    slint::PhysicalSize::new(640, 760)
+                } else {
+                    slint::PhysicalSize::new(1100, 820)
+                };
+                v.ui.window().set_size(win_size);
+                v.ui.show().unwrap();
+                v.command("Rules").unwrap();
+                v.run(Lane::List);
+                let existing = json!({
+                    "id": "r-old",
+                    "displayName": "Existing",
+                    "isEnabled": true,
+                    "sequence": 1,
+                    "conditions": {"subjectContains": ["old"]},
+                    "actions": {"markAsRead": true}
+                });
+                v.w.server_result(
+                    "a",
+                    Ok(json!({"capabilities": {"graph": true, "reorder": true, "singleActive": false}, "rules": [existing]})),
+                    &v.ui,
+                );
+                v.run(Lane::List);
+                let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+                v.w.pick(hdr_idx, &v.ui).unwrap();
+                v.command("New").unwrap();
+                v.w.edit_field(0, "Account A Rule".into(), &v.ui);
+                if v.w.fields.len() > 1 {
+                    v.w.edit_field(1, "acct-a".into(), &v.ui);
+                }
+                let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+                let _ = v.w.finish_server_rule(
+                    "a",
+                    None,
+                    true,
+                    Ok(json!({
+                        "createConfirmed": true,
+                        "createdId": "r-conf-a",
+                        "detail": crate::server_rules::CONSENT,
+                        "needsConsent": true,
+                        "capabilities": {"graph": true, "reorder": true},
+                        "conflict": false
+                    })),
+                    &v.ui,
+                );
+
+                // Reconnect request carries expectedAccount = "a".
+                let recon_req = v.w.submit_server("Reconnect", &v.ui).unwrap().unwrap();
+                assert_eq!(recon_req["body"]["expectedAccount"], "a", "{label}");
+
+                let expected_err = crate::i18n::tr_str(en_msg);
+                if lang == crate::i18n::Lang::Ar {
+                    assert_ne!(expected_err, en_msg, "Arabic mismatch error must be translated");
+                }
+
+                // 1. Worker/Store layer rejects signing into account B during reconnect for A and does NOT add B.
+                let attempt = crate::jobs::SignIn::default();
+                let err = attempt
+                    .save_for(
+                        &v.store,
+                        json!({"account": {"provider": "outlook", "email": "b@outlook.test", "homeId": "home-b"}}),
+                        Some("a"),
+                    )
+                    .expect_err("worker save_for must reject mismatched Microsoft account B");
+                assert_eq!(err.to_string(), expected_err, "{label}");
+                assert_eq!(
+                    v.store.accounts().unwrap().len(),
+                    1,
+                    "{label}: mismatched account B must NOT be added to profile"
+                );
+
+                // Matching account A succeeds without adding a duplicate account.
+                let attempt_ok = crate::jobs::SignIn::default();
+                let saved = attempt_ok
+                    .save_for(
+                        &v.store,
+                        json!({"account": {"provider": "outlook", "email": "a@outlook.test", "homeId": "home-a"}}),
+                        Some("a"),
+                    )
+                    .expect("matching Microsoft account A must succeed");
+                assert_eq!(saved["account"], "a", "{label}");
+                assert_eq!(v.store.accounts().unwrap().len(), 1, "{label}");
+
+                // 2. Workspace finish_sign_in rejects real {"account":"b"} shape, preserving draft + consent on A.
+                assert!(v.w.begin_sign_in(&v.ui));
+                let form_v = v.w.form_version;
+                let follow = v.w.finish_sign_in(form_v, Ok(json!({"account": "b"})), &v.ui);
+                assert!(follow.is_none(), "{label}: mismatched account must not start reconcile on A");
+                assert!(!v.ui.get_form().is_empty(), "{label}: draft must stay open");
+                assert_eq!(v.w.fields[0].value.as_str(), "Account A Rule", "{label}: draft content must stay intact");
+                assert!(v.w.has_pending_create_consent(), "{label}: consent state on A must stay intact");
+                assert!(
+                    v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"),
+                    "{label}: Reconnect action must remain available"
+                );
+                assert_eq!(v.ui.get_sign_in_status().as_str(), expected_err, "{label}");
+                update_timers_and_animations();
+                let _ = v.ui.window().take_snapshot();
+                let live_lbl = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
+                    .next()
+                    .unwrap()
+                    .accessible_label()
+                    .unwrap_or_default();
+                assert!(
+                    live_lbl.contains(&expected_err),
+                    "{label}: mismatch error must appear in status live region, got: {live_lbl:?}"
+                );
+                // Slot geometry check in EN/AR light/dark (narrow 640x760 for Arabic): primary, sign-in, hint must fit without overlap.
+                let slot = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-slot")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-slot must exist"));
+                let primary = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-primary")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-primary must exist"));
+                let sign_in = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-sign-in")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-sign-in must exist"));
+                let hint = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-hint")
+                    .next()
+                    .unwrap_or_else(|| panic!("{label}: rule-status-hint must exist"));
+                let slot_top = slot.absolute_position().y;
+                let slot_bottom = slot_top + slot.size().height;
+                let p_top = primary.absolute_position().y;
+                let p_bottom = p_top + primary.size().height;
+                let s_top = sign_in.absolute_position().y;
+                let s_bottom = s_top + sign_in.size().height;
+                let h_top = hint.absolute_position().y;
+                let h_bottom = h_top + hint.size().height;
+                assert!(
+                    p_top >= slot_top - 0.5
+                        && p_bottom <= s_top + 0.5
+                        && s_bottom <= h_top + 0.5
+                        && h_bottom <= slot_bottom + 0.5,
+                    "{label}: mismatch-error labels spill or overlap inside slot (slot={slot_top}..{slot_bottom}, primary={p_top}..{p_bottom}, sign_in={s_top}..{s_bottom}, hint={h_top}..{h_bottom})"
+                );
+                let actions_top = ElementHandle::find_by_element_id(&v.ui, "Desktop::form-action-btn")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(actions_top.is_finite(), "{label}: modal action buttons must be present");
+                assert!(
+                    slot_bottom <= actions_top + 0.5,
+                    "{label}: status slot ({slot_bottom}) overlaps actions row ({actions_top})"
+                );
+
+                // 3. Signing into the matching account A resumes reconcile cleanly.
+                assert!(v.w.begin_sign_in(&v.ui));
+                let form_v2 = v.w.form_version;
+                let (acc, req) = v
+                    .w
+                    .finish_sign_in(form_v2, Ok(json!({"account": "a"})), &v.ui)
+                    .expect("matching account A must resume reconcile");
+                assert_eq!(acc, "a", "{label}");
+                assert_eq!(req["change"]["kind"], "list", "{label}");
             }
-            let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
-            let _ = v.w.finish_server_rule(
-                "a",
-                None,
-                true,
-                Ok(json!({
-                    "createConfirmed": true,
-                    "createdId": "r-conf-a",
-                    "detail": crate::server_rules::CONSENT,
-                    "needsConsent": true,
-                    "capabilities": {"graph": true, "reorder": true},
-                    "conflict": false
-                })),
-                &v.ui,
-            );
-
-            // Reconnect request carries expectedAccount = "a".
-            let recon_req = v.w.submit_server("Reconnect", &v.ui).unwrap().unwrap();
-            assert_eq!(recon_req["body"]["expectedAccount"], "a", "{label}");
-
-            let expected_err = crate::i18n::tr_str(en_msg);
-            if lang == crate::i18n::Lang::Ar {
-                assert_ne!(expected_err, en_msg, "Arabic mismatch error must be translated");
-            }
-
-            // 1. Worker/Store layer rejects signing into account B during reconnect for A and does NOT add B.
-            let attempt = crate::jobs::SignIn::default();
-            let err = attempt
-                .save_for(
-                    &v.store,
-                    json!({"account": {"provider": "outlook", "email": "b@outlook.test", "homeId": "home-b"}}),
-                    Some("a"),
-                )
-                .expect_err("worker save_for must reject mismatched Microsoft account B");
-            assert_eq!(err.to_string(), expected_err, "{label}");
-            assert_eq!(
-                v.store.accounts().unwrap().len(),
-                1,
-                "{label}: mismatched account B must NOT be added to profile"
-            );
-
-            // Matching account A succeeds without adding a duplicate account.
-            let attempt_ok = crate::jobs::SignIn::default();
-            let saved = attempt_ok
-                .save_for(
-                    &v.store,
-                    json!({"account": {"provider": "outlook", "email": "a@outlook.test", "homeId": "home-a"}}),
-                    Some("a"),
-                )
-                .expect("matching Microsoft account A must succeed");
-            assert_eq!(saved["account"], "a", "{label}");
-            assert_eq!(v.store.accounts().unwrap().len(), 1, "{label}");
-
-            // 2. Workspace finish_sign_in rejects real {"account":"b"} shape, preserving draft + consent on A.
-            assert!(v.w.begin_sign_in(&v.ui));
-            let form_v = v.w.form_version;
-            let follow = v.w.finish_sign_in(form_v, Ok(json!({"account": "b"})), &v.ui);
-            assert!(follow.is_none(), "{label}: mismatched account must not start reconcile on A");
-            assert!(!v.ui.get_form().is_empty(), "{label}: draft must stay open");
-            assert_eq!(v.w.fields[0].value.as_str(), "Account A Rule", "{label}: draft content must stay intact");
-            assert!(v.w.has_pending_create_consent(), "{label}: consent state on A must stay intact");
-            assert!(
-                v.ui.get_form_actions().iter().any(|a| a.as_str() == "Reconnect"),
-                "{label}: Reconnect action must remain available"
-            );
-            assert_eq!(v.ui.get_sign_in_status().as_str(), expected_err, "{label}");
-            update_timers_and_animations();
-            let _ = v.ui.window().take_snapshot();
-            let live_lbl = ElementHandle::find_by_element_id(&v.ui, "Desktop::rule-status-live")
-                .next()
-                .unwrap()
-                .accessible_label()
-                .unwrap_or_default();
-            assert!(
-                live_lbl.contains(&expected_err),
-                "{label}: mismatch error must appear in status live region, got: {live_lbl:?}"
-            );
-
-            // 3. Signing into the matching account A resumes reconcile cleanly.
-            assert!(v.w.begin_sign_in(&v.ui));
-            let form_v2 = v.w.form_version;
-            let (acc, req) = v
-                .w
-                .finish_sign_in(form_v2, Ok(json!({"account": "a"})), &v.ui)
-                .expect("matching account A must resume reconcile");
-            assert_eq!(acc, "a", "{label}");
-            assert_eq!(req["change"]["kind"], "list", "{label}");
         }
     }
     #[test]
@@ -14778,15 +14841,28 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.w.edit_field(name_idx, "Prod Rebuild".into(), &v.ui);
         assert!(v.w.submit_server("Add", &v.ui).unwrap().is_none());
         let before_remove = v.w.fields.len();
-        let removable_indices: Vec<usize> = (0..v.w.fields.len())
-            .filter(|&i| v.w.fields[i].removable)
-            .collect();
-        let removed = removable_indices
-            .into_iter()
-            .any(|i| v.w.submit_server(&format!("Remove {i}"), &v.ui).is_ok());
         assert!(
-            removed && v.w.fields.len() < before_remove,
-            "production Remove must succeed and rebuild editor with fewer fields"
+            v.w.fields
+                .iter()
+                .filter(|f| f.heading && f.label.contains("All of"))
+                .all(|f| !f.removable),
+            "outer allof group must NOT be marked removable"
+        );
+        let rem_idx = v
+            .w
+            .fields
+            .iter()
+            .position(|f| f.heading && f.removable && f.label.contains("Subject contains"))
+            .expect("child condition inside multi-child allof must be removable");
+        assert!(
+            v.w.submit_server(&format!("Remove {rem_idx}"), &v.ui)
+                .unwrap()
+                .is_none(),
+            "production Remove on removable child condition must succeed"
+        );
+        assert!(
+            v.w.fields.len() < before_remove,
+            "production Remove must rebuild editor with fewer fields"
         );
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
@@ -14944,6 +15020,429 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.w.finish_server_rule("a", Some(&op4), true, Ok(list_without), &v.ui);
         assert!(v.ui.get_form_actions().iter().any(|a| a.as_str() == "Save"));
         assert!(!v.ui.get_rule_conflict_active());
+    }
+    #[test]
+    fn r19_escape_cancels_in_flight_save_and_respects_form_lock_dismiss() {
+        use slint::{
+            ComponentHandle,
+            platform::{Key, WindowEvent, update_timers_and_animations},
+        };
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+        v.ui.show().unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let script = r#"require ["fileinto"]; if allof (header :contains "Subject" "old", header :contains "From" "a@x") { fileinto "Archive"; }"#;
+        v.w.server_result(
+            "a",
+            Ok(json!({
+                "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+                "rules": [{"id": "flt", "enabled": false, "script": script, "structured": true}]
+            })),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let idx = v.ui.get_rows().iter().position(|r| r.title == "flt").unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        let save_res = v.w.submit_server("Save", &v.ui);
+        let dispatched = crate::dispatch_for_test(&mut v.w, &v.ui, save_res);
+        assert!(dispatched.is_some());
+        assert!(v.ui.get_busy());
+        assert!(!v.ui.get_form_lock_dismiss());
+        assert!(v.ui.get_sign_in_status().is_empty());
+
+        let _tmp = v._tmp;
+        let ui = v.ui;
+        let w = std::rc::Rc::new(std::cell::RefCell::new(v.w));
+        let shortcut_submits = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let ui_weak = ui.as_weak();
+        let w_sc = w.clone();
+        let submits_sc = shortcut_submits.clone();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let Some(ui) = ui_weak.upgrade() else { return "".into() };
+            crate::handle_shortcut(
+                &ui,
+                &text,
+                ctrl,
+                shift,
+                alt,
+                typing,
+                |cmd| {
+                    submits_sc.borrow_mut().push(cmd.to_owned());
+                    let _ = w_sc.borrow_mut().submit(cmd, &ui);
+                },
+                |cmd| {
+                    let _ = w_sc.borrow_mut().shortcut(cmd, &ui);
+                },
+            )
+        });
+        let ui_weak2 = ui.as_weak();
+        let w_sub = w.clone();
+        ui.on_submit(move |action| {
+            let Some(ui) = ui_weak2.upgrade() else { return };
+            let _ = w_sub.borrow_mut().submit(&action, &ui);
+        });
+
+        // 1. Escape during in-flight non-destructive Save closes the editor via handle_shortcut.
+        update_timers_and_animations();
+        let _ = ui.window().take_snapshot();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert_eq!(shortcut_submits.borrow().as_slice(), ["Cancel"]);
+        assert!(ui.get_form().is_empty(), "Escape must cancel in-flight non-destructive Save");
+
+        // 2. Escape during in-flight destructive Delete (form_lock_dismiss == true) keeps dialog open.
+        shortcut_submits.borrow_mut().clear();
+        let idx2 = ui.get_rows().iter().position(|r| r.title == "flt").unwrap();
+        w.borrow_mut().pick(idx2, &ui).unwrap();
+        w.borrow_mut().command("Delete", &ui).unwrap();
+        assert!(!ui.get_form().is_empty());
+        let del_res = w.borrow_mut().submit_server("Delete", &ui);
+        let dispatched_del = crate::dispatch_for_test(&mut w.borrow_mut(), &ui, del_res);
+        assert!(dispatched_del.is_some());
+        assert!(ui.get_busy());
+        assert!(ui.get_form_lock_dismiss());
+        update_timers_and_animations();
+        let _ = ui.window().take_snapshot();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        update_timers_and_animations();
+        assert!(
+            shortcut_submits.borrow().is_empty(),
+            "Escape must NOT fire Cancel when form_lock_dismiss is true"
+        );
+        assert!(
+            !ui.get_form().is_empty(),
+            "locked destructive confirmation must stay open on Escape"
+        );
+
+        // 3. Existing busy guard for Send and non-Rules Cancel stays intact.
+        ui.set_mode("Mail".into());
+        ui.set_form("New message".into());
+        ui.set_busy(true);
+        ui.set_form_lock_dismiss(false);
+        ui.set_sign_in_status("".into());
+        let mut fired = Vec::<String>::new();
+        let send_key: slint::SharedString = Key::Return.into();
+        let send_cmd = crate::handle_shortcut(
+            &ui,
+            &send_key,
+            true,
+            false,
+            false,
+            true,
+            |c| fired.push(c.to_owned()),
+            |_| {},
+        );
+        assert_eq!(send_cmd.as_str(), "Send");
+        let esc_key: slint::SharedString = Key::Escape.into();
+        let cancel_cmd = crate::handle_shortcut(
+            &ui,
+            &esc_key,
+            false,
+            false,
+            false,
+            true,
+            |c| fired.push(c.to_owned()),
+            |_| {},
+        );
+        assert_eq!(cancel_cmd.as_str(), "Cancel");
+        assert!(
+            fired.is_empty(),
+            "busy Mail compose must still drop Send and Cancel shortcuts, fired={fired:?}"
+        );
+    }
+    #[test]
+    fn r19_standalone_reconnect_preserves_exact_account_id_with_duplicate_emails() {
+        let en_mismatch = "Sign-in matched a different account. Sign in with the original account.";
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg1 = v.store.config("a").unwrap();
+            cfg1["provider"] = json!("outlook");
+            cfg1["email"] = json!("shared@outlook.test");
+            cfg1["homeId"] = json!("home-a1");
+            v.store.save_config("a", &cfg1).unwrap();
+            let mut cfg2 = cfg1.clone();
+            cfg2["id"] = json!("a2");
+            cfg2["homeId"] = json!("home-a2");
+            v.store.save_config("a2", &cfg2).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.w.accounts[0].email = "shared@outlook.test".into();
+            let mut acct2 = v.w.accounts[0].clone();
+            acct2.id = "a2".into();
+            v.w.accounts.push(acct2);
+
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+
+            // Trigger standalone consent dialog specifically on the SECOND account ("a2"),
+            // which shares the exact same email as the FIRST account ("a").
+            let typed_err: Box<dyn std::error::Error> =
+                crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+            let decoded = crate::jobs::checked_reply(crate::provider::provider_error(
+                typed_err.as_ref(),
+            ))
+            .map_err(|e| e.to_string());
+            let follow = v.w.finish_server_rule("a2", None, true, decoded, &v.ui);
+            assert!(follow.is_none(), "{label}");
+            assert_eq!(v.ui.get_form().as_str(), "Server rules", "{label}");
+
+            // 1. Standalone Reconnect request targets exact account "a2", NOT first matching email "a".
+            let req = v.w.submit("Reconnect", &v.ui).unwrap().unwrap();
+            assert_eq!(req["op"], "account", "{label}");
+            assert_eq!(req["body"]["provider"], "outlook", "{label}");
+            assert_eq!(req["body"]["loginHint"], "shared@outlook.test", "{label}");
+            assert_eq!(
+                req["body"]["expectedAccount"], "a2",
+                "{label}: standalone reconnect must target exact account a2, not first matching email a"
+            );
+
+            // 2. Worker save_for rejects home-a1 (same email!) and accepts home-a2 for expectedAccount "a2".
+            let expected_err = crate::i18n::tr_str(en_mismatch);
+            let err = crate::jobs::SignIn::default()
+                .save_for(
+                    &v.store,
+                    json!({"account": {"provider": "outlook", "email": "shared@outlook.test", "homeId": "home-a1"}}),
+                    Some("a2"),
+                )
+                .expect_err("home-a1 must be rejected when reconnecting a2");
+            assert_eq!(err.to_string(), expected_err, "{label}");
+            let saved = crate::jobs::SignIn::default()
+                .save_for(
+                    &v.store,
+                    json!({"account": {"provider": "outlook", "email": "shared@outlook.test", "homeId": "home-a2"}}),
+                    Some("a2"),
+                )
+                .expect("home-a2 must succeed when reconnecting a2");
+            assert_eq!(saved["account"], "a2", "{label}");
+
+            // 3. finish_sign_in rejects "a" (first matching email) and accepts "a2".
+            assert!(v.w.begin_sign_in(&v.ui));
+            let form_v = v.w.form_version;
+            let _ = v.w.finish_sign_in(form_v, Ok(json!({"account": "a"})), &v.ui);
+            assert_eq!(
+                v.ui.get_form().as_str(),
+                "Server rules",
+                "{label}: mismatched account a must keep standalone reconnect dialog open"
+            );
+            assert_eq!(v.ui.get_sign_in_status().as_str(), expected_err, "{label}");
+
+            assert!(v.w.begin_sign_in(&v.ui));
+            let form_v2 = v.w.form_version;
+            let _ = v.w.finish_sign_in(form_v2, Ok(json!({"account": "a2"})), &v.ui);
+            assert!(
+                v.ui.get_form().is_empty(),
+                "{label}: matching account a2 must complete standalone reconnect and close dialog"
+            );
+
+            // 4. Missing target account is rejected before launching reconnect (never omits expectedAccount).
+            let typed_err2: Box<dyn std::error::Error> =
+                crate::provider::oauth::ConsentRequired(crate::server_rules::CONSENT.into()).into();
+            let decoded2 = crate::jobs::checked_reply(crate::provider::provider_error(
+                typed_err2.as_ref(),
+            ))
+            .map_err(|e| e.to_string());
+            let _ = v.w.finish_server_rule("a2", None, true, decoded2, &v.ui);
+            assert_eq!(v.ui.get_form().as_str(), "Server rules", "{label}");
+            v.w.accounts.retain(|a| a.id != "a2");
+            let missing_err = v
+                .w
+                .submit("Reconnect", &v.ui)
+                .expect_err("missing target account must be rejected before launching reconnect");
+            assert_eq!(
+                missing_err.to_string(),
+                crate::i18n::tr_str("Account not found"),
+                "{label}"
+            );
+        }
+    }
+    #[test]
+    fn r19_sieve_removable_flag_matches_remove_test() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        // 1. Lone condition directly under if: condition is NOT removable, action IS removable.
+        let v_lone = completion_editor(r#"if header :contains "Subject" "one" { keep; }"#);
+        assert!(
+            v_lone
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && f.label.contains("Subject contains"))
+                .all(|f| !f.removable),
+            "lone condition directly under if must not show Remove"
+        );
+        assert!(
+            v_lone
+                .w
+                .fields
+                .iter()
+                .any(|f| f.heading && f.label.contains("Keep") && f.removable),
+            "action heading must remain removable"
+        );
+
+        // 2. Single-child allof: neither allof nor its lone child is removable.
+        let v_single = completion_editor(r#"if allof (header :contains "Subject" "one") { keep; }"#);
+        assert!(
+            v_single
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && (f.label.contains("All of") || f.label.contains("Subject contains")))
+                .all(|f| !f.removable),
+            "outer allof and lone child condition must not show Remove"
+        );
+
+        // 3. Multi-child allof: outer allof is NOT removable; both child conditions ARE removable;
+        //    after removing one child, the remaining lone child is NO LONGER removable.
+        let mut v_multi = completion_editor(
+            r#"require ["fileinto"]; if allof (header :contains "Subject" "one", header :contains "From" "two") { fileinto "Archive"; }"#,
+        );
+        assert!(
+            v_multi
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && f.label.contains("All of"))
+                .all(|f| !f.removable),
+            "outer allof must not show Remove"
+        );
+        let subj_idx = v_multi
+            .w
+            .fields
+            .iter()
+            .position(|f| f.heading && f.label.contains("Subject contains") && f.removable)
+            .expect("first child of 2-child allof must be removable");
+        assert!(
+            v_multi
+                .w
+                .fields
+                .iter()
+                .any(|f| f.heading && f.label.contains("Header") && f.removable),
+            "second child of 2-child allof must be removable"
+        );
+        assert!(
+            v_multi
+                .w
+                .submit_server(&format!("Remove {subj_idx}"), &v_multi.ui)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            v_multi
+                .w
+                .fields
+                .iter()
+                .filter(|f| f.heading && (f.label.contains("All of") || f.label.contains("Header")))
+                .all(|f| !f.removable),
+            "after removing one child, remaining lone child condition must no longer be removable"
+        );
+    }
+    #[test]
+    fn r19_late_create_confirmed_without_rules_emits_status_en_ar() {
+        for (lang, label) in [(crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Ar, "ar")] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            let mut cfg = v.store.config("a").unwrap();
+            cfg["provider"] = json!("outlook");
+            v.store.save_config("a", &cfg).unwrap();
+            v.w.accounts[0].provider = "outlook".into();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let caps = json!({"graph": true, "reorder": true, "singleActive": false});
+            let r_old = json!({
+                "id": "r-old",
+                "displayName": "Old",
+                "isEnabled": true,
+                "sequence": 1,
+                "conditions": {"subjectContains": ["old"]},
+                "actions": {"markAsRead": true}
+            });
+            v.w.server_result("a", Ok(json!({"capabilities": caps, "rules": [r_old]})), &v.ui);
+            v.run(Lane::List);
+
+            let expected = crate::i18n::tr_str("Rule created.");
+            if lang == crate::i18n::Lang::Ar {
+                assert_ne!(expected, "Rule created.", "Arabic Rule created. must be translated");
+            }
+
+            for needs_consent in [false, true] {
+                let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+                v.w.pick(hdr_idx, &v.ui).unwrap();
+                v.command("New").unwrap();
+                v.w.edit_field(0, "Confirmed Late".into(), &v.ui);
+                if v.w.fields.len() > 1 {
+                    v.w.edit_field(1, "late".into(), &v.ui);
+                }
+                let _ = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+                let (view_before, form_before) = (v.w.view_version, v.w.form_version);
+                v.w.submit("Cancel", &v.ui).unwrap();
+                assert!(v.ui.get_form().is_empty(), "{label}");
+                assert_eq!(v.ui.get_status().as_str(), "", "{label}");
+
+                let follow = crate::complete_server_rules_job(
+                    &mut v.w,
+                    &v.ui,
+                    "a",
+                    view_before,
+                    form_before,
+                    None,
+                    Ok(json!({
+                        "createConfirmed": true,
+                        "createdId": "r-late-conf",
+                        "detail": if needs_consent { crate::server_rules::CONSENT } else { "HTTP 503" },
+                        "needsConsent": needs_consent,
+                        "capabilities": caps,
+                        "conflict": false
+                    })),
+                );
+                assert_eq!(
+                    follow.is_some(),
+                    !needs_consent,
+                    "{label}/consent={needs_consent}"
+                );
+                assert!(
+                    v.ui.get_form().is_empty(),
+                    "{label}/consent={needs_consent}: cancelled late create must not pop a dialog"
+                );
+                assert_eq!(
+                    v.ui.get_status().as_str(),
+                    expected,
+                    "{label}/consent={needs_consent}: late createConfirmed without rules must emit translated Rule created."
+                );
+            }
+
+            // Navigating away to Mail must suppress the Rules status cue.
+            v.command("Mail").unwrap();
+            v.run(Lane::List);
+            v.ui.set_status("".into());
+            let _ = crate::complete_server_rules_job(
+                &mut v.w,
+                &v.ui,
+                "a",
+                v.w.view_version.saturating_sub(1),
+                v.w.form_version,
+                None,
+                Ok(json!({
+                    "createConfirmed": true,
+                    "createdId": "r-late-mail",
+                    "detail": "HTTP 503",
+                    "needsConsent": false,
+                    "capabilities": caps,
+                    "conflict": false
+                })),
+            );
+            assert_eq!(
+                v.ui.get_status().as_str(),
+                "",
+                "{label}: late createConfirmed while in Mail must not emit Rules status"
+            );
+        }
     }
     #[test]
     fn r10_explicit_no_refusal_keeps_cache_no_warning_and_empty_form() {

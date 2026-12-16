@@ -1048,8 +1048,13 @@ impl Workspace {
         else {
             return;
         };
+        let target_id = a.id.clone();
         self.setup_email = a.email.clone();
         self.dialog(ui, "Server rules", vec![], None, &["Cancel", "Reconnect"]);
+        if ui.get_form() != "Server rules" {
+            return;
+        }
+        self.reconnect_account = Some(target_id);
         ui.set_form_title(
             format!(
                 "{} \u{2013} {}",
@@ -1543,6 +1548,8 @@ impl Workspace {
                     );
                     ui.set_status_details("".into());
                     ui.set_status_details_open(false);
+                } else if self.section == "Rules" && ui.get_form().is_empty() {
+                    ui.set_status(tr(ui, "Rule created.").into());
                 }
                 return None;
             }
@@ -1550,6 +1557,8 @@ impl Workspace {
                 if let Some(cid) = created_id {
                     self.row_id = format!("{}/{cid}", header(account));
                 }
+            } else if self.section == "Rules" && ui.get_form().is_empty() {
+                ui.set_status(tr(ui, "Rule created.").into());
             }
             let mut req = job(account, json!({"kind": "list"}));
             req["backgroundRefresh"] = json!(true);
@@ -1838,6 +1847,12 @@ impl Workspace {
                         ui.set_status(tr(ui, "Rule created.").into());
                     }
                 }
+            } else if was_created
+                && !same_context
+                && self.section == "Rules"
+                && ui.get_form().is_empty()
+            {
+                ui.set_status(tr(ui, "Rule created.").into());
             }
             return None;
         }

@@ -539,7 +539,15 @@ impl Editor {
             h.node_index = i as i32;
             let action = ACTIONS.split_whitespace().any(|k| k == n.key);
             let condition = TESTS.split_whitespace().any(|k| k == n.key) && n.key != "true";
-            h.removable = action || condition;
+            let removable_condition = condition
+                && ast
+                    .nodes
+                    .iter()
+                    .find(|p| p.children.contains(&i))
+                    .is_some_and(|p| {
+                        matches!(p.key.as_str(), "allof" | "anyof") && p.children.len() > 1
+                    });
+            h.removable = action || removable_condition;
             self.push(
                 fields,
                 h,
