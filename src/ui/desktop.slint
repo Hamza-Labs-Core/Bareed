@@ -10,6 +10,7 @@ export struct ColorPreset { code: string, label: string, swatch: color }
 export struct Row {
     title: string, subtitle: string, meta: string, unread: bool, preview: string,
     count: int, child: bool, expanded: bool, chips: [CategoryChip],
+    initials: string, avatar-hue: int, logo: image, has-logo: bool, verified: bool, verified-org: string,
     show-avatar: bool, avatar-photo: image, has-avatar-photo: bool,
     avatar-initials: string, avatar-name: string, avatar-bg: color, avatar-fg: color,
 }
@@ -50,6 +51,140 @@ export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
 
+component SenderAvatar inherits Rectangle {
+    in property <string> initials;
+    in property <int> hue;
+    in property <image> logo;
+    in property <bool> has-logo;
+    in property <string> logo-label: "";
+    border-radius: self.width / 2;
+    clip: true;
+    background: root.has-logo ? transparent : (
+        root.hue == 0 ? (Colors.dark ? #3d3560 : #e2dcfa) :
+        root.hue == 1 ? (Colors.dark ? #1e4447 : #d6f1f3) :
+        root.hue == 2 ? (Colors.dark ? #4a3525 : #f8e4d3) :
+        root.hue == 3 ? (Colors.dark ? #234532 : #d9f1e2) :
+        root.hue == 4 ? (Colors.dark ? #4b2d47 : #f4dcef) :
+                        (Colors.dark ? #2c3c5c : #dbe6fb)
+    );
+    if root.has-logo && root.logo-label != "": Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.logo;
+        image-fit: contain;
+        accessible-role: image;
+        accessible-label: root.logo-label;
+    }
+    if root.has-logo && root.logo-label == "": Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.logo;
+        image-fit: contain;
+        accessible-role: none;
+    }
+    if !root.has-logo: Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.initials;
+        color: Colors.dark ? #f4f2fa : #1e1b29;
+        font-size: parent.width <= 26px ? 10px : 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+component VerifiedBadge inherits Rectangle {
+    in property <bool> shown: true;
+    in property <bool> focused: false;
+    in property <int> badge-kind: 1;
+    in property <int> reanchor: 0;
+    in property <string> org;
+    in property <length> badge-size: 14px;
+    in property <color> ring-color: Colors.paper;
+    callback clicked;
+    callback tip-shown;
+    property <int> tip-req: -1;
+    property <bool> tip-active: badge-hit.has-hover || root.focused;
+    property <string> tip-text: root.org != "" ? @tr("Verified brand: {}", root.org) : @tr("Verified sender");
+    visible: root.shown;
+    width: badge-size;
+    height: badge-size;
+    border-radius: self.width / 2;
+    background: root.ring-color;
+    accessible-role: none;
+    function schedule-tip() {
+        if (!root.shown) { return; }
+        Tips.dismiss();
+        Tips.badge-kind = root.badge-kind;
+        root.tip-req = Tips.generation;
+    }
+    function cancel-tip() {
+        if (root.tip-req == Tips.generation) {
+            Tips.dismiss();
+        }
+        root.tip-req = -1;
+    }
+    changed shown => {
+        if (!root.shown) {
+            root.cancel-tip();
+        } else if (root.focused && !badge-hit.has-hover) {
+            root.schedule-tip();
+        }
+    }
+    changed focused => {
+        if (root.focused && root.shown && !badge-hit.has-hover) {
+            root.schedule-tip();
+        } else if (!root.focused && !badge-hit.has-hover) {
+            root.cancel-tip();
+        }
+    }
+    changed reanchor => {
+        if (root.focused && root.shown && !badge-hit.has-hover) {
+            root.schedule-tip();
+            tip-delay.restart();
+        }
+    }
+    changed tip-text => {
+        if (root.shown && root.tip-req == Tips.generation && Tips.message != "" && root.tip-active) {
+            Tips.message = root.tip-text;
+            Tips.center = root.absolute-position.x + root.width / 2;
+            Tips.top = root.absolute-position.y;
+            Tips.bottom = root.absolute-position.y + root.height;
+        }
+    }
+    tip-delay := Timer {
+        interval: 250ms;
+        running: root.shown && root.tip-req == Tips.generation && Tips.message == "" && root.tip-active;
+        triggered => {
+            if (root.shown && root.tip-req == Tips.generation && root.tip-active) {
+                Tips.badge-kind = root.badge-kind;
+                Tips.message = root.tip-text;
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = root.absolute-position.y + root.height;
+                root.tip-shown();
+            }
+        }
+    }
+    if root.shown: Image {
+        x: 1px;
+        y: 1px;
+        width: max(0px, parent.width - 2px);
+        height: max(0px, parent.height - 2px);
+        source: @image-url("icons/verified.svg");
+        image-fit: contain;
+        accessible-role: none;
+    }
+    badge-hit := TouchArea {
+        enabled: root.shown;
+        mouse-cursor: pointer;
+        clicked => { Tips.dismiss(); root.clicked(); }
+        changed has-hover => {
+            if (self.has-hover && root.shown) { root.schedule-tip(); } else if (!self.has-hover && !root.focused) { root.cancel-tip(); }
+        }
+    }
+}
 component Section inherits VerticalLayout {
     in property <string> title; in property <string> note;
     spacing: 8px; alignment: start;
@@ -426,7 +561,7 @@ export component Desktop inherits Window {
     in-out property <bool> dark;
     in-out property <bool> rtl;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
-    changed rtl => { Dir.rtl = rtl; }
+    changed rtl => { Dir.rtl = rtl; Tips.dismiss-badge(2); }
     init => { Colors.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     in property <bool> subject-rtl;
     in property <bool> body-rtl;
@@ -440,6 +575,12 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    in property <string> sender-initials;
+    in property <int> sender-avatar-hue;
+    in property <image> sender-logo;
+    in property <bool> sender-has-logo;
+    in property <bool> sender-verified;
+    in property <string> sender-verified-org;
     in property <bool> show-reading-avatar;
     in property <image> reading-avatar-photo;
     in property <bool> reading-has-avatar-photo;
@@ -500,6 +641,10 @@ export component Desktop inherits Window {
     in property <bool> junk-message;
     in property <bool> ask-before-pictures;
     callback toggle-ask-pictures(bool);
+    in property <bool> show-sender-logos: true;
+    callback toggle-sender-logos(bool);
+    in property <bool> bimi-use-doh: false;
+    callback toggle-bimi-doh(bool);
     in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
     in property <bool> text-next; in property <bool> text-previous;
     in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
@@ -908,15 +1053,33 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
+    property <bool> kb-nav;
+    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0;
+    // Single source of truth for list row heights (used by both row layout and Rust reveal()).
+    out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
+    out property <length> row-height-child: Dir.rtl ? 70px : 58px;
+    out property <length> row-height-chips: Dir.rtl ? 26px : 22px;
+    out property <length> row-height-other: Dir.rtl ? 68px : 60px;
     in-out property <bool> show-undo;
-    changed account-name => { show-undo = false; flyout = []; }
-    changed tools => { Tips.dismiss(); if (tools.length == 0) { flyout = []; } }
+    changed account-name => { show-undo = false; flyout = []; root.kb-nav = false; }
+    changed rows => { root.kb-nav = false; Tips.dismiss-badge(1); }
+    changed sender => { if (root.sender == "") { Tips.dismiss-badge(2); } }
+    changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { flyout = []; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
-    changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { flyout = []; Tips.dismiss(); if (root.form != "New message") { root.recipient-focused = false; root.focused-recipient-field = -1; } if (root.form == "") { shortcuts.focus(); } }
+    changed mode => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed help-open => {
+        root.kb-nav = false;
+        Tips.dismiss();
+        if (root.help-open) {
+            root.cat-menu-open = false;
+        } else if (!root.modal-open) {
+            shortcuts.focus();
+        }
+    }
+    changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
+    changed form => { flyout = []; root.kb-nav = false; Tips.dismiss(); if (root.form != "New message") { root.recipient-focused = false; root.focused-recipient-field = -1; } if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -1025,9 +1188,11 @@ export component Desktop inherits Window {
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
-    shortcuts := FocusScope { key-pressed(e) => {
+    shortcuts := FocusScope {
+        changed has-focus => { if (!self.has-focus) { root.kb-nav = false; } }
+        key-pressed(e) => {
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
-        if (e.text == Key.Escape) { Tips.dismiss(); }
+        if (e.text == Key.Escape) { root.kb-nav = false; Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
             root.mini-toggle-picker();
@@ -1037,6 +1202,12 @@ export component Desktop inherits Window {
         if (root.cat-manage-open) {
             if (e.text == Key.Escape) { root.close-category-dialog(); }
             return accept;
+        }
+        if (root.mode == "Mail" && !root.modal-open && !search-input.has-focus
+            && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
+            && (e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Home
+                || e.text == Key.End || e.text == Key.PageUp || e.text == Key.PageDown)) {
+            root.kb-nav = true;
         }
         root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || (root.mini-picker-open && root.mini-year-focused));
         if (root.key-result == "") { return reject; }
@@ -1208,13 +1379,13 @@ export component Desktop inherits Window {
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                     Label { text:f.name; horizontal-stretch:1; }
                                 }
-                                accessible-role:button; accessible-label:f.name;accessible-action-default=>{root.select-folder(i);}
-                                fh:=TouchArea{mouse-cursor:pointer;clicked=>{root.select-folder(i);}}
+                                accessible-role:button; accessible-label:f.name;accessible-action-default=>{root.kb-nav = false;root.select-folder(i);}
+                                fh:=TouchArea{mouse-cursor:pointer;clicked=>{root.kb-nav = false;root.select-folder(i);}}
                             }
                         }
                     }
                     Label {text:@tr("Accounts");height:28px;color:Colors.muted;font-weight:600;}
-                    for name[i] in root.account-names: Action { text:name; hint:@tr("Switch to {}", name);height:30px;selected:root.account-name==name;trigger=>{root.select-account(i);} }
+                    for name[i] in root.account-names: Action { text:name; hint:@tr("Switch to {}", name);height:30px;selected:root.account-name==name;trigger=>{root.kb-nav = false;root.select-account(i);} }
                 }
             }
             Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
@@ -1245,8 +1416,8 @@ export component Desktop inherits Window {
                                 background: focused-hit.has-hover ? Colors.hover : transparent;
                                 accessible-role:button;
                                 accessible-label: root.focused-unread > 0 ? @tr("Focused, {} unread", root.focused-unread) : @tr("Focused");
-                                accessible-action-default => { root.select-inbox-tab("focused"); }
-                                focused-hit := TouchArea { mouse-cursor:pointer; clicked => { root.select-inbox-tab("focused"); } }
+                                accessible-action-default => { root.kb-nav = false; root.select-inbox-tab("focused"); }
+                                focused-hit := TouchArea { mouse-cursor:pointer; clicked => { root.kb-nav = false; root.select-inbox-tab("focused"); } }
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:center; cross-axis-alignment:center; spacing:6px;
                                     Label { text:@tr("Focused"); horizontal-alignment:center; font-weight: root.inbox-tab == "focused" ? 700 : 500;
                                         color: root.inbox-tab == "focused" ? Colors.ink : Colors.muted; }
@@ -1260,8 +1431,8 @@ export component Desktop inherits Window {
                                 background: other-hit.has-hover ? Colors.hover : transparent;
                                 accessible-role:button;
                                 accessible-label: root.other-unread > 0 ? @tr("Other, {} unread", root.other-unread) : @tr("Other");
-                                accessible-action-default => { root.select-inbox-tab("other"); }
-                                other-hit := TouchArea { mouse-cursor:pointer; clicked => { root.select-inbox-tab("other"); } }
+                                accessible-action-default => { root.kb-nav = false; root.select-inbox-tab("other"); }
+                                other-hit := TouchArea { mouse-cursor:pointer; clicked => { root.kb-nav = false; root.select-inbox-tab("other"); } }
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:center; cross-axis-alignment:center; spacing:6px;
                                     Label { text:@tr("Other"); horizontal-alignment:center; font-weight: root.inbox-tab == "other" ? 700 : 500;
                                         color: root.inbox-tab == "other" ? Colors.ink : Colors.muted; }
@@ -1330,35 +1501,89 @@ export component Desktop inherits Window {
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
                     list-scroll := ScrollView { content-width:self.width;vertical-stretch:1;
-                        changed content-y => { root.list-viewport(-self.content-y, self.visible-height); }
+                        // Positive sentinel (content-y is always <= 0px): allows keyboard
+                        // reveal() to scroll without dismissing the newly focused row's
+                        // pending badge tip, while any user scroll dismisses it immediately.
+                        property <length> reveal-target-y: 1000px;
+                        changed content-y => {
+                            root.list-viewport(-self.content-y, self.visible-height);
+                            if (abs(self.content-y - self.reveal-target-y) > 0.5px) {
+                                self.reveal-target-y = 1000px;
+                                root.kb-nav = false;
+                                Tips.dismiss-badge(1);
+                            }
+                        }
                         changed visible-height => { root.list-viewport(-self.content-y, self.visible-height); }
+                        scrolled => {
+                            self.reveal-target-y = 1000px;
+                            root.kb-nav = false;
+                            Tips.dismiss-badge(1);
+                        }
                         // Keeps a row moved to with the keyboard in view.
                         property <int> asked: root.reveal;
                         changed asked => {
                             if (root.reveal-top < -self.content-y) {
-                                self.content-y = -root.reveal-top;
+                                self.content-y = min(0px, -root.reveal-top);
+                                self.reveal-target-y = self.content-y;
                             } else if (root.reveal-top + root.reveal-height > -self.content-y + self.visible-height) {
                                 self.content-y = -(root.reveal-top + root.reveal-height - self.visible-height);
+                                self.reveal-target-y = self.content-y;
                             }
                         }
                         VerticalLayout { alignment:start;
-                            for r[i] in root.rows: Rectangle { height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                            for r[i] in root.rows: mailrow := Rectangle { height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
+                                rh := TouchArea { mouse-cursor: pointer; clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); } }
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
                                     padding-right: Dir.rtl ? (r.child ? 32px : 11px) : 10px;
                                     padding-top: 9px;
                                     padding-bottom: 9px;
                                     spacing: 10px;
-                                    if !Dir.rtl && r.show-avatar: VerticalLayout { alignment: center;
-                                        Avatar {
-                                            size: r.child ? 28px : 36px;
-                                            photo: r.avatar-photo;
-                                            has-photo: r.has-avatar-photo;
-                                            initials: r.avatar-initials;
-                                            label: r.has-avatar-photo ? @tr("Photo of {}", r.avatar-name) : @tr("Initials for {}", r.avatar-name);
-                                            bg: r.avatar-bg;
-                                            fg: r.avatar-fg;
+                                    if !Dir.rtl && (r.show-avatar || root.mode == "Mail"): VerticalLayout { alignment: center;
+                                        Rectangle {
+                                            width: r.child ? 28px : 36px;
+                                            height: r.child ? 28px : 36px;
+                                            if root.mode == "Mail" && r.has-logo: SenderAvatar {
+                                                x: 0px;
+                                                y: 1px;
+                                                width: r.child ? 26px : 34px;
+                                                height: r.child ? 26px : 34px;
+                                                initials: r.initials;
+                                                hue: r.avatar-hue;
+                                                logo: r.logo;
+                                                has-logo: true;
+                                            }
+                                            if !(root.mode == "Mail" && r.has-logo) && r.show-avatar: Avatar {
+                                                size: r.child ? 28px : 36px;
+                                                photo: r.avatar-photo;
+                                                has-photo: r.has-avatar-photo;
+                                                initials: r.avatar-initials;
+                                                label: r.has-avatar-photo ? @tr("Photo of {}", r.avatar-name) : @tr("Initials for {}", r.avatar-name);
+                                                bg: r.avatar-bg;
+                                                fg: r.avatar-fg;
+                                            }
+                                            if !(root.mode == "Mail" && r.has-logo) && !r.show-avatar && root.mode == "Mail": SenderAvatar {
+                                                x: 0px;
+                                                y: 1px;
+                                                width: r.child ? 26px : 34px;
+                                                height: r.child ? 26px : 34px;
+                                                initials: r.initials;
+                                                hue: r.avatar-hue;
+                                                logo: r.logo;
+                                                has-logo: false;
+                                            }
+                                            if root.mode == "Mail": VerifiedBadge {
+                                                shown: r.verified;
+                                                focused: shortcuts.has-focus && i == root.picked && root.kb-nav && !root.modal-open;
+                                                badge-kind: 1;
+                                                x: parent.width - self.width;
+                                                y: parent.height - self.height;
+                                                org: r.verified-org;
+                                                badge-size: r.child ? 12px : 14px;
+                                                ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
+                                            }
                                         }
                                     }
                                     VerticalLayout { spacing:2px; horizontal-stretch:1;
@@ -1387,21 +1612,73 @@ export component Desktop inherits Window {
                                             }
                                         }
                                     }
-                                    if Dir.rtl && r.show-avatar: VerticalLayout { alignment: center;
-                                        Avatar {
-                                            size: r.child ? 28px : 36px;
-                                            photo: r.avatar-photo;
-                                            has-photo: r.has-avatar-photo;
-                                            initials: r.avatar-initials;
-                                            label: r.has-avatar-photo ? @tr("Photo of {}", r.avatar-name) : @tr("Initials for {}", r.avatar-name);
-                                            bg: r.avatar-bg;
-                                            fg: r.avatar-fg;
+                                    if Dir.rtl && (r.show-avatar || root.mode == "Mail"): VerticalLayout { alignment: center;
+                                        Rectangle {
+                                            width: r.child ? 28px : 36px;
+                                            height: r.child ? 28px : 36px;
+                                            if root.mode == "Mail" && r.has-logo: SenderAvatar {
+                                                x: 2px;
+                                                y: 1px;
+                                                width: r.child ? 26px : 34px;
+                                                height: r.child ? 26px : 34px;
+                                                initials: r.initials;
+                                                hue: r.avatar-hue;
+                                                logo: r.logo;
+                                                has-logo: true;
+                                            }
+                                            if !(root.mode == "Mail" && r.has-logo) && r.show-avatar: Avatar {
+                                                size: r.child ? 28px : 36px;
+                                                photo: r.avatar-photo;
+                                                has-photo: r.has-avatar-photo;
+                                                initials: r.avatar-initials;
+                                                label: r.has-avatar-photo ? @tr("Photo of {}", r.avatar-name) : @tr("Initials for {}", r.avatar-name);
+                                                bg: r.avatar-bg;
+                                                fg: r.avatar-fg;
+                                            }
+                                            if !(root.mode == "Mail" && r.has-logo) && !r.show-avatar && root.mode == "Mail": SenderAvatar {
+                                                x: 2px;
+                                                y: 1px;
+                                                width: r.child ? 26px : 34px;
+                                                height: r.child ? 26px : 34px;
+                                                initials: r.initials;
+                                                hue: r.avatar-hue;
+                                                logo: r.logo;
+                                                has-logo: false;
+                                            }
+                                            if root.mode == "Mail": VerifiedBadge {
+                                                shown: r.verified;
+                                                focused: shortcuts.has-focus && i == root.picked && root.kb-nav && !root.modal-open;
+                                                badge-kind: 1;
+                                                x: 0px;
+                                                y: parent.height - self.height;
+                                                org: r.verified-org;
+                                                badge-size: r.child ? 12px : 14px;
+                                                ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
+                                            }
                                         }
                                     }
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
-                                accessible-role:button;accessible-label:r.count > 1 ? @tr("{} {}, {} messages", r.subtitle, r.title, r.count) : r.subtitle + " " + r.title;accessible-action-default=>{root.select-row(i);}
-                                rh:=TouchArea{mouse-cursor:pointer;clicked=>{shortcuts.focus();root.select-row(i);}}
+                                accessible-role:button;
+                                accessible-label: r.verified ? (
+                                    r.count > 1 ? (
+                                        r.verified-org != "" ? @tr("{}, verified brand {}, {}, {} messages", r.subtitle, r.verified-org, r.title, r.count)
+                                                             : @tr("{}, verified sender, {}, {} messages", r.subtitle, r.title, r.count)
+                                    ) : (
+                                        r.verified-org != "" ? @tr("{}, verified brand {}, {}", r.subtitle, r.verified-org, r.title)
+                                                             : @tr("{}, verified sender, {}", r.subtitle, r.title)
+                                    )
+                                ) : (
+                                    r.count > 1 ? @tr("{} {}, {} messages", r.subtitle, r.title, r.count) : r.subtitle + " " + r.title
+                                );
+                                accessible-action-default => {
+                                    if (!root.modal-open) {
+                                        root.kb-nav = false;
+                                        shortcuts.focus();
+                                        root.select-row(i);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1961,27 +2238,193 @@ export component Desktop inherits Window {
                             }
                         }
                     }
-                    ScrollView{content-width:self.width;vertical-stretch:1;
+                    readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
+                        property <bool> focus-scrolling;
+                        changed content-y => {
+                            if (self.focus-scrolling && readerhdrbox.hdr-focused && readerhdrbox.in-view && !root.modal-open) {
+                                Tips.dismiss-badge(2);
+                                readerhdrbox.tip-rev += 1;
+                            } else {
+                                Tips.dismiss-badge(2);
+                            }
+                        }
+                        scrolled => {
+                            self.focus-scrolling = false;
+                            Tips.dismiss-badge(2);
+                        }
+                        TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: readerscroll.content-width;
+                            height: readerscroll.content-height;
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) {
+                                    root.kb-nav = false;
+                                    Tips.dismiss-badge(1);
+                                }
+                            }
+                        }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; pick => { root.thread-pick(k); } }
+                            for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
-                            Rectangle { border-radius:6px; background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
-                                fold := TouchArea { enabled:root.thread-focus >= 0; mouse-cursor:root.thread-focus >= 0 ? pointer : default;
-                                    clicked => { root.thread-pick(root.thread-focus); } }
-                                HorizontalLayout { spacing: 12px;
-                                    if !root.rtl && root.show-reading-avatar: VerticalLayout { alignment: center;
-                                        Avatar {
-                                            size: 40px;
-                                            photo: root.reading-avatar-photo;
-                                            has-photo: root.reading-has-avatar-photo;
-                                            initials: root.reading-avatar-initials;
-                                            label: root.reading-avatar-label;
-                                            bg: root.reading-avatar-bg;
-                                            fg: root.reading-avatar-fg;
+                            readerhdrbox := Rectangle {
+                                property <bool> hdr-focused;
+                                property <int> tip-rev;
+                                property <bool> in-view: self.y + self.height + readerscroll.content-y > 0px
+                                    && self.y + readerscroll.content-y < readerscroll.visible-height;
+                                property <length> layout-y: self.y;
+                                property <length> layout-w: self.width;
+                                property <length> layout-h: self.height;
+                                changed layout-y => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                changed layout-w => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                changed layout-h => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                property <string> hdr-sender: root.sender;
+                                changed hdr-sender => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.hdr-focused && self.in-view && root.thread-focus >= 0 && self.hdr-sender != "" && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                property <int> tf: root.thread-focus;
+                                changed tf => {
+                                    Tips.dismiss-badge(2);
+                                    if (self.tf < 0) {
+                                        if (self.hdr-focused && !root.modal-open) {
+                                            shortcuts.focus();
+                                        }
+                                        self.hdr-focused = false;
+                                        readerscroll.focus-scrolling = false;
+                                    } else if (self.hdr-focused && self.in-view && !root.modal-open) {
+                                        self.tip-rev += 1;
+                                    }
+                                }
+                                border-radius: 6px;
+                                border-width: self.hdr-focused && root.thread-focus >= 0 && !root.modal-open ? 2px : 0px;
+                                border-color: Colors.accent;
+                                background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
+                                if root.thread-focus >= 0: reader-hdr-keys := FocusScope {
+                                    init => { readerhdrbox.hdr-focused = false; }
+                                    enabled: root.mode == "Mail" && root.sender != "" && !root.modal-open;
+                                    changed has-focus => {
+                                        readerhdrbox.hdr-focused = self.has-focus;
+                                        if (self.has-focus) {
+                                            readerscroll.focus-scrolling = true;
+                                        } else {
+                                            readerscroll.focus-scrolling = false;
+                                            if (root.thread-focus < 0 && !root.modal-open) {
+                                                shortcuts.focus();
+                                            }
                                         }
                                     }
-                                    VerticalLayout { spacing:6px; horizontal-stretch:1;
+                                    accessible-role: button;
+                                    accessible-expandable: true;
+                                    accessible-expanded: root.focus-open;
+                                    accessible-label: root.focus-open ? (
+                                        root.sender-verified ? (
+                                            root.sender-verified-org != "" ? @tr("Collapse message from {}, verified brand {}", root.sender, root.sender-verified-org)
+                                                                           : @tr("Collapse message from {}, verified sender", root.sender)
+                                        ) : @tr("Collapse message from {}", root.sender)
+                                    ) : (
+                                        root.sender-verified ? (
+                                            root.sender-verified-org != "" ? @tr("Expand message from {}, verified brand {}", root.sender, root.sender-verified-org)
+                                                                           : @tr("Expand message from {}, verified sender", root.sender)
+                                        ) : @tr("Expand message from {}", root.sender)
+                                    );
+                                    accessible-action-default => {
+                                        if (!root.modal-open && root.thread-focus >= 0) {
+                                            readerscroll.focus-scrolling = false;
+                                            Tips.dismiss();
+                                            root.thread-pick(root.thread-focus);
+                                        }
+                                    }
+                                    accessible-action-expand => {
+                                        if (!root.modal-open && root.thread-focus >= 0) {
+                                            readerscroll.focus-scrolling = false;
+                                            Tips.dismiss();
+                                            root.thread-pick(root.thread-focus);
+                                        }
+                                    }
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Escape) { readerscroll.focus-scrolling = false; Tips.dismiss(); }
+                                        if (!root.modal-open && (e.text == Key.Return || e.text == " ") && root.thread-focus >= 0) {
+                                            readerscroll.focus-scrolling = false;
+                                            Tips.dismiss();
+                                            root.thread-pick(root.thread-focus);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                fold := TouchArea { enabled:root.thread-focus >= 0; mouse-cursor:root.thread-focus >= 0 ? pointer : default;
+                                    clicked => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus); } }
+                                HorizontalLayout { spacing: 12px; alignment: stretch;
+                                    if !root.rtl && (root.show-reading-avatar || (root.mode == "Mail" && root.sender != "")): VerticalLayout { alignment: center;
+                                        Rectangle {
+                                            width: 40px;
+                                            height: 40px;
+                                            if root.mode == "Mail" && root.sender-has-logo: SenderAvatar {
+                                                x: 0px;
+                                                y: 2px;
+                                                width: 36px;
+                                                height: 36px;
+                                                initials: root.sender-initials;
+                                                hue: root.sender-avatar-hue;
+                                                logo: root.sender-logo;
+                                                has-logo: true;
+                                                logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
+                                            }
+                                            if !(root.mode == "Mail" && root.sender-has-logo) && root.show-reading-avatar: Avatar {
+                                                size: 40px;
+                                                photo: root.reading-avatar-photo;
+                                                has-photo: root.reading-has-avatar-photo;
+                                                initials: root.reading-avatar-initials;
+                                                label: root.reading-avatar-label;
+                                                bg: root.reading-avatar-bg;
+                                                fg: root.reading-avatar-fg;
+                                            }
+                                            if !(root.mode == "Mail" && root.sender-has-logo) && !root.show-reading-avatar && root.mode == "Mail": SenderAvatar {
+                                                x: 0px;
+                                                y: 2px;
+                                                width: 36px;
+                                                height: 36px;
+                                                initials: root.sender-initials;
+                                                hue: root.sender-avatar-hue;
+                                                logo: root.sender-logo;
+                                                has-logo: false;
+                                                logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
+                                            }
+                                            if root.mode == "Mail": VerifiedBadge {
+                                                shown: root.sender-verified;
+                                                focused: readerhdrbox.hdr-focused && readerhdrbox.in-view && root.thread-focus >= 0 && !root.modal-open;
+                                                badge-kind: 2;
+                                                reanchor: readerhdrbox.tip-rev;
+                                                x: parent.width - self.width;
+                                                y: parent.height - self.height;
+                                                org: root.sender-verified-org;
+                                                badge-size: 16px;
+                                                ring-color: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : Colors.paper;
+                                                clicked => { root.kb-nav = false; Tips.dismiss-badge(1); if (root.thread-focus >= 0) { root.thread-pick(root.thread-focus); } }
+                                                tip-shown => { readerscroll.focus-scrolling = false; }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout { spacing:6px; horizontal-stretch: 1;
                                         reader-head := Rectangle {
                                             property <bool> has-menu: root.mode == "Mail" && root.tools.length > 0 && root.tools[0] != "Compose";
                                             height: self.has-menu ? 32px : 20px;
@@ -1990,6 +2433,11 @@ export component Desktop inherits Window {
                                                 width: parent.width - (parent.has-menu ? 38px : 0px);
                                                 horizontal-alignment: root.rtl ? right : left;
                                                 text: root.sender; font-weight: 600; font-size: 14px;
+                                                accessible-role: text;
+                                                accessible-label: root.sender-verified ? (
+                                                    root.sender-verified-org != "" ? @tr("{}, verified brand {}", root.sender, root.sender-verified-org)
+                                                                                   : @tr("{}, verified sender", root.sender)
+                                                ) : root.sender;
                                             }
                                             if reader-head.has-menu: reader-more := IconAction {
                                                 x: root.rtl ? 0px : parent.width - self.width;
@@ -2002,15 +2450,54 @@ export component Desktop inherits Window {
                                         }
                                         Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;horizontal-alignment: root.rtl ? right : left;}
                                     }
-                                    if root.rtl && root.show-reading-avatar: VerticalLayout { alignment: center;
-                                        Avatar {
-                                            size: 40px;
-                                            photo: root.reading-avatar-photo;
-                                            has-photo: root.reading-has-avatar-photo;
-                                            initials: root.reading-avatar-initials;
-                                            label: root.reading-avatar-label;
-                                            bg: root.reading-avatar-bg;
-                                            fg: root.reading-avatar-fg;
+                                    if root.rtl && (root.show-reading-avatar || (root.mode == "Mail" && root.sender != "")): VerticalLayout { alignment: center;
+                                        Rectangle {
+                                            width: 40px;
+                                            height: 40px;
+                                            if root.mode == "Mail" && root.sender-has-logo: SenderAvatar {
+                                                x: 4px;
+                                                y: 2px;
+                                                width: 36px;
+                                                height: 36px;
+                                                initials: root.sender-initials;
+                                                hue: root.sender-avatar-hue;
+                                                logo: root.sender-logo;
+                                                has-logo: true;
+                                                logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
+                                            }
+                                            if !(root.mode == "Mail" && root.sender-has-logo) && root.show-reading-avatar: Avatar {
+                                                size: 40px;
+                                                photo: root.reading-avatar-photo;
+                                                has-photo: root.reading-has-avatar-photo;
+                                                initials: root.reading-avatar-initials;
+                                                label: root.reading-avatar-label;
+                                                bg: root.reading-avatar-bg;
+                                                fg: root.reading-avatar-fg;
+                                            }
+                                            if !(root.mode == "Mail" && root.sender-has-logo) && !root.show-reading-avatar && root.mode == "Mail": SenderAvatar {
+                                                x: 4px;
+                                                y: 2px;
+                                                width: 36px;
+                                                height: 36px;
+                                                initials: root.sender-initials;
+                                                hue: root.sender-avatar-hue;
+                                                logo: root.sender-logo;
+                                                has-logo: false;
+                                                logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
+                                            }
+                                            if root.mode == "Mail": VerifiedBadge {
+                                                shown: root.sender-verified;
+                                                focused: readerhdrbox.hdr-focused && readerhdrbox.in-view && root.thread-focus >= 0 && !root.modal-open;
+                                                badge-kind: 2;
+                                                reanchor: readerhdrbox.tip-rev;
+                                                x: 0px;
+                                                y: parent.height - self.height;
+                                                org: root.sender-verified-org;
+                                                badge-size: 16px;
+                                                ring-color: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : Colors.paper;
+                                                clicked => { root.kb-nav = false; Tips.dismiss-badge(1); if (root.thread-focus >= 0) { root.thread-pick(root.thread-focus); } }
+                                                tip-shown => { readerscroll.focus-scrolling = false; }
+                                            }
                                         }
                                     }
                                 }
@@ -2212,7 +2699,7 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; rtl:root.rtl; pick => { root.thread-pick(root.thread-focus + 1 + k); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; rtl:root.rtl; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } }
                         }
                     }
                 }
@@ -2316,6 +2803,137 @@ export component Desktop inherits Window {
                                     mouse-cursor: pointer;
                                     clicked => { ask-keys.focus(); root.toggle-ask-pictures(!root.ask-before-pictures); }
                                 }
+                            }
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 6px;
+                                border-width: bimi-keys.has-focus ? 2px : 0px;
+                                border-color: Colors.accent;
+                                background: bimi-hit.has-hover ? Colors.hover : transparent;
+                                accessible-role: checkbox;
+                                accessible-checkable: true;
+                                accessible-checked: root.show-sender-logos;
+                                accessible-label: @tr("Show sender logos (BIMI)");
+                                accessible-action-default => { root.toggle-sender-logos(!root.show-sender-logos); }
+                                forward-focus: bimi-keys;
+                                bimi-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Return || e.text == " ") {
+                                            root.toggle-sender-logos(!root.show-sender-logos);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                Rectangle {
+                                    x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                    y: 8px;
+                                    width: 16px;
+                                    height: 16px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: root.show-sender-logos ? Colors.accent : Colors.muted;
+                                    background: root.show-sender-logos ? Colors.accent : transparent;
+                                    if root.show-sender-logos: Text {
+                                        text: "✓";
+                                        color: Colors.dark ? #1d1633 : white;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Label {
+                                    x: root.rtl ? 10px : 30px;
+                                    width: max(0px, parent.width - 40px);
+                                    height: parent.height;
+                                    text: @tr("Show sender logos (BIMI)");
+                                    font-weight: 500;
+                                    horizontal-alignment: root.rtl ? right : left;
+                                }
+                                bimi-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { bimi-keys.focus(); root.toggle-sender-logos(!root.show-sender-logos); }
+                                }
+                            }
+                            Text {
+                                text: @tr("By default, verifies authenticated sender domains using your system DNS resolver and displays logos embedded in verified Mark Certificates, caching results locally. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown.");
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 6px;
+                                border-width: bimi-doh-keys.has-focus ? 2px : 0px;
+                                border-color: Colors.accent;
+                                background: bimi-doh-hit.has-hover ? Colors.hover : transparent;
+                                accessible-role: checkbox;
+                                accessible-checkable: true;
+                                accessible-checked: root.bimi-use-doh;
+                                accessible-label: @tr("Use Cloudflare and Google encrypted DNS for sender logos");
+                                accessible-action-default => { root.toggle-bimi-doh(!root.bimi-use-doh); }
+                                forward-focus: bimi-doh-keys;
+                                bimi-doh-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Return || e.text == " ") {
+                                            root.toggle-bimi-doh(!root.bimi-use-doh);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                Rectangle {
+                                    x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                    y: 8px;
+                                    width: 16px;
+                                    height: 16px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: root.bimi-use-doh ? Colors.accent : Colors.muted;
+                                    background: root.bimi-use-doh ? Colors.accent : transparent;
+                                    if root.bimi-use-doh: Text {
+                                        text: "✓";
+                                        color: Colors.dark ? #1d1633 : white;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Label {
+                                    x: root.rtl ? 10px : 30px;
+                                    width: max(0px, parent.width - 40px);
+                                    height: parent.height;
+                                    text: @tr("Use Cloudflare and Google encrypted DNS for sender logos");
+                                    font-weight: 500;
+                                    horizontal-alignment: root.rtl ? right : left;
+                                }
+                                bimi-doh-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { bimi-doh-keys.focus(); root.toggle-bimi-doh(!root.bimi-use-doh); }
+                                }
+                            }
+                            Text {
+                                text: @tr("Optional (off by default; system DNS is used otherwise). Sends sender-logo DNS lookups to Cloudflare (1.1.1.1) first, and to Google (8.8.8.8) only if Cloudflare fails, over DNS-over-HTTPS. These DNS lookups ignore your system proxy.");
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Label {
+                                text: @tr("About logos");
+                                font-size: 12px;
+                                font-weight: 600;
+                                height: 20px;
+                            }
+                            Text {
+                                text: @tr("Logos are shown only when a sender's domain is DKIM-signed and backed by a valid Mark Certificate (VMC or CMC). Verified Mark Certificates also show a checkmark once revocation checks pass. If a certificate's revocation list (CRL) cannot be checked, the logo is still shown without a checkmark and expires after 1 hour so it can be re-checked when network lookups are allowed.");
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}

@@ -15787,6 +15787,8 @@ fn capture_picture_screenshots() {
             child: false,
             expanded: false,
             chips: workspace::model(vec![]),
+            initials: "SA".into(),
+            avatar_hue: 0,
             ..Default::default()
         },
         Row {
@@ -15799,6 +15801,8 @@ fn capture_picture_screenshots() {
             child: false,
             expanded: false,
             chips: workspace::model(vec![]),
+            initials: "PP".into(),
+            avatar_hue: 1,
             ..Default::default()
         },
     ]));

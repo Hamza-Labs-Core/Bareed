@@ -207,6 +207,32 @@ pub fn insert(path: Option<std::path::PathBuf>) -> Result<Arc<crate::attachments
     ))
 }
 
+/// Full SSRF public-address check matching `PublicOnly`: rejects private,
+/// loopback, link-local, documentation, unspecified, multicast, CGNAT
+/// (`100.64.0.0/10`), benchmarking (`198.18.0.0/15`), IETF protocol assignments
+/// (`192.0.0.0/24`), non-global IPv6, 6to4 (`2002::/16`), Teredo (`2001:0::/32`),
+/// and IPv4-mapped IPv6 addresses resolving to any of the above.
+pub(crate) fn is_public_routable_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || ip.octets()[0] == 0
+                || ip.octets()[0] >= 224
+                || matches!(
+                    ip.octets(),
+                    [100, 64..=127, _, _] | [198, 18..=19, _, _] | [192, 0, 0, _]
+                ))
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.segments()[0] & 0xe000 == 0x2000
+                && !matches!(ip.segments(), [0x2002, ..] | [0x2001, 0, ..])
+        }
+    }
+}
+
 // Check the addresses actually passed to the connector, including after DNS
 // resolution. Don't follow redirects or send the mailbox's cookies/credentials.
 #[derive(Debug)]
@@ -219,24 +245,7 @@ impl Resolver for PublicOnly {
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
         let addresses = DefaultResolver::default().resolve(uri, config, timeout)?;
-        if addresses.iter().any(|a| match a.ip().to_canonical() {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_private()
-                    || ip.is_loopback()
-                    || ip.is_link_local()
-                    || ip.is_documentation()
-                    || ip.octets()[0] == 0
-                    || ip.octets()[0] >= 224
-                    || matches!(
-                        ip.octets(),
-                        [100, 64..=127, _, _] | [198, 18..=19, _, _] | [192, 0, 0, _]
-                    )
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.segments()[0] & 0xe000 != 0x2000
-                    || matches!(ip.segments(), [0x2002, ..] | [0x2001, 0, ..])
-            }
-        }) {
+        if addresses.iter().any(|a| !is_public_routable_ip(a.ip())) {
             return Err(ureq::Error::HostNotFound);
         }
         Ok(addresses)
@@ -1505,17 +1514,36 @@ pub fn apply_policy_headers<'a>(
         .map(serde_json::Value::from)
         .unwrap_or(Value::Null);
     target["pathHints"] = scan.hints.to_json();
+    target["bimiSelector"] = scan.bimi_selector.map(Value::String).unwrap_or(Value::Null);
+    target["bimiSelectorDkimDomains"] = if scan.bimi_selector_dkim_domains.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(
+            scan.bimi_selector_dkim_domains
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        )
+    };
+    target["bimiSelectorDkimSignatures"] = if scan.bimi_selector_dkim_signatures.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(scan.bimi_selector_dkim_signatures)
+    };
     target["policyEvidenceVersion"] = serde_json::Value::from(POLICY_EVIDENCE_VERSION);
 }
 
 /// Record fields that together hold one message's policy evidence. Every place
 /// that copies, caches or clears that evidence walks this list.
-pub const POLICY_EVIDENCE_FIELDS: [&str; 5] = [
+pub const POLICY_EVIDENCE_FIELDS: [&str; 8] = [
     "authHeaders",
     "spamFlag",
     "exchangeScl",
     "pathHints",
     "policyEvidenceVersion",
+    "bimiSelector",
+    "bimiSelectorDkimDomains",
+    "bimiSelectorDkimSignatures",
 ];
 
 /// Values kept from each end of a repeated routing header.
@@ -1779,6 +1807,9 @@ struct PolicyScan {
     spam_flag: Option<String>,
     exchange_scl: Option<i64>,
     hints: PathHints,
+    bimi_selector: Option<String>,
+    bimi_selector_dkim_domains: Vec<String>,
+    bimi_selector_dkim_signatures: Vec<Value>,
 }
 
 /// Reads bounded policy evidence from an ordered top-down header sequence.
@@ -1800,6 +1831,76 @@ fn scan_policy_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>
             continue;
         }
         scan.hints.observe(name, val);
+        if scan.bimi_selector.is_none() && name.eq_ignore_ascii_case("BIMI-Selector") {
+            scan.bimi_selector = Some(val.chars().take(256).collect());
+        } else if name.eq_ignore_ascii_case("DKIM-Signature")
+            && scan.bimi_selector_dkim_signatures.len() < 8
+        {
+            // Record signing `d=`, `s=`, and `b=` prefix only when this DKIM-Signature
+            // covers `bimi-selector` in `h=`, so BIMI binds the signature to its own
+            // passing Authentication-Results entry (preventing a failing signature from
+            // piggybacking on another passing signature for the same `d=`).
+            let mut d_dom: Option<String> = None;
+            let mut s_sel: Option<String> = None;
+            let mut b_prefix: Option<String> = None;
+            let mut covers_bimi_selector = false;
+            for tag in val.split(';') {
+                if let Some((k, v)) = tag.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let vv = v.trim();
+                    if key == "d" && d_dom.is_none() {
+                        let clean: String = vv
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        if !clean.is_empty() && clean.len() <= 253 {
+                            d_dom = Some(clean);
+                        }
+                    } else if key == "s" && s_sel.is_none() {
+                        let clean: String = vv
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        if !clean.is_empty() && clean.len() <= 63 {
+                            s_sel = Some(clean);
+                        }
+                    } else if key == "b" && b_prefix.is_none() {
+                        let clean: String = vv
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .take(16)
+                            .collect();
+                        if !clean.is_empty() {
+                            b_prefix = Some(clean);
+                        }
+                    } else if key == "h" {
+                        if vv.split(':').any(|h| {
+                            h.chars()
+                                .filter(|c| !c.is_whitespace())
+                                .collect::<String>()
+                                .eq_ignore_ascii_case("bimi-selector")
+                        }) {
+                            covers_bimi_selector = true;
+                        }
+                    }
+                }
+            }
+            if covers_bimi_selector {
+                if let Some(d) = d_dom {
+                    if !scan.bimi_selector_dkim_domains.contains(&d) {
+                        scan.bimi_selector_dkim_domains.push(d.clone());
+                    }
+                    scan.bimi_selector_dkim_signatures.push(serde_json::json!({
+                        "d": d,
+                        "s": s_sel,
+                        "b": b_prefix,
+                    }));
+                }
+            }
+        }
         if !trace_open {
             continue;
         }
@@ -2529,6 +2630,44 @@ fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
 #[cfg(test)]
 pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> AuthOutcome {
     evaluate_auth_with_host(headers, provider, None)
+}
+
+/// Returns the set of receiving-provider-trusted `Authentication-Results`
+/// headers strictly above the first external `Received` boundary (`above_boundary == true`)
+/// so BIMI never trusts forged or lower-hop auth headers for any provider (including Gmail).
+pub(crate) fn trusted_auth_headers<'a>(
+    headers: &'a [AuthHeader],
+    provider: ReceivingProvider,
+    trusted_host: Option<&str>,
+) -> Vec<&'a AuthHeader> {
+    let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
+    let matches_provider = |h: &AuthHeader| -> bool {
+        if !h.above_boundary {
+            return false;
+        }
+        match provider {
+            ReceivingProvider::Generic => trusted_host.is_some_and(|host| {
+                parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
+            }),
+            ReceivingProvider::Microsoft => parse_authserv_id(h)
+                .is_none_or(|id| ReceivingProvider::Microsoft.matches_authserv_id(&id)),
+            ReceivingProvider::Proton => parse_authserv_id(h)
+                .is_some_and(|id| ReceivingProvider::Proton.matches_authserv_id(&id)),
+            known => parse_authserv_id(h).is_some_and(|id| known.matches_authserv_id(&id)),
+        }
+    };
+    headers
+        .iter()
+        .filter(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
+        .collect()
+}
+
+pub(crate) fn strip_rfc822_comments_pub(input: &str) -> String {
+    strip_rfc822_comments(input)
+}
+
+pub(crate) fn split_clauses_raw_pub(input: &str) -> Vec<&str> {
+    split_clauses_raw(input)
 }
 
 /// The receiving provider's own `Authentication-Results` headers, selected by
@@ -3286,7 +3425,7 @@ fn effective_href_host(href: &str) -> Option<String> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkMismatch {
     shown: String,
     target: String,
@@ -3324,6 +3463,27 @@ fn link_text_mismatch(
         }
     }
     None
+}
+
+/// Returns true if a message's JSON `flags` array contains a junk flag
+/// (ignoring read/unread `\Seen` or starred `\Flagged` transitions).
+pub(crate) fn is_junk_flag_list(flags: Option<&Value>) -> bool {
+    flags
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_junk_label))
+}
+
+/// Returns true iff updating a message's HTML changes its link-mismatch
+/// assessment (checked both without and with the sender's own-domain exception),
+/// so harmless HTML/read-state updates do not flicker cached BIMI logos.
+pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str) -> bool {
+    if old_html == new_html {
+        return false;
+    }
+    let sender_dom = address_domain(sender).filter(|d| !is_shared_mailbox_domain(d));
+    let own = sender_dom.as_deref();
+    first_link_mismatch(old_html, None) != first_link_mismatch(new_html, None)
+        || first_link_mismatch(old_html, own) != first_link_mismatch(new_html, own)
 }
 
 #[cfg(test)]
@@ -3911,6 +4071,22 @@ fn awaits_evidence(input: &PolicyInput, first: Decision) -> bool {
     !matches!(decision, Decision::Block(reason) if reason.ui_code() == "suspicious")
 }
 
+/// Returns true while a message is on hold awaiting bounded policy headers
+/// (either explicitly held under [`BlockReason::AwaitingEvidence`] via
+/// [`awaits_evidence`], or a Microsoft/Proton message whose current-version
+/// policy evidence has not arrived yet).
+pub(crate) fn is_message_on_hold(input: &PolicyInput) -> bool {
+    if !input.has_policy_evidence
+        && matches!(
+            input.provider,
+            ReceivingProvider::Microsoft | ReceivingProvider::Proton
+        )
+    {
+        return true;
+    }
+    awaits_evidence(input, judge_pictures(input, |_, _| false).decision)
+}
+
 /// What headers fetched after a message was shown change about it.
 enum LateVerdict {
     /// The message is suspicious: block its pictures and say why.
@@ -4446,6 +4622,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
                         structured,
                         blocks,
                     );
+                    w.reprobe_bimi_message(&account, &id, ui);
                     return;
                 }
                 if let Some((reason, verdict)) = tightened_warning {
@@ -4457,6 +4634,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
                         verdict,
                         reconciled,
                     );
+                    w.reprobe_bimi_message(&account, &id, ui);
                     return;
                 }
             }
@@ -4465,6 +4643,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
                     selected.insert(k, v);
                 }
             }
+            w.reprobe_bimi_message(&account, &id, ui);
             if !same_pictures {
                 return;
             }

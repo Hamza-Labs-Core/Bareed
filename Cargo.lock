@@ -641,11 +641,13 @@ dependencies = [
  "rand 0.10.5",
  "raw-window-handle",
  "rcgen",
+ "resvg",
  "rfd",
  "rocksdb",
  "roxmltree",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "semver",
  "serde",
  "serde_json",
@@ -664,6 +666,7 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.61.2",
  "wry",
+ "x509-parser",
  "zeroize",
 ]
 

@@ -11,7 +11,7 @@ default-run = "bareed-desktop"
 members = ["xtask"]
 
 [features]
-installer = ["dep:tar", "dep:flate2"]
+installer = ["dep:tar"]
 
 [[bin]]
 name = "bareed-setup"
@@ -27,7 +27,10 @@ ed25519-dalek = "3.0"
 ureq = {version="3.1", default-features=false, features=["rustls"]}
 semver = "1"
 tar = {version="0.4", optional=true}
-flate2 = {version="1", optional=true}
+flate2 = "1"
+resvg = { version = "0.49", default-features = false }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+x509-parser = { version = "0.18", default-features = false }
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012", "accessibility"] }
 raw-window-handle = "0.6"
