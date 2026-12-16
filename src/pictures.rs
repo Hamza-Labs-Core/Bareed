@@ -3178,20 +3178,27 @@ fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
     hosts
 }
 
+/// Words that sites put in front of their own name. Before a country's
+/// ending they make no name of a site (`shop.us`, `en.us`, `go.to`).
+const FRONT_WORDS: &[&str] = &[
+    "www", "shop", "store", "en", "us", "eu", "uk", "ar", "m", "go", "my", "mail", "email", "news", "help", "support", "app", "apps", "web", "api", "cdn", "img",
+    "static", "blog", "docs", "dev", "secure", "login", "account", "accounts", "portal", "cloud", "console", "view", "click", "link", "links", "track", "info",
+];
+
 /// An ending a reader takes for the end of a site's name: the old general
 /// ones, and those of countries with what stands under them (`co.uk`,
-/// `com.sa`). The newer endings (`aws`, `cloud`, `dev`, `support`,
-/// `store`, `email`) are also words that sites put in front of their own
-/// name, and a front that ends in one is no name to a reader. A bare
-/// country ending with one part before it (`shop.us`, `go.to`) is as
-/// likely a part of a longer name as a name, and is left out too.
+/// `com.sa`, `paypal.de`, `du.ae`). The newer endings (`aws`, `cloud`,
+/// `dev`, `support`, `store`, `email`) are also words that sites put in
+/// front of their own name, and a front that ends in one is no name to a
+/// reader. Before a bare country ending, one of those words alone
+/// (`shop.us`) is as likely a part of a longer name, and is left out.
 fn site_ending(name: &str) -> bool {
     let parts: Vec<&str> = name.split('.').collect();
     let last = parts.last().copied().unwrap_or("");
     if matches!(last, "com" | "net" | "org" | "edu" | "gov" | "mil" | "int" | "info" | "biz") {
         return parts.len() >= 2;
     }
-    last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()) && parts.len() >= 3
+    last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()) && (parts.len() >= 3 || (parts.len() == 2 && !FRONT_WORDS.contains(&parts[0])))
 }
 
 /// What is left of each name in these words when its end is covered: the
@@ -3207,8 +3214,13 @@ fn site_ending(name: &str) -> bool {
 /// by the same rules as any other word.
 fn fronts_of_names(words: &str) -> String {
     let mut fronts = String::new();
-    let mut add = |front: String| {
+    let mut add = |front: String, cut_at_hyphen: bool| {
         if !site_ending(&front) {
+            return;
+        }
+        // Honest sites have names like `info-center`: a cut at a hyphen
+        // counts only where it leaves one of the endings most taken for a site's.
+        if cut_at_hyphen && ["info", "biz", "int", "mil"].iter().any(|end| front.ends_with(&format!(".{end}"))) {
             return;
         }
         // A leading `www.` makes a name of anything: without it the
@@ -3227,12 +3239,12 @@ fn fronts_of_names(words: &str) -> String {
         }
         let before = parts.len() - own;
         for cut in 2..=before {
-            add(parts[..cut].join("."));
+            add(parts[..cut].join("."), false);
         }
         if before >= 1 {
             let first = parts[before];
             for (at, _) in first.match_indices('-').filter(|(at, _)| *at > 0) {
-                add(format!("{}.{}", parts[..before].join("."), &first[..at]));
+                add(format!("{}.{}", parts[..before].join("."), &first[..at]), true);
             }
         }
     }
@@ -3487,85 +3499,155 @@ fn linked(html: &str) -> Option<&str> {
 /// tags compares every attribute of a tag with every other.
 const TAG_PARTS: usize = 512;
 
-/// Some tag of this copy has more than [`TAG_PARTS`] attributes. One pass,
-/// with the quotes of attribute values and the ends of comments kept in
-/// step with the reader of tags as far as counting needs.
-fn crowded_tag(html: &str) -> bool {
-    let bytes = html.as_bytes();
-    let mut at = 0;
-    while let Some(lt) = bytes[at..].iter().position(|&b| b == b'<') {
-        at += lt + 1;
-        let rest = &bytes[at..];
-        if rest.starts_with(b"!--") {
-            // A comment runs to `-->` or `--!>`; `<!-->` and `<!--->` are whole.
-            let body = &rest[3..];
-            let end = if body.starts_with(b">") {
-                1
-            } else if body.starts_with(b"->") {
-                2
-            } else {
-                // The first of the two ends, found in one pass. With none, the rest is all comment.
-                let mut j = 0;
-                loop {
-                    if j + 2 >= body.len() {
-                        return false;
-                    }
-                    if body[j] == b'-' && body[j + 1] == b'-' {
-                        if body[j + 2] == b'>' {
-                            break j + 3;
-                        }
-                        if body[j + 2] == b'!' && body.get(j + 3) == Some(&b'>') {
-                            break j + 4;
-                        }
-                    }
-                    j += 1;
-                }
-            };
-            at += 3 + end;
-            continue;
+/// Every `<` of this copy that starts a tag with more than [`TAG_PARTS`]
+/// attribute names, from the last to the first, until `found` says stop.
+///
+/// A reader of tags may take any `<` before a letter for the start of a
+/// tag, depending on what it is in: a comment, a script, a title. Which it
+/// is in is not reckoned here. Every such `<` is counted as if it were a
+/// start, by the states a tag goes through once it has started, which are
+/// the same wherever it stands. The copy is read once from its end: for
+/// each place and each state, how many names begin from there to the end
+/// of the tag is what it is at the next place, and one more where a name
+/// begins.
+fn crowded_starts(html: &str, mut found: impl FnMut(usize) -> bool) {
+    // The states of a tag after its `<`, as the HTML standard names them.
+    const NAME: usize = 0; // tag name
+    const BEFORE: usize = 1; // before attribute name
+    const ATTR: usize = 2; // attribute name
+    const AFTER: usize = 3; // after attribute name
+    const VALUE: usize = 4; // before attribute value
+    const DOUBLE: usize = 5; // attribute value, double-quoted
+    const SINGLE: usize = 6; // attribute value, single-quoted
+    const BARE: usize = 7; // attribute value, unquoted
+    const QUOTED: usize = 8; // after attribute value, quoted
+    const SLASH: usize = 9; // self-closing start tag
+    const END: usize = 10;
+    // Where a byte leads from a state, and whether a name begins with it.
+    fn step(state: usize, b: u8) -> (usize, u32) {
+        let space = matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+        match state {
+            NAME => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (NAME, 0),
+            },
+            // A `=` where a name may begin is the first letter of one.
+            BEFORE => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+            ATTR => match b {
+                _ if space => (AFTER, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                b'=' => (VALUE, 0),
+                _ => (ATTR, 0),
+            },
+            AFTER => match b {
+                _ if space => (AFTER, 0),
+                b'/' => (SLASH, 0),
+                b'=' => (VALUE, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+            // A quote opens a value only here: anywhere else it is a letter.
+            VALUE => match b {
+                _ if space => (VALUE, 0),
+                b'"' => (DOUBLE, 0),
+                b'\'' => (SINGLE, 0),
+                b'>' => (END, 0),
+                _ => (BARE, 0),
+            },
+            DOUBLE => (if b == b'"' { QUOTED } else { DOUBLE }, 0),
+            SINGLE => (if b == b'\'' { QUOTED } else { SINGLE }, 0),
+            BARE => match b {
+                _ if space => (BEFORE, 0),
+                b'>' => (END, 0),
+                _ => (BARE, 0),
+            },
+            QUOTED => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
+            // After a slash that closes nothing, a name may begin.
+            _ => match b {
+                _ if space => (BEFORE, 0),
+                b'/' => (SLASH, 0),
+                b'>' => (END, 0),
+                _ => (ATTR, 1),
+            },
         }
-        let letter = |at: usize| rest.get(at).is_some_and(|b| b.is_ascii_alphabetic());
-        let named = letter(0) || (rest.first() == Some(&b'/') && letter(1));
-        if !named {
-            continue;
-        }
-        // Inside a tag: a part begins after space or a slash, or after a
-        // quoted value. A value is quoted only right after `=`.
-        let (mut parts, mut quote, mut apart, mut valued) = (0usize, 0u8, false, false);
-        let mut k = 0;
-        while k < rest.len() {
-            let b = rest[k];
-            k += 1;
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                    apart = true;
-                }
-                continue;
-            }
-            match b {
-                b'>' => break,
-                b'=' => valued = true,
-                b'"' | b'\'' if valued => {
-                    quote = b;
-                    valued = false;
-                }
-                _ if b.is_ascii_whitespace() || b == b'/' => apart = true,
-                _ => {
-                    if apart && !valued {
-                        parts += 1;
-                        if parts > TAG_PARTS {
-                            return true;
-                        }
-                    }
-                    apart = false;
-                    valued = false;
-                }
-            }
-        }
-        at += k;
     }
-    false
+    let bytes = html.as_bytes();
+    // A crowded tag is longer than twice its parts: a shorter copy has none.
+    if bytes.len() <= 2 * TAG_PARTS {
+        return;
+    }
+    let mut names = [0u32; END + 1];
+    for at in (0..bytes.len()).rev() {
+        let b = bytes[at];
+        let mut here = [0u32; END + 1];
+        for (state, count) in here.iter_mut().enumerate().take(END) {
+            let (next, begins) = step(state, b);
+            *count = names[next].saturating_add(begins);
+        }
+        names = here;
+        // A letter after `<` or `</` is the first of a tag's name.
+        if b.is_ascii_alphabetic() && names[NAME] as usize > TAG_PARTS {
+            let start = match (at.checked_sub(1).map(|i| bytes[i]), at.checked_sub(2).map(|i| bytes[i])) {
+                (Some(b'<'), _) => Some(at - 1),
+                (Some(b'/'), Some(b'<')) => Some(at - 2),
+                _ => None,
+            };
+            if let Some(start) = start {
+                if !found(start) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Some tag of this copy has more than [`TAG_PARTS`] attributes, whatever
+/// the reader of tags is in when it comes to it.
+pub(crate) fn crowded_tag(html: &str) -> bool {
+    let mut crowded = false;
+    crowded_starts(html, |_| {
+        crowded = true;
+        false
+    });
+    crowded
+}
+
+/// The copy with every crowded tag made into text: its `<` is written as
+/// a reader shows one, and no reader of tags takes it for a tag. Nothing
+/// else changes, and what was no crowded tag before is none after, since
+/// the letters put in the place of a `<` are letters to every state of a
+/// tag as the `<` was. A copy with no such tag is given back as it is.
+pub(crate) fn uncrowded(html: &str) -> std::borrow::Cow<'_, str> {
+    let mut starts = Vec::new();
+    crowded_starts(html, |start| {
+        starts.push(start);
+        true
+    });
+    if starts.is_empty() {
+        return html.into();
+    }
+    let mut copy = String::with_capacity(html.len() + 3 * starts.len());
+    let mut from = 0;
+    for start in starts.into_iter().rev() {
+        copy.push_str(&html[from..start]);
+        copy.push_str("&lt;");
+        from = start + 1;
+    }
+    copy.push_str(&html[from..]);
+    copy.into()
 }
 
 /// A copy has a link in it: the start of an anchor with an address. It is
@@ -6580,7 +6662,23 @@ mod tests {
         // A tag with a hundred thousand attributes of different names, which costs the reader
         // of tags the square of that: not read, and taken to have a link.
         let names: String = (0..100_000).map(|n| format!("a{n} ")).collect();
-        for bomb in [format!("<a {names}"), format!("<a {names}>x</a>"), format!("<p>Hello</p><i {names}><a x>"), format!("<a q=\">\" {}", names.replace(' ', "=\">\" "))] {
+        for bomb in [
+            format!("<a {names}"),
+            format!("<a {names}>x</a>"),
+            format!("<p>Hello</p><i {names}><a x>"),
+            format!("<a q=\">\" {}", names.replace(' ', "=\">\" ")),
+            // A `=` where a name may begin is the first letter of a name, and the quote after it is another.
+            format!("<a =\" {names}\">x</a>"),
+            // A quote inside a value that has begun without one opens nothing.
+            format!("<a x=y=\" {names}\">x</a>"),
+            format!("<a x= = \"{names}\">x</a>"),
+            // Whatever the reader of tags is in when it comes to the tag: a comment that
+            // a script ends, a title that ends inside what looks like a value, or a comment.
+            format!("<script><!--</script><a {names}>"),
+            format!("<title><x a=\"</title><a {names}>"),
+            format!("<!-- <a {names}> --><a name=x>y</a>"),
+            format!("<a href=x></a {names}>"),
+        ] {
             assert!(crowded_tag(&bomb) && has_anchor(&bomb), "{}", &bomb[..40]);
             assert!(links_unchecked(&bomb) && linked(&bomb).is_none(), "{}", &bomb[..40]);
         }
@@ -6594,15 +6692,62 @@ mod tests {
         let full: String = (0..TAG_PARTS - 1).map(|n| format!("a{n} ")).collect();
         let tags = format!("<a {full}>x</a>").repeat(200);
         assert!(!crowded_tag(&tags) && !has_anchor(&tags));
-        // What only looks crowded is not: words between tags, a comment, and a value with spaces in it.
+        // What only looks crowded is not: words between tags, a value with spaces in it, and a `<` that starts no tag.
         let words = "word ".repeat(5000);
-        for plain in [format!("<p>{words}</p><a name=x>y</a>"), format!("<!-- <i {names}> --><a name=x>y</a>"), format!("<a title=\"{words}\" name=x>y</a>"), format!("a < b {words}<a name=x>y</a>")] {
+        for plain in [format!("<p>{words}</p><a name=x>y</a>"), format!("<a title=\"{words}\" name=x>y</a>"), format!("<a title='{words}' name=x>y</a>"), format!("a < b {words}<a name=x>y</a>")] {
             assert!(!crowded_tag(&plain) && !has_anchor(&plain), "{}", &plain[..40]);
         }
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(20), "reading these copies for a link took {took:?}");
         // And as many that do lead somewhere are found.
         assert!(has_anchor(&"<a href=x>y</a>".repeat(200_000)));
+    }
+
+    /// A tag of a hundred thousand attributes and no link in the message:
+    /// the copies that are stored have no such tag, the words of the
+    /// message are still in them, and the page is laid out in good time.
+    #[test]
+    fn eighteenth_02_a_crowded_tag_is_made_text_before_anything_reads_the_message() {
+        let names: String = (0..100_000).map(|n| format!("b{n} ")).collect();
+        let started = std::time::Instant::now();
+        for bomb in [
+            format!("<p {names}>Hello there</p><table><tr><td>Second row</td></tr></table>"),
+            format!("<p>Hello there</p><div =\" {names}\">x</div><p>Second row</p>"),
+            format!("<script><!--</script><p {names}>Hello there</p><p>Second row</p>"),
+            format!("<title><x a=\"</title><p {names}>Hello there</p><p>Second row</p>"),
+            format!("<p>Hello there</p></p {names}><p>Second row</p>"),
+            format!("<p>Hello there</p><p>Second row</p><i {names}"),
+        ] {
+            let what = &bomb[..40];
+            assert!(crowded_tag(&bomb), "{what}");
+            let bounded = uncrowded(&bomb);
+            assert!(!crowded_tag(&bounded), "{what}");
+            assert_eq!(bounded.len(), bomb.len() + 3, "one tag is made text, and nothing else is touched: {what}");
+            let (safe, pictures) = crate::provider::mime::stored_html(&bomb);
+            assert!(!crowded_tag(&safe) && !crowded_tag(&pictures), "{what}");
+            assert!(safe.contains("Hello there") && safe.contains("Second row"), "{what}: {}", &safe[..safe.len().min(120)]);
+            // No tag of the stored copy has more attributes than the cleaner keeps.
+            tokens(&safe, |token| {
+                if let Token::TagToken(tag) = token {
+                    assert!(tag.attrs.len() <= 32, "{what}: a tag of {} attributes was stored", tag.attrs.len());
+                }
+            });
+            // The layout and the check of its links read it without trouble, whatever they make of it.
+            let _ = mail::anchors(&safe);
+            assert!(!links_unchecked(&safe) || safe.len() > HTML_LIMIT, "{what}");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "cleaning and reading six such messages took {took:?}");
+        // A message with no such tag is not copied.
+        let honest = "<p>Hello</p>".repeat(400);
+        assert!(matches!(uncrowded(&honest), std::borrow::Cow::Borrowed(_)));
+        // Every crowded tag of a copy is made text, and the rest is as it was.
+        let crowd: String = (0..TAG_PARTS + 1).map(|n| format!("b{n} ")).collect();
+        let two = format!("<p {crowd}>one</p><b>kept</b><i {crowd}>two</i>");
+        assert_eq!(*uncrowded(&two), format!("&lt;p {crowd}>one</p><b>kept</b>&lt;i {crowd}>two</i>"));
+        // One attribute fewer is a tag as any other.
+        let full: String = (0..TAG_PARTS).map(|n| format!("b{n} ")).collect();
+        assert!(!crowded_tag(&format!("<p {full}>one</p>")) && crowded_tag(&format!("<p {full}b>one</p>")));
     }
 
     #[test]

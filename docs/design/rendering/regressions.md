@@ -6,6 +6,34 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Eighteenth review
+
+Both reviewers said FIX on `d24f949`. Its CI run, 49718635898, was still running when this round began; nothing of it was known. What changed, and the test that fails without it:
+
+| # | Finding | Change | Test |
+|---|---------|--------|------|
+| P1 | A pulled box that paints nothing itself hid a link by what was in it | A pulled box that paints nothing is kept open (`Flow::pulls`) with where it stood and how far it is pulled. It lies over what it reaches as soon as anything in it paints: a box with a background, a backdrop or a border, a picture, or letters. It is forgotten when it closes. `paints()` counts borders | `mail::shown::fifteenth_08_*`: the four shapes of the review and a painted box three elements deep; an empty wrapper, one with only space, and one with a transparent box stay quiet |
+| 1 | `crowded_tag` took a quote after any `=` for the start of a value | The count goes through the states of a tag as the HTML standard names them, and a name is counted where the attribute-name state is entered. It does not reckon what the reader of tags is in (comment, script, title): every `<` before a letter is counted as a start, in one pass from the end of the copy | `pictures::tests::sixteenth_02_*`: `=` first, `x=y="`, `x= = "`, a tag after `<script><!--</script>`, after `<title><x a="</title>`, inside a comment, and on an end tag |
+| 2 | Nothing bounded the attributes of a tag before the cleaner, the style reader and the layout read it | `clean()` first makes every crowded tag text (`uncrowded`: its `<` becomes `&lt;`), so `document_dir`, the class reader and `ammonia` see none. What `ammonia` stores keeps only a short list of attributes on any tag, so the layout and `mail::anchors` read bounded tags. `has_anchor` keeps its own check | `pictures::tests::eighteenth_02_*`: six messages of 100,000 attributes and no link are cleaned, keep their words, store no tag of more than 32 attributes, and are read for links, in bounded time |
+| 3 | Any box with a declared size counted as 40 letters | Room is reckoned in pixels: a letter 4, a picture or inline box its declared width, a picture with only a height 160. A box with only a height takes no width | `fifteenth_08`: four pictures of one pixel before a cover pulled 44 |
+| 4 | Brands on a bare country ending were dropped | A front of two parts on a country ending counts unless its first part is a word sites put before their name (`FRONT_WORDS`: shop, store, en, us, www and the like) | `fifteenth_08`: `paypal.de`, `amazon.de`, `du.ae`, `absher.sa` before `.x.io` warn under a cover and not without; `shop.us.example.com` stays quiet |
+| 5a | A hyphen cut read `secure.info` out of `secure.info-center.com` | Cuts at a hyphen do not count where they leave `info`, `biz`, `int` or `mil` | `fifteenth_08` |
+| 5b | A pull upwards reached any link, however far above | How far down the page has come is reckoned too: 14 for each line that held something or was asked for, and the declared height of a block. A link on a line above is reached when the pull upwards is as high as what lies between. The last sixteen links that said anything are each held against the cover, so a second link between the first and the cover hides nothing | `fifteenth_08`: an unrelated painted box three paragraphs on with `margin-top:-10px` reaches nothing; a cover pulled 40 up over a decoy link two lines down marks both, pulled 10 only the decoy; a pull of 20 does not reach over a paragraph and one of 60 does |
+| 6 | The resize test at the top looked at the distance on the fourth frame only | The row is as far under the bar on every frame, and the bar and the row are on every frame where they were on the first. Back at 1200 they are exactly where they began | `view_tests::seventeenth_05_the_top_*` |
+| 7 | A pane scrolled only into the heading let a growing bar move the rows | The pane scrolls by what changed above the message whenever it is scrolled at all, and never past its top | `view_tests::eighteenth_07_*`, English and Arabic, every frame |
+| P3 | `padded` was reached by its pull upwards whatever came since; the probe's first button was English | `padded` is also run with a pull sideways only. The probe's first button is given its words from the catalog, and the test says they are translated | `fifteenth_08`; `tests::sixteenth_05_*` |
+
+Limits, said plainly:
+
+- Nothing was run here, and the run of round 17 had not ended. The scroll tests of both rounds are unproven until CI says so.
+- **Reach is an estimate, not a measurement.** A letter counts 4 px wide and a line 14 px high, both under what is drawn, so the estimate errs towards reaching. Wrapped lines of one paragraph count as one line. A cover placed by a pull far to the side on another line than the link is taken to reach it only if it is near (120 letters, one line).
+- **Known false positive.** `shop.net-a-porter.com` under a painted pulled box that really reaches it reads `shop.net`, and is warned of. So does any honest name with a hyphen after `com`, `net`, `org`, `edu`, `gov` or a country ending, with a part before it.
+- **Still open.** A cover that ends in the middle of a part with no hyphen in it.
+- Item 4: `FRONT_WORDS` is a list. A brand whose name is one of those words on a bare country ending (`go.jp` style) is not read as a front.
+- Item 2: a crowded tag shows as its source text; the message opens, and is long. `document_dir` called on its own, outside `clean()`, is not guarded; only tests call it so. The cleaner runs where messages are fetched and, for a reply, on a copy already stored; whether every such call is off the UI thread was read, not measured.
+- Item 1: a tag inside a comment or a script that would be crowded if it were a tag is made text too. Nothing shown changes by that.
+- Item 7: when a bar above shrinks by more than the pane is scrolled, the pane stops at its top and the rows move by the rest.
+
 ## Seventeenth review
 
 Both reviewers said FIX on `1f4cc85`. Its CI run, 49715863288, failed with two tests on each system: the `Version 1.2.3.4` case of item 1, and `sixteenth_09`, whose narrow page (420) moved the link by only 60, less than its own width, so the test could not tell the two places apart. The narrow page is now 300. What changed, and the test that fails without it:

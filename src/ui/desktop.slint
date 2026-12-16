@@ -2339,14 +2339,16 @@ export component Desktop inherits Window {
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
                                 // How much stands above the message in the pane: its heading and
                                 // its bars, with the gaps between them. When that changes while the
-                                // reader is in the message, the pane scrolls by as much, so that a
-                                // bar that comes, goes or changes its height moves nothing in view.
+                                // pane is scrolled at all, the pane scrolls by as much, so that a
+                                // bar that comes, goes or changes its height moves no row of the
+                                // message. At the very top nothing is scrolled, and a bar that
+                                // grows there pushes the message down in plain view.
                                 property <length> above: self.absolute-position.y - reading.absolute-position.y - reading.content-y;
                                 property <length> was-above;
                                 init => { self.was-above = self.above; }
                                 changed above => {
                                     if (abs((self.above - self.was-above) / 1px) > 0.5) {
-                                        if (-reading.content-y - self.was-above > 0px) {
+                                        if (reading.content-y < 0px) {
                                             reading.content-y = min(0px, reading.content-y - (self.above - self.was-above));
                                         }
                                         self.was-above = self.above;

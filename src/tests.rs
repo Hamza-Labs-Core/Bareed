@@ -15120,6 +15120,7 @@ mod toolbar {
             in property <length> bar-w: 640px;
             in property <string> sender: "alice@example.test";
             in property <string> a2-text: @tr("Always allow sender");
+            in property <string> a1-text: @tr("Download pictures");
             in property <string> a1-hint: @tr("Download pictures for this message");
             in property <string> a2-hint: @tr("Always allow pictures from {}", root.sender);
             in property <bool> wrap;
@@ -15157,7 +15158,7 @@ mod toolbar {
                 action1 => { root.hits1 += 1; }
                 action2 => { root.hits2 += 1; }
                 message: root.warning;
-                action1-text: @tr("Download pictures");
+                action1-text: root.a1-text;
                 action1-hint: root.a1-hint;
                 action2-text: root.a2-text;
                 action2-hint: root.a2-hint;
@@ -15462,6 +15463,11 @@ mod toolbar {
             // The words of the app in this language, as far as the probe is given them.
             ui.set_warning(crate::i18n::tr("This sender is blocked. Pictures were blocked to help protect your privacy.").into());
             ui.set_a2_text(crate::i18n::tr("Always allow sender").into());
+            ui.set_a1_text(crate::i18n::tr("Download pictures").into());
+            if rtl {
+                let shown = [crate::i18n::tr("Download pictures"), crate::i18n::tr("Always allow sender")];
+                assert!(shown.iter().all(|text| !text.is_ascii()), "the buttons are not translated: {shown:?}");
+            }
             let hints = [crate::i18n::tr("Download pictures for this message").to_owned(), crate::i18n::tr1("Always allow pictures from {}", &"alice@example.test")];
             ui.set_a1_hint(hints[0].as_str().into());
             ui.set_a2_hint(hints[1].as_str().into());

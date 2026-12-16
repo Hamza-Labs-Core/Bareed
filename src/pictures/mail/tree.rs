@@ -1013,13 +1013,45 @@ const DWARFED: f32 = 0.6;
 const SMALL: f32 = 9.;
 /// A margin pulls a box this far out of its place before it counts.
 const PULL: f32 = -3.;
-/// What a pulled box can reach: a link that said its last word this many
-/// letters ago at the most. Only letters that are shown count, and a box
-/// that takes room counts as `BOX` of them. A letter is taken to be at
-/// least `LETTER` wide.
+/// What a pulled box can reach is reckoned from where things stand,
+/// roughly: how far along and how far down the page has come since a
+/// link said its last word. A letter is taken to be at least `LETTER`
+/// wide and a line at least `LINE` high, so that what is reckoned is
+/// never further than what is drawn. A link no more than `NEAR` letters
+/// back and no more than a line up is reached by any pull. A picture
+/// whose width nobody declared counts as `BOX` letters.
 const NEAR: usize = 120;
 const BOX: usize = 40;
 const LETTER: f32 = 4.;
+const LINE: f32 = 14.;
+/// The links a pulled box is held against: the last ones that said anything.
+const SEEN: usize = 16;
+
+/// Where a link said its last word.
+#[derive(Clone, Copy)]
+struct Seen {
+    anchor: usize,
+    down: f32,
+    gone: f32,
+}
+
+/// A box pulled out of its place: how far, from where, inside which link,
+/// and how deep in the open elements it is.
+#[derive(Clone, Copy)]
+struct Pull {
+    depth: usize,
+    inside: usize,
+    up: f32,
+    side: f32,
+    down: f32,
+    gone: f32,
+}
+
+/// A box of this kind starts a line of its own and ends it. A cell stands
+/// beside its neighbours, and an inline box in the line.
+fn stacked(display: Display) -> bool {
+    matches!(display, Display::Block | Display::Table | Display::Row)
+}
 
 impl Style {
     /// Fonts of signs: their letters are not drawn as letters. Only the
@@ -1050,16 +1082,10 @@ impl Style {
     }
 
     /// The box paints something of its own that can hide what it lies
-    /// over: a colour or a picture behind it. A spacer with nothing
+    /// over: a colour or a picture behind it, or a border. A spacer with nothing
     /// painted hides nothing, wherever a margin pulls it.
     fn paints(&self) -> bool {
-        self.own_bg.is_some() || self.backdrop > 0
-    }
-
-    /// The box takes room where it stands.
-    fn roomy(&self) -> bool {
-        let (w, h) = self.declared();
-        w > 0. || h > 0.
+        self.own_bg.is_some() || self.backdrop > 0 || self.border().iter().any(|b| *b > 0.)
     }
 }
 
@@ -1089,6 +1115,8 @@ struct Open {
     marker: String,
     skipped: bool,
     id: usize,
+    /// How far down and along the page had come when it opened.
+    from: (f32, f32),
 }
 
 // Close and reopen inline markup at box boundaries so an image inside
@@ -1105,10 +1133,15 @@ struct Flow {
     link: String,
     /// The link the whole run is in, as `link` says where it leads.
     run_anchor: usize,
-    /// The last link that said anything, counted from one, and how much
-    /// has come since: letters, and a line's worth for every box.
-    told: usize,
-    since: usize,
+    /// The last links that said anything, and where. How far down the
+    /// page has come and how far along, in all; and whether the line it
+    /// is on holds anything.
+    seen: Vec<Seen>,
+    down: f32,
+    gone: f32,
+    lined: bool,
+    /// Pulled boxes that are open and have painted nothing yet.
+    pulls: Vec<Pull>,
     link_fg: Option<u32>,
     /// The run is preformatted: `raw` holds it as written.
     verbatim: bool,
@@ -1423,12 +1456,14 @@ impl Flow {
                     if image.hidden {
                         return Some(());
                     }
+                    // A picture paints, in whatever pulled box it stands, and where it is pulled itself.
+                    self.painted();
                     if image.pulled() {
-                        self.pull(&image);
+                        let pull = self.pull(&image, usize::MAX);
+                        self.cover(pull);
                     }
-                    if image.roomy() {
-                        self.since = self.since.saturating_add(BOX);
-                    }
+                    let (w, h) = image.declared();
+                    self.advance(if w > 0. { w } else if h > 0. { BOX as f32 * LETTER } else { 0. });
                     // What the picture says is checked whether or not it is
                     // one of the pictures the page has room for.
                     if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
@@ -1455,6 +1490,7 @@ impl Flow {
                     }
                 } else if name == "br" {
                     self.part();
+                    self.new_line(true);
                     self.line_break()?;
                 } else if name == "hr" {
                     // A rule has no end tag and no content.
@@ -1577,13 +1613,24 @@ impl Flow {
                     } else if !boxed && INLINE.contains(&name) {
                         open = format!("<{name}>");
                     }
-                    if !style.hidden && style.pulled() && style.paints() {
-                        self.pull(&style);
-                    }
-                    // A box with no room of its own puts nothing between
-                    // a link and what is pulled over it.
-                    if boxed && !style.hidden && style.roomy() {
-                        self.since = self.since.saturating_add(BOX);
+                    if !style.hidden {
+                        if stacked(style.display) {
+                            self.new_line(false);
+                        }
+                        // What paints here paints for every pulled box it is in.
+                        if style.paints() {
+                            self.painted();
+                        }
+                        // A pulled box that paints nothing itself covers nothing
+                        // until something inside it does.
+                        if style.pulled() {
+                            let pull = self.pull(&style, self.stack.len());
+                            if style.paints() {
+                                self.cover(pull);
+                            } else {
+                                self.pulls.push(pull);
+                            }
+                        }
                     }
                     self.html.push_str(&open);
                     self.stack.push(Open {
@@ -1597,6 +1644,7 @@ impl Flow {
                         marker,
                         skipped: style.hidden,
                         id: self.boxes,
+                        from: (self.down, self.gone),
                     });
                 } else {
                     // An end tag closes its own element. A stray one closes nothing.
@@ -1616,7 +1664,12 @@ impl Flow {
 
     /// Shown text is among the words of the link it is in.
     fn tell(&mut self, text: &str, style: &Style) {
-        self.since = self.since.saturating_add(text.chars().filter(|c| !c.is_whitespace()).count());
+        let letters = text.chars().filter(|c| !c.is_whitespace()).count();
+        if letters > 0 && !style.hidden {
+            // Letters paint: a pulled box they stand in lies over what it reaches.
+            self.painted();
+            self.advance(letters as f32 * LETTER);
+        }
         if let Some(anchor) = self.anchor.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
             say(&mut anchor.words, text);
             if style.legible() {
@@ -1635,26 +1688,75 @@ impl Flow {
                         say(&mut anchor.parts, " ");
                     }
                 }
-                self.told = self.anchor;
-                self.since = 0;
+                let seen = Seen { anchor: self.anchor, down: self.down, gone: self.gone };
+                self.seen.retain(|s| s.anchor != seen.anchor);
+                if self.seen.len() >= SEEN {
+                    self.seen.remove(0);
+                }
+                self.seen.push(seen);
             }
             say(&mut anchor.parts, text);
         }
     }
 
-    /// Something that paints is pulled out of its place by a margin below
-    /// nothing: it may lie over the words of the link it is in, or of the
-    /// last link that said anything. It is painted after them. A link that
-    /// comes later is painted after it, and is not under it. The last link
-    /// is reached when it is near, when the pull is upwards, to a line
-    /// already set, or when the pull sideways is as long as what has come
-    /// since is likely to be wide.
-    fn pull(&mut self, style: &Style) {
-        let side = |m: Len| if let Len::Px(n) = m { -n } else { 0. };
-        let up = side(style.margin[0]) > -PULL;
-        let across = side(style.margin[3]).max(side(style.margin[1]));
-        let reached = self.since <= NEAR || up || across >= self.since as f32 * LETTER;
-        for at in [self.anchor, if reached { self.told } else { 0 }] {
+    /// Something shown takes this much of the line.
+    fn advance(&mut self, width: f32) {
+        if width > 0. {
+            self.gone += width;
+            self.lined = true;
+        }
+    }
+
+    /// What follows starts a line. A line that held nothing took no room,
+    /// unless it was asked for.
+    fn new_line(&mut self, asked: bool) {
+        if self.lined || asked {
+            self.down += LINE;
+        }
+        self.lined = false;
+    }
+
+    /// A box pulled out of its place by a margin below nothing, as it
+    /// stands when it opens.
+    fn pull(&self, style: &Style, depth: usize) -> Pull {
+        let side = |m: Len| if let Len::Px(n) = m { (-n).max(0.) } else { 0. };
+        Pull {
+            depth,
+            inside: self.anchor,
+            up: side(style.margin[0]),
+            side: side(style.margin[3]).max(side(style.margin[1])),
+            down: self.down,
+            gone: self.gone,
+        }
+    }
+
+    /// Something painted: every pulled box that is open and had painted
+    /// nothing lies over what it reaches.
+    fn painted(&mut self) {
+        for pull in std::mem::take(&mut self.pulls) {
+            self.cover(pull);
+        }
+    }
+
+    /// A pulled box that paints may lie over the words of the link it is
+    /// in, and of the links before it that it reaches. It is painted after
+    /// them. A link that comes later is painted after it, and is not under
+    /// it. A link is reached when it is near, on the same line or the one
+    /// above; when it is on the same line and the pull sideways is as long
+    /// as what came since; or when it is on a line above and the pull
+    /// upwards is as high as what came since.
+    fn cover(&mut self, pull: Pull) {
+        let mut under = vec![pull.inside];
+        for seen in &self.seen {
+            let (down, along) = (pull.down - seen.down, pull.gone - seen.gone);
+            let near = down <= LINE + 0.5 && along <= NEAR as f32 * LETTER;
+            let beside = down < 1. && pull.side >= along;
+            let above = down >= 1. && pull.up + 1. >= down;
+            if near || beside || above {
+                under.push(seen.anchor);
+            }
+        }
+        for at in under {
             if let Some(anchor) = at.checked_sub(1).and_then(|at| self.said.get_mut(at)) {
                 anchor.overlapped = true;
             }
@@ -1687,9 +1789,22 @@ impl Flow {
             marker,
             skipped,
             id,
+            from,
         } = self.stack.pop()?;
+        // A pulled box that painted nothing covered nothing.
+        let depth = self.stack.len();
+        self.pulls.retain(|pull| pull.depth < depth);
         if boxed && !skipped {
             self.part();
+            // The room the box declares is taken, whatever it held.
+            let (w, h) = (style.width.px().max(0.), style.height.px().max(0.));
+            if stacked(style.display) {
+                self.new_line(false);
+                self.down = self.down.max(from.0 + h);
+            } else if style.display == Display::InlineBlock && w > 0. {
+                self.gone = self.gone.max(from.1 + w);
+                self.lined = true;
+            }
         }
         if name == "a" {
             // An anchor that is no link, inside one that is, ends nothing:

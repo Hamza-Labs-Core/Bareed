@@ -120,6 +120,11 @@ pub(crate) fn document_dir(html: &str) -> Option<&'static str> {
 }
 
 pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
+    // A tag of very many attributes costs every reader of tags the square
+    // of their number. Such a tag is made into text here, once, before
+    // anything reads the copy: what is stored has no such tag in it.
+    let bounded = crate::pictures::uncrowded(html);
+    let html: &str = &bounded;
     let doc_dir = document_dir(html);
     let mut tags: HashSet<&str> = [
         "a", "b", "bdi", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",

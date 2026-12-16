@@ -2399,13 +2399,76 @@ mod shown {
         assert_eq!(found(&padded), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())));
         let many = padded.replace(&"<div></div>".repeat(4), &"<div></div>".repeat(40)).replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
         assert!(anchors(&many).unwrap()[0].overlapped, "forty empty boxes hid the link from the cover");
+        // The same boxes with a pull sideways only, which is near enough to reach.
+        let beside = padded.replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
+        assert!(beside.contains("margin-left:-40px") && anchors(&beside).unwrap()[0].overlapped, "empty boxes hid the link from a cover pulled sideways");
+        // A paragraph between them is a line and more of room. A pull upwards reaches the link
+        // only if it is as high as that.
         let above = padded.replace(&"<div></div>".repeat(4), &format!("<p>{}</p>", "word ".repeat(60)));
-        assert!(anchors(&above).unwrap()[0].overlapped, "a pull upwards did not reach the link above");
-        // A pull sideways as long as what came since reaches it too; a short one does not.
-        let wide = above.replace("margin-top:-20px;margin-left:170px", "margin-left:-1200px");
+        assert!(!anchors(&above).unwrap()[0].overlapped, "a pull of 20 upwards reached over a paragraph");
+        let higher = above.replace("margin-top:-20px", "margin-top:-60px");
+        assert!(anchors(&higher).unwrap()[0].overlapped, "a pull of 60 upwards did not reach the link above");
+        // On one line, a pull sideways as long as what came since reaches it; a short one does not.
+        let line = padded.replace(&"<div></div>".repeat(4), &format!("<span>{}</span>", "word ".repeat(60)));
+        let wide = line.replace("margin-top:-20px;margin-left:170px", "margin-left:-1200px");
         assert!(anchors(&wide).unwrap()[0].overlapped);
-        let short = above.replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
+        let short = line.replace("margin-top:-20px;margin-left:170px", "margin-left:-40px");
         assert!(!anchors(&short).unwrap()[0].overlapped);
+        // Pictures of one pixel take a pixel each: four of them put nothing out of reach.
+        let pixels = r#"<img width="1" height="1" src="https://t.x.io/p.gif">"#.repeat(4);
+        let dotted = format!(
+            r##"<a href="https://evil.x.io/">www.bank-example.com.x.io</a>{}{pixels}<span style="display:inline-block;margin-left:-44px;width:44px;height:20px;background:#fff"></span>"##,
+            "word ".repeat(100)
+        );
+        assert!(!anchors(&dotted).unwrap()[0].overlapped, "a pull of 44 reached over a hundred words");
+        let dotted = dotted.replace(&"word ".repeat(100), "");
+        assert!(anchors(&dotted).unwrap()[0].overlapped, "four pictures of one pixel hid the link from the cover");
+        assert_eq!(found(&dotted), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())));
+        // A pulled box that paints nothing itself hides the link by what is in it: a box that
+        // paints, a picture, or letters. So does one whose border paints.
+        let wrapped = |inside: &str| page(&format!(r#"<span style="display:inline-block;margin-left:-40px">{inside}</span>"#));
+        for inside in [
+            r##"<span style="display:inline-block;width:40px;height:20px;background:#fff"></span>"##,
+            r##"<img width="40" height="20" src="cid:white">"##,
+            r##"<span style="color:#ffffff">&#9608;&#9608;&#9608;&#9608;&#9608;</span>"##,
+            r##"<span><b><i style="background-color:#ffffff">&nbsp;</i></b></span>"##,
+        ] {
+            let html = wrapped(inside);
+            assert!(anchors(&html).unwrap()[0].overlapped, "{inside}");
+            assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{inside}");
+        }
+        let edged = page(r##"<span style="display:inline-block;margin-left:-40px;border-left:40px solid #ffffff;height:20px"></span>"##);
+        assert!(anchors(&edged).unwrap()[0].overlapped, "a border paints");
+        assert!(found(&edged).is_some());
+        // With nothing in it, or nothing that paints, it hides nothing; and what paints after it has closed is not in it.
+        for inside in ["", " ", "&nbsp;", r#"<span style="display:inline-block;width:40px;height:20px"></span>"#] {
+            let html = wrapped(inside);
+            assert!(!anchors(&html).unwrap()[0].overlapped, "{inside:?}");
+            assert_eq!(found(&html), None, "{inside:?}");
+        }
+        let after = format!("{}{}", wrapped(""), r##"<p style="background:#eeeeee">Painted, and not pulled</p>"##);
+        assert!(!anchors(&after).unwrap()[0].overlapped);
+        // Names of sites on a country's ending, with another site's name after them.
+        for (brand, words) in [("paypal.de", "paypal.de.x.io"), ("amazon.de", "www.amazon.de.x.io"), ("du.ae", "du.ae.x.io"), ("absher.sa", "absher.sa.x.io")] {
+            let html = format!(r#"<a href="https://evil.x.io/">{words}</a>{cover}"#);
+            assert_eq!(found(&html), Some((brand.to_owned(), "evil.x.io".to_owned())), "{words}");
+            assert_eq!(found(&html.replace(cover, "")), None, "{words}, not covered");
+        }
+        // An honest site with a hyphen after `info`, and something painted three paragraphs on
+        // with a small margin of its own: nothing reaches the link, and its name has no front.
+        let far = r##"<p><a href="https://secure.info-center.com/">secure.info-center.com</a></p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-10px;background:#eeeeee;height:30px">Footer</div>"##;
+        assert!(!anchors(far).unwrap()[0].overlapped, "a small pull three paragraphs on reached the link");
+        assert_eq!(found(far), None);
+        assert_eq!(super::super::fronts_of_names("secure.info-center.com"), "");
+        assert_eq!(found(&format!(r#"<a href="https://secure.info-center.com/">secure.info-center.com</a>{cover}"#)), None);
+        // A second link on a line between the first and the cover hides nothing: a cover
+        // pulled up over both lines reaches both, and one pulled less reaches the nearer only.
+        let decoy = r##"<a href="https://evil.x.io/">www.bank-example.com.x.io</a><br><br><a href="https://evil.x.io/x">.</a><span style="display:inline-block;margin-top:-40px;width:300px;height:60px;background:#fff"></span>"##;
+        let both = anchors(decoy).unwrap();
+        assert_eq!((both[0].overlapped, both[1].overlapped), (true, true));
+        assert_eq!(found(decoy), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())));
+        let less = anchors(&decoy.replace("margin-top:-40px", "margin-top:-10px")).unwrap();
+        assert_eq!((less[0].overlapped, less[1].overlapped), (false, true));
         assert_eq!(super::super::fronts_of_names("www.bank-example.com.x.io"), "bank-example.com ");
         assert_eq!(super::super::fronts_of_names("https://www.bank-example.com.x.io/login"), "bank-example.com ");
         // Nothing pulled: the link is read as it stands, and it names the site it leads to.

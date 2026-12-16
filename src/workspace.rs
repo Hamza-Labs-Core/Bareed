@@ -9578,14 +9578,19 @@ mod view_tests {
             // The window narrows and widens. The bar grows over the row, and the row is as far under it on every frame.
             for width in [1050, 960, 870, 1200] {
                 v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                // Where the bar and the row are on the first frame is where they are on every frame after it.
+                let mut first = None;
                 for frame in 1..=4 {
                     let now = place_of(&v, ROW);
                     let (bar, tall) = (bar.absolute_position().y, bar.size().height);
-                    if frame == 4 {
-                        assert!((now - bar - tall - under).abs() < 1., "right to left {rtl}, {width} wide: the row is at {now} under a bar at {bar}, {tall} high, and was {under} under it");
-                    }
-                    assert!((bar - bar_top).abs() < 60., "right to left {rtl}, {width} wide, frame {frame}: the bar is at {bar} and was at {bar_top}");
-                    assert!(now > bar, "right to left {rtl}, {width} wide, frame {frame}: the row at {now} is over the bar at {bar}");
+                    assert!((now - bar - tall - under).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the row is at {now} under a bar at {bar}, {tall} high, and was {under} under it");
+                    let (bar_was, tall_was, row_was) = *first.get_or_insert((bar, tall, now));
+                    assert!((bar - bar_was).abs() < 1. && (tall - tall_was).abs() < 1. && (now - row_was).abs() < 1., "right to left {rtl}, {width} wide, frame {frame}: the bar is at {bar}, {tall} high, over a row at {now}; on the first frame they were at {bar_was}, {tall_was} and {row_was}");
+                }
+                // Back at the width it had, everything is where it was.
+                if width == 1200 {
+                    let (bar_was, tall_was, row_was) = first.unwrap();
+                    assert!((bar_was - bar_top).abs() < 1. && (tall_was - high).abs() < 1. && (row_was - at).abs() < 1., "right to left {rtl}: the bar is at {bar_was}, {tall_was} high, over a row at {row_was}, and they were at {bar_top}, {high} and {at}");
                 }
             }
             let at = place_of(&v, ROW);
@@ -9603,6 +9608,57 @@ mod view_tests {
             crate::pictures::render_allowed_fixture(&mut v.w, &v.ui, &job, (360, 180));
             assert!(!v.ui.get_failed_pictures());
             held(&v, ROW, at, &format!("right to left {rtl}, the bar to retry gone at the top"));
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// The reader has scrolled a little: the heading is partly out of view
+    /// and the bar still in it. The warning grows, and the window narrows
+    /// and widens; the rows of the message stay on every frame.
+    #[test]
+    fn eighteenth_07_what_is_read_stays_when_a_bar_grows_and_the_pane_is_scrolled_only_a_little() {
+        use crate::pictures::{BlockReason, Decision};
+        use slint::platform::WindowEvent;
+        use slint::ComponentHandle;
+        let html = rows_over_a_spoof();
+        const ROW: &str = "Row number 12";
+        for rtl in [false, true] {
+            let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = reading(&html, (1200, 700));
+            dressed(&v, false, rtl);
+            let job = v.picture_job.take().unwrap();
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            settled(&v);
+            let tall = v.ui.get_picture_bar_height();
+            // The warning that names no link says less, and is lower.
+            crate::pictures::set_picture_reason(&v.ui, Some(BlockReason::LinkDomainMismatch), None);
+            let vague = v.ui.get_suspicious_picture_message().to_string();
+            let (bar, _) = bar_saying(&v, &vague);
+            let low = bar.size().height;
+            assert!(tall - low > 5., "right to left {rtl}: the warning is {tall} high with its link and {low} without, and the test tests nothing");
+            let top = place_of(&v, ROW);
+            let (origin, items) = canvas(&v);
+            let row = items.iter().find(|i| i.label == "Row number 3").unwrap();
+            let position = slint::LogicalPosition::new(origin.x + row.x + 4., 400.);
+            v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -120. });
+            settled(&v);
+            let at = place_of(&v, ROW);
+            assert!(top - at > 5., "right to left {rtl}: a notch scrolled {}", top - at);
+            // The bar is still in view under the toolbar: the message has not reached the top of the pane.
+            let foot = bar.absolute_position().y + bar.size().height;
+            assert!(foot > 60., "right to left {rtl}: the bar ends at {foot}, out of view, and the test tests nothing");
+            // The warning names its link again, and grows.
+            let (decision, _) = crate::pictures::render_judged_fixture(&mut v.w, &v.ui, &v.store, &job);
+            assert_eq!(decision, Decision::Block(BlockReason::LinkDomainMismatch));
+            held(&v, ROW, at, &format!("right to left {rtl}, the warning grown under a pane scrolled a little"));
+            assert!((v.ui.get_picture_bar_height() - tall).abs() < 0.5);
+            // The window narrows, the bar grows again, and it widens.
+            for width in [960, 870, 1200] {
+                v.ui.window().set_size(slint::PhysicalSize::new(width, 700));
+                held(&v, ROW, at, &format!("right to left {rtl}, {width} wide under a pane scrolled a little"));
+            }
             v.ui.hide().unwrap();
         }
     }
