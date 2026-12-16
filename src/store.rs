@@ -6391,6 +6391,12 @@ impl Store {
             .put(self.bimi_cache_key("domain", cache_key), self.pack(value))?;
         Ok(())
     }
+    /// Deletes an encrypted per-domain BIMI cache entry (e.g. when its cached
+    /// PNG payload fails decoding).
+    pub fn delete_bimi_cache(&self, cache_key: &str) -> Result<()> {
+        self.db.delete(self.bimi_cache_key("domain", cache_key))?;
+        Ok(())
+    }
     /// Reads an encrypted CRL cache entry (keyed by HMAC of CRL URL).
     pub fn get_bimi_crl_cache(&self, crl_url: &str) -> Result<Option<Value>> {
         let Some(raw) = self.db.get(self.bimi_cache_key("crl", crl_url))? else {

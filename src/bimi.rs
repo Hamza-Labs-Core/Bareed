@@ -3628,6 +3628,19 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedMap<K, V> {
         self.map.remove(key)
     }
 
+    fn remove_where(&mut self, mut pred: impl FnMut(&K, &V) -> bool) -> Vec<K> {
+        let keys: Vec<K> = self
+            .map
+            .iter()
+            .filter(|(k, v)| pred(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &keys {
+            self.remove(k);
+        }
+        keys
+    }
+
     fn clear(&mut self) {
         self.order.clear();
         self.map.clear();
@@ -3757,6 +3770,10 @@ pub struct Worker {
     message_cache: Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
+    /// Bounded set of PNG digests that failed UI decoding so corrupt bytes from
+    /// `domain_cache` or stored `bimi_cache` are never repeatedly re-copied or
+    /// re-decoded.
+    undecodable_digests: Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
     /// Monotonic generation bumped ONLY on invalidation / toggle / cancellation
     /// (not per delivery), so out-of-order batches within the same generation
     /// are all applied while stale post-invalidation batches are dropped.
@@ -3766,6 +3783,8 @@ pub struct Worker {
     shutdown: Arc<AtomicBool>,
     #[cfg(test)]
     processed_probes: Arc<(Mutex<usize>, Condvar)>,
+    #[cfg(test)]
+    enqueued_probes: Arc<AtomicUsize>,
     #[cfg(test)]
     after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3815,11 +3834,14 @@ impl Worker {
         ));
         let message_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
         let domain_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
+        let undecodable_digests = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let invalidation_gen = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let shutdown = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let processed_probes = Arc::new((Mutex::new(0usize), Condvar::new()));
+        #[cfg(test)]
+        let enqueued_probes = Arc::new(AtomicUsize::new(0));
         #[cfg(test)]
         let after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
             Arc::new(Mutex::new(None));
@@ -3833,6 +3855,7 @@ impl Worker {
             let queue = queue.clone();
             let message_cache = message_cache.clone();
             let domain_cache = domain_cache.clone();
+            let undecodable_digests = undecodable_digests.clone();
             let invalidation_gen = invalidation_gen.clone();
             let enabled = enabled.clone();
             let shutdown = shutdown.clone();
@@ -3850,6 +3873,7 @@ impl Worker {
                     queue,
                     message_cache,
                     domain_cache,
+                    undecodable_digests,
                     invalidation_gen,
                     enabled,
                     shutdown,
@@ -3867,11 +3891,14 @@ impl Worker {
             queue,
             message_cache,
             domain_cache,
+            undecodable_digests,
             invalidation_gen,
             enabled,
             shutdown,
             #[cfg(test)]
             processed_probes,
+            #[cfg(test)]
+            enqueued_probes,
             #[cfg(test)]
             after_dequeue_hook,
             threads,
@@ -3909,6 +3936,11 @@ impl Worker {
         if let Ok(mut slot) = self.after_dequeue_hook.lock() {
             *slot = Some(Box::new(hook));
         }
+    }
+
+    #[cfg(test)]
+    pub fn enqueued_probe_count(&self) -> usize {
+        self.enqueued_probes.load(Ordering::Acquire)
     }
 
     pub fn invalidation_generation(&self) -> u64 {
@@ -4163,6 +4195,88 @@ impl Worker {
         }
     }
 
+    /// Evicts a corrupt/undecodable PNG payload across `domain_cache`, stored
+    /// `bimi_cache`, and `message_cache`, records its digest in the bounded
+    /// `undecodable_digests` set, and replaces the message cache entry with a
+    /// negative entry so subsequent refreshes neither decode nor re-enqueue the
+    /// same bad payload. Never nests locks.
+    pub fn evict_corrupt(&self, account: &str, message_id: &str, corrupt_digest: [u8; 32]) {
+        if corrupt_digest != [0u8; 32] {
+            if let Ok(mut ud) = self.undecodable_digests.lock() {
+                ud.insert(corrupt_digest, ());
+            }
+            let evicted_domain_keys = self
+                .domain_cache
+                .lock()
+                .ok()
+                .map(|mut dc| {
+                    dc.remove_where(|_, r| {
+                        r.rgba_png.as_deref().map(png_digest) == Some(corrupt_digest)
+                    })
+                })
+                .unwrap_or_default();
+            for cache_key in evicted_domain_keys {
+                let _ = self.store.delete_bimi_cache(&cache_key);
+            }
+        }
+        if let Ok(mut mc) = self.message_cache.lock() {
+            let key = (account.to_owned(), message_id.to_owned());
+            if let Some(prev) = mc.get(&key).cloned() {
+                mc.insert(
+                    key,
+                    CachedUiLogo {
+                        rgba_png: None,
+                        png_digest: [0u8; 32],
+                        verified: false,
+                        verified_org: String::new(),
+                        sender_address: prev.sender_address,
+                        folder_junk: prev.folder_junk,
+                        expires_at: prev.expires_at,
+                        invalidation_gen: prev.invalidation_gen,
+                        policy_epoch: prev.policy_epoch,
+                        message_stamp: prev.message_stamp,
+                    },
+                );
+            }
+            if corrupt_digest != [0u8; 32] {
+                let matching: Vec<((String, String), CachedUiLogo)> = mc
+                    .map
+                    .iter()
+                    .filter(|(_, v)| v.rgba_png.is_some() && v.png_digest == corrupt_digest)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for (k, prev) in matching {
+                    mc.insert(
+                        k,
+                        CachedUiLogo {
+                            rgba_png: None,
+                            png_digest: [0u8; 32],
+                            verified: false,
+                            verified_org: String::new(),
+                            sender_address: prev.sender_address,
+                            folder_junk: prev.folder_junk,
+                            expires_at: prev.expires_at,
+                            invalidation_gen: prev.invalidation_gen,
+                            policy_epoch: prev.policy_epoch,
+                            message_stamp: prev.message_stamp,
+                        },
+                    );
+                }
+            }
+        }
+        let (lock, _) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.pending
+                .retain(|p| !(p.account == account && p.message_id == message_id));
+            q.queued_messages
+                .remove(&(account.to_owned(), message_id.to_owned()));
+            q.waiting_for_domain.retain(|_, waiters| {
+                waiters.retain(|(p, _, _)| !(p.account == account && p.message_id == message_id));
+                !waiters.is_empty()
+            });
+        }
+    }
+
     /// Invalidates ONLY the specified messages in `account` (never touching other
     /// senders' cached logos or bumping the global `invalidation_gen`).
     pub fn invalidate_affected_messages(&self, account: &str, message_ids: &[String]) {
@@ -4293,6 +4407,8 @@ impl Worker {
                         || existing.sender_address != probe.sender_address
                     {
                         *existing = probe;
+                        #[cfg(test)]
+                        self.enqueued_probes.fetch_add(1, Ordering::AcqRel);
                         added = true;
                     }
                 }
@@ -4309,6 +4425,8 @@ impl Worker {
             }
             q.queued_messages.insert(key);
             q.pending.push_back(probe);
+            #[cfg(test)]
+            self.enqueued_probes.fetch_add(1, Ordering::AcqRel);
             added = true;
         }
         if added {
@@ -4325,6 +4443,7 @@ impl Worker {
         queue: Arc<(Mutex<QueueState>, Condvar)>,
         message_cache: Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
         domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
+        undecodable_digests: Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
         invalidation_gen: Arc<AtomicU64>,
         enabled: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -4445,6 +4564,7 @@ impl Worker {
                         Self::deliver_batch(
                             &store,
                             &message_cache,
+                            &undecodable_digests,
                             start_gen,
                             start_policy_epoch,
                             &is_cancelled,
@@ -4495,6 +4615,7 @@ impl Worker {
                     Self::deliver_batch(
                         &store,
                         &message_cache,
+                        &undecodable_digests,
                         start_gen,
                         start_policy_epoch,
                         &is_cancelled,
@@ -4604,6 +4725,7 @@ impl Worker {
                 Self::deliver_batch(
                     &store,
                     &message_cache,
+                    &undecodable_digests,
                     start_gen,
                     start_policy_epoch,
                     &is_cancelled,
@@ -4722,6 +4844,7 @@ impl Worker {
     fn deliver_batch(
         store: &Store,
         message_cache: &Arc<Mutex<BoundedMap<(String, String), CachedUiLogo>>>,
+        undecodable_digests: &Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
         start_gen: u64,
         start_policy_epoch: u64,
         is_cancelled: &dyn Fn() -> bool,
@@ -4732,7 +4855,7 @@ impl Worker {
         if is_cancelled() {
             return;
         }
-        let png_opt = if resolved.status == BimiStatus::Ok {
+        let mut png_opt = if resolved.status == BimiStatus::Ok {
             let Some(png) = &resolved.rgba_png else {
                 return;
             };
@@ -4742,7 +4865,16 @@ impl Worker {
         } else {
             return;
         };
-        let digest = png_opt.as_deref().map(png_digest).unwrap_or([0u8; 32]);
+        let mut digest = png_opt.as_deref().map(png_digest).unwrap_or([0u8; 32]);
+        if png_opt.is_some()
+            && undecodable_digests
+                .lock()
+                .ok()
+                .is_some_and(|mut ud| ud.get(&digest).is_some())
+        {
+            png_opt = None;
+            digest = [0u8; 32];
+        }
         let verified = png_opt.is_some() && resolved.verified;
         let verified_org = if verified {
             resolved.verified_org.clone()
@@ -7695,6 +7827,7 @@ mod tests {
                     Worker::deliver_batch(
                         &store_del,
                         &w_del.message_cache,
+                        &w_del.undecodable_digests,
                         0,
                         0,
                         &is_cancelled,
@@ -15461,15 +15594,30 @@ mod tests {
         );
         assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_c.as_slice());
 
-        // 4. Opus P3-2 / R12 Opus P3-1: corrupt cached PNG bytes on a non-open row during
-        //    unchanged-list refresh must clear the stale badge AND evict the bad cache
-        //    entry so a second refresh does NOT clone or decode the bad PNG again.
+        // 4. Opus P3-2 (R12 + R13): corrupt cached PNG bytes in BOTH `message_cache`
+        //    and `domain_cache` must clear stale badges, evict `domain_cache`, and
+        //    ensure a second refresh neither decodes nor re-enqueues the bad bytes.
         assert!(ui.get_rows().row_data(2).unwrap().has_logo && ui.get_rows().row_data(2).unwrap().verified);
         seed_cache_id("m-corrupt", b"corrupt-png-bytes".to_vec());
+        {
+            let mut dc = worker.domain_cache.lock().unwrap();
+            dc.insert(
+                "acme.example|default|org".into(),
+                ResolvedBimi {
+                    status: BimiStatus::Ok,
+                    rgba_png: Some(b"corrupt-png-bytes".to_vec()),
+                    verified: true,
+                    mark_kind: MarkKind::Vmc,
+                    verified_org: "Acme Corp".into(),
+                    expires_at: now_unix_secs() + 3600,
+                },
+            );
+        }
         let decodes_before_corrupt = png_decode_count();
         ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
             .unwrap();
         let decodes_after_first = png_decode_count();
+        let enqueues_after_first = worker.enqueued_probe_count();
         assert!(
             decodes_after_first > decodes_before_corrupt,
             "first refresh must attempt to decode the updated cached PNG"
@@ -15479,13 +15627,105 @@ mod tests {
             "corrupt cached PNG on unchanged-list refresh must clear stale list row badge"
         );
         assert!(!ws.bimi_shown_contains(acct, "m-corrupt"));
-        // Second refresh MUST NOT decode again because the corrupt entry was evicted.
-        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
+        assert!(
+            worker
+                .domain_cache
+                .lock()
+                .unwrap()
+                .get(&"acme.example|default|org".to_owned())
+                .is_none(),
+            "corrupt PNG eviction must also evict the matching domain_cache entry"
+        );
+        // Second refresh MUST NOT decode again AND MUST NOT re-enqueue!
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
             .unwrap();
         assert_eq!(
             png_decode_count(),
             decodes_after_first,
             "second refresh must NOT retry decoding the evicted corrupt PNG"
+        );
+        assert_eq!(
+            worker.enqueued_probe_count(),
+            enqueues_after_first,
+            "second refresh must NOT re-enqueue the evicted corrupt PNG"
+        );
+
+        // 5. Full-rebuild path with corrupt PNG on BOTH the open message (`m-art`)
+        //    and a non-open rebuilt row (`m-rebuild-corrupt`): must clear rebuilt
+        //    rows AND the reader, evict `domain_cache`, and avoid re-decoding or
+        //    re-enqueuing on a subsequent refresh.
+        seed_cache(b"corrupt-rebuild-bytes".to_vec());
+        seed_cache_id("m-rebuild-corrupt", b"corrupt-rebuild-row".to_vec());
+        {
+            let mut dc = worker.domain_cache.lock().unwrap();
+            dc.insert(
+                "acme.example|default|org".into(),
+                ResolvedBimi {
+                    status: BimiStatus::Ok,
+                    rgba_png: Some(b"corrupt-rebuild-bytes".to_vec()),
+                    verified: true,
+                    mark_kind: MarkKind::Vmc,
+                    verified_org: "Acme Corp".into(),
+                    expires_at: now_unix_secs() + 3600,
+                },
+            );
+            dc.insert(
+                "beta.example|default|org".into(),
+                ResolvedBimi {
+                    status: BimiStatus::Ok,
+                    rgba_png: Some(b"corrupt-rebuild-row".to_vec()),
+                    verified: true,
+                    mark_kind: MarkKind::Vmc,
+                    verified_org: "Beta Corp".into(),
+                    expires_at: now_unix_secs() + 3600,
+                },
+            );
+        }
+        let rebuilt_entries = vec![
+            entries[0].clone(),
+            entries[1].clone(),
+            crate::store::Entry {
+                id: "m-rebuild-corrupt".into(),
+                title: "Invoice".into(),
+                subtitle: "Acme".into(),
+                address: "a@acme.example".into(),
+                folder: "INBOX".into(),
+                ..Default::default()
+            },
+        ];
+        ws.present(rebuilt_entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified,
+            "full rebuild with corrupt PNG must clear summary row"
+        );
+        assert!(
+            !ui.get_rows().row_data(1).unwrap().has_logo && !ui.get_rows().row_data(1).unwrap().verified,
+            "full rebuild with corrupt PNG must clear child row"
+        );
+        assert!(
+            !ui.get_rows().row_data(2).unwrap().has_logo && !ui.get_rows().row_data(2).unwrap().verified,
+            "full rebuild with corrupt PNG must clear non-open row"
+        );
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "full rebuild with corrupt PNG must also clear the reader showing that message"
+        );
+        assert!(worker.domain_cache.lock().unwrap().get(&"acme.example|default|org".to_owned()).is_none());
+        assert!(worker.domain_cache.lock().unwrap().get(&"beta.example|default|org".to_owned()).is_none());
+        let decodes_after_rebuild = png_decode_count();
+        let enqueues_after_rebuild = worker.enqueued_probe_count();
+        ws.present(rebuilt_entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert_eq!(
+            png_decode_count(),
+            decodes_after_rebuild,
+            "subsequent present after full-rebuild corrupt eviction must not re-decode"
+        );
+        assert_eq!(
+            worker.enqueued_probe_count(),
+            enqueues_after_rebuild,
+            "subsequent present after full-rebuild corrupt eviction must not re-enqueue"
         );
     }
 
@@ -15857,36 +16097,282 @@ mod tests {
             px_b.as_slice()
         );
 
-        // Part B: Even if ONLY the list surface updates to B (exp_b) while the
-        // toggled reader stays on A (exp_a) (e.g. via list-only `present` with
-        // empty `selected_id`), the reader keeps its OWN expiry (exp_a) and MUST
-        // clear at `exp_a + 30` (before `exp_b`), never inheriting B's later expiry.
+        // Part B (R13 P2-1): During a conversation toggle (`selected_id` empty),
+        // a list refresh (`present`, both full-rebuild and unchanged-list paths)
+        // MUST reconcile the displayed reader against the cache in the same pass
+        // so BOTH list and reader converge immediately on B (`exp_b`) with no blink.
+        seed_cache(png_a.clone(), exp_a);
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_a.as_slice());
+        ws.pick(0, &ui).unwrap();
+        seed_cache(png_b.clone(), exp_b);
+        // Full-rebuild path (expanded changed): both list and reader converge on B immediately.
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert_eq!(
+            ui.get_rows().row_data(0).unwrap().logo.to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "full-rebuild present during toggle must update row to B"
+        );
+        assert_eq!(
+            ui.get_sender_logo().to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "full-rebuild present during toggle must converge reader on B in the same pass"
+        );
+        // Past exp_a (still before exp_b): BOTH list and reader stay valid on B (no blink!).
+        ws.check_bimi_expiry_at(exp_a + 30, &ui);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_b.as_slice());
+
+        // Also test unchanged-list path during toggle converging from A -> B.
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
+        seed_cache(png_a.clone(), exp_a);
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_a.as_slice());
+        ws.pick(0, &ui).unwrap();
+        // Run one present so `row_style` catches up, then update cache to B so
+        // the next `present` takes the unchanged-list branch while `selected_id` is empty.
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        seed_cache(png_b, exp_b);
+        ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert_eq!(
+            ui.get_rows().row_data(0).unwrap().logo.to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "unchanged-list present during toggle must update row to B"
+        );
+        assert_eq!(
+            ui.get_sender_logo().to_rgba8().unwrap().as_bytes(),
+            px_b.as_slice(),
+            "unchanged-list present during toggle must converge reader on B in the same pass"
+        );
+
+        // Part C: Independent reader expiry when NO newer artwork exists.
         seed_cache(png_a, exp_a);
         ws.present(entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
             .unwrap();
         ws.show_detail(0, msg_json, &ui).unwrap();
         assert_eq!(ui.get_sender_logo().to_rgba8().unwrap().as_bytes(), px_a.as_slice());
         ws.pick(0, &ui).unwrap();
-        seed_cache(png_b, exp_b);
-        ws.present(entries, vec![mk_acct()], vec![], (0, 0), &ui)
-            .unwrap();
-        // List updated to B (exp_b), reader still on A (exp_a).
-        assert_eq!(
-            ui.get_rows().row_data(0).unwrap().logo.to_rgba8().unwrap().as_bytes(),
-            px_b.as_slice()
-        );
-        assert_eq!(
-            ui.get_sender_logo().to_rgba8().unwrap().as_bytes(),
-            px_a.as_slice()
-        );
+        // No newer artwork arrives; advancing past exp_a clears the toggled reader badge.
         ws.check_bimi_expiry_at(exp_a + 30, &ui);
         assert!(
             !ui.get_sender_has_logo()
                 && !ui.get_sender_verified()
                 && ui.get_sender_verified_org().is_empty(),
-            "reader's own expiry must never be extended by list-only update; expired A must clear"
+            "independent reader expiry must clear expired A when no newer artwork exists"
         );
-        // Valid list row B (expires at exp_b) remains intact!
+    }
+
+    #[test]
+    fn tdd_r13_2() {
+        use crate::Desktop;
+        use slint::Model;
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(Headless));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "acct-r13-2";
+        let worker = Arc::new(Worker::with_backends(
+            store.clone(),
+            Arc::new(MockDns::new()),
+            Arc::new(MockHttpsServer::start(HashMap::new())),
+            Arc::new(|_, _| {}),
+        ));
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        let exp_a = now + 60;
+        let exp_b = now + 3600;
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-junk-tog".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp_a,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-junk-tog", "a@acme.example"),
+                },
+            );
+        }
+
+        let ui = Desktop::new().unwrap();
+        ui.set_show_sender_logos(true);
+        let mk_acct = || crate::store::Account {
+            id: acct.into(),
+            email: "me@gmail.com".into(),
+            provider: "imap".into(),
+            receiving_provider: ReceivingProvider::Gmail,
+            folders: vec![
+                ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+                ("JUNK".into(), "Junk".into(), "junk".into(), false),
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![mk_acct()])
+            .unwrap();
+        ws.set_bimi(worker.clone());
+
+        let inbox_entries = vec![crate::store::Entry {
+            id: "m-junk-tog".into(),
+            title: "Thread".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-junk-tog".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        }];
+        let msg_json = serde_json::json!({
+            "id": "m-junk-tog",
+            "folder": "INBOX",
+            "subject": "Thread",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "categories": []
+        });
+
+        // 1. Display verified badge in both row and reader, then toggle conversation.
+        ws.present(inbox_entries.clone(), vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, msg_json.clone(), &ui).unwrap();
         assert!(ui.get_rows().row_data(0).unwrap().has_logo && ui.get_rows().row_data(0).unwrap().verified);
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        ws.pick(0, &ui).unwrap();
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+
+        // 2. Move message to JUNK during the toggle, then run `present` WITHOUT
+        //    completing the detail reload: BOTH row and reader MUST clear immediately.
+        let mut junk_entry = inbox_entries[0].clone();
+        junk_entry.folder = "JUNK".into();
+        let junk_entries = vec![junk_entry];
+        ws.present(junk_entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified,
+            "row moved to Junk during toggle must clear immediately on present"
+        );
+        assert!(
+            !ui.get_sender_has_logo()
+                && !ui.get_sender_verified()
+                && ui.get_sender_verified_org().is_empty(),
+            "reader badge must clear immediately when message moves to Junk during toggle"
+        );
+        assert!(!ws.bimi_shown_contains(acct, "m-junk-tog"));
+
+        // 3. A subsequent positive delivery with a later expiry MUST NOT restore
+        //    either surface or extend expiry.
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-junk-tog".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png.clone()),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-junk-tog", "a@acme.example"),
+                expires_at: exp_b,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(!ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified);
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+        assert!(!ws.bimi_shown_contains(acct, "m-junk-tog"));
+
+        // 4. Also verify when a toggled message disappears from `entries`:
+        //    both `present` AND fallback delivery clear the reader with no expiry extension.
+        {
+            let mut mc = worker.message_cache.lock().unwrap();
+            mc.insert(
+                (acct.into(), "m-gone-tog".into()),
+                CachedUiLogo {
+                    png_digest: png_digest(&png),
+                    rgba_png: Some(png.clone()),
+                    verified: true,
+                    verified_org: "Acme Corp".into(),
+                    sender_address: "a@acme.example".into(),
+                    folder_junk: false,
+                    expires_at: exp_a,
+                    invalidation_gen: worker.invalidation_generation(),
+                    policy_epoch: store.bimi_policy_epoch(),
+                    message_stamp: store.bimi_effective_stamp(acct, "m-gone-tog", "a@acme.example"),
+                },
+            );
+        }
+        let gone_entries = vec![crate::store::Entry {
+            id: "m-gone-tog".into(),
+            title: "Thread 2".into(),
+            subtitle: "Acme".into(),
+            address: "a@acme.example".into(),
+            folder: "INBOX".into(),
+            conversation: "conv-gone-tog".into(),
+            count: 2,
+            child: false,
+            mixed_senders: false,
+            ..Default::default()
+        }];
+        let gone_json = serde_json::json!({
+            "id": "m-gone-tog",
+            "folder": "INBOX",
+            "subject": "Thread 2",
+            "from": { "emailAddress": { "name": "Acme", "address": "a@acme.example" } },
+            "body": "Hello",
+            "receivedDateTime": "2026-12-10T10:01:00Z",
+            "categories": []
+        });
+        ws.present(gone_entries, vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        ws.show_detail(0, gone_json, &ui).unwrap();
+        assert!(ui.get_sender_has_logo() && ui.get_sender_verified());
+        ws.pick(0, &ui).unwrap();
+        // Empty `entries` (message moved out of current view): `present` clears reader immediately.
+        ws.present(vec![], vec![mk_acct()], vec![], (0, 0), &ui)
+            .unwrap();
+        assert!(
+            !ui.get_sender_has_logo() && !ui.get_sender_verified(),
+            "reader badge must clear when toggled message disappears from entries"
+        );
+        ws.apply_bimi_updates_at(
+            vec![UiLogoUpdate {
+                account: acct.into(),
+                message_id: "m-gone-tog".into(),
+                sender_address: "a@acme.example".into(),
+                rgba_png: Some(png),
+                verified: true,
+                verified_org: "Acme Corp".into(),
+                message_stamp: store.bimi_effective_stamp(acct, "m-gone-tog", "a@acme.example"),
+                expires_at: exp_b,
+            }],
+            worker.invalidation_generation(),
+            now,
+            &ui,
+        );
+        assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
+        assert!(!ws.bimi_shown_contains(acct, "m-gone-tog"));
     }
 }

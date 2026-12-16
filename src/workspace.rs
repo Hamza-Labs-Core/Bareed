@@ -2175,6 +2175,14 @@ impl Workspace {
         }
         let master = self.current().categories.clone();
         let section = self.section.as_str();
+        // Before publishing a rebuilt or refreshed list, reconcile any displayed
+        // reader badge (including during a conversation toggle when `selected_id`
+        // is empty) against the live `entries` metadata and worker cache so the
+        // reader immediately clears on Junk/sender-change/removal and converges
+        // on updated artwork in the same pass as the rows.
+        if section == "Mail" {
+            self.reconcile_detail_bimi_with_entries(&entries, ui);
+        }
         // Keep the ListView delegates (and their scroll position) across sync ticks.
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
             || ui.get_rows().row_count() != entries.len()
@@ -2239,11 +2247,9 @@ impl Workspace {
                                 (img, true, show_verified, org)
                             }
                             None => {
+                                self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
                                 if let Some(worker) = &self.bimi {
-                                    worker.invalidate_affected_messages(
-                                        &acct_id,
-                                        std::slice::from_ref(&e.id),
-                                    );
+                                    worker.evict_corrupt(&acct_id, &e.id, c.png_digest);
                                 }
                                 (slint::Image::default(), false, false, String::new())
                             }
@@ -2362,13 +2368,10 @@ impl Workspace {
                                 }
                             } else {
                                 // Corrupt cached PNG bytes: clear stale badges and evict the
-                                // bad cache entry so subsequent refreshes re-probe instead of
-                                // cloning and retrying decode on every tick.
+                                // bad payload across message/domain/stored caches so subsequent
+                                // refreshes neither decode nor re-enqueue it.
                                 self.clear_bimi_surfaces_and_tracking(&acct_id, &e.id, ui);
-                                worker.invalidate_affected_messages(
-                                    &acct_id,
-                                    std::slice::from_ref(&e.id),
-                                );
+                                worker.evict_corrupt(&acct_id, &e.id, c.png_digest);
                             }
                         }
                         None => {
@@ -5277,14 +5280,15 @@ impl Workspace {
             .borrow_mut()
             .remove(&(account.to_owned(), message_id.to_owned()));
     }
-    /// Synchronizes the reading-pane avatar/badge with the worker cache using
-    /// precomputed `png_digest` metadata (zero PNG clone/decode/SHA-256 when
-    /// unchanged): restores missing eligible cached positives AND clears BOTH
-    /// reading pane and matching list rows together with `bimi_shown` on miss
-    /// or policy rejection.
-    fn sync_detail_bimi_from_cache(
+    /// Synchronizes the reading-pane avatar/badge for `(acct, msg_id)` with the
+    /// worker cache using precomputed `png_digest` metadata (zero PNG
+    /// clone/decode/SHA-256 when unchanged): restores missing eligible cached
+    /// positives AND clears BOTH reading pane and matching list rows together
+    /// with `bimi_shown` on miss, decode error, or policy rejection.
+    fn sync_detail_bimi_from_cache_for(
         &self,
         acct: &str,
+        msg_id: &str,
         sel_folder: &str,
         sel_addr: &str,
         clear_when_no_worker: bool,
@@ -5293,24 +5297,23 @@ impl Workspace {
         let allowed = ui.get_show_sender_logos()
             && self.bimi_ui_allows_message(acct, sel_folder, sel_addr);
         if !allowed {
-            self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
             return;
         }
         let Some(worker) = &self.bimi else {
             if clear_when_no_worker {
-                self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
             }
             return;
         };
-        let Some(meta) = worker.cached_meta_for_message_with_sender(acct, &self.selected_id, sel_addr)
-        else {
-            self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+        let Some(meta) = worker.cached_meta_for_message_with_sender(acct, msg_id, sel_addr) else {
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
             return;
         };
         let visual_matches = self.bimi_detail_shown.borrow().as_ref().is_some_and(|d| {
             d.same_visual(
                 acct,
-                &self.selected_id,
+                msg_id,
                 meta.png_digest,
                 meta.verified,
                 &meta.verified_org,
@@ -5328,11 +5331,11 @@ impl Workspace {
             }
             self.bimi_shown
                 .borrow_mut()
-                .insert((acct.to_owned(), self.selected_id.clone()), meta.expires_at);
+                .insert((acct.to_owned(), msg_id.to_owned()), meta.expires_at);
             return;
         }
-        let Some(c) = worker.cached_for_message_with_sender(acct, &self.selected_id, sel_addr) else {
-            self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+        let Some(c) = worker.cached_for_message_with_sender(acct, msg_id, sel_addr) else {
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
             return;
         };
         if let Some(img) = c
@@ -5342,7 +5345,7 @@ impl Workspace {
         {
             let next_detail = DisplayedDetailBimi {
                 account: acct.to_owned(),
-                message_id: self.selected_id.clone(),
+                message_id: msg_id.to_owned(),
                 sender_address: sel_addr.to_owned(),
                 folder: sel_folder.to_owned(),
                 png_digest: c.png_digest,
@@ -5352,7 +5355,7 @@ impl Workspace {
             };
             self.bimi_shown
                 .borrow_mut()
-                .insert((acct.to_owned(), self.selected_id.clone()), c.expires_at);
+                .insert((acct.to_owned(), msg_id.to_owned()), c.expires_at);
             ui.set_sender_logo(img);
             ui.set_sender_has_logo(true);
             ui.set_sender_verified(c.verified);
@@ -5361,9 +5364,109 @@ impl Workspace {
             #[cfg(test)]
             self.bimi_detail_writes.set(self.bimi_detail_writes.get() + 1);
         } else {
-            self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
-            worker.invalidate_affected_messages(acct, std::slice::from_ref(&self.selected_id));
+            self.clear_bimi_surfaces_and_tracking(acct, msg_id, ui);
+            worker.evict_corrupt(acct, msg_id, c.png_digest);
         }
+    }
+    fn sync_detail_bimi_from_cache(
+        &self,
+        acct: &str,
+        sel_folder: &str,
+        sel_addr: &str,
+        clear_when_no_worker: bool,
+        ui: &Desktop,
+    ) {
+        self.sync_detail_bimi_from_cache_for(
+            acct,
+            &self.selected_id,
+            sel_folder,
+            sel_addr,
+            clear_when_no_worker,
+            ui,
+        );
+    }
+    /// Reconciles the displayed reading-pane badge against live `entries`
+    /// metadata (folder, sender, presence) and the worker cache during
+    /// `present()`, covering BOTH active selections and the conversation-toggle
+    /// window where `selected_id` is temporarily empty.
+    fn reconcile_detail_bimi_with_entries(&self, entries: &[Entry], ui: &Desktop) {
+        if self.section != "Mail" {
+            return;
+        }
+        let current_acct = self.current().id.as_str();
+        if !self.selected_id.is_empty() && self.selected.is_object() {
+            let acct = if !self.detail_account.is_empty() {
+                self.detail_account.as_str()
+            } else {
+                current_acct
+            };
+            let stored_addr = val(&self.selected, "/from/emailAddress/address");
+            let stored_folder = val(&self.selected, "/folder");
+            let live_entry = (acct == current_acct)
+                .then(|| entries.iter().find(|e| e.id == self.selected_id))
+                .flatten();
+            if let Some(entry) = live_entry {
+                let live_folder = if entry.folder.is_empty() {
+                    self.folder.as_str()
+                } else {
+                    entry.folder.as_str()
+                };
+                if entry.address.trim().to_ascii_lowercase()
+                    != stored_addr.trim().to_ascii_lowercase()
+                {
+                    self.clear_bimi_surfaces_and_tracking(acct, &self.selected_id, ui);
+                    return;
+                }
+                self.sync_detail_bimi_from_cache_for(
+                    acct,
+                    &self.selected_id,
+                    live_folder,
+                    &entry.address,
+                    false,
+                    ui,
+                );
+            } else {
+                self.sync_detail_bimi_from_cache_for(
+                    acct,
+                    &self.selected_id,
+                    &stored_folder,
+                    &stored_addr,
+                    false,
+                    ui,
+                );
+            }
+            return;
+        }
+        let Some(d) = self.bimi_detail_shown.borrow().clone() else {
+            return;
+        };
+        if d.account != current_acct {
+            self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
+            return;
+        }
+        let Some(entry) = entries.iter().find(|e| e.id == d.message_id) else {
+            self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
+            return;
+        };
+        let live_folder = if entry.folder.is_empty() {
+            self.folder.as_str()
+        } else {
+            entry.folder.as_str()
+        };
+        let live_sender = entry.address.trim().to_ascii_lowercase();
+        let stored_sender = d.sender_address.trim().to_ascii_lowercase();
+        if live_sender.is_empty() || live_sender != stored_sender {
+            self.clear_bimi_surfaces_and_tracking(&d.account, &d.message_id, ui);
+            return;
+        }
+        self.sync_detail_bimi_from_cache_for(
+            &d.account,
+            &d.message_id,
+            live_folder,
+            &entry.address,
+            false,
+            ui,
+        );
     }
     /// Revalidates the currently open reading-pane sender avatar/badge against
     /// `bimi_ui_allows_message` and worker cache freshness, clearing stale
@@ -5879,12 +5982,42 @@ impl Workspace {
                     val(&self.selected, "/from/emailAddress/address"),
                     val(&self.selected, "/folder"),
                 ))
+            } else if let Some(d) = self
+                .bimi_detail_shown
+                .borrow()
+                .as_ref()
+                .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
+                .cloned()
+            {
+                // Fallback during conversation toggle (`selected_id` empty): require
+                // the live entry in `self.entries` with `live_folder == d.folder` and
+                // matching sender; otherwise refuse to apply and clear the reader.
+                let live_entry = (upd.account == current_acct)
+                    .then(|| self.entries.iter().find(|e| e.id == upd.message_id))
+                    .flatten();
+                if let Some(entry) = live_entry {
+                    let live_folder = if entry.folder.is_empty() {
+                        default_folder.as_str()
+                    } else {
+                        entry.folder.as_str()
+                    };
+                    let live_sender = entry.address.trim().to_ascii_lowercase();
+                    let stored_sender = d.sender_address.trim().to_ascii_lowercase();
+                    if live_folder == d.folder
+                        && !live_sender.is_empty()
+                        && live_sender == stored_sender
+                    {
+                        Some((entry.address.clone(), live_folder.to_owned()))
+                    } else {
+                        staged_detail = StagedDetailAction::Clear;
+                        None
+                    }
+                } else {
+                    staged_detail = StagedDetailAction::Clear;
+                    None
+                }
             } else {
-                self.bimi_detail_shown
-                    .borrow()
-                    .as_ref()
-                    .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
-                    .map(|d| (d.sender_address.clone(), d.folder.clone()))
+                None
             };
             if let Some((sel_addr, sel_folder)) = detail_ctx {
                 if !sel_addr.is_empty() && !check_addrs.iter().any(|a| a == &sel_addr) {
@@ -6067,7 +6200,20 @@ impl Workspace {
             }
 
             if applied_positive {
-                self.bimi_shown.borrow_mut().insert(key, upd.expires_at);
+                let mut eff_exp = upd.expires_at;
+                if matches!(staged_detail, StagedDetailAction::None) {
+                    if let Some(d) = self
+                        .bimi_detail_shown
+                        .borrow()
+                        .as_ref()
+                        .filter(|d| d.account == upd.account && d.message_id == upd.message_id)
+                    {
+                        if d.expires_at > 0 && (eff_exp <= 0 || d.expires_at < eff_exp) {
+                            eff_exp = d.expires_at;
+                        }
+                    }
+                }
+                self.bimi_shown.borrow_mut().insert(key, eff_exp);
             } else if cleared_key {
                 self.bimi_shown.borrow_mut().remove(&key);
             }
