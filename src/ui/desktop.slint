@@ -475,7 +475,13 @@ component HeaderPicker inherits VerticalLayout {
             accessible-enabled: !root.locked;
             property <string> shown-value: root.value;
             text: self.shown-value;
-            changed shown-value => { self.text = self.shown-value; }
+            changed shown-value => {
+                if (self.text != self.shown-value) {
+                    self.text = self.shown-value;
+                    self.select-all();
+                    self.clear-selection();
+                }
+            }
             accessible-label: root.label;
             accessible-description: root.error-description;
             edited(s) => { if (!root.locked) { root.edited(s); } }
@@ -3029,7 +3035,13 @@ export component Desktop inherits Window {
                                 accessible-enabled: !form-modal.conflict-locked;
                                 property <string> shown-value: field.value;
                                 text:self.shown-value;
-                                changed shown-value => { self.text = self.shown-value; }
+                                changed shown-value => {
+                                    if (self.text != self.shown-value) {
+                                        self.text = self.shown-value;
+                                        self.select-all();
+                                        self.clear-selection();
+                                    }
+                                }
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
@@ -3129,7 +3141,13 @@ export component Desktop inherits Window {
                                     accessible-enabled: !form-modal.conflict-locked;
                                     property <string> shown-value:field.value;
                                     text:self.shown-value;
-                                    changed shown-value => { self.text = self.shown-value; }
+                                    changed shown-value => {
+                                        if (self.text != self.shown-value) {
+                                            self.text = self.shown-value;
+                                            self.select-all();
+                                            self.clear-selection();
+                                        }
+                                    }
                                     property <int> focus-tick: root.form-focus-tick;
                                     property <int> err-focus-tick: root.rule-error-focus;
                                     init => {
