@@ -1719,6 +1719,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             with_state(|w| {
                                 if w.current().id != acct
                                     || ui.get_form() != "New message"
+                                    || !ui.get_recipient_focused()
+                                    || ui.get_focused_recipient_field() != field
                                     || w.compose_autocomplete_query(field.max(0) as usize, &ui)
                                         .as_deref()
                                         != Some(query.as_str())
@@ -1996,16 +1998,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let idx = i.max(0) as usize;
             let mut query_job: Option<(String, String)> = None;
             with_state(|w| {
-                w.edit_field(idx, v, &ui);
-                if ui.get_form() == "New message" && idx < 3 {
-                    w.note_compose_recipient_edited(idx);
-                    w.refresh_recipient_chips(&ui);
-                    if let Some(q) = w.compose_autocomplete_query(idx, &ui) {
-                        query_job = Some((w.current().id.clone(), q));
-                    } else {
-                        w.set_autocomplete(-1, vec![], &ui);
-                    }
-                }
+                query_job = w.handle_compose_field_change(idx, v, &ui);
             });
             AUTOCOMPLETE.with(|c| {
                 if let Some(worker) = c.borrow().as_ref() {

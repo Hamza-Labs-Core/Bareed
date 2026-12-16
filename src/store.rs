@@ -3383,12 +3383,12 @@ impl Store {
     fn contact_emails(v: &Value) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for e in v["emailAddresses"].as_array().into_iter().flatten() {
-            let addr = val(e, "/address").trim().to_lowercase();
+            let addr = crate::avatar::normalize_email(&val(e, "/address"));
             if !addr.is_empty() && addr.len() <= 320 && !addr.chars().any(char::is_control) {
                 out.insert(addr);
             }
         }
-        let direct = val(v, "/email").trim().to_lowercase();
+        let direct = crate::avatar::normalize_email(&val(v, "/email"));
         if !direct.is_empty() && direct.len() <= 320 && !direct.chars().any(char::is_control) {
             out.insert(direct);
         }

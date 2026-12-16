@@ -336,9 +336,28 @@ impl AvatarCacheEntry {
     }
 }
 
-/// Normalizes an email address for deduplication and cache keys.
+fn is_email_format_char(c: char) -> bool {
+    crate::bidi::is_bidi_control(c)
+        || matches!(
+            c,
+            '\u{00AD}' // Soft Hyphen
+            | '\u{034F}' // Combining Grapheme Joiner
+            | '\u{180E}' // Mongolian Vowel Separator
+            | '\u{200B}'..='\u{200D}' // ZWSP, ZWNJ, ZWJ
+            | '\u{2060}'..='\u{2064}' // Word Joiner & invisible operators
+            | '\u{FEFF}' // BOM / ZWNBSP
+        )
+}
+
+/// Normalizes an email address for deduplication, policy comparisons, and cache/loader keys:
+/// strips bidi controls and invisible format characters, trims whitespace and angle brackets,
+/// and performs full Unicode lowercasing.
 pub fn normalize_email(address: &str) -> String {
-    address.trim().trim_matches(['<', '>']).trim().to_ascii_lowercase()
+    let stripped: String = crate::bidi::strip_bidi_controls(address)
+        .chars()
+        .filter(|&c| !is_email_format_char(c))
+        .collect();
+    stripped.trim().trim_matches(['<', '>']).trim().to_lowercase()
 }
 
 /// Deterministic accessible background/foreground colours for initials circles (WCAG AA).
@@ -1918,7 +1937,8 @@ impl Default for WorkspaceAvatarCache {
 
 impl WorkspaceAvatarCache {
     pub fn get(&self, account: &str, norm_addr: &str, now: i64) -> Option<ResolvedAvatar> {
-        let (fetched_at, av) = self.entries.get(&(account.to_owned(), norm_addr.to_owned()))?;
+        let key = (account.to_owned(), normalize_email(norm_addr));
+        let (fetched_at, av) = self.entries.get(&key)?;
         if now.saturating_sub(*fetched_at) >= CACHE_TTL_SECS {
             return None;
         }
@@ -1926,7 +1946,7 @@ impl WorkspaceAvatarCache {
     }
 
     pub fn insert(&mut self, account: &str, norm_addr: &str, fetched_at: i64, resolved: ResolvedAvatar) {
-        let key = (account.to_owned(), norm_addr.to_owned());
+        let key = (account.to_owned(), normalize_email(norm_addr));
         if self.entries.contains_key(&key) {
             self.order.retain(|k| k != &key);
         } else {
@@ -1941,7 +1961,7 @@ impl WorkspaceAvatarCache {
     }
 
     pub fn remove(&mut self, account: &str, norm_addr: &str) {
-        let key = (account.to_owned(), norm_addr.to_owned());
+        let key = (account.to_owned(), normalize_email(norm_addr));
         if self.entries.remove(&key).is_some() {
             self.order.retain(|k| k != &key);
         }

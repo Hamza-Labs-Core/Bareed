@@ -10669,17 +10669,23 @@ fn r8_04_reopening_message_while_prior_enrichment_slow_still_settles() {
     );
 }
 
-/// Round-8 #5 (P2): Compose autocomplete supports keyboard navigation in BOTH LTR (En)
-/// and RTL (Ar): Down/Up move the highlighted row (with visible selected accessible state),
-/// Enter accepts the highlighted suggestion, and Escape dismisses suggestions without
-/// closing the Compose dialog.
+/// Round-8 #5 / Round-9 #7 (P2/P3): Compose autocomplete keyboard navigation in BOTH LTR (En)
+/// and RTL (Ar) using production-equivalent callbacks (`handle_compose_field_change`,
+/// `pick_autocomplete`, `dismiss-autocomplete` + `AutocompleteWorker`):
+/// - Down/Up move highlight with accessible selection state while keeping focus in `To`;
+/// - Typing right after arrowing lands in `To` and immediately resets selection/hides old rows
+///   until delayed results arrive;
+/// - Enter accepts the highlighted suggestion via real `Workspace::pick_autocomplete`;
+/// - Reopening suggestions and pressing Escape dismisses them WITHOUT closing Compose.
 #[test]
 fn r8_05_compose_autocomplete_keyboard_navigation_ltr_and_rtl() {
     use i_slint_backend_testing::ElementHandle;
     use slint::{
         platform::{Key, PointerEventButton, WindowEvent},
-        ComponentHandle, LogicalPosition,
+        ComponentHandle, LogicalPosition, Model,
     };
+    use std::cell::RefCell;
+    use std::rc::Rc;
     ensure_headless_slint();
 
     let sugs = vec![
@@ -10691,65 +10697,123 @@ fn r8_05_compose_autocomplete_keyboard_navigation_ltr_and_rtl() {
     for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
         let _guard = crate::i18n::test_support::ScopedLang::new(lang);
         let tmp = tempfile::tempdir().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
         let acct = "r8-05";
         store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
         let accounts = store.accounts().unwrap();
 
         let ui = crate::Desktop::new().unwrap();
         crate::i18n::apply_ui_lang(&ui);
-        ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
-        let picked: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let pk = picked.clone();
-        ui.on_pick_autocomplete(move |fi, addr| {
-            pk.lock().unwrap().push((fi, addr.to_string()));
+        ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
+
+        let ws = Rc::new(RefCell::new(
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap(),
+        ));
+        let submitted_queries: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cleared_count = Arc::new(AtomicUsize::new(0));
+        let ac_worker = Arc::new(AutocompleteWorker::new(
+            store.clone(),
+            Duration::from_secs(60),
+            |_, _, _, _, _| {},
+        ));
+
+        // Production-equivalent callbacks: change-field, pick-autocomplete, dismiss-autocomplete.
+        ui.on_change_field({
+            let ws = ws.clone();
+            let weak = ui.as_weak();
+            let sq = submitted_queries.clone();
+            let cc = cleared_count.clone();
+            let worker = ac_worker.clone();
+            move |i, v| {
+                let Some(ui) = weak.upgrade() else { return };
+                let idx = i.max(0) as usize;
+                let query_job = ws.borrow_mut().handle_compose_field_change(idx, v, &ui);
+                if let Some((a, q)) = query_job {
+                    sq.lock().unwrap().push((i, q.clone()));
+                    worker.submit(a, i, q);
+                } else {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    worker.clear();
+                }
+            }
         });
-        let dismissed = Arc::new(AtomicUsize::new(0));
-        let dm = dismissed.clone();
-        let weak_dismiss = ui.as_weak();
-        ui.on_dismiss_autocomplete(move || {
-            dm.fetch_add(1, Ordering::SeqCst);
-            if let Some(ui) = weak_dismiss.upgrade() {
-                ui.set_autocomplete_field(-1);
-                ui.set_autocomplete_index(-1);
+        ui.on_pick_autocomplete({
+            let ws = ws.clone();
+            let weak = ui.as_weak();
+            move |fi, addr| {
+                if let Some(ui) = weak.upgrade() {
+                    ws.borrow_mut().pick_autocomplete(fi.max(0) as usize, &addr, &ui);
+                }
+            }
+        });
+        ui.on_dismiss_autocomplete({
+            let ws = ws.clone();
+            let weak = ui.as_weak();
+            let cc = cleared_count.clone();
+            let worker = ac_worker.clone();
+            move || {
+                cc.fetch_add(1, Ordering::SeqCst);
+                worker.clear();
+                if let Some(ui) = weak.upgrade() {
+                    ws.borrow_mut().set_autocomplete(-1, vec![], &ui);
+                }
             }
         });
 
-        let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
-        let _ = w.command("Compose", &ui).unwrap();
-        w.edit_field(0, "col".into(), &ui);
-        w.set_autocomplete(0, sugs.clone(), &ui);
+        let _ = ws.borrow_mut().command("Compose", &ui).unwrap();
 
-        // Click the To LineEdit so keyboard focus sits inside the dialog FocusScope.
+        let click_control = |label: &str| {
+            let mut controls: Vec<_> = ElementHandle::find_by_accessible_label(&ui, label)
+                .map(|e| (e.absolute_position(), e.size()))
+                .collect();
+            controls.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+            let (pos, sz) = controls.last().copied().unwrap_or_else(|| {
+                panic!("R8-5 ({lang:?}): missing control {label:?}");
+            });
+            let pt = LogicalPosition::new(pos.x + sz.width / 2.0, pos.y + sz.height / 2.0);
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pt,
+                button: PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pt,
+                button: PointerEventButton::Left,
+            });
+        };
+        let send_key = |k: Key| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        };
+        let type_str = |s: &str| {
+            for ch in s.chars() {
+                let t: slint::SharedString = ch.to_string().into();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+            }
+        };
+
+        // 1. Focus To LineEdit and type "co" via real key events.
         let to_label = crate::i18n::tr_str("To");
-        let mut to_controls: Vec<_> = ElementHandle::find_by_accessible_label(&ui, &to_label)
-            .map(|e| (e.absolute_position(), e.size()))
-            .collect();
-        to_controls.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
-        let (input_pos, input_sz) = to_controls.last().copied().expect("To LineEdit");
-        let pt = LogicalPosition::new(
-            input_pos.x + input_sz.width / 2.0,
-            input_pos.y + input_sz.height / 2.0,
+        click_control(&to_label);
+        assert!(ui.get_recipient_focused(), "R8-5 ({lang:?}): To must set recipient-focused");
+        assert_eq!(ui.get_focused_recipient_field(), 0);
+        type_str("co");
+        assert_eq!(
+            submitted_queries.lock().unwrap().last().cloned(),
+            Some((0, "co".to_owned()))
         );
-        ui.window().dispatch_event(WindowEvent::PointerPressed {
-            position: pt,
-            button: PointerEventButton::Left,
-        });
-        ui.window().dispatch_event(WindowEvent::PointerReleased {
-            position: pt,
-            button: PointerEventButton::Left,
-        });
+        ws.borrow_mut().set_autocomplete(0, sugs.clone(), &ui);
 
-        let assert_selected = |expected: usize| {
+        let assert_selected = |expected: usize, items: &[(String, String)]| {
             assert_eq!(ui.get_autocomplete_index(), expected as i32);
-            for (idx, (name, addr)) in sugs.iter().enumerate() {
+            for (idx, (name, addr)) in items.iter().enumerate() {
                 let lbl = format!("{name} {addr}");
                 let row = ElementHandle::find_by_accessible_label(&ui, &lbl)
                     .next()
                     .unwrap_or_else(|| panic!("R8-5 ({lang:?}): missing suggestion row {lbl:?}"));
                 assert_eq!(row.accessible_item_selectable(), Some(true));
                 assert_eq!(row.accessible_item_index(), Some(idx));
-                assert_eq!(row.accessible_item_count(), Some(sugs.len()));
+                assert_eq!(row.accessible_item_count(), Some(items.len()));
                 assert_eq!(
                     row.accessible_item_selected(),
                     Some(idx == expected),
@@ -10758,37 +10822,1052 @@ fn r8_05_compose_autocomplete_keyboard_navigation_ltr_and_rtl() {
             }
         };
 
-        // Initial highlight is row 0; Down -> 1 -> 2, Up -> 1, Enter accepts Bob.
-        assert_selected(0);
-        let send_key = |k: Key| {
-            ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
-            ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
-        };
+        // 2. Arrow to row 2 (Carol), then type 'l' to prove focus stayed in To AND
+        //    selection/old rows reset immediately while delayed results are in flight.
+        assert_selected(0, &sugs);
         send_key(Key::DownArrow);
-        assert_selected(1);
+        assert_selected(1, &sugs);
         send_key(Key::DownArrow);
-        assert_selected(2);
+        assert_selected(2, &sugs);
+
+        type_str("l");
+        assert_eq!(
+            submitted_queries.lock().unwrap().last().cloned(),
+            Some((0, "col".to_owned())),
+            "R8-5/R9-7 ({lang:?}): typing after arrowing must stay in To LineEdit"
+        );
+        assert_eq!(
+            ui.get_autocomplete_index(),
+            -1,
+            "R9-7 ({lang:?}): query change must clear highlight immediately while results are delayed"
+        );
+        assert_eq!(
+            ui.get_autocomplete_field(),
+            -1,
+            "R9-7 ({lang:?}): old suggestion rows must be hidden while delayed results are pending"
+        );
+        assert_eq!(ui.get_autocomplete_items().row_count(), 0);
+
+        // Deliver delayed results for "col": selection resets cleanly to row 0.
+        ws.borrow_mut().set_autocomplete(0, sugs.clone(), &ui);
+        assert_selected(0, &sugs);
+
+        // 3. Down -> 1 -> 2, Up -> 1, Enter accepts Bob via real `Workspace::pick_autocomplete`.
+        send_key(Key::DownArrow);
+        send_key(Key::DownArrow);
         send_key(Key::UpArrow);
-        assert_selected(1);
+        assert_selected(1, &sugs);
         send_key(Key::Return);
         assert_eq!(
-            *picked.lock().unwrap(),
-            vec![(0, "bob@example.test".to_owned())],
-            "R8-5 ({lang:?}): Enter must accept highlighted suggestion (row 1 = Bob)"
+            ui.get_fields().row_data(0).unwrap().value.as_str(),
+            "bob@example.test",
+            "R8-5/R9-7 ({lang:?}): Enter must accept highlighted suggestion into To via production callback"
         );
+        assert_eq!(ui.get_to_chips().row_count(), 1);
+        assert_eq!(ui.get_to_chips().row_data(0).unwrap().address.as_str(), "bob@example.test");
+        assert_eq!(ui.get_autocomplete_field(), -1);
 
-        // Escape dismisses suggestions WITHOUT closing the Compose dialog.
-        send_key(Key::Escape);
+        // 4. Reopen suggestions before testing Escape: Escape dismisses suggestions
+        //    WITHOUT closing the Compose dialog and invalidates pending worker queries.
+        send_key(Key::End);
+        type_str(", al");
         assert_eq!(
-            dismissed.load(Ordering::SeqCst),
-            1,
-            "R8-5 ({lang:?}): Escape must invoke dismiss-autocomplete"
+            submitted_queries.lock().unwrap().last().cloned(),
+            Some((0, "al".to_owned()))
+        );
+        let reopened = vec![("Alice One".to_owned(), "alice@example.test".to_owned())];
+        ws.borrow_mut().set_autocomplete(0, reopened.clone(), &ui);
+        assert_selected(0, &reopened);
+        let gen_before_esc = ac_worker.current_gen();
+        let cleared_before = cleared_count.load(Ordering::SeqCst);
+
+        send_key(Key::Escape);
+        assert!(
+            cleared_count.load(Ordering::SeqCst) > cleared_before
+                && ac_worker.current_gen() > gen_before_esc,
+            "R8-5/R9-7 ({lang:?}): Escape must invoke dismiss-autocomplete and invalidate pending worker"
         );
         assert_eq!(ui.get_autocomplete_field(), -1);
+        assert_eq!(ui.get_autocomplete_index(), -1);
+        assert_eq!(ui.get_autocomplete_items().row_count(), 0);
         assert_eq!(
             ui.get_form().as_str(),
             "New message",
             "R8-5 ({lang:?}): Escape while autocomplete is open must NOT close Compose dialog"
         );
     }
+}
+
+/// Round-9 #1 (P1): Reopening a saved reply draft reconciles its saved `avatarProvenance`
+/// against the current source record and verdict in BOTH directions. When a source saved as
+/// `Signed` is later downgraded to `PathOnly`, `ForeignTenant`, `Unknown`, or picture-blocked,
+/// reopening the draft — BOTH on a live workspace AND on a fresh workspace simulating a restart
+/// (empty `message_verdicts`) — must deny photos (zero lookups and zero cached photos).
+#[test]
+fn r9_01_draft_restore_reconciles_obsolete_photo_permission_live_and_restart() {
+    use slint::Model;
+    ensure_headless_slint();
+
+    let dir_png = solid_png(64, 64, [25, 120, 210]);
+    let server_png = dir_png.clone();
+    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let qs = queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            qs.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r9-01"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r9-01/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", server_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r9-01";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    let signed_msg = |id: &str, addr: &str| {
+        let mut m = json!({
+            "folder": "inbox",
+            "subject": format!("Signed {id}"),
+            "from": {"emailAddress": {"name": "Alice", "address": addr}},
+            "receivedDateTime": "2026-06-12T10:00:00Z",
+            "body": {"content": "Hello"},
+            "internetMessageId": format!("<{id}@example.test>")
+        });
+        crate::pictures::apply_policy_headers(
+            &mut m,
+            [(
+                "Authentication-Results",
+                "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+            )],
+        );
+        m
+    };
+
+    // Ingest 4 initially clean Signed source messages (one per downgrade mode).
+    let cases = [
+        ("m-r9-01-path", "alice-path@example.test"),
+        ("m-r9-01-ft", "alice-ft@example.test"),
+        ("m-r9-01-unk", "alice-unk@example.test"),
+        ("m-r9-01-picblk", "alice-picblk@example.test"),
+    ];
+    for (mid, addr) in cases {
+        store.ingest(acct, mid, signed_msg(mid, addr), &[]).unwrap();
+    }
+
+    let cached_av = |addr: &str| {
+        ResolvedAvatar::with_photo(
+            AvatarSource::DirectoryPhoto,
+            decode_photo(&dir_png).unwrap(),
+            "Alice",
+            addr,
+        )
+    };
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+
+    // Save reply drafts while every source is clean Signed (so saved avatarProvenance says allowed).
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts.clone(), vec![], (0, 0), &ui).unwrap();
+    let mut draft_ids = Vec::new();
+    for (mid, addr) in cases {
+        let idx = entries.iter().position(|e| e.id == mid).unwrap();
+        let rec = store.record(acct, "Mail", mid).unwrap();
+        w.detail_arrived(u64::MAX, idx, rec, &ui).unwrap();
+        let _ = w.command("Reply", &ui).unwrap();
+        let draft_job = w.submit("Save draft", &ui).unwrap().expect("draft job");
+        let saved = crate::jobs::execute(&store, acct, draft_job).unwrap();
+        let did = saved["id"].as_str().unwrap().to_owned();
+        let drec = store.record(acct, "drafts", &did).unwrap();
+        assert_eq!(
+            drec["avatarProvenance"]["source"]["policy"]["authorship"].as_str(),
+            Some("signed"),
+            "R9-1: precondition failed — draft for {mid} must save Signed provenance"
+        );
+        w.close_form(&ui);
+        draft_ids.push((mid, addr, did));
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    queries.lock().unwrap().clear();
+
+    // Now downgrade all 4 source messages in Store (replacing existing Mail records):
+    // 1) PathOnly (dkim=none, spf=pass on relay)
+    let mut m_path = json!({
+        "folder": "inbox",
+        "subject": "Signed m-r9-01-path",
+        "from": {"emailAddress": {"name": "Alice", "address": "alice-path@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Hello"},
+        "internetMessageId": "<m-r9-01-path@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_path,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.delete_mail_record_for_test(acct, "m-r9-01-path").unwrap();
+    store.ingest(acct, "m-r9-01-path", m_path, &[]).unwrap();
+
+    // 2) ForeignTenant (cross-tenant relay)
+    let mut m_ft = json!({
+        "folder": "inbox",
+        "subject": "Signed m-r9-01-ft",
+        "from": {"emailAddress": {"name": "Alice", "address": "alice-ft@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Hello"},
+        "internetMessageId": "<m-r9-01-ft@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_ft,
+        [
+            (
+                "Authentication-Results",
+                "outlook.com; spf=pass smtp.mailfrom=other.test; dkim=none",
+            ),
+            ("X-OriginatorOrg", "other-tenant.onmicrosoft.com"),
+        ],
+    );
+    store.delete_mail_record_for_test(acct, "m-r9-01-ft").unwrap();
+    store.ingest(acct, "m-r9-01-ft", m_ft, &[]).unwrap();
+
+    // 3) Unknown (no policyEvidenceVersion / un-enriched)
+    store.delete_mail_record_for_test(acct, "m-r9-01-unk").unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r9-01-unk",
+            json!({
+                "folder": "inbox",
+                "subject": "Signed m-r9-01-unk",
+                "from": {"emailAddress": {"name": "Alice", "address": "alice-unk@example.test"}},
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "Hello"},
+                "internetMessageId": "<m-r9-01-unk@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    // 4) Picture-blocked (explicit "Block pictures" persisted in Store)
+    store
+        .picture_permission(acct, "alice-picblk@example.test", Some(false))
+        .unwrap();
+
+    // Pre-seed Workspace UI cache on LIVE workspace to prove cached photos are also blocked.
+    for &(_, addr, _) in &draft_ids {
+        w.apply_avatar(acct, addr, cached_av(addr), &ui);
+    }
+
+    // (A) LIVE workspace reopen: all 4 downgraded sources MUST deny (0 lookups, 0 cached photos).
+    w.section = "Drafts".into();
+    for &(mid, addr, ref did) in &draft_ids {
+        let drec = store.record(acct, "drafts", did).unwrap();
+        w.present(
+            vec![crate::store::Entry {
+                id: did.clone(),
+                title: format!("Re: Signed {mid}"),
+                subtitle: addr.into(),
+                ..Default::default()
+            }],
+            accounts.clone(),
+            vec![],
+            (0, 0),
+            &ui,
+        )
+        .unwrap();
+        w.detail_arrived(u64::MAX, 0, drec, &ui).unwrap();
+        let _ = w.command("Edit", &ui).unwrap();
+        assert!(
+            ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+            "R9-1 (live): downgraded source {mid} ({addr}) must NOT display cached photo on draft reopen"
+        );
+        assert!(loader.wait_idle(Duration::from_secs(5)));
+        w.close_form(&ui);
+    }
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R9-1 (live): reopening drafts after source downgrade must make ZERO lookups; got {:?}",
+        *queries.lock().unwrap()
+    );
+
+    // (B) FRESH workspace simulating restart (empty `message_verdicts`!):
+    //     all 4 downgraded sources MUST still deny (0 lookups, 0 cached photos).
+    let ui_fresh = crate::Desktop::new().unwrap();
+    let mut w_fresh =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader_fresh = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w_fresh.set_avatars(loader_fresh.clone(), true, &ui_fresh);
+    for &(_, addr, _) in &draft_ids {
+        w_fresh.apply_avatar(acct, addr, cached_av(addr), &ui_fresh);
+    }
+    w_fresh.section = "Drafts".into();
+    for &(mid, addr, ref did) in &draft_ids {
+        let drec = store.record(acct, "drafts", did).unwrap();
+        w_fresh
+            .present(
+                vec![crate::store::Entry {
+                    id: did.clone(),
+                    title: format!("Re: Signed {mid}"),
+                    subtitle: addr.into(),
+                    ..Default::default()
+                }],
+                accounts.clone(),
+                vec![],
+                (0, 0),
+                &ui_fresh,
+            )
+            .unwrap();
+        w_fresh.detail_arrived(u64::MAX, 0, drec, &ui_fresh).unwrap();
+        let _ = w_fresh.command("Edit", &ui_fresh).unwrap();
+        assert!(
+            ui_fresh.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+            "R9-1 (restart): downgraded source {mid} ({addr}) must NOT display cached photo after restart"
+        );
+        assert!(loader_fresh.wait_idle(Duration::from_secs(5)));
+        w_fresh.close_form(&ui_fresh);
+    }
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R9-1 (restart): reopening drafts after restart must make ZERO lookups; got {:?}",
+        *queries.lock().unwrap()
+    );
+}
+
+/// Round-9 #2 (P2): Autocomplete keys (Up, Down, Enter, Escape) are ONLY captured when a
+/// recipient field (`To`/`Cc`/`Bcc`) has focus (`recipient-focused == true`). Leaving To
+/// for the Message body or Subject dismisses suggestions, invalidates pending queries,
+/// lets Enter insert a newline in the body without picking a recipient, and lets Up/Down
+/// pass through to Subject.
+#[test]
+fn r9_02_autocomplete_keys_not_captured_outside_recipient_fields() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{Key, PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, Model,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    ensure_headless_slint();
+    let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r9-02";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    crate::i18n::apply_ui_lang(&ui);
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
+
+    let ws = Rc::new(RefCell::new(
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap(),
+    ));
+    let ac_worker = Arc::new(AutocompleteWorker::new(
+        store.clone(),
+        Duration::from_secs(60),
+        |_, _, _, _, _| {},
+    ));
+    let pick_count = Arc::new(AtomicUsize::new(0));
+    ui.on_change_field({
+        let ws = ws.clone();
+        let weak = ui.as_weak();
+        let worker = ac_worker.clone();
+        move |i, v| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some((a, q)) = ws.borrow_mut().handle_compose_field_change(i.max(0) as usize, v, &ui) {
+                worker.submit(a, i, q);
+            } else {
+                worker.clear();
+            }
+        }
+    });
+    ui.on_pick_autocomplete({
+        let ws = ws.clone();
+        let weak = ui.as_weak();
+        let pc = pick_count.clone();
+        move |fi, addr| {
+            pc.fetch_add(1, Ordering::SeqCst);
+            if let Some(ui) = weak.upgrade() {
+                ws.borrow_mut().pick_autocomplete(fi.max(0) as usize, &addr, &ui);
+            }
+        }
+    });
+    ui.on_dismiss_autocomplete({
+        let ws = ws.clone();
+        let weak = ui.as_weak();
+        let worker = ac_worker.clone();
+        move || {
+            worker.clear();
+            if let Some(ui) = weak.upgrade() {
+                ws.borrow_mut().set_autocomplete(-1, vec![], &ui);
+            }
+        }
+    });
+
+    let _ = ws.borrow_mut().command("Compose", &ui).unwrap();
+    ui.set_form_height(820.0);
+
+    let sugs = vec![
+        ("Alice One".to_owned(), "alice@example.test".to_owned()),
+        ("Bob Two".to_owned(), "bob@example.test".to_owned()),
+        ("Carol Three".to_owned(), "carol@example.test".to_owned()),
+    ];
+    let click_label = |label: &str, near_top: bool| {
+        let mut controls: Vec<_> = ElementHandle::find_by_accessible_label(&ui, label)
+            .map(|e| (e.absolute_position(), e.size()))
+            .collect();
+        controls.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let (pos, sz) = controls.last().copied().unwrap_or_else(|| panic!("missing {label:?}"));
+        let y = if near_top { pos.y + 12.0 } else { pos.y + sz.height / 2.0 };
+        let pt = LogicalPosition::new(pos.x + sz.width / 2.0, y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pt,
+            button: PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pt,
+            button: PointerEventButton::Left,
+        });
+    };
+    let send_key = |k: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+    };
+    let type_str = |s: &str| {
+        for ch in s.chars() {
+            let t: slint::SharedString = ch.to_string().into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+        }
+    };
+
+    // 1. Focus To, type "col", open suggestions, then focus Message body and press Return.
+    click_label("To", false);
+    assert!(ui.get_recipient_focused());
+    type_str("col");
+    let gen_before_blur = ac_worker.current_gen();
+    ws.borrow_mut().set_autocomplete(0, sugs.clone(), &ui);
+    assert_eq!(ui.get_autocomplete_field(), 0);
+
+    click_label("Message body", true);
+    assert!(
+        !ui.get_recipient_focused(),
+        "R9-2: focusing Message body must clear recipient-focused"
+    );
+    assert_eq!(
+        ui.get_autocomplete_field(),
+        -1,
+        "R9-2: focusing Message body must dismiss open suggestions"
+    );
+    assert!(
+        ac_worker.current_gen() > gen_before_blur,
+        "R9-2: leaving To must invalidate pending autocomplete queries"
+    );
+
+    // Even if suggestions were open while body is focused, Return must NOT pick and MUST insert '\n'.
+    ws.borrow_mut().set_autocomplete(0, sugs.clone(), &ui);
+    type_str("Hello");
+    send_key(Key::Return);
+    type_str("World");
+    assert_eq!(
+        pick_count.load(Ordering::SeqCst),
+        0,
+        "R9-2: pressing Return in Message body must NOT pick a recipient"
+    );
+    assert_eq!(
+        ui.get_editor_body().as_str(),
+        "Hello\nWorld",
+        "R9-2: Message body must receive the newline from Return"
+    );
+    assert_eq!(
+        ui.get_fields().row_data(0).unwrap().value.as_str(),
+        "",
+        "R9-2: To field model must remain unpicked (no half-typed recipient replaced)"
+    );
+
+    // 2. Repeat for Subject: focus To, open suggestions, focus Subject -> Up/Down/Return not captured,
+    //    and typing into Subject (idx == 3) dismisses suggestions and invalidates pending worker.
+    click_label("To", false);
+    assert!(ui.get_recipient_focused());
+    ws.borrow_mut().set_autocomplete(0, sugs.clone(), &ui);
+    let gen_before_subj = ac_worker.current_gen();
+
+    click_label("Subject", false);
+    assert!(!ui.get_recipient_focused());
+    assert_eq!(ui.get_autocomplete_field(), -1);
+    assert!(ac_worker.current_gen() > gen_before_subj);
+
+    // Force suggestions open while Subject has focus: Up/Down must NOT move autocomplete_index,
+    // and editing Subject (on_change_field idx == 3) must dismiss suggestions and bump worker gen.
+    ws.borrow_mut().set_autocomplete(0, sugs, &ui);
+    assert_eq!(ui.get_autocomplete_index(), 0);
+    send_key(Key::DownArrow);
+    send_key(Key::UpArrow);
+    assert_eq!(
+        ui.get_autocomplete_index(),
+        0,
+        "R9-2: Up/Down in Subject must NOT move the autocomplete highlight"
+    );
+    let gen_before_subj_edit = ac_worker.current_gen();
+    type_str("Hi");
+    assert_eq!(
+        ui.get_autocomplete_field(),
+        -1,
+        "R9-2: editing Subject (idx >= 3) must dismiss suggestions"
+    );
+    assert!(
+        ac_worker.current_gen() > gen_before_subj_edit,
+        "R9-2: editing Subject (idx >= 3) must invalidate pending autocomplete queries"
+    );
+    assert_eq!(pick_count.load(Ordering::SeqCst), 0);
+}
+
+/// Round-9 #3 (P2): Changing the recipient query clears the autocomplete highlight and hides
+/// stale rows immediately so an old highlighted suggestion (e.g. 3rd row) cannot remain active
+/// or be picked while delayed results for the new query are still in flight.
+#[test]
+fn r9_03_query_change_clears_highlight_and_hides_stale_rows_until_delayed_results() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{Key, PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, Model,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    ensure_headless_slint();
+    let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r9-03";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    crate::i18n::apply_ui_lang(&ui);
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 900.0));
+
+    let ws = Rc::new(RefCell::new(
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap(),
+    ));
+    let pending_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    ui.on_change_field({
+        let ws = ws.clone();
+        let weak = ui.as_weak();
+        let pq = pending_queries.clone();
+        move |i, v| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some((_, q)) = ws.borrow_mut().handle_compose_field_change(i.max(0) as usize, v, &ui) {
+                pq.lock().unwrap().push(q);
+            }
+        }
+    });
+    ui.on_pick_autocomplete({
+        let ws = ws.clone();
+        let weak = ui.as_weak();
+        move |fi, addr| {
+            if let Some(ui) = weak.upgrade() {
+                ws.borrow_mut().pick_autocomplete(fi.max(0) as usize, &addr, &ui);
+            }
+        }
+    });
+    ui.on_dismiss_autocomplete({
+        let ws = ws.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ws.borrow_mut().set_autocomplete(-1, vec![], &ui);
+            }
+        }
+    });
+
+    let _ = ws.borrow_mut().command("Compose", &ui).unwrap();
+
+    let mut to_controls: Vec<_> = ElementHandle::find_by_accessible_label(&ui, "To")
+        .map(|e| (e.absolute_position(), e.size()))
+        .collect();
+    to_controls.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    let (pos, sz) = to_controls.last().copied().expect("To LineEdit");
+    let pt = LogicalPosition::new(pos.x + sz.width / 2.0, pos.y + sz.height / 2.0);
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: pt,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: pt,
+        button: PointerEventButton::Left,
+    });
+
+    let send_key = |k: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+    };
+    let type_str = |s: &str| {
+        for ch in s.chars() {
+            let t: slint::SharedString = ch.to_string().into();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+        }
+    };
+
+    type_str("col");
+    ws.borrow_mut().set_autocomplete(
+        0,
+        vec![
+            ("Alice One".into(), "alice@example.test".into()),
+            ("Bob Two".into(), "bob@example.test".into()),
+            ("Carol Three".into(), "carol@example.test".into()),
+        ],
+        &ui,
+    );
+    // Arrow to the 3rd suggestion (index 2 = Carol).
+    send_key(Key::DownArrow);
+    send_key(Key::DownArrow);
+    assert_eq!(ui.get_autocomplete_index(), 2);
+
+    // Type 'e' -> query changes to "cole" while new results are delayed.
+    type_str("e");
+    assert_eq!(pending_queries.lock().unwrap().last().map(String::as_str), Some("cole"));
+    assert_eq!(
+        ui.get_autocomplete_index(),
+        -1,
+        "R9-3: highlight must clear immediately on query change"
+    );
+    assert_eq!(
+        ui.get_autocomplete_field(),
+        -1,
+        "R9-3: stale suggestion popup must hide while delayed results are pending"
+    );
+    assert_eq!(ui.get_autocomplete_items().row_count(), 0);
+
+    // Pressing Return during the delay MUST NOT pick Carol!
+    send_key(Key::Return);
+    assert_eq!(
+        ui.get_to_chips().row_count(),
+        0,
+        "R9-3: pressing Return before delayed results arrive must NOT pick stale Carol"
+    );
+
+    // Deliver delayed results for "cole": highlight resets to 0 and Return picks Cole.
+    ws.borrow_mut()
+        .set_autocomplete(0, vec![("Cole Four".into(), "cole@example.test".into())], &ui);
+    assert_eq!(ui.get_autocomplete_index(), 0);
+    send_key(Key::Return);
+    assert_eq!(
+        ui.get_fields().row_data(0).unwrap().value.as_str(),
+        "cole@example.test",
+        "R9-3: Return after delayed results arrive must pick Cole (new index 0)"
+    );
+}
+
+/// Round-9 #4 (P2): When all 4 global enrichment worker slots are saturated by slow requests,
+/// opening a 5th message queues its latest valid generation and launches it automatically
+/// as soon as a slot frees up so the current message still settles and loads its photo.
+#[test]
+fn r9_04_enrichment_saturation_retries_current_generation_when_slot_frees() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [45, 165, 115]);
+    let png_clone = dir_png.clone();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let g = gate.clone();
+    let slow_arrived = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let arr = slow_arrived.clone();
+    let m5_hits = Arc::new(AtomicUsize::new(0));
+    let m5h = m5_hits.clone();
+
+    let server = MockServer::start(move |method, path, _| {
+        if path.starts_with("/v1.0/me/messages/r-r9-sat-") {
+            if path == "/v1.0/me/messages/r-r9-sat-5" {
+                m5h.fetch_add(1, Ordering::SeqCst);
+            } else {
+                {
+                    let (lk, cv) = &*arr;
+                    *lk.lock().unwrap() += 1;
+                    cv.notify_all();
+                }
+                let (lk, cv) = &*g;
+                let guard = lk.lock().unwrap();
+                let _ = cv.wait_timeout_while(guard, Duration::from_secs(10), |open| !*open);
+            }
+            return BinaryReply::json_ok(json!({
+                "id": path.rsplit('/').next().unwrap_or("r-r9-sat-5"),
+                "internetMessageHeaders": [
+                    {
+                        "name": "Authentication-Results",
+                        "value": "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test"
+                    }
+                ]
+            }));
+        }
+        if path == "/v1.0/users" {
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r9-sat-5"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r9-sat-5/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", png_clone.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let (settle_rx, _sink_guard) =
+        crate::pictures::install_policy_settlement_sink_for_test(&store);
+    let acct = "r9-04";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    for i in 1..=5 {
+        store
+            .ingest(
+                acct,
+                &format!("m-r9-sat-{i}"),
+                json!({
+                    "folder": "inbox",
+                    "remote": format!("r-r9-sat-{i}"),
+                    "subject": format!("Sat {i}"),
+                    "from": {"emailAddress": {"name": format!("User {i}"), "address": format!("user{i}@example.test")}},
+                    "receivedDateTime": format!("2026-06-12T10:0{i}:00Z"),
+                    "body": {"content": "Slow headers"},
+                    "internetMessageId": format!("<m-r9-sat-{i}@example.test>")
+                }),
+                &[],
+            )
+            .unwrap();
+    }
+
+    let delivered: Arc<Mutex<Vec<(String, String, ResolvedAvatar, i64, u64, u64, u64, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let del = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new_stamped(
+        store.clone(),
+        true,
+        move |a, addr, av, ts, g, pv, pr, evict| {
+            del.lock().unwrap().push((a, addr, av, ts, g, pv, pr, evict));
+        },
+    ));
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    // 1. Saturate all 4 global slots with slow messages 1..=4.
+    for i in 1..=4 {
+        let mid = format!("m-r9-sat-{i}");
+        let idx = entries.iter().position(|e| e.id == mid).unwrap();
+        let rec = store.record(acct, "Mail", &mid).unwrap();
+        w.pick(idx, &ui).unwrap();
+        w.detail_arrived(u64::MAX, idx, rec, &ui).unwrap();
+    }
+    {
+        let (lk, cv) = &*slow_arrived;
+        let guard = lk.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n < 4)
+            .unwrap();
+        assert_eq!(*guard, 4, "R9-4: expected all 4 slow workers to saturate global slots");
+    }
+
+    // 2. Open message 5 while all 4 slots are saturated: it must queue (not bypass the 4-slot cap).
+    let idx5 = entries.iter().position(|e| e.id == "m-r9-sat-5").unwrap();
+    let rec5 = store.record(acct, "Mail", "m-r9-sat-5").unwrap();
+    w.pick(idx5, &ui).unwrap();
+    w.detail_arrived(u64::MAX, idx5, rec5, &ui).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        m5_hits.load(Ordering::SeqCst),
+        0,
+        "R9-4: message 5 must stay queued while all 4 slots are held"
+    );
+
+    // 3. Release the 4 slow slots: queued message 5 MUST launch automatically, settle, and show photo!
+    {
+        let (lk, cv) = &*gate;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let settle = settle_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("R9-4: queued message 5 must run and deliver settlement once a slot frees up");
+    settle(&mut w, &ui);
+    assert_eq!(m5_hits.load(Ordering::SeqCst), 1);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    for (a, addr, av, ts, g, pv, pr, evict) in std::mem::take(&mut *delivered.lock().unwrap()) {
+        w.apply_avatar_stamped(&a, &addr, av, ts, g, pv, pr, evict, &ui);
+    }
+    assert!(
+        ui.get_reading_has_avatar_photo(),
+        "R9-4: current message 5 must settle and display its DirectoryPhoto after saturation clears"
+    );
+}
+
+/// Round-9 #5 (P3): Replying from your own Sent or Drafts folder (where own mail has no auth
+/// headers and therefore `AuthorshipVerdict::Unknown`) skips the source floor in BOTH chip and
+/// autocomplete policies so colleagues' photos are still shown, while blocked senders stay denied.
+#[test]
+fn r9_05_replying_from_own_sent_or_drafts_shows_colleague_photos() {
+    use slint::Model;
+    ensure_headless_slint();
+
+    let dir_png = solid_png(64, 64, [20, 140, 195]);
+    let server_png = dir_png.clone();
+    let server = MockServer::start(move |method, path, _| {
+        if path == "/v1.0/users" {
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r9-05"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r9-05/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", server_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r9-05";
+    let mut cfg = r4_work_outlook_cfg(acct, &server.url);
+    cfg["folders"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "drafts", "name": "Drafts", "role": "drafts"}));
+    store.save_config(acct, &cfg).unwrap();
+
+    // Own Sent & Drafts messages with NO auth headers (so record_authorship == Unknown).
+    store
+        .ingest(
+            acct,
+            "m-r9-05-sent",
+            json!({
+                "folder": "sentitems",
+                "subject": "Weekly sync",
+                "from": {"emailAddress": {"name": "Me", "address": "me@example.test"}},
+                "toRecipients": [
+                    {"emailAddress": {"name": "Alice", "address": "alice@example.test"}}
+                ],
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "See you at 2"},
+                "internetMessageId": "<m-r9-05-sent@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r9-05-draft",
+            json!({
+                "folder": "drafts",
+                "subject": "Draft note",
+                "from": {"emailAddress": {"name": "Me", "address": "me@example.test"}},
+                "toRecipients": [
+                    {"emailAddress": {"name": "Alice", "address": "alice@example.test"}}
+                ],
+                "receivedDateTime": "2026-06-12T10:05:00Z",
+                "body": {"content": "Draft body"},
+                "internetMessageId": "<m-r9-05-draft@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let delivered: Arc<Mutex<Vec<(String, String, ResolvedAvatar, i64, u64, u64, u64, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let del = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new_stamped(
+        store.clone(),
+        true,
+        move |a, addr, av, ts, g, pv, pr, evict| {
+            del.lock().unwrap().push((a, addr, av, ts, g, pv, pr, evict));
+        },
+    ));
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    let sent_entries = store
+        .mail(acct, "sentitems", "", 0, false, false, &|| false)
+        .unwrap();
+    w.present(sent_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
+    let rec = store.record(acct, "Mail", "m-r9-05-sent").unwrap();
+    w.detail_arrived(u64::MAX, 0, rec, &ui).unwrap();
+
+    // Reply all from Sent -> Alice is prefilled in To; her photo MUST load (chip AND autocomplete).
+    let _ = w.command("Reply all", &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    for (a, addr, av, ts, g, pv, pr, evict) in std::mem::take(&mut *delivered.lock().unwrap()) {
+        w.apply_avatar_stamped(&a, &addr, av, ts, g, pv, pr, evict, &ui);
+    }
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| c.has_avatar_photo),
+        "R9-5: replying from own Sent folder must NOT hide colleague Alice's chip photo"
+    );
+
+    w.set_autocomplete(
+        0,
+        vec![("Alice".into(), "alice@example.test".into())],
+        &ui,
+    );
+    assert!(
+        ui.get_autocomplete_items()
+            .row_data(0)
+            .is_some_and(|s| s.has_avatar_photo),
+        "R9-5: autocomplete while replying from own Sent folder must NOT hide colleague Alice's photo"
+    );
+    w.close_form(&ui);
+
+    // Repeat for Drafts folder -> colleague Alice's photo MUST also remain allowed.
+    let draft_entries = store
+        .mail(acct, "drafts", "", 0, false, false, &|| false)
+        .unwrap();
+    w.present(draft_entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec_draft = store.record(acct, "Mail", "m-r9-05-draft").unwrap();
+    w.detail_arrived(u64::MAX, 0, rec_draft, &ui).unwrap();
+    let _ = w.command("Reply all", &ui).unwrap();
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| c.has_avatar_photo),
+        "R9-5: replying from own Drafts folder must NOT hide colleague Alice's chip photo"
+    );
+}
+
+/// Round-9 #6 (P3): `normalize_email` strips bidi controls and invisible format characters
+/// and performs full Unicode lowercasing. Retyping a non-ASCII-case unsigned address and
+/// retyping a bidi-wrapped Forward sender both stay denied (0 lookups and 0 cached photos).
+#[test]
+fn r9_06_normalize_email_non_ascii_case_and_bidi_forward_sender_stay_denied() {
+    use slint::Model;
+    ensure_headless_slint();
+
+    // Unit assertions for `normalize_email`.
+    assert_eq!(
+        normalize_email("\u{202E}Alice@Example.Test\u{202C}"),
+        "alice@example.test"
+    );
+    assert_eq!(
+        normalize_email("\u{2066}<\u{200F}ÄLICE\u{200B}@EXAMPLE.TEST\u{200E}>\u{2069}"),
+        "älice@example.test"
+    );
+    assert_eq!(normalize_email("ΜÜLLER@EXAMPLE.TEST"), "μüller@example.test");
+
+    let dir_png = solid_png(64, 64, [185, 70, 50]);
+    let server_png = dir_png.clone();
+    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let qs = queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            qs.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-r9-06"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-r9-06/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", server_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r9-06";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // 1. Unsigned message with non-ASCII uppercase address ("ÄLICE@example.test").
+    let mut m_case = json!({
+        "folder": "inbox",
+        "subject": "Unicode case test",
+        "from": {"emailAddress": {"name": "Älice", "address": "ÄLICE@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-r9-06-case@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_case,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r9-06-case", m_case, &[]).unwrap();
+
+    // 2. Unsigned message with bidi-wrapped sender for Forward ("\u{202E}bob@example.test\u{202C}").
+    let mut m_bidi = json!({
+        "folder": "inbox",
+        "subject": "Bidi forward test",
+        "from": {"emailAddress": {"name": "Bob", "address": "\u{202E}bob@example.test\u{202C}"}},
+        "receivedDateTime": "2026-06-12T10:05:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-r9-06-bidi@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_bidi,
+        [(
+            "Authentication-Results",
+            "outlook.com; spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r9-06-bidi", m_bidi, &[]).unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w =
+        crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+    let cached_av = |name: &str, addr: &str| {
+        ResolvedAvatar::with_photo(
+            AvatarSource::DirectoryPhoto,
+            decode_photo(&dir_png).unwrap(),
+            name,
+            addr,
+        )
+    };
+    w.apply_avatar(acct, "älice@example.test", cached_av("Älice", "älice@example.test"), &ui);
+    w.apply_avatar(acct, "bob@example.test", cached_av("Bob", "bob@example.test"), &ui);
+
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    // (a) Reply to "ÄLICE@example.test", delete chip, and retype lowercase "älice@example.test".
+    let idx_case = entries.iter().position(|e| e.id == "m-r9-06-case").unwrap();
+    let rec_case = store.record(acct, "Mail", "m-r9-06-case").unwrap();
+    w.detail_arrived(u64::MAX, idx_case, rec_case, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    w.edit_field(0, "".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.edit_field(0, "älice@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R9-6: retyped non-ASCII-case unsigned address 'älice@example.test' must stay denied"
+    );
+    w.close_form(&ui);
+
+    // (b) Forward bidi-wrapped "\u{202E}bob@example.test\u{202C}", then type clean "bob@example.test".
+    let idx_bidi = entries.iter().position(|e| e.id == "m-r9-06-bidi").unwrap();
+    let rec_bidi = store.record(acct, "Mail", "m-r9-06-bidi").unwrap();
+    w.detail_arrived(u64::MAX, idx_bidi, rec_bidi, &ui).unwrap();
+    let _ = w.command("Forward", &ui).unwrap();
+    w.edit_field(0, "bob@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(
+        ui.get_to_chips().row_data(0).is_some_and(|c| !c.has_avatar_photo),
+        "R9-6: bidi-wrapped forward sender retyped as clean 'bob@example.test' must stay denied"
+    );
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "R9-6: non-ASCII-case and bidi-wrapped denied senders must make ZERO lookups; got {:?}",
+        *queries.lock().unwrap()
+    );
 }

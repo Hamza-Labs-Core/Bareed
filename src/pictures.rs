@@ -4009,9 +4009,100 @@ pub(crate) fn install_policy_settlement_sink_for_test(
     (rx, PolicySettlementSinkGuard { store_ptr })
 }
 
-/// Starts the fetch and reports whether it started. `held` is the warning a
-/// first look found and is holding back for these headers; it is shown if
-/// they do not arrive within [`EVIDENCE_HOLD`] or cannot be fetched.
+struct PolicyFetchJob {
+    store: Arc<Store>,
+    ui: slint::Weak<Desktop>,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    picture_epoch: Arc<AtomicU64>,
+    picture_generation: u64,
+    provider: ReceivingProvider,
+    account: String,
+    id: String,
+    sender: String,
+    folder_role: String,
+    picture_html: String,
+    check_html: String,
+    files: Value,
+    has_one_time_grant: bool,
+    tightened: Arc<std::sync::atomic::AtomicBool>,
+    held: Option<WarningDetail>,
+}
+
+type PolicyInflightKey = (usize, String, String, u64);
+
+#[derive(Default)]
+struct PolicyFetchState {
+    active: usize,
+    inflight: std::collections::HashSet<PolicyInflightKey>,
+    /// Latest queued job per `store_ptr` while all 4 global worker slots are saturated.
+    pending: std::collections::HashMap<usize, PolicyFetchJob>,
+}
+
+static POLICY_FETCH_POOL: std::sync::LazyLock<Mutex<PolicyFetchState>> =
+    std::sync::LazyLock::new(|| Mutex::new(PolicyFetchState::default()));
+
+struct PolicySlot {
+    key: PolicyInflightKey,
+    started: bool,
+}
+
+impl Drop for PolicySlot {
+    fn drop(&mut self) {
+        let next = {
+            let mut pool = POLICY_FETCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.inflight.remove(&self.key);
+            pool.active = pool.active.saturating_sub(1);
+            if self.started && pool.active < 4 {
+                let stale_or_dup: Vec<usize> = pool
+                    .pending
+                    .iter()
+                    .filter(|(&sp, j)| {
+                        j.epoch.load(Ordering::Acquire) != j.generation
+                            || pool.inflight.contains(&(
+                                sp,
+                                j.account.clone(),
+                                j.id.clone(),
+                                j.generation,
+                            ))
+                    })
+                    .map(|(&sp, _)| sp)
+                    .collect();
+                for sp in stale_or_dup {
+                    pool.pending.remove(&sp);
+                }
+                let next_store = if pool.pending.contains_key(&self.key.0) {
+                    Some(self.key.0)
+                } else {
+                    pool.pending.keys().next().copied()
+                };
+                next_store.and_then(|sp| {
+                    let job = pool.pending.remove(&sp)?;
+                    let key = (sp, job.account.clone(), job.id.clone(), job.generation);
+                    pool.active += 1;
+                    pool.inflight.insert(key.clone());
+                    Some((job, key))
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((job, key)) = next {
+            let _ = launch_policy_fetch_job(
+                job,
+                PolicySlot {
+                    key,
+                    started: false,
+                },
+            );
+        }
+    }
+}
+
+/// Starts the fetch (or queues the latest valid generation if all 4 worker slots are saturated)
+/// and reports whether it started or was queued. `held` is the warning a first look found and
+/// is holding back for these headers; it is shown if they do not arrive within [`EVIDENCE_HOLD`]
+/// or cannot be fetched.
 #[allow(clippy::too_many_arguments)]
 fn spawn_policy_headers_fetch(
     store: Arc<Store>,
@@ -4032,44 +4123,92 @@ fn spawn_policy_headers_fetch(
     tightened: Arc<std::sync::atomic::AtomicBool>,
     held: Option<WarningDetail>,
 ) -> bool {
-    static POLICY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static POLICY_INFLIGHT: std::sync::LazyLock<
-        Mutex<std::collections::HashSet<(usize, String, String, u64)>>,
-    > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
-    struct Slot {
-        key: (usize, String, String, u64),
-    }
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            POLICY_INFLIGHT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.key);
-            POLICY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
     if epoch.load(Ordering::Acquire) != generation {
         return false;
     }
     let store_ptr = Arc::as_ptr(&store) as usize;
     let inflight_key = (store_ptr, account.clone(), id.clone(), generation);
+    let job = PolicyFetchJob {
+        store,
+        ui,
+        epoch,
+        generation,
+        picture_epoch,
+        picture_generation,
+        provider,
+        account,
+        id,
+        sender,
+        folder_role,
+        picture_html,
+        check_html,
+        files,
+        has_one_time_grant,
+        tightened,
+        held,
+    };
     {
-        let mut inflight = POLICY_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if inflight.contains(&inflight_key) {
+        let mut pool = POLICY_FETCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.inflight.contains(&inflight_key) {
             return false;
         }
-        if POLICY_ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4).then_some(n + 1))
-            .is_err()
-        {
-            return false;
+        if pool.active < 4 {
+            pool.active += 1;
+            pool.inflight.insert(inflight_key.clone());
+            if pool.pending.get(&store_ptr).is_some_and(|p| {
+                p.epoch.load(Ordering::Acquire) != p.generation || p.generation <= generation
+            }) {
+                pool.pending.remove(&store_ptr);
+            }
+        } else {
+            // Saturated: queue the latest valid generation for this store so it starts
+            // automatically when any active slot frees up.
+            pool.pending
+                .retain(|_, j| j.epoch.load(Ordering::Acquire) == j.generation);
+            pool.pending.insert(store_ptr, job);
+            return true;
         }
-        inflight.insert(inflight_key.clone());
     }
-    let slot = Slot { key: inflight_key };
-    std::thread::Builder::new().spawn(move || {
-        let _slot = slot;
-        let settle_ui = ui.clone();
+    launch_policy_fetch_job(
+        job,
+        PolicySlot {
+            key: inflight_key,
+            started: false,
+        },
+    )
+}
+
+fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut slot = slot;
+            slot.started = true;
+            let _slot = slot;
+            let PolicyFetchJob {
+                store,
+                ui,
+                epoch,
+                generation,
+                picture_epoch,
+                picture_generation,
+                provider,
+                account,
+                id,
+                sender,
+                folder_role,
+                picture_html,
+                check_html,
+                files,
+                has_one_time_grant,
+                tightened,
+                held,
+            } = job;
+            if epoch.load(Ordering::Acquire) != generation {
+                return;
+            }
+            #[cfg(test)]
+            let store_ptr = Arc::as_ptr(&store) as usize;
+            let settle_ui = ui.clone();
         let dispatch_settlement =
             move |settle: Box<dyn FnOnce(&mut crate::workspace::Workspace, &Desktop) + Send>| {
                 #[cfg(test)]

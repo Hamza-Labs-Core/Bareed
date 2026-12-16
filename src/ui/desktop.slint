@@ -420,6 +420,8 @@ export component Desktop inherits Window {
     in property <[RecipientChip]> bcc-chips;
     in property <int> autocomplete-field: -1;
     in-out property <int> autocomplete-index: -1;
+    in-out property <bool> recipient-focused: false;
+    in-out property <int> focused-recipient-field: -1;
     in property <[AutocompleteItem]> autocomplete-items;
     callback remove-recipient(int, string);
     callback pick-autocomplete(int, string);
@@ -862,7 +864,7 @@ export component Desktop inherits Window {
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
+    changed form => { flyout = []; Tips.dismiss(); if (root.form != "New message") { root.recipient-focused = false; root.focused-recipient-field = -1; } if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -2553,7 +2555,7 @@ export component Desktop inherits Window {
     // that uses it first.
     if root.form!="" && !root.inspecting: FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         capture-key-pressed(e) => {
-            if (root.form == "New message" && root.autocomplete-field >= 0 && root.autocomplete-items.length > 0) {
+            if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
                 if (e.text == Key.DownArrow) {
                     root.autocomplete-index = root.autocomplete-index + 1 >= root.autocomplete-items.length
                         ? 0
@@ -2611,7 +2613,25 @@ export component Desktop inherits Window {
                                 field-index: 2;
                                 remove(fi, addr) => { root.remove-recipient(fi, addr); }
                             }
-                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{
+                                text:field.value;
+                                horizontal-alignment:field.secret ? left : Dir.start;
+                                accessible-label:field.label;
+                                input-type:field.secret?InputType.password:InputType.text;
+                                changed has-focus => {
+                                    if (root.form == "New message" && i < 3) {
+                                        if (self.has-focus) {
+                                            root.focused-recipient-field = i;
+                                            root.recipient-focused = true;
+                                        } else if (root.focused-recipient-field == i) {
+                                            root.focused-recipient-field = -1;
+                                            root.recipient-focused = false;
+                                            root.dismiss-autocomplete();
+                                        }
+                                    }
+                                }
+                                edited(s)=>{root.change-field(i,s);}
+                            }
                             if root.form == "New message" && root.autocomplete-field == i && root.autocomplete-items.length > 0: Rectangle {
                                 background: Colors.list;
                                 border-width: 1px;

@@ -1084,6 +1084,11 @@ impl Workspace {
             authorship,
         }
     }
+    fn policy_is_clean_own_mail(p: &avatar::AvatarPolicy) -> bool {
+        !p.suspicious
+            && p.pictures_allowed
+            && crate::pictures::is_own_mail_folder(&p.folder, &p.folder_role)
+    }
     fn autocomplete_avatar_policy(&self, addr: &str, avatar_eligible: bool) -> avatar::AvatarPolicy {
         let norm = avatar::normalize_email(addr);
         let blocked = norm.is_empty()
@@ -1099,12 +1104,18 @@ impl Workspace {
         }
         let mut policy = avatar::AvatarPolicy::trusted_surface();
         if let Some(ref src) = self.compose_source {
-            if !src.policy.allows_photo() && src.addresses.iter().any(|a| a == &norm) {
+            if !src.policy.allows_photo()
+                && !Self::policy_is_clean_own_mail(&src.policy)
+                && src.addresses.iter().any(|a| a == &norm)
+            {
                 policy = policy.merge_conservative(&src.policy);
             }
         }
         for ((_, a), pref) in &self.compose_prefilled_policies {
-            if a == &norm && !pref.policy.allows_photo() {
+            if a == &norm
+                && !pref.policy.allows_photo()
+                && !Self::policy_is_clean_own_mail(&pref.policy)
+            {
                 policy = policy.merge_conservative(&pref.policy);
             }
         }
@@ -1124,6 +1135,13 @@ impl Workspace {
         let is_own = crate::pictures::is_own_mail_folder(&folder, &role);
         let record_susp = self.record_is_suspicious(v) || v["suspicious"] == true;
         let record_auth = self.record_authorship(v);
+        let sender_addr = avatar::normalize_email(&val(v, "/from/emailAddress/address"));
+        let sender_picture_blocked = !sender_addr.is_empty()
+            && self
+                .avatars
+                .as_ref()
+                .and_then(|a| a.store().is_picture_blocked(acct, &sender_addr).ok())
+                .unwrap_or(false);
         let has_current_evidence = v["policyEvidenceVersion"].as_u64()
             == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
         let needs_enrichment = !is_junk
@@ -1143,7 +1161,7 @@ impl Workspace {
                 folder,
                 folder_role: role,
                 suspicious: susp,
-                pictures_allowed: va && !susp,
+                pictures_allowed: va && !susp && !sender_picture_blocked,
                 authorship: auth,
             }
         } else {
@@ -1163,7 +1181,7 @@ impl Workspace {
                 folder,
                 folder_role: role,
                 suspicious: susp,
-                pictures_allowed: verdict_known && !susp,
+                pictures_allowed: verdict_known && !susp && !sender_picture_blocked,
                 authorship: auth,
             }
         };
@@ -1305,10 +1323,19 @@ impl Workspace {
         let mut policy = self
             .compose_prefilled_policies
             .get(&(field_idx, norm.clone()))
-            .map(|pref| pref.policy.clone())
+            .map(|pref| {
+                if Self::policy_is_clean_own_mail(&pref.policy) {
+                    avatar::AvatarPolicy::trusted_surface()
+                } else {
+                    pref.policy.clone()
+                }
+            })
             .unwrap_or_else(avatar::AvatarPolicy::trusted_surface);
         if let Some(ref src) = self.compose_source {
-            if !src.policy.allows_photo() && src.addresses.iter().any(|a| a == &norm) {
+            if !src.policy.allows_photo()
+                && !Self::policy_is_clean_own_mail(&src.policy)
+                && src.addresses.iter().any(|a| a == &norm)
+            {
                 policy = policy.merge_conservative(&src.policy);
             }
         }
@@ -1428,16 +1455,53 @@ impl Workspace {
                     policy: avatar_policy_from_json(&s["policy"]),
                 })
             });
-            // Reconcile restored provenance if a newer verdict arrived while the draft was closed.
+            // Reconcile restored provenance against BOTH the current source record on disk
+            // (surviving restarts when `message_verdicts` is empty) and any live in-memory
+            // verdict, in BOTH directions (allowed -> denied AND pending -> clean Signed).
             if let Some(ref mut src) = source {
                 if src.account == acct {
-                    if let Some(&(vs, va, vauth)) = self.message_verdicts.get(&src.id) {
-                        let merged_susp =
-                            src.policy.suspicious || vs || vauth == avatar::AuthorshipVerdict::Failed;
+                    let current_rec = self
+                        .avatars
+                        .as_ref()
+                        .and_then(|a| a.store().record(&acct, "Mail", &src.id).ok());
+                    let live_policy = if let Some(ref rec) = current_rec {
+                        let norm_from =
+                            avatar::normalize_email(&val(rec, "/from/emailAddress/address"));
+                        if !norm_from.is_empty() && !src.addresses.contains(&norm_from) {
+                            src.addresses.push(norm_from);
+                        }
+                        Some(self.source_record_avatar_policy(&acct, &src.id, rec))
+                    } else if let Some(&(vs, va, vauth)) = self.message_verdicts.get(&src.id) {
+                        let susp = vs || vauth == avatar::AuthorshipVerdict::Failed;
+                        Some(avatar::AvatarPolicy {
+                            folder: src.policy.folder.clone(),
+                            folder_role: src.policy.folder_role.clone(),
+                            suspicious: susp,
+                            pictures_allowed: va && !susp,
+                            authorship: vauth,
+                        })
+                    } else {
+                        let any_pic_blocked = self.avatars.as_ref().is_some_and(|a| {
+                            src.addresses.iter().any(|addr| {
+                                a.store().is_picture_blocked(&acct, addr).unwrap_or(false)
+                            })
+                        });
+                        if any_pic_blocked {
+                            let mut tightened = src.policy.clone();
+                            tightened.pictures_allowed = false;
+                            Some(tightened)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(live_pol) = live_policy {
+                        let merged_susp = src.policy.suspicious
+                            || live_pol.suspicious
+                            || live_pol.authorship == avatar::AuthorshipVerdict::Failed;
                         if merged_susp {
+                            src.policy = src.policy.merge_conservative(&live_pol);
                             src.policy.suspicious = true;
                             src.policy.pictures_allowed = false;
-                            src.policy.authorship = vauth;
                             for a in &src.addresses {
                                 if !junk.contains(a) {
                                     junk.push(a.clone());
@@ -1451,15 +1515,36 @@ impl Workspace {
                                     }
                                 }
                             }
-                        } else if !src.policy.allows_photo()
-                            && !src.policy.suspicious
-                            && va
-                            && vauth == avatar::AuthorshipVerdict::Signed
-                        {
-                            src.policy.pictures_allowed = true;
-                            src.policy.authorship = vauth;
+                        } else if Self::policy_is_clean_own_mail(&live_pol) {
+                            if !src.policy.suspicious {
+                                src.policy = live_pol;
+                                for (_, pref) in &mut prefilled {
+                                    if pref.source_account == src.account
+                                        && pref.source_id == src.id
+                                        && !pref.policy.suspicious
+                                    {
+                                        pref.policy = src.policy.clone();
+                                    }
+                                }
+                            }
+                        } else if !live_pol.allows_photo() {
+                            // Source is no longer clean Signed (e.g. downgraded to PathOnly,
+                            // ForeignTenant, Unknown, or picture-blocked): tighten saved
+                            // provenance so stale "allowed" permission never survives restore.
+                            src.policy = src.policy.merge_conservative(&live_pol);
                             for (_, pref) in &mut prefilled {
                                 if pref.source_account == src.account && pref.source_id == src.id {
+                                    pref.policy = pref.policy.merge_conservative(&src.policy);
+                                }
+                            }
+                        } else if !src.policy.allows_photo() && !src.policy.suspicious {
+                            // Source was previously pending and has now settled as clean Signed.
+                            src.policy = live_pol;
+                            for (_, pref) in &mut prefilled {
+                                if pref.source_account == src.account
+                                    && pref.source_id == src.id
+                                    && !pref.policy.suspicious
+                                {
                                     pref.policy = src.policy.clone();
                                 }
                             }
@@ -2176,6 +2261,47 @@ impl Workspace {
         ui.set_autocomplete_items(model(rows));
         self.request_visible_avatars();
     }
+    /// Clears any open autocomplete highlight and rows immediately when the active query
+    /// changes so stale suggestions cannot stay highlighted or be accepted while new results
+    /// are in flight.
+    pub fn clear_stale_autocomplete_for_query(&mut self, field_idx: usize, query: &str, ui: &Desktop) {
+        let same_active = self.autocomplete_field == field_idx as i32
+            && self.autocomplete_query.to_lowercase() == query.to_lowercase();
+        if !same_active && (self.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0) {
+            self.set_autocomplete(-1, vec![], ui);
+        }
+    }
+    /// Shared production handler for `ui.on_change_field`: updates the field value, reconciles
+    /// compose recipient chips, immediately clears stale autocomplete rows on query changes,
+    /// dismisses autocomplete when editing non-recipient fields (`idx >= 3`), and returns
+    /// `Some((account, query))` when an asynchronous autocomplete lookup should be submitted.
+    pub fn handle_compose_field_change(
+        &mut self,
+        idx: usize,
+        value: SharedString,
+        ui: &Desktop,
+    ) -> Option<(String, String)> {
+        self.edit_field(idx, value, ui);
+        if ui.get_form() != "New message" {
+            return None;
+        }
+        if idx < 3 {
+            self.note_compose_recipient_edited(idx);
+            self.refresh_recipient_chips(ui);
+            if let Some(q) = self.compose_autocomplete_query(idx, ui) {
+                self.clear_stale_autocomplete_for_query(idx, &q, ui);
+                Some((self.current().id.clone(), q))
+            } else {
+                self.set_autocomplete(-1, vec![], ui);
+                None
+            }
+        } else {
+            if self.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0 {
+                self.set_autocomplete(-1, vec![], ui);
+            }
+            None
+        }
+    }
     /// Installs compose autocomplete suggestions with their avatars and queues photo fetches.
     pub fn set_autocomplete(&mut self, field: i32, items: Vec<(String, String)>, ui: &Desktop) {
         let with_elig = items.into_iter().map(|(n, a)| (n, a, true)).collect();
@@ -2226,7 +2352,7 @@ impl Workspace {
         if !self.autocomplete_query.is_empty() {
             let matches = active_query
                 .as_deref()
-                .is_some_and(|q| q.eq_ignore_ascii_case(&self.autocomplete_query));
+                .is_some_and(|q| q.to_lowercase() == self.autocomplete_query.to_lowercase());
             if !matches {
                 self.set_autocomplete(-1, vec![], ui);
                 return;
@@ -4755,6 +4881,8 @@ impl Workspace {
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
         ui.set_autocomplete_index(-1);
+        ui.set_recipient_focused(false);
+        ui.set_focused_recipient_field(-1);
         ui.set_autocomplete_items(model(vec![]));
         self.contact_photo_png = None;
         ui.set_form_contact_photo(false);
@@ -4797,6 +4925,8 @@ impl Workspace {
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
         ui.set_autocomplete_index(-1);
+        ui.set_recipient_focused(false);
+        ui.set_focused_recipient_field(-1);
         ui.set_autocomplete_items(model(vec![]));
         self.contact_photo_png = None;
         ui.set_form_contact_photo(false);
@@ -8540,14 +8670,14 @@ fn mailbox(entry: &Value) -> Option<(String, String)> {
     } else {
         format!("{name} <{address}>")
     };
-    Some((address.to_ascii_lowercase(), text))
+    Some((avatar::normalize_email(address), text))
 }
 
 /// The To and Cc lines of a reply to everyone: the sender (or Reply-To) and the
 /// original To recipients, then the original Cc, without the user's own
 /// address and without anyone twice.
 fn reply_all(message: &Value, me: &str) -> (String, String) {
-    let mut seen = std::collections::HashSet::from([me.trim().to_ascii_lowercase()]);
+    let mut seen = std::collections::HashSet::from([avatar::normalize_email(me)]);
     let mut take = |entries: Vec<&Value>| {
         entries
             .into_iter()
