@@ -2678,6 +2678,10 @@ export component Desktop inherits Window {
                                 changed shown-value => { self.text = self.shown-value; }
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-reveal;
+                                init => {
+                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
+                                }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                 accessible-label:field.label;
@@ -2692,6 +2696,10 @@ export component Desktop inherits Window {
                                     changed shown-value => { self.text = self.shown-value; }
                                     property <int> focus-tick: root.form-focus-tick;
                                     property <int> err-focus-tick: root.rule-error-reveal;
+                                    init => {
+                                        if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                        else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
+                                    }
                                     changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
                                     changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                     accessible-label:field.label;
@@ -2712,6 +2720,10 @@ export component Desktop inherits Window {
                                 error-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-reveal;
+                                init => {
+                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
+                                }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                 toggle => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = root.rule-picker-open-index == i ? -1 : i; } }
@@ -2755,6 +2767,10 @@ export component Desktop inherits Window {
                                 accessible-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-reveal;
+                                init => {
+                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
+                                }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                 edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }
@@ -2773,6 +2789,10 @@ export component Desktop inherits Window {
                                 changed shown-value => { self.current-value = self.shown-value; }
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-reveal;
+                                init => {
+                                    if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); }
+                                    else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
+                                }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && !form-modal.conflict-locked) { self.focus(); } }
                                 selected(s) => {

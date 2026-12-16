@@ -514,7 +514,12 @@ impl Workspace {
         ui.set_rule_reconcile_hint(hint.into());
     }
     pub(super) fn focus_form_target(&self, target: &str, ui: &Desktop) {
-        let resolved = if target == "first-field" && self.fields.is_empty() {
+        let resolved = if target == "first-field"
+            && !self
+                .fields
+                .first()
+                .is_some_and(|f| !f.heading && !f.advanced)
+        {
             "Save"
         } else {
             target

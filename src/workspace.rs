@@ -11845,6 +11845,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let idx = v.ui.get_rows().iter().position(|r| r.title == "base").unwrap();
         v.w.pick(idx, &v.ui).unwrap();
         v.command("Duplicate").unwrap();
+        update_timers_and_animations();
         let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
         assert_eq!(req["change"]["kind"], "create");
         // Drive the REAL raw ManageSieve refusal through provider::server::execute -> jobs::checked_reply.
@@ -12484,6 +12485,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             let hdr_idx = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
             v.w.pick(hdr_idx, &v.ui).unwrap();
             v.command("New").unwrap();
+            update_timers_and_animations();
             v.w.edit_field(0, "Focus Rule".into(), &v.ui);
             if v.w.fields.len() > 1 {
                 v.w.edit_field(1, "focus".into(), &v.ui);

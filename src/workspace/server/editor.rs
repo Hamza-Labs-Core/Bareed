@@ -2204,6 +2204,13 @@ impl Workspace {
         } else {
             std::collections::HashSet::new()
         };
+        let caps = data["capabilities"].clone();
+        let contacts = data["contacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
         let editor_gen = self.next_server_token();
         let e = Editor {
             account: id.into(),
@@ -2230,14 +2237,9 @@ impl Workspace {
                 "update"
             }
             .into(),
-            caps: data["capabilities"].clone(),
+            caps,
             bindings: vec![],
-            contacts: data["contacts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
+            contacts,
         };
         self.show_server_editor(e, ui)
     }
