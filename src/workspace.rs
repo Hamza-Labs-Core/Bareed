@@ -11887,10 +11887,31 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         // Verify accessible-description and focus move onto the offending control.
         update_timers_and_animations();
         let err_label = v.w.fields[err_idx as usize].label.to_string();
-        let offending = ElementHandle::find_by_accessible_label(&v.ui, &err_label)
+        let matches: Vec<_> = ElementHandle::find_by_accessible_label(&v.ui, &err_label).collect();
+        let offending = matches
+            .iter()
             .find(|e| e.accessible_description().as_deref() == Some(err_text.as_str()))
             .unwrap_or_else(|| {
-                panic!("offending control {err_label:?} must expose accessible-description {err_text:?}")
+                let diag: Vec<_> = matches
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.type_name(),
+                            e.accessible_role(),
+                            e.accessible_value(),
+                            e.accessible_description(),
+                        )
+                    })
+                    .collect();
+                let _ = v.ui.window().take_snapshot();
+                let after_snap: Vec<_> = ElementHandle::find_by_accessible_label(&v.ui, &err_label)
+                    .map(|e| (e.type_name(), e.accessible_role(), e.accessible_description()))
+                    .collect();
+                panic!(
+                    "offending control {err_label:?} (idx={err_idx}, form={:?}, rule_err={:?}) must expose accessible-description {err_text:?}; found={diag:?}; after_snap={after_snap:?}",
+                    v.ui.get_form(),
+                    v.ui.get_rule_error(),
+                )
             });
         assert_eq!(
             offending.accessible_description().as_deref(),
