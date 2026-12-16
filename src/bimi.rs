@@ -3784,7 +3784,7 @@ pub struct Worker {
     #[cfg(test)]
     processed_probes: Arc<(Mutex<usize>, Condvar)>,
     #[cfg(test)]
-    enqueued_probes: Arc<AtomicUsize>,
+    enqueued_probes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3841,7 +3841,7 @@ impl Worker {
         #[cfg(test)]
         let processed_probes = Arc::new((Mutex::new(0usize), Condvar::new()));
         #[cfg(test)]
-        let enqueued_probes = Arc::new(AtomicUsize::new(0));
+        let enqueued_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
         let after_dequeue_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
             Arc::new(Mutex::new(None));
