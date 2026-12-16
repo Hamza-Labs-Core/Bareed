@@ -12632,7 +12632,7 @@ fn r10_04_chip_removal_via_keyboard_tab_space_return_ltr_and_rtl() {
         // and that the 4 long chips actually wrap across at least 2 distinct rows!
         let mut distinct_rows: Vec<f32> = Vec::new();
         for addr in addrs {
-            let rm_label = crate::i18n::tr1("Remove {}", addr);
+            let rm_label = crate::i18n::tr1("Remove {}", &addr);
             let btn = ElementHandle::find_by_accessible_label(&ui, &rm_label)
                 .next()
                 .unwrap_or_else(|| panic!("R11 ({lang:?}): missing ChipRemoveButton {rm_label:?}"));
