@@ -110,8 +110,8 @@ pub(crate) struct Page {
 struct Placed {
     w: f32,
     h: f32,
-    mt: f32,
-    mb: f32,
+    mt: Gap,
+    mb: Gap,
     /// Distance from the top border edge to the last line's baseline.
     baseline: Option<f32>,
     /// Nothing inside: its margins collapse through it.
@@ -121,8 +121,8 @@ struct Placed {
 #[derive(Default)]
 struct Flowed {
     h: f32,
-    top: f32,
-    bottom: f32,
+    top: Gap,
+    bottom: Gap,
     baseline: Option<f32>,
     empty: bool,
 }
@@ -223,15 +223,66 @@ fn px(len: Len) -> f32 {
     }
 }
 
-/// Two margins that meet are one: the larger of two that push apart, the
-/// deeper of two that pull together, and the sum of one of each.
-fn joined(a: f32, b: f32) -> f32 {
-    if a >= 0. && b >= 0. {
-        a.max(b)
-    } else if a < 0. && b < 0. {
-        a.min(b)
-    } else {
-        a + b
+/// Margins that meet are one, however many of them meet: the largest of
+/// those that push apart, less the deepest of those that pull together.
+/// Both are carried until the box they stand before is placed, since a
+/// margin met later may be larger than one already taken in.
+#[derive(Clone, Copy, Default, Debug)]
+struct Gap {
+    push: f32,
+    pull: f32,
+}
+
+impl Gap {
+    fn of(margin: f32) -> Self {
+        Gap {
+            push: margin.max(0.),
+            pull: margin.min(0.),
+        }
+    }
+
+    fn with(self, other: Gap) -> Self {
+        Gap {
+            push: self.push.max(other.push),
+            pull: self.pull.min(other.pull),
+        }
+    }
+
+    fn size(self) -> f32 {
+        self.push + self.pull
+    }
+}
+
+/// The columns of a table that a cell of a row above still stands in.
+#[derive(Default)]
+struct Held(Vec<usize>);
+
+impl Held {
+    /// The first column from `c` on that no cell from above stands in.
+    fn free(&self, mut c: usize) -> usize {
+        while self.0.get(c).is_some_and(|rows| *rows > 0) {
+            c += 1;
+        }
+        c
+    }
+
+    /// A cell in this row takes `span` columns from `c` for `rows` rows.
+    fn hold(&mut self, c: usize, span: usize, rows: usize) {
+        if rows > 1 {
+            if self.0.len() < c + span {
+                self.0.resize(c + span, 0);
+            }
+            for held in &mut self.0[c..c + span] {
+                *held = rows;
+            }
+        }
+    }
+
+    /// The row is over.
+    fn next(&mut self) {
+        for held in &mut self.0 {
+            *held = held.saturating_sub(1);
+        }
     }
 }
 
@@ -279,8 +330,8 @@ impl<'a> Engine<'a> {
     fn run(mut self, tree: &Tree, width: f32) -> (Page, HashMap<usize, Shaped>) {
         let placed = self.element(&tree.root, width, None, false);
         let left = px(tree.root.style.margin[3]);
-        self.shift(0, left, placed.mt);
-        let height = placed.mt + placed.h + placed.mb;
+        self.shift(0, left, placed.mt.size());
+        let height = placed.mt.size() + placed.h + placed.mb.size();
         // The body paints the whole canvas, as it does in a browser.
         if tree.root.style.own_bg.is_some() || tree.root.style.backdrop > 0 {
             if let Some(first) = self.items.first_mut().filter(|i| i.kind == Kind::Paint) {
@@ -628,8 +679,8 @@ impl<'a> Engine<'a> {
         let placed = Placed {
             w: content + extra,
             h: height + vertical,
-            mt: joined(px(s.margin[0]), flowed.top),
-            mb: joined(px(s.margin[2]), flowed.bottom),
+            mt: Gap::of(px(s.margin[0])).with(flowed.top),
+            mb: Gap::of(px(s.margin[2])).with(flowed.bottom),
             baseline: flowed.baseline.map(|y| y + b[0] + s.padding[0]),
             empty: flowed.empty && vertical == 0. && height == 0.,
         };
@@ -666,21 +717,21 @@ impl<'a> Engine<'a> {
             ..Default::default()
         };
         let mut y = 0f32;
-        let mut pending = 0f32;
+        let mut pending = Gap::default();
         let mut started = false;
         let mut i = 0;
         // Advance past a child and fold its margins into the flow.
         let mut place = |engine: &mut Self, from: usize, x: f32, p: Placed, y: &mut f32, out: &mut Flowed| {
             if p.empty {
-                pending = joined(joined(pending, p.mt), p.mb);
+                pending = pending.with(p.mt).with(p.mb);
                 return;
             }
             // A margin below nothing pulls the box up over what is before it.
-            let gap = joined(pending, p.mt);
+            let gap = pending.with(p.mt);
             if !started && top {
                 out.top = gap;
             } else {
-                *y += gap;
+                *y += gap.size();
             }
             started = true;
             out.empty = false;
@@ -749,8 +800,8 @@ impl<'a> Engine<'a> {
                         let p = Placed {
                             w,
                             h: h - px(s.margin[0]) - px(s.margin[2]),
-                            mt: px(s.margin[0]),
-                            mb: px(s.margin[2]),
+                            mt: Gap::of(px(s.margin[0])),
+                            mb: Gap::of(px(s.margin[2])),
                             baseline: None,
                             empty: false,
                         };
@@ -794,12 +845,12 @@ impl<'a> Engine<'a> {
         if bottom && started {
             out.bottom = pending;
         } else if started {
-            y += pending;
+            y += pending.size();
         } else if top && bottom {
             // Nothing but collapsed margins: hand them to the parent.
             out.top = pending;
         } else {
-            y += pending;
+            y += pending.size();
         }
         // What is pulled up past the top of its box leaves the box no height below nothing.
         out.h = y.max(0.);
@@ -1254,13 +1305,20 @@ impl<'a> Engine<'a> {
             spec: Vec::new(),
         };
         let mut spans = Vec::new();
-        for row in rows {
+        // A cell that stands in more rows than its own takes its columns
+        // in the rows under it too: their cells begin beside it.
+        let mut held = Held::default();
+        for (at, row) in rows.iter().enumerate() {
             let mut c = 0;
+            if at > 0 {
+                held.next();
+            }
             for slot in Self::cells(row) {
+                c = held.free(c);
                 let cell = match slot {
                     Slot::Cell(cell) => cell,
                     Slot::Loose(nodes, style) => {
-                        if cols.min.len() <= c {
+                        while cols.min.len() <= c {
                             cols.min.push(0.);
                             cols.max.push(0.);
                             cols.spec.push(Col::Auto);
@@ -1273,6 +1331,7 @@ impl<'a> Engine<'a> {
                     }
                 };
                 let span = (cell.style.colspan as usize).min(64);
+                held.hold(c, span, (cell.style.rowspan as usize).min(rows.len() - at));
                 while cols.min.len() < c + span {
                     cols.min.push(0.);
                     cols.max.push(0.);
@@ -1487,9 +1546,16 @@ impl<'a> Engine<'a> {
             valign: i32,
             left: f32,
             top: f32,
+            /// The rows it stands in, and how high it is by itself.
+            rows: usize,
+            natural: f32,
         }
         let mut laid: Vec<(usize, f32, Vec<Cell>, bool)> = Vec::new();
-        for row in rows {
+        let mut held = Held::default();
+        for (at, row) in rows.iter().enumerate() {
+            if at > 0 {
+                held.next();
+            }
             let from = self.items.len();
             let mut cells = Vec::new();
             let mut height = 0f32;
@@ -1502,6 +1568,7 @@ impl<'a> Engine<'a> {
                     }
                     let mut c = 0;
                     for slot in Self::cells(row) {
+                        c = held.free(c);
                         if c >= n {
                             break;
                         }
@@ -1523,12 +1590,16 @@ impl<'a> Engine<'a> {
                                     valign: 1,
                                     left: 0.,
                                     top: 0.,
+                                    rows: 1,
+                                    natural: flowed.h,
                                 });
                                 c += 1;
                                 continue;
                             }
                         };
                         let span = (cell.style.colspan as usize).clamp(1, n - c);
+                        let tall = (cell.style.rowspan as usize).clamp(1, rows.len() - at);
+                        held.hold(c, span, tall);
                         let cell_w = w[c..c + span].iter().sum::<f32>() + s.spacing * (span - 1) as f32;
                         let before: f32 = w[..c].iter().sum::<f32>() + s.spacing * (c + 1) as f32;
                         let x = if s.rtl { inner - before - cell_w } else { before };
@@ -1544,7 +1615,10 @@ impl<'a> Engine<'a> {
                             natural = natural.max(if cs.border_box { h } else { h + extra_h });
                         }
                         natural = natural.max(cs.min_height + if cs.border_box { 0. } else { extra_h });
-                        height = height.max(natural);
+                        // A cell in several rows asks nothing of its own row alone.
+                        if tall == 1 {
+                            height = height.max(natural);
+                        }
                         cells.push(Cell {
                             from: first,
                             to: self.items.len(),
@@ -1555,6 +1629,8 @@ impl<'a> Engine<'a> {
                             valign: cs.valign,
                             left: cb[3] + cs.padding[3],
                             top: cb[0] + cs.padding[0],
+                            rows: tall,
+                            natural,
                         });
                         c += span;
                     }
@@ -1562,8 +1638,8 @@ impl<'a> Engine<'a> {
                 block => {
                     let first = self.items.len();
                     let p = self.element(block, inner, None, true);
-                    height = p.h + p.mt + p.mb;
-                    self.shift(first, 0., p.mt);
+                    height = p.h + p.mt.size() + p.mb.size();
+                    self.shift(first, 0., p.mt.size());
                     cells.push(Cell {
                         from: first,
                         to: self.items.len(),
@@ -1574,10 +1650,25 @@ impl<'a> Engine<'a> {
                         valign: 1,
                         left: 0.,
                         top: 0.,
+                        rows: 1,
+                        natural: height,
                     });
                 }
             }
             laid.push((from, height, cells, band));
+        }
+        // The rows a tall cell stands in are together as high as it is:
+        // what they lack is shared between them.
+        for at in 0..laid.len() {
+            let tall: Vec<(usize, f32)> = laid[at].2.iter().filter(|cell| cell.rows > 1).map(|cell| (cell.rows, cell.natural)).collect();
+            for (span, natural) in tall {
+                let end = (at + span).min(laid.len());
+                let have: f32 = laid[at..end].iter().map(|r| r.1).sum::<f32>() + s.spacing * (end - at - 1) as f32;
+                if natural > have {
+                    let each = (natural - have) / (end - at) as f32;
+                    laid[at..end].iter_mut().for_each(|r| r.1 += each);
+                }
+            }
         }
         // Extra height a table asks for is shared between its rows.
         let rows_h: f32 = laid.iter().map(|r| r.1).sum::<f32>() + if laid.is_empty() { 0. } else { s.spacing * (laid.len() + 1) as f32 };
@@ -1592,7 +1683,8 @@ impl<'a> Engine<'a> {
             laid.iter_mut().for_each(|r| r.1 += each);
         }
         let mut y = if laid.is_empty() { 0. } else { s.spacing };
-        for (from, height, cells, band) in &laid {
+        let heights: Vec<f32> = laid.iter().map(|r| r.1).collect();
+        for (at, (from, height, cells, band)) in laid.iter().enumerate() {
             if *band {
                 let item = &mut self.items[*from];
                 item.x = origin.0 + s.spacing;
@@ -1601,6 +1693,9 @@ impl<'a> Engine<'a> {
                 item.h = *height;
             }
             for cell in cells {
+                // A cell is as high as the rows it stands in, and what is between them.
+                let end = (at + cell.rows).min(heights.len());
+                let height = &(heights[at..end].iter().sum::<f32>() + s.spacing * (end - at - 1) as f32);
                 let slack = height - cell.content;
                 let dy = match cell.valign {
                     1 | 4 => 0.,
@@ -1628,8 +1723,8 @@ impl<'a> Engine<'a> {
         Placed {
             w: width,
             h: total,
-            mt: px(s.margin[0]),
-            mb: px(s.margin[2]),
+            mt: Gap::of(px(s.margin[0])),
+            mb: Gap::of(px(s.margin[2])),
             baseline: None,
             empty: false,
         }

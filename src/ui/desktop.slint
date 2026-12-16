@@ -41,6 +41,12 @@ export struct MailItem {
     // whole inside it, 3 stretched; 0 from the top left corner, 1 in the
     // middle, 2 in the middle of the top edge.
     fit:int, place:int,
+    // Where it sits, each way for itself: the share of the room left over
+    // that is before it, and how many pixels further on it is moved.
+    place-x:float, place-y:float, nudge-x:float, nudge-y:float,
+    // The text stands on a surface the author painted: a link of junk
+    // mail is dimmed so that it can be read on it, in each theme.
+    surfaced:bool, junk-light:color, junk-dark:color, junk-adapted:color,
 }
 // `adapted`: something in the page is another colour when the dark theme adapts it.
 // `covered-shown`, `covered-target`: at the width the pane has, something
@@ -299,6 +305,12 @@ component MailCanvas inherits Rectangle {
     in property <bool> original;
     // The dark theme paints the message in the colours made for it.
     property <bool> adapt: Colors.dark && !root.original;
+    // A link of junk mail is not followed and is painted dimmed. On the
+    // pane that is the pane's own dimmed colour; on a surface the author
+    // painted it is one that can be read there.
+    pure function dimmed(item: MailItem) -> color {
+        return !item.surfaced ? Colors.muted : root.adapt ? item.junk-adapted : Colors.dark ? item.junk-dark : item.junk-light;
+    }
     callback open-link(string);
     callback resized(length);
     // Where the page is in the window, so that what is being read can be
@@ -371,7 +383,7 @@ component MailCanvas inherits Rectangle {
             background:root.adapt ? item.background-dark : item.background;
             border-radius:item.radius * 1px;
             border-width:item.border * 1px; border-color:root.adapt ? item.stroke-dark : item.stroke;
-            clip:item.radius > 0 && (item.backdrop.width > 0 || item.sweep > 0);
+            clip:item.backdrop.width > 0 || item.radius > 0 && item.sweep > 0;
             if item.sweep > 0: Rectangle {
                 property <color> a: root.adapt ? item.shade-a-dark : item.shade-a;
                 property <color> b: root.adapt ? item.shade-b-dark : item.shade-b;
@@ -381,23 +393,36 @@ component MailCanvas inherits Rectangle {
                     : item.sweep == 3 ? @linear-gradient(0deg, self.a 0%, self.b 100%)
                     : @linear-gradient(270deg, self.a 0%, self.b 100%);
             }
-            if item.backdrop.width > 0 && item.fit == 0: Image {
+            // Laid side by side. The way it is not repeated in, it stands
+            // at the start, the middle or the end, whichever is nearest
+            // to what its position says.
+            if item.backdrop.width > 0 && item.fit == 0 && item.repeat != 3: Image {
                 source:item.backdrop; width:parent.width; height:parent.height;
                 horizontal-tiling:item.repeat == 0 || item.repeat == 1 ? repeat : none;
                 vertical-tiling:item.repeat == 0 || item.repeat == 2 ? repeat : none;
                 image-fit:preserve;
-                horizontal-alignment:item.place > 0 && item.repeat == 3 ? center : left;
-                vertical-alignment:item.place == 1 && item.repeat == 3 ? center : top;
+                horizontal-alignment:item.repeat != 2 || item.place-x < 0.25 ? left : item.place-x > 0.75 ? right : center;
+                vertical-alignment:item.repeat != 1 || item.place-y < 0.25 ? top : item.place-y > 0.75 ? bottom : center;
             }
-            // A picture that fills its box is scaled to it, not tiled. What
-            // of it is cut away, or where it stands in the room left over,
-            // is as its position says: from the top left corner, from the
-            // middle, or from the middle of the top edge.
-            if item.backdrop.width > 0 && item.fit > 0: Image {
+            // Once, at its own size or as large as fits whole in the box:
+            // it stands where its position says, each way for itself, by
+            // the share of the room left over and the pixels after that.
+            if item.backdrop.width > 0 && (item.fit == 2 || item.fit == 0 && item.repeat == 3): Image {
+                property <float> ratio: item.fit == 2
+                    ? min(parent.width / 1px / item.backdrop.width, parent.height / 1px / item.backdrop.height) : 1;
+                source:item.backdrop; image-fit:fill;
+                width:item.backdrop.width * self.ratio * 1px; height:item.backdrop.height * self.ratio * 1px;
+                x:(parent.width - self.width) * item.place-x + item.nudge-x * 1px;
+                y:(parent.height - self.height) * item.place-y + item.nudge-y * 1px;
+            }
+            // A picture that covers its box or is stretched over it is
+            // scaled to it. What of it is cut away is as its position
+            // says: the start, the middle or the end, whichever is nearest.
+            if item.backdrop.width > 0 && (item.fit == 1 || item.fit == 3): Image {
                 source:item.backdrop; width:parent.width; height:parent.height;
-                image-fit:item.fit == 1 ? cover : item.fit == 2 ? contain : fill;
-                horizontal-alignment:item.place > 0 ? center : left;
-                vertical-alignment:item.place == 1 ? center : top;
+                image-fit:item.fit == 1 ? cover : fill;
+                horizontal-alignment:item.place-x < 0.25 ? left : item.place-x > 0.75 ? right : center;
+                vertical-alignment:item.place-y < 0.25 ? top : item.place-y > 0.75 ? bottom : center;
             }
             if item.link != "": Rectangle {
                 accessible-role:button; accessible-label:item.label; accessible-description:item.link;
@@ -420,7 +445,7 @@ component MailCanvas inherits Rectangle {
         if item.kind == 1 && item.link != "": Text {
             width:parent.width; height:parent.height;
             text:item.label;
-            color:root.junk-message ? Colors.muted
+            color:root.junk-message ? root.dimmed(item)
                 : item.charwrap && !item.authored ? Colors.accent
                 : item.charwrap ? (root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light)
                 : root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
@@ -436,7 +461,7 @@ component MailCanvas inherits Rectangle {
         if item.kind == 2: StyledText {
             width:parent.width; height:parent.height;
             text:item.text; default-color:root.adapt ? item.adapted : Colors.dark ? item.dark : item.light;
-            link-color:root.junk-message ? Colors.muted
+            link-color:root.junk-message ? root.dimmed(item)
                 : !item.authored ? Colors.accent
                 : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
             default-font-family:item.family; default-font-size:item.size * 1px;
@@ -473,7 +498,7 @@ component MailCanvas inherits Rectangle {
             accessible-action-default => { if (!root.junk-message) { root.open-link(item.link); } }
         }
         if item.kind == 5: Rectangle {
-            background:root.junk-message ? Colors.muted
+            background:root.junk-message ? root.dimmed(item)
                 : !item.authored ? Colors.accent
                 : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
         }
@@ -540,7 +565,11 @@ export component Desktop inherits Window {
     // known with the page itself, so the bar that says so comes with it.
     // Any page of it: a model asked for a row it does not have gives an empty one.
     out property <bool> mail-adaptable: root.body-blocks[0].page.adapted || root.body-blocks[1].page.adapted
-        || root.body-blocks[2].page.adapted || root.body-blocks[3].page.adapted;
+        || root.body-blocks[2].page.adapted || root.body-blocks[3].page.adapted
+        || root.body-blocks[4].page.adapted || root.body-blocks[5].page.adapted
+        || root.body-blocks[6].page.adapted || root.body-blocks[7].page.adapted
+        || root.body-blocks[8].page.adapted || root.body-blocks[9].page.adapted
+        || root.body-blocks[10].page.adapted || root.body-blocks[11].page.adapted;
     // At the width the pane has, something painted lies over a link that
     // shows one site and leads to another: the page says so itself.
     out property <string> covered-shown: root.body-blocks[0].page.covered-shown;

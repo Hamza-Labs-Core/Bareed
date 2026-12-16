@@ -16,7 +16,7 @@ mod select;
 #[cfg(test)]
 mod tests;
 mod text;
-mod tree;
+pub(crate) mod tree;
 
 use super::{tokens, Block, CachedImage, StartTag, Token};
 pub(crate) use css::{attribute, background, body, classes};
@@ -388,7 +388,7 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
         let (w, h) = leaf.style.declared();
         !leaf.src.is_empty() && !leaf.style.is_backdrop && leaf.style.drawn_out && !pixel(&leaf.style) && (w <= 0. || h <= 0.)
     });
-    if shapeless {
+    if shapeless || unsettled(tree, leaves) {
         return;
     }
     let mut drawn = std::collections::HashSet::new();
@@ -414,6 +414,71 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
         }
     }
 }
+
+/// A picture that is not pulled itself, and whose room is not known until
+/// it has come, stands between a link and something painted in a pulled
+/// box. Laid out here it takes no room, or the room its attributes guess;
+/// loaded, it pushes the pulled box as far as it is high, which may be
+/// onto the link. Where the box lands is then not known, and the links
+/// stay marked. A picture knows its room when its height is written in
+/// pixels and its width in pixels or as a share: nothing of it then
+/// follows from the picture itself.
+fn unsettled(tree: &tree::Tree, leaves: &[tree::Leaf]) -> bool {
+    #[derive(Default)]
+    struct Order {
+        at: usize,
+        first_link: Option<usize>,
+        last_cover: Option<usize>,
+        loose: Vec<usize>,
+    }
+    fn walk(nodes: &[tree::Node], leaves: &[tree::Leaf], order: &mut Order) {
+        for node in nodes {
+            order.at += 1;
+            match node {
+                tree::Node::Leaf(id) => {
+                    let Some(leaf) = id.checked_sub(1).and_then(|at| leaves.get(at)) else {
+                        continue;
+                    };
+                    let s = &leaf.style;
+                    if !leaf.link.is_empty() || leaf.text.contains("](") {
+                        order.first_link.get_or_insert(order.at);
+                    }
+                    if s.is_backdrop {
+                        continue;
+                    }
+                    if s.drawn_out {
+                        order.last_cover = Some(order.at);
+                    } else if !leaf.src.is_empty() && !pixel(s) {
+                        let known = matches!(s.height, tree::Len::Px(_)) && matches!(s.width, tree::Len::Px(_) | tree::Len::Pct(_));
+                        if !known {
+                            order.loose.push(order.at);
+                        }
+                    }
+                }
+                tree::Node::Box(el) => {
+                    if !el.link.is_empty() {
+                        order.first_link.get_or_insert(order.at);
+                    }
+                    if el.style.drawn_out && el.style.paints() {
+                        order.last_cover = Some(order.at);
+                    }
+                    walk(&el.children, leaves, order);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut order = Order::default();
+    walk(&tree.root.children, leaves, &mut order);
+    match (order.first_link, order.last_cover) {
+        (Some(first), Some(last)) => order.loose.iter().any(|at| *at > first && *at < last),
+        _ => false,
+    }
+}
+
+/// More links times painted pulled boxes than this are not held against
+/// each other: a message made to be slow to judge is judged as covered.
+const MEETINGS: usize = 400_000;
 
 /// The links whose words are drawn on a laid out page, and those of them
 /// that something painted in a pulled box, and painted after the words,
@@ -454,8 +519,10 @@ fn covered(
         })
         .map(|(at, item)| (at, [item.x - slack, item.y - slack, item.w + 2. * slack, item.h + 2. * slack]))
         .collect();
+    // Too many to hold against each other: every link drawn is covered.
+    let crowded = links.len().saturating_mul(covers.len()) > MEETINGS;
     let over = |at: usize, words: &[f32; 4]| {
-        covers.iter().any(|(after, cover)| {
+        crowded || covers.iter().any(|(after, cover)| {
             *after > at && cover[0] < words[0] + words[2] && words[0] < cover[0] + cover[2] && cover[1] < words[1] + words[3] && words[1] < cover[1] + cover[3]
         })
     };
@@ -477,17 +544,39 @@ fn covered(
     }
     let known = drawn.clone();
     for (address, hidden) in loose {
-        let named: Vec<usize> = anchors
+        let all: Vec<usize> = anchors
             .iter()
             .enumerate()
-            .filter(|(at, anchor)| !known.contains(at) && (anchor.link == address || anchor.href == address))
+            .filter(|(_, anchor)| anchor.link == address || anchor.href == address)
             .map(|(at, _)| at)
             .collect();
+        let named: Vec<usize> = all.iter().copied().filter(|at| !known.contains(at)).collect();
         let any = hidden.iter().any(|hidden| *hidden);
-        let each = named.len() == hidden.len();
-        for (nth, at) in named.into_iter().enumerate() {
+        // Words can be given to their links one by one only when no link
+        // of this address has words in a run of its own as well, and there
+        // are as many links left as there are stretches of words. A link
+        // drawn partly in its own run has its other words here: they are
+        // its words, and covered they cover it.
+        let each = named.len() == all.len() && !named.is_empty() && named.len() == hidden.len();
+        if each {
+            for (nth, at) in named.into_iter().enumerate() {
+                drawn.insert(at);
+                if hidden[nth] {
+                    under.insert(at);
+                }
+            }
+            continue;
+        }
+        if all.is_empty() && any {
+            // Covered words of a link that is none of those known: nothing
+            // says which link they are, and none is cleared.
+            under.extend(0..anchors.len());
+            drawn.extend(0..anchors.len());
+            continue;
+        }
+        for at in all {
             drawn.insert(at);
-            if if each { hidden[nth] } else { any } {
+            if any {
                 under.insert(at);
             }
         }
@@ -1719,6 +1808,64 @@ fn told(shown: &Shown, item: &Item, leaf: &tree::Leaf) -> Rc<Vec<select::Stop>> 
     made
 }
 
+/// A surface of the page: a box that paints a colour of its own.
+struct Surface {
+    /// Its place among the items, which is the order painted.
+    at: usize,
+    rect: [f32; 4],
+    /// The author's colour, and what the dark theme paints for it.
+    own: u32,
+    dark: u32,
+    /// A sweep of colours over it: its ends as written and as painted.
+    sweep: Option<[u32; 4]>,
+}
+
+/// How many surfaces are looked through for what is behind the items of
+/// one page. A page of very many boxes inside each other is painted
+/// without knowing the rest: against what the style says of them.
+const LOOKS: usize = 2_000_000;
+
+/// The part of a box that the picture behind it paints: all of it when
+/// the picture covers or is stretched over the box or is laid side by
+/// side both ways, and otherwise where it stands at its size.
+fn pictured(rect: [f32; 4], s: &tree::Style, picture: (f32, f32)) -> [f32; 4] {
+    let [x, y, w, h] = rect;
+    let (pw, ph) = picture;
+    if s.fit == 1 || s.fit == 3 || pw <= 0. || ph <= 0. {
+        return rect;
+    }
+    let (pw, ph) = if s.fit == 2 {
+        let ratio = (w / pw).min(h / ph);
+        (pw * ratio, ph * ratio)
+    } else {
+        (pw, ph)
+    };
+    let across = s.fit == 0 && matches!(s.repeat, 0 | 1);
+    let down = s.fit == 0 && matches!(s.repeat, 0 | 2);
+    let (left, wide) = if across { (x, w) } else { (x + (w - pw) * s.spot[0] + s.nudge[0], pw) };
+    let (top, high) = if down { (y, h) } else { (y + (h - ph) * s.spot[1] + s.nudge[1], ph) };
+    [left, top, wide, high]
+}
+
+/// Nothing of the picture lets what is behind it show. Looked at in a
+/// grid of points, which finds any part cut out of it and may miss a hole
+/// of a few pixels.
+fn opaque(image: &CachedImage) -> bool {
+    let (w, h) = (image.pixels.width() as usize, image.pixels.height() as usize);
+    let pixels = image.pixels.as_slice();
+    if w == 0 || h == 0 || pixels.len() < w * h {
+        return false;
+    }
+    let (across, down) = (w.min(48), h.min(48));
+    (0..down).all(|row| {
+        let y = if down > 1 { row * (h - 1) / (down - 1) } else { 0 };
+        (0..across).all(|col| {
+            let x = if across > 1 { col * (w - 1) / (across - 1) } else { 0 };
+            pixels[y * w + x].a >= 250
+        })
+    })
+}
+
 /// Turn engine items into what Slint paints.
 /// The second thing returned: a surface of the message, or text on one,
 /// is another colour when the dark theme adapts it. A line around a box
@@ -1738,22 +1885,83 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
     // the window, which paints one of them from its first frame on.
     let is_canvas = |at: usize, item: &Item| at == 0 && item.kind == Kind::Paint && body.is_some() && item.style.own_bg == body;
     let canvas_there = page.items.first().is_some_and(|item| is_canvas(0, item));
-    // Boxes of the page's own colour that are not the page: what is in
-    // them is on a surface of its own, which turns as any other does.
-    let cards: Vec<[f32; 4]> = page
+    let _ = canvas_there;
+    // Every surface in the order painted. What is behind an item is the
+    // last of them painted before it that holds its middle: the page is
+    // the reader's paper, anything else what `adapted` makes of it, and a
+    // box of the page's own colour that is not the page is a surface of
+    // its own.
+    let surfaces: Vec<Surface> = page
         .items
         .iter()
         .enumerate()
-        .filter(|(at, item)| *at > 0 && item.kind == Kind::Paint && body.is_some() && item.style.own_bg == body)
-        .map(|(_, item)| [item.x, item.y, item.w, item.h])
+        .filter(|(_, item)| item.kind == Kind::Paint && item.style.own_bg.is_some() && item.w > 0. && item.h > 0.)
+        .map(|(at, item)| {
+            let own = item.style.own_bg.unwrap_or(0);
+            Surface {
+                at,
+                rect: [item.x, item.y, item.w, item.h],
+                own,
+                dark: if is_canvas(at, item) { tree::adapted_page(own) } else { tree::adapted(own) },
+                sweep: item.style.gradient.map(|(_, from, to)| [from, to, tree::adapted(from), tree::adapted(to)]),
+            }
+        })
         .collect();
-    // The surface behind an item as the dark theme paints it: the page
-    // is the reader's paper, anything else what `adapted` makes of it.
-    let painted = |item: &Item| -> Option<u32> {
-        let bg = item.style.bg?;
+    // The boxes with a picture behind them that has come.
+    let pictures: Vec<(usize, [f32; 4])> = page
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == Kind::Paint && item.style.backdrop > 0 && shown.seen.get(&item.style.backdrop).is_some_and(|seen| seen.pixels.is_some()))
+        .map(|(at, item)| (at, [item.x, item.y, item.w, item.h]))
+        .collect();
+    let looks = std::cell::Cell::new(LOOKS);
+    let holds = |rect: &[f32; 4], item: &Item| {
         let (x, y) = (item.x + item.w / 2., item.y + item.h / 2.);
-        let on_page = canvas_there && Some(bg) == body && !cards.iter().any(|c| x >= c[0] && x <= c[0] + c[2] && y >= c[1] && y <= c[1] + c[3]);
-        Some(if on_page { tree::adapted_page(bg) } else { tree::adapted(bg) })
+        x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+    };
+    // Which of the surfaces that is, by its place among them.
+    let behind = |at: usize, item: &Item| -> Option<usize> {
+        let before = surfaces.partition_point(|surface| surface.at < at);
+        for nth in (0..before).rev() {
+            if looks.get() == 0 {
+                return None;
+            }
+            looks.set(looks.get() - 1);
+            if holds(&surfaces[nth].rect, item) {
+                return Some(nth);
+            }
+        }
+        None
+    };
+    // What the dark theme paints behind an item, where one colour is.
+    let painted = |at: usize, item: &Item| -> Option<u32> { behind(at, item).map(|nth| surfaces[nth].dark).or_else(|| item.style.bg.map(tree::adapted)) };
+    // A picture behind the text that has come hides the surface under the
+    // text only if it is painted there and nothing shows through it. A
+    // picture that stands in a part of its box, or has parts cut out,
+    // leaves the surface to be seen, and the text is read against that.
+    let mut solid: HashMap<usize, bool> = HashMap::new();
+    let mut hides = |at: usize, item: &Item| -> bool {
+        let before = pictures.partition_point(|(picture, _)| *picture < at);
+        for (picture, rect) in pictures[..before].iter().rev() {
+            if looks.get() == 0 {
+                return false;
+            }
+            looks.set(looks.get() - 1);
+            if !holds(rect, item) {
+                continue;
+            }
+            let s = &page.items[*picture].style;
+            let Some(image) = shown.seen.get(&s.backdrop).and_then(|seen| seen.pixels.as_ref()) else {
+                return false;
+            };
+            if !*solid.entry(s.backdrop).or_insert_with(|| opaque(image)) {
+                return false;
+            }
+            let [x, y, w, h] = pictured(*rect, s, (image.pixels.width() as f32, image.pixels.height() as f32));
+            return item.x >= x - 0.5 && item.y >= y - 0.5 && item.x + item.w <= x + w + 0.5 && item.y + item.h <= y + h + 0.5;
+        }
+        false
     };
     let turned = tree::adapted;
     for (at, item) in page.items.iter().enumerate() {
@@ -1771,7 +1979,7 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                 let b = item.border;
                 let stroke = |side: usize| s.stroke[side].or(s.fg).unwrap_or(0x808080);
                 // What is under the line: the box's own surface, or what it stands on.
-                let under = s.own_bg.map(|rgb| surface(rgb)).or_else(|| painted(item)).unwrap_or(tree::DARK_PAPER);
+                let under = s.own_bg.map(|rgb| surface(rgb)).or_else(|| painted(at, item)).unwrap_or(tree::DARK_PAPER);
                 let edge = |side: usize| tree::edge_adapted(stroke(side), under);
                 let uniform = b.iter().all(|w| *w == b[0]) && (0..4).all(|k| stroke(k) == stroke(0));
                 if s.own_bg.is_some() || backdrop.is_some() || !item.link.is_empty() || uniform && b[0] > 0. {
@@ -1795,6 +2003,10 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                         repeat: s.repeat,
                         fit: s.fit,
                         place: s.place,
+                        place_x: s.spot[0],
+                        place_y: s.spot[1],
+                        nudge_x: s.nudge[0],
+                        nudge_y: s.nudge[1],
                         // The box of a picture that is not shown is told as that picture.
                         label: if item.link.is_empty() {
                             Default::default()
@@ -1841,8 +2053,43 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                 let weight = leaf.map(|leaf| leaf.weight()).unwrap_or(s.weight);
                 let mut linked = *s;
                 linked.fg = s.link_fg.or(s.fg);
-                let behind = painted(item);
-                changed |= s.ink_adapted(behind, !item.bare) != s.ink_on(tree::DARK_PAPER, !item.bare);
+                let surface: Option<&Surface> = behind(at, item).map(|nth| &surfaces[nth]);
+                // The picture behind the text is painted, and nothing of
+                // the surface under it shows where the text is.
+                let art = s.over_image && !item.bare && hides(at, item);
+                let unknown = s.bg.map(tree::adapted);
+                // The colour of text in the adapted page, and the surface
+                // it needs behind it where it stands on a sweep of colours
+                // that no one colour can be read on.
+                let ink = |style: &tree::Style| -> (u32, Option<u32>) {
+                    match surface {
+                        _ if art => (style.ink_on(tree::DARK_PAPER, true), None),
+                        Some(Surface { sweep: Some([_, _, a, b]), .. }) => style.ink_between(*a, *b),
+                        Some(surface) => (style.ink_adapted(Some(surface.dark), false), None),
+                        None => (style.ink_adapted(unknown, false), None),
+                    }
+                };
+                let (adapted, backing) = ink(s);
+                let (link_adapted, link_backing) = ink(&linked);
+                changed |= adapted != s.ink_on(tree::DARK_PAPER, !item.bare);
+                if let Some(backing) = backing.or(link_backing) {
+                    changed = true;
+                    out.push(crate::MailItem {
+                        background_dark: color(backing),
+                        ..base(item, 0)
+                    });
+                }
+                // A link of junk mail is not to be followed and is painted
+                // dimmed: dimmed so that it can still be read on the
+                // surface the author painted under it, in each theme.
+                let dim = |muted: u32, on: Option<u32>, ends: Option<(u32, u32)>| match (ends, on) {
+                    (Some((a, b)), _) => tree::legible_between(muted, a, b, 4.5).0,
+                    (None, Some(on)) => tree::legible(muted, on, 4.5),
+                    (None, None) => muted,
+                };
+                let written = surface.map(|surface| surface.own).or(s.bg);
+                let ends = surface.and_then(|surface| surface.sweep);
+                let surfaced = !art && !(s.over_image && !item.bare) && (written.is_some() || ends.is_some());
                 out.push(crate::MailItem {
                     kind: if rich.is_some() { 2 } else { 1 },
                     text: rich.unwrap_or_default(),
@@ -1861,8 +2108,12 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                     // it is painted.
                     light: color(s.ink_on(tree::LIGHT_PAPER, !item.bare)),
                     dark: color(s.ink_on(tree::DARK_PAPER, !item.bare)),
-                    adapted: color(s.ink_adapted(behind, !item.bare)),
-                    link_adapted: color(linked.ink_adapted(behind, !item.bare)),
+                    adapted: color(adapted),
+                    link_adapted: color(link_adapted),
+                    surfaced,
+                    junk_light: color(dim(0x4f4b57, written, ends.map(|e| (e[0], e[1])))),
+                    junk_dark: color(dim(0xc6c0d2, written, ends.map(|e| (e[0], e[1])))),
+                    junk_adapted: color(dim(0xc6c0d2, surface.map(|surface| surface.dark).or(unknown), ends.map(|e| (e[2], e[3])))),
                     // A link keeps the reader's link colour unless the
                     // author coloured the link itself or the paper under it.
                     authored: s.link_fg.is_some() || s.bg.is_some() || s.over_image && !item.bare,
@@ -1903,6 +2154,10 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper) -> (Vec<
                                 dark: text.dark,
                                 adapted: text.adapted,
                                 link_adapted: text.link_adapted,
+                                surfaced: text.surfaced,
+                                junk_light: text.junk_light,
+                                junk_dark: text.junk_dark,
+                                junk_adapted: text.junk_adapted,
                                 authored: text.authored,
                                 link_light: text.link_light,
                                 link_dark: text.link_dark,
@@ -3472,7 +3727,7 @@ mod twenty_first {
     use super::twentieth::{ready, rgb, row_at, text};
     use super::*;
 
-    fn found(html: &str) -> Option<(String, String)> {
+    pub(super) fn found(html: &str) -> Option<(String, String)> {
         super::super::shown_link_mismatch(html, None).map(|found| (found.shown, found.target))
     }
 
@@ -3484,7 +3739,7 @@ mod twenty_first {
 
     /// The surface painted behind the middle of an item: the last box
     /// painted before it that holds that point.
-    fn behind(shown: &[crate::MailItem], run: &crate::MailItem) -> crate::MailItem {
+    pub(super) fn behind(shown: &[crate::MailItem], run: &crate::MailItem) -> crate::MailItem {
         let (x, y) = (run.x + run.w / 2., run.y + run.h / 2.);
         let at = shown.iter().position(|i| i == run).expect("the run is on the page");
         shown[..at]
@@ -3748,5 +4003,443 @@ mod twenty_first {
         let (a, b) = (text(&shown, "Example Social, 1 Placeholder Way"), text(&shown, "This notice was sent"));
         assert!(b.y >= a.y + a.h - 1. && (a.x - b.x).abs() <= 1. && (a.x - 182.).abs() <= 2., "the foot is {} and {}", placed(&a), placed(&b));
         assert!(a.size == 12. && a.y > second.y + second.h);
+    }
+}
+
+/// Round 22.
+#[cfg(test)]
+mod twenty_second {
+    use super::twentieth::{ready, rgb, row_at, text};
+    use super::twenty_first::{behind, found};
+    use super::*;
+
+    const COVER: &str = r##"<span style="display:inline-block;margin-left:-40px;width:40px;height:20px;background-color:#ffffff"></span>"##;
+
+    /// A link whose words are drawn in two runs, the first all its own
+    /// and the second shared with words after it, was known by the first
+    /// and its second run was given to no link: a cover over the second
+    /// cleared it. So was the first of two links to one address when the
+    /// second had words in a sentence.
+    #[test]
+    fn twenty_second_a_a_covered_piece_of_a_link_drawn_in_two_runs_keeps_it_marked() {
+        ready();
+        // The size changes inside the link, which parts the run there; the
+        // words after the link are of the second size and join its end.
+        let split = r##"<a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-<span style="font-size:19px">example.com.x.io</span></a><span style="font-size:19px"> .</span>"##;
+        let html = format!(r##"<table><tr><td style="font-size:16px;line-height:24px">{split}{COVER}</td></tr></table>"##);
+        let links = anchors(&html).unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].pulled, "the parser marks the link");
+        assert!(links[0].overlapped, "a cover over the second run of a link cleared it");
+        assert!(found(&html).is_some(), "the covered link is not warned of");
+        // The same link, and after it another to the same address whose
+        // words are in a sentence and under nothing.
+        let html = format!(
+            r##"<table><tr><td style="font-size:16px;line-height:24px"><p>{split}{COVER}</p><p>One</p><p>Two</p><p>Then see <a href="https://evil.x.io/" style="color:#000000;text-decoration:none">the page</a> again.</p></td></tr></table>"##
+        );
+        let links = anchors(&html).unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(links[0].overlapped, "the link that is covered was cleared for the one that is not");
+        assert!(found(&html).is_some());
+    }
+
+    /// A picture that does not say how high it is took no room when the
+    /// message was judged, so a box pulled up past it was far from the
+    /// link; loaded, it pushed the box down onto the link.
+    #[test]
+    fn twenty_second_b_a_picture_of_unknown_height_before_a_pulled_box_keeps_the_link_marked() {
+        ready();
+        let page = |picture: &str| {
+            format!(
+                r##"<div style="font-size:16px;line-height:20px"><a href="https://evil.x.io/" style="color:#000000;text-decoration:none">www.bank-example.com.x.io</a></div>{picture}<div style="margin-top:-400px;width:300px;height:300px;background:#ffffff"></div>"##
+            )
+        };
+        for picture in [
+            r#"<img src="https://cdn.x.io/spacer.png" style="display:block">"#,
+            r#"<img src="https://cdn.x.io/spacer.png" width="300" style="display:block;height:auto">"#,
+            r#"<div><img src="https://cdn.x.io/spacer.png"></div>"#,
+        ] {
+            let html = page(picture);
+            let links = anchors(&html).unwrap();
+            assert!(links[0].overlapped, "{picture}: the link was cleared");
+            assert_eq!(found(&html), Some(("bank-example.com".to_owned(), "evil.x.io".to_owned())), "{picture}");
+        }
+        // A picture that says how wide and how high it is has its room
+        // whatever comes: the box pulled up 400 past its 600 stays under
+        // the link, and the link is cleared.
+        let html = page(r#"<img src="https://cdn.x.io/spacer.png" width="300" height="600" style="display:block;width:300px;height:600px">"#);
+        assert!(!anchors(&html).unwrap()[0].overlapped, "a picture of known room kept the link marked");
+        // So is it with no picture at all and more than 400 of words between.
+        let html = page(&"<p>A paragraph of its own.</p>".repeat(20));
+        assert!(!anchors(&html).unwrap()[0].overlapped, "twenty paragraphs are more than 400 high");
+    }
+
+    /// More links and pulled boxes than are held against each other: the
+    /// message is judged as covered, and not for as long as it likes.
+    #[test]
+    fn twenty_second_p3_a_message_of_very_many_links_and_covers_is_judged_as_covered() {
+        ready();
+        let link = r##"<p><a href="https://evil.x.io/">www.bank-example.com.x.io</a></p>"##;
+        let cover = r##"<div style="margin-top:-4px;width:2px;height:2px;background:#ffffff"></div>"##;
+        let html = format!("{}<p>End</p>{}", link.repeat(700), cover.repeat(700));
+        let said = anchors(&html).unwrap();
+        assert_eq!(said.len(), 700);
+        assert!(said[0].overlapped, "the first link, far above every cover, was cleared");
+        // A few of each are held against each other, and the far link is cleared.
+        let few = format!("{link}<p>One</p><p>Two</p><p>Three</p><p>End</p>{}", cover.repeat(3));
+        assert!(!anchors(&few).unwrap()[0].overlapped);
+    }
+
+    const HERO: &str = r##"<!DOCTYPE html><html><body bgcolor="#ffffff" style="margin:0"><table width="600" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="600" height="200" valign="top" style="width:600px;height:200px;background-image:url(https://img.example.test/mark.png);HOW;padding:20px;color:#000000;font-family:Arial,sans-serif;font-size:16px;line-height:24px">Words over art</td></tr></table></body></html>"##;
+
+    /// The words of a hero with a picture behind it, the picture not come
+    /// and come: the colour the dark theme paints them in and the surface
+    /// it paints behind them.
+    fn over_art(how: &str, art: Option<image::RgbaImage>) -> (u32, u32) {
+        ready();
+        SCREEN.with(|screen| screen.borrow_mut().width = 900.);
+        expect_pictures(true);
+        let mut blocks = layout(&crate::provider::mime::picture_html(&HERO.replace("HOW", how))).expect("the message is laid out");
+        if let Some(art) = art {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            art.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            for block in blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+                block.pixels = Some(CachedImage::new(bytes.get_ref()).unwrap());
+            }
+        }
+        let shown = items(&rows(blocks).remove(0));
+        let run = text(&shown, "Words over art");
+        (rgb(run.adapted), rgb(behind(&shown, &run).background_dark))
+    }
+
+    /// Black words on a white hero with a picture behind them. The hero
+    /// turns dark. While the picture had not come the words were made
+    /// light; once it had, they were the author's black again, whatever
+    /// the picture left to be seen of the dark surface.
+    #[test]
+    fn twenty_second_c_words_over_a_picture_that_shows_the_surface_stay_readable_on_it() {
+        let clear = || image::RgbaImage::from_pixel(120, 40, image::Rgba([0, 0, 0, 0]));
+        // A mark at one end of nothing: most of it lets the surface show.
+        let holed = || image::RgbaImage::from_fn(120, 40, |x, _| if x < 30 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) });
+        let solid = || image::RgbaImage::from_pixel(50, 50, image::Rgba([230, 230, 230, 255]));
+        for (what, how, art) in [
+            ("a picture of nothing over all of the box", "background-size:cover", clear()),
+            ("a picture with parts cut out over all of the box", "background-size:cover", holed()),
+            ("a whole picture at the far end of the box", "background-size:contain;background-repeat:no-repeat;background-position:right center", solid()),
+            ("a picture at its own size at the far end", "background-repeat:no-repeat;background-position:right bottom", solid()),
+        ] {
+            let (before, surface) = over_art(how, None);
+            assert_eq!(surface, tree::DARK_PAPER, "{what}: the white hero is the reader's paper");
+            assert!(tree::contrast(before, surface) >= 4.5, "{what}, not come: #{before:06x} on #{surface:06x}");
+            let (after, surface) = over_art(how, Some(art));
+            assert!(tree::contrast(after, surface) >= 4.5, "{what}, come: #{after:06x} on #{surface:06x} is {:.2} to 1", tree::contrast(after, surface));
+        }
+        // A picture that hides the surface under the words is the
+        // author's artwork, and the words on it are the author's.
+        let (after, _) = over_art("background-size:cover", Some(solid()));
+        assert_eq!(after, 0, "words on artwork that covers the box");
+        let (after, _) = over_art("background-repeat:repeat", Some(solid()));
+        assert_eq!(after, 0, "words on artwork laid side by side over the box");
+    }
+
+    /// A button in a strong colour keeps its colour in the dark theme,
+    /// and its white words were kept with it: white on orange, which is
+    /// under 3 to 1. Through the whole way from the message to the page.
+    /// The same surfaces under the dimmed links of junk mail.
+    #[test]
+    fn twenty_second_d_words_on_a_colour_that_is_kept_can_be_read_on_it() {
+        for (name, colour) in [("orange", 0xff6600u32), ("blue", 0x1877f2), ("grey", 0x808080)] {
+            let html = format!(
+                r##"<!DOCTYPE html><html><body bgcolor="#ffffff"><table cellpadding="0" cellspacing="0"><tr><td bgcolor="#{colour:06x}" style="padding:12px 24px"><a href="https://shop.example.test/a" style="color:#ffffff;font-family:Arial,sans-serif;font-size:16px;line-height:20px;text-decoration:none">Buy now</a></td></tr></table><div style="background:#{colour:06x};color:#ffffff;font-size:16px;padding:10px">Words in a band, and <a href="https://shop.example.test/b" style="color:#ffffff">a link in it</a></div></body></html>"##
+            );
+            let shown = items(&row_at(&html, 900.));
+            for says in ["Buy now", "Words in a band"] {
+                let run = text(&shown, says);
+                let under = behind(&shown, &run);
+                assert_eq!(rgb(under.background), colour, "{name}, {says:?}: the surface behind the words");
+                let painted = rgb(under.background_dark);
+                for (which, ink) in [("its words", rgb(run.adapted)), ("its link", rgb(run.link_adapted))] {
+                    assert!(tree::contrast(ink, painted) >= 4.5, "{name}, {says:?}: {which} are #{ink:06x} on #{painted:06x}, {:.2} to 1", tree::contrast(ink, painted));
+                }
+                // In the light theme, and when the reader asks for the
+                // colours of the message, they are the author's.
+                assert_eq!((rgb(run.light), rgb(run.dark)), (0xffffff, 0xffffff), "{name}, {says:?}");
+                // Junk: the link is dimmed, and can be read where it is.
+                assert!(run.surfaced, "{name}, {says:?}: the words are on a surface of the author's");
+                for (theme, ink, on) in [("light", rgb(run.junk_light), colour), ("dark", rgb(run.junk_dark), colour), ("adapted", rgb(run.junk_adapted), painted)] {
+                    assert!(tree::contrast(ink, on) >= 4.5, "{name}, {says:?}, junk in the {theme} theme: #{ink:06x} on #{on:06x}");
+                }
+            }
+        }
+        // Words on the pane itself are on no surface of the author's.
+        let shown = items(&row_at(r#"<p><a href="https://shop.example.test/">A link on the pane</a></p>"#, 900.));
+        assert!(!text(&shown, "A link on the pane").surfaced);
+    }
+
+    /// Words on a sweep of colours were read against the colour half way
+    /// between its ends, and the ends were painted each as the dark theme
+    /// makes it: words made light for the middle of a sweep from orange
+    /// to white stood on orange at one end.
+    #[test]
+    fn twenty_second_e_words_on_a_sweep_of_colours_can_be_read_at_both_its_ends() {
+        for (what, sweep, ink, backed) in [
+            ("two light colours", "#ffffff, #ffe9a8", "#222222", false),
+            ("two strong colours", "#1877f2, #ff6600", "#ffffff", false),
+            ("a strong colour and white", "#ff6600, #ffffff", "#222222", true),
+        ] {
+            let html = format!(r##"<!DOCTYPE html><html><body bgcolor="#ffffff"><div style="background:linear-gradient(to right, {sweep});color:{ink};padding:20px;font-size:16px">Words on a sweep</div></body></html>"##);
+            let shown = items(&row_at(&html, 900.));
+            let band = shown.iter().find(|i| i.kind == 0 && i.sweep > 0).unwrap_or_else(|| panic!("{what}: the sweep is painted"));
+            let (a, b) = (rgb(band.shade_a_dark), rgb(band.shade_b_dark));
+            let at = shown.iter().position(|i| (i.kind == 1 || i.kind == 2) && i.label.contains("Words on a sweep")).unwrap_or_else(|| panic!("{what}: the words are on the page"));
+            let run = &shown[at];
+            let backing = Some(&shown[at - 1]).filter(|i| i.kind == 0 && i.background.alpha() == 0 && i.background_dark.alpha() == 255 && (i.x, i.y, i.w, i.h) == (run.x, run.y, run.w, run.h));
+            assert_eq!(backing.is_some(), backed, "{what}: a surface of their own behind the words, on a sweep from #{a:06x} to #{b:06x}");
+            let read = rgb(run.adapted);
+            match backing {
+                Some(backing) => {
+                    let on = rgb(backing.background_dark);
+                    assert!(tree::contrast(read, on) >= 4.5, "{what}: #{read:06x} on its own #{on:06x}");
+                    assert!(on == a || on == b, "{what}: the surface behind the words is an end of the sweep");
+                }
+                None => {
+                    for end in [a, b] {
+                        assert!(tree::contrast(read, end) >= 4.5, "{what}: #{read:06x} on #{end:06x} of a sweep from #{a:06x} to #{b:06x}, {:.2} to 1", tree::contrast(read, end));
+                    }
+                }
+            }
+        }
+        // The rule.
+        assert_eq!(tree::legible_between(0xffffff, 0x102030, 0x304050, 4.5), (0xffffff, None));
+        let (ink, backing) = tree::legible_between(0x222222, 0xff6600, tree::DARK_PAPER, 4.5);
+        assert_eq!(backing, Some(tree::DARK_PAPER));
+        assert!(tree::contrast(ink, tree::DARK_PAPER) >= 4.5);
+    }
+
+    fn boxed(shown: &[crate::MailItem], colour: u32) -> crate::MailItem {
+        shown.iter().find(|i| i.kind == 0 && rgb(i.background) == colour).unwrap_or_else(|| panic!("#{colour:06x} is not painted")).clone()
+    }
+
+    /// Margins that meet were joined two at a time, so a margin taken in
+    /// early could hide a larger one met later: 20, then 15 below nothing,
+    /// then 10 came to 15 and not to 5.
+    #[test]
+    fn twenty_second_g_margins_that_meet_are_one_however_many_meet() {
+        ready();
+        SCREEN.with(|screen| screen.borrow_mut().width = 900.);
+        let page = |between: &str| {
+            format!(r##"<html><body style="margin:0"><div style="margin-bottom:20px;height:30px;background-color:#111111">&nbsp;</div>{between}</body></html>"##)
+        };
+        // The page as it is written: the copy the pane keeps has no
+        // margin below nothing, and the link check reads the message itself.
+        let apart = |between: &str| {
+            let shown = items(&rows(layout(&page(between)).expect("the page is laid out")).remove(0));
+            boxed(&shown, 0x222222).y - (boxed(&shown, 0x111111).y + 30.)
+        };
+        // 20 under the first box, 15 below nothing on the box around the second, 10 over the second.
+        let gap = apart(r##"<div style="margin-top:-15px"><div style="margin-top:10px;height:30px;background-color:#222222">&nbsp;</div></div>"##);
+        assert!((gap - 5.).abs() < 0.01, "20, 15 below nothing and 10 are {gap} apart");
+        // 20, 10 below nothing, 16.
+        let gap = apart(r##"<div style="margin-top:-10px"><p style="margin-top:16px;margin-bottom:0px;height:30px;background-color:#222222">&nbsp;</p></div>"##);
+        assert!((gap - 10.).abs() < 0.01, "20, 10 below nothing and 16 are {gap} apart");
+        // Margins that all push are the largest of them, as before.
+        let gap = apart(r##"<div style="margin-top:12px"><div style="margin-top:34px;height:30px;background-color:#222222">&nbsp;</div></div>"##);
+        assert!((gap - 34.).abs() < 0.01, "20, 12 and 34 are {gap} apart");
+    }
+
+    /// Where a picture behind a box sits was read as one of three places.
+    /// Each way is kept for itself: sideways and downwards, as a share of
+    /// the room left over or as pixels.
+    #[test]
+    fn twenty_second_h_a_picture_behind_a_box_sits_where_each_way_says() {
+        for (position, across, down, right, under) in [
+            ("left top", 0., 0., 0., 0.),
+            ("center top", 0.5, 0., 0., 0.),
+            ("right top", 1., 0., 0., 0.),
+            ("left center", 0., 0.5, 0., 0.),
+            ("center center", 0.5, 0.5, 0., 0.),
+            ("right center", 1., 0.5, 0., 0.),
+            ("left bottom", 0., 1., 0., 0.),
+            ("center bottom", 0.5, 1., 0., 0.),
+            ("right bottom", 1., 1., 0., 0.),
+            // One word: the other way is the middle.
+            ("center", 0.5, 0.5, 0., 0.),
+            ("top", 0.5, 0., 0., 0.),
+            ("bottom", 0.5, 1., 0., 0.),
+            ("left", 0., 0.5, 0., 0.),
+            ("right", 1., 0.5, 0., 0.),
+            // Written the other way round.
+            ("top right", 1., 0., 0., 0.),
+            ("bottom center", 0.5, 1., 0., 0.),
+            // Shares and pixels.
+            ("50% 100%", 0.5, 1., 0., 0.),
+            ("25% 75%", 0.25, 0.75, 0., 0.),
+            ("100%", 1., 0.5, 0., 0.),
+            ("12px 8px", 0., 0., 12., 8.),
+            ("right 8px", 1., 0., 0., 8.),
+        ] {
+            for shorthand in [false, true] {
+                // The short way is read for words and shares.
+                if shorthand && position.contains("px") {
+                    continue;
+                }
+                let style = if shorthand {
+                    format!("background:#222222 url(https://img.example.test/art.png) no-repeat {position}")
+                } else {
+                    format!("background-image:url(https://img.example.test/art.png);background-repeat:no-repeat;background-position:{position}")
+                };
+                let html = format!(
+                    r##"<!DOCTYPE html><html><body style="margin:0"><table width="300" cellpadding="0" cellspacing="0"><tr><td width="300" height="100" bgcolor="#222222" style="width:300px;height:100px;{style}">&nbsp;</td></tr></table></body></html>"##
+                );
+                let shown = items(&row_at(&html, 900.));
+                let cell = boxed(&shown, 0x222222);
+                assert_eq!((cell.place_x, cell.place_y, cell.nudge_x, cell.nudge_y), (across, down, right, under), "{position:?}, written the short way: {shorthand}");
+            }
+        }
+        // Nothing said: the top left corner.
+        let html = r##"<!DOCTYPE html><html><body style="margin:0"><table width="300"><tr><td bgcolor="#222222" style="background-image:url(https://img.example.test/art.png)">&nbsp;</td></tr></table></body></html>"##;
+        let cell = boxed(&items(&row_at(html, 900.)), 0x222222);
+        assert_eq!((cell.place_x, cell.place_y), (0., 0.));
+        // A copy stored before both ways were kept says it in one word.
+        for (stored, spot) in [("center", (0.5, 0.5)), ("top", (0.5, 0.)), ("start", (0., 0.))] {
+            let copy = format!(r##"<div style="background-color:#222222;background-position:{stored};height:20px">Stored</div>"##);
+            let shown = items(&rows(layout(&copy).expect("the copy is laid out")).remove(0));
+            let cell = boxed(&shown, 0x222222);
+            assert_eq!((cell.place_x, cell.place_y), spot, "{stored}");
+        }
+    }
+
+    /// A cell that stands in two rows took its column in the first only:
+    /// the cell of the second row was drawn under it and not beside it.
+    #[test]
+    fn twenty_second_i_a_cell_in_two_rows_keeps_its_column_in_both() {
+        for rtl in [false, true] {
+            let dir = if rtl { r#" dir="rtl""# } else { "" };
+            let html = format!(
+                r##"<!DOCTYPE html><html><body style="margin:0"><table{dir} width="400" cellpadding="0" cellspacing="0"><tr><td rowspan="2" width="100" bgcolor="#111111" style="width:100px;height:80px"><img src="https://img.example.test/logo.png" width="60" height="60" alt="Example Mark"></td><td bgcolor="#222222" style="font-size:14px;line-height:20px">Example Shop Ltd</td></tr><tr><td bgcolor="#333333" style="font-size:14px;line-height:20px">1 Placeholder Way</td></tr><tr><td bgcolor="#444444" style="font-size:14px;line-height:20px">Under</td><td bgcolor="#555555" style="font-size:14px;line-height:20px">Both</td></tr></table></body></html>"##
+            );
+            let shown = items(&row_at(&html, 900.));
+            let placed = |i: &crate::MailItem| format!("{}x{} at {},{}", i.w, i.h, i.x, i.y);
+            let (logo, first, second) = (boxed(&shown, 0x111111), boxed(&shown, 0x222222), boxed(&shown, 0x333333));
+            let (under, both) = (boxed(&shown, 0x444444), boxed(&shown, 0x555555));
+            assert!(
+                (logo.w - 100.).abs() <= 1. && (first.w - 300.).abs() <= 1. && (second.w - 300.).abs() <= 1.,
+                "right to left {rtl}: {} beside {} and {}",
+                placed(&logo),
+                placed(&first),
+                placed(&second)
+            );
+            assert!((second.x - first.x).abs() <= 0.5, "right to left {rtl}: the second line {} is not under the first {}", placed(&second), placed(&first));
+            assert!((second.y - (first.y + first.h)).abs() <= 0.5, "right to left {rtl}: {} under {}", placed(&second), placed(&first));
+            assert!(
+                (logo.y - first.y).abs() <= 0.5 && (logo.h - (first.h + second.h)).abs() <= 0.5 && (logo.h - 80.).abs() <= 0.5,
+                "right to left {rtl}: the mark {} is as high as both rows, {} and {}",
+                placed(&logo),
+                placed(&first),
+                placed(&second)
+            );
+            if rtl {
+                assert!((logo.x - (first.x + first.w)).abs() <= 0.5, "the mark {} is after the lines {}", placed(&logo), placed(&first));
+            } else {
+                assert!((first.x - (logo.x + logo.w)).abs() <= 0.5, "the lines {} are after the mark {}", placed(&first), placed(&logo));
+            }
+            // The row after them has its two columns again.
+            assert!(
+                (under.x - logo.x).abs() <= 0.5 && (both.x - first.x).abs() <= 0.5 && (under.y - (logo.y + logo.h)).abs() <= 0.5,
+                "right to left {rtl}: {} and {} under {}",
+                placed(&under),
+                placed(&both),
+                placed(&logo)
+            );
+            // The words of both lines are in their cells.
+            for (says, cell) in [("Example Shop Ltd", &first), ("1 Placeholder Way", &second)] {
+                let run = text(&shown, says);
+                assert!(
+                    run.x >= cell.x - 0.5 && run.x + run.w <= cell.x + cell.w + 0.5 && run.y >= cell.y - 0.5 && run.y + run.h <= cell.y + cell.h + 0.5,
+                    "right to left {rtl}: {says:?} is {} in a cell {}",
+                    placed(&run),
+                    placed(cell)
+                );
+            }
+        }
+    }
+
+    /// The games shop's review and the notice in narrow panes, where the
+    /// rule for narrow panes puts the foot of the first in one column,
+    /// and both as a reader of Arabic gets them.
+    #[test]
+    fn twenty_second_p3_the_review_and_the_notice_in_narrow_panes_and_from_right_to_left() {
+        let placed = |i: &crate::MailItem| format!("{}x{} at {},{}", i.w, i.h, i.x, i.y);
+        for width in [360f32, 480., 560.] {
+            let shown = items(&row_at(REPLAY, width));
+            let right = shown.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+            assert!(right <= width + 1., "{width} wide: the page reaches {right}");
+            let hero = shown.iter().find(|i| i.kind == 0 && rgb(i.background) == 0x1f7a3a).expect("the hero is painted");
+            let middle = hero.x + hero.w / 2.;
+            let logo = shown.iter().find(|i| i.kind == 3 && i.label == "Example Games").expect("the logo keeps its room");
+            assert!(((logo.x + logo.w / 2.) - middle).abs() <= 3., "{width} wide: the logo is {} in a hero {}", placed(logo), placed(hero));
+            let title: Vec<&crate::MailItem> = shown
+                .iter()
+                .filter(|i| (i.kind == 1 || i.kind == 2) && i.weight >= 700 && i.size > 30. && ["YOUR", "REPLAY", "2026"].iter().any(|word| i.label.contains(word)))
+                .collect();
+            let said: String = title.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+            assert_eq!(said.split_whitespace().collect::<Vec<_>>(), ["YOUR", "REPLAY", "2026"], "{width} wide: {said:?}");
+            let button = shown.iter().find(|i| i.kind == 0 && rgb(i.background) == 0x0b3d1c).expect("the button is painted");
+            assert!(
+                ((button.x + button.w / 2.) - middle).abs() <= 3. && button.y + button.h <= hero.y + hero.h,
+                "{width} wide: the button is {} in a hero {}",
+                placed(button),
+                placed(hero)
+            );
+            // The foot in one column: the words under the small logo.
+            let small = shown.iter().find(|i| i.kind == 3 && i.label == "Example Games small").expect("the small logo keeps its room");
+            let line = text(&shown, "Example Games Corp");
+            assert!(line.y >= small.y + small.h - 1., "{width} wide: the words {} are not under the logo {}", placed(&line), placed(small));
+            assert!(line.x < small.x + small.w, "{width} wide: the words {} are still beside the logo {}", placed(&line), placed(small));
+        }
+        for width in [360f32, 480.] {
+            let shown = items(&row_at(NOTICE, width));
+            let right = shown.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+            assert!(right <= width + 1., "{width} wide: the page reaches {right}");
+            let (heading, first, second) = (text(&shown, "Changes to message requests"), text(&shown, "Hi Sam"), text(&shown, "Chats about listings"));
+            assert!(
+                heading.y < first.y && first.y + first.h <= second.y + 0.5,
+                "{width} wide: {} then {} then {}",
+                placed(&heading),
+                placed(&first),
+                placed(&second)
+            );
+            assert!((first.x - second.x).abs() <= 1. && (first.x - heading.x).abs() <= 1., "{width} wide: one column");
+            let foot = text(&shown, "Example Social, 1 Placeholder Way");
+            assert!(foot.y >= second.y + second.h, "{width} wide: the foot {} is under the paragraphs {}", placed(&foot), placed(&second));
+        }
+        // From right to left: the same pages for a reader of Arabic, with
+        // words of Arabic. What was at the left is at the right.
+        let arabic = |html: &str| html.replace("<body ", r#"<body dir="rtl" "#);
+        const HEADING: &str = "\u{62a}\u{63a}\u{64a}\u{64a}\u{631}\u{627}\u{62a} \u{641}\u{64a} \u{637}\u{644}\u{628}\u{627}\u{62a} \u{627}\u{644}\u{645}\u{631}\u{627}\u{633}\u{644}\u{629}";
+        const COMPANY: &str = "\u{634}\u{631}\u{643}\u{629} \u{627}\u{644}\u{623}\u{644}\u{639}\u{627}\u{628}";
+        let notice = arabic(NOTICE).replace("Changes to message requests", HEADING);
+        for width in [900f32, 360.] {
+            let shown = items(&row_at(&notice, width));
+            let right = shown.iter().map(|i| i.x + i.w).fold(0f32, f32::max);
+            assert!(right <= width + 1., "Arabic, {width} wide: the page reaches {right}");
+            let heading = text(&shown, HEADING);
+            let logo = shown.iter().find(|i| i.kind == 3 && i.label == "Example Social").expect("the logo keeps its room");
+            let column = shown.iter().filter(|i| i.kind == 1 || i.kind == 2).map(|i| i.x + i.w).fold(0f32, f32::max);
+            // The logo and the heading start at the right of the column.
+            assert!(logo.x + logo.w >= column - 4., "Arabic, {width} wide: the logo is {} in a column that ends at {column}", placed(logo));
+            assert!(heading.align == 2 || heading.x + heading.w >= column - 4., "Arabic, {width} wide: the heading is {} in a column that ends at {column}", placed(&heading));
+            assert!(heading.y >= logo.y + logo.h, "Arabic, {width} wide: the heading {} is under the logo {}", placed(&heading), placed(logo));
+        }
+        let review = arabic(REPLAY).replace("Example Games Corp, PO Box 0000.", COMPANY);
+        let shown = items(&row_at(&review, 900.));
+        let small = shown.iter().find(|i| i.kind == 3 && i.label == "Example Games small").expect("the small logo keeps its room");
+        let line = text(&shown, COMPANY);
+        assert!(line.x + line.w <= small.x + 1., "Arabic: the words {} are after the logo {}, to its left", placed(&line), placed(small));
+        assert!(line.y < small.y + small.h && small.y < line.y + line.h, "Arabic: the words {} are beside the logo {}", placed(&line), placed(small));
+        let shown = items(&row_at(&review, 360.));
+        let small = shown.iter().find(|i| i.kind == 3 && i.label == "Example Games small").expect("the small logo keeps its room");
+        let line = text(&shown, COMPANY);
+        assert!(line.y >= small.y + small.h - 1., "Arabic, narrow: the words {} are under the logo {}", placed(&line), placed(small));
     }
 }

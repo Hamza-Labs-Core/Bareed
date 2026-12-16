@@ -6,6 +6,54 @@ These local fixtures run in a temporary profile with local images. They model th
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Twenty-second review
+
+Both reviewers said FIX on `a29bc4c`, whose run 49744037738 was green on all three systems. Both agreed that every changed expectation of round 21 was a wrong expectation. Each finding below has a test that fails on `a29bc4c`.
+
+### Links that something lies over
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P1-A a covered piece of a link drawn in two runs | A link with words in a run of its own was known by that run. Its other words, in a run shared with words that are no link, were then given only to links not yet known, and so to none: a cover over them cleared the link. Of two links to one address, the first with a covered loose piece and the second loose and uncovered, only the second stayed marked | Loose words are given to their links one by one only when no link of that address has a run of its own as well and there are as many links as stretches. Otherwise every link of the address is covered if any of those words is. Covered words that are no known link mark every link | `twenty_second_a_*`, both shapes |
+| P2-B a picture of unknown room before a pulled box | A picture that does not say its height took no room in the trial, so a box pulled up past it was far from the link; loaded, it pushed the box onto the link | The marks stay when a picture that is not pulled, is no pixel, and does not say its height in pixels and its width in pixels or as a share stands, in the order written, between the first link and the last painted pulled box (`unsettled`) | `twenty_second_b_*`: no size, a width with `height:auto`, inside a box; and two that are cleared |
+| P3 a message of very many links and covers | Links were held against covers without bound, at five widths | More than 400,000 meetings on a page: every link drawn is taken as covered | `twenty_second_p3_a_message_of_very_many_*` |
+
+### The dark theme
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P1-C words over a picture that shows the surface | Once the picture behind a box had come, its words were the author's again, whatever the picture left to be seen: black words on a white hero turned dark, under a picture of nothing | The words are the author's only where the picture is painted under all of them and nothing shows through it: it covers or is stretched over the box, or is laid side by side both ways, or stands where the words are, and no point of a grid of 48 by 48 over it is see-through. Otherwise the words are read against the surface | `twenty_second_c_*`, before and after the picture comes; `view_tests::twenty_second_p3_the_surface_around_*` in the window |
+| P1-D words on a colour that is kept | A strong colour stays as it is, and its words stayed with it: white on orange, 2.94 to 1 | Words are made readable on every solid surface that is known, changed or kept (`ink_adapted`). White on orange and on `#1877f2` is black; the light theme and the sender's own colours are untouched | `twenty_second_d_*`, orange, blue and grey, a cell with a link and a band with words |
+| P2-E words on a sweep of colours | They were read against the colour half way, and the ends were painted each for itself | A colour that is read on both painted ends is read all the way between them: the author's, then one read on either end, then white, then black. Where there is none, the words get the darker end behind them as a surface of their own, in the adapted page only | `twenty_second_e_*` |
+| P2-F the dimmed links of junk mail | They were the pane's dimmed colour on any surface | On a surface the author painted, the dimmed colour is made readable there, 4.5 to 1, for the light theme, the dark theme with the sender's colours, and the adapted page. On the pane it is the pane's | `twenty_second_d_*` |
+| P3 the first frame, and the room of letters | The count of white pixels left out every box with a picture behind it, and every run of words | A box is left out only where its picture covers it. The room of a run is counted: its white counts when more than two fifths of it is white, which is a white surface and not white letters | `white_in_page`, used by the tests of rounds 20 and 21 and by `twenty_second_p3_the_surface_around_*` |
+| P3 the bar about colours | It asked the first four rows whether they were adapted | It asks the first twelve. A message is one row today, so this is room to spare and not a rule: see the limits | none of its own |
+| P3 the surface behind an item | Each item was held against every box of the page's colour | The surfaces are kept in the order painted and looked through backwards from the item, at most 2,000,000 looks for a page. After that an item is painted against what its style says | none of its own |
+
+### Layout
+
+| Finding | What was wrong | Change | Test |
+|---------|----------------|--------|------|
+| P2-G margins that meet | They were joined two at a time: 20, 15 below nothing and 10 came to 15 | The largest that pushes and the deepest that pulls are both carried until the box is placed (`Gap`) | `twenty_second_g_*`: 5, 10, and 34 for three that push |
+| P2-H where a picture behind a box sits | One of three places. `right center`, `center bottom`, `50% 100%`, `bottom` and `right` were the top left corner | Each way is kept for itself, as a share of the room left over or as pixels. A picture drawn once, or whole inside its box, is put exactly there. One that covers its box or is repeated one way is put at the start, the middle or the end, whichever is nearest | `twenty_second_h_*` in `mail.rs` for what is read, twenty-one positions written both ways; `view_tests::twenty_second_h_*` for the pixels of twelve |
+| P2-I a cell in two rows | `rowspan` was not read: the cell of the second row was drawn under the tall cell | The columns a tall cell stands in are held in the rows under it, in measuring and in placing, and the rows share what the tall cell needs in height | `twenty_second_i_*`, left to right and right to left |
+| P3 narrow panes and Arabic | The review and the notice were measured at 900 only | `twenty_second_p3_the_review_and_the_notice_*`: 360, 480 and 560 with the foot in one column, and both from right to left | the same |
+
+### Limits that are known and stay
+
+- `letter-spacing` on a span in the middle of a run of other text is not drawn (round 21).
+- A picture behind a box that covers it, or is repeated one way, is put at the start, the middle or the end. A share between those, or pixels, moves only a picture drawn once or whole inside its box.
+- The short way of writing a background reads words and shares for the place. Pixels there are not read, since they may be a size.
+- A position of three or four words (`right 10px bottom 5px`) is read by its named sides only.
+- Whether a picture lets the surface show is looked at in a grid of 48 by 48 points. A hole smaller than the grid may be missed.
+- Words on a picture that covers them are the author's, and nothing is measured against the picture itself.
+- The bar about colours reads the first twelve rows of the pane. A conversation shown as more rows than that would need the count made in Rust.
+- A link inside rich text on a sweep of colours that needs a surface of its own gets one behind the whole run.
+- A picture whose room the message does not say, standing between a link and a pulled box, keeps every marked link marked. Such a message is warned of only if a marked link shows one site and leads to another.
+- The dimmed colour of a junk link over a picture is the pane's, as before.
+- A cell in several rows shares the height it needs evenly between them.
+- The copy of a message that the pane keeps has no margin below nothing: the sanitizer writes such a margin as none. Margins that pull are laid out only when the message itself is read, which is what the link check does, so `twenty_second_g_*` lays out the page as written. A cover pulled over a link by a margin is therefore judged, and warned of, and not drawn.
+
 ## Twenty-first review
 
 Both reviewers said FIX on `593ac33`. Its CI run, 49729438224, failed on every system: 1215 tests passed and 9 failed on Ubuntu. All six failures of round 19 were gone. The nine were all tests of round 20:

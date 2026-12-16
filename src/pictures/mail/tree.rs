@@ -90,6 +90,11 @@ pub(crate) struct Style {
     /// Where it sits: 0 at the top left corner, 1 in the middle, 2 in the
     /// middle of the top edge.
     pub(crate) place: i32,
+    /// Where it sits, sideways and then downwards: how much of the room
+    /// left over is before it, from none to all of it, and how many
+    /// pixels further on it is moved.
+    pub(crate) spot: [f32; 2],
+    pub(crate) nudge: [f32; 2],
     /// A gradient behind the box: the side it runs to, counted from down
     /// through right and up to left, and its first and last colours.
     pub(crate) gradient: Option<(u8, u32, u32)>,
@@ -103,6 +108,8 @@ pub(crate) struct Style {
     pub(crate) valign: i32,
     pub(crate) centered: bool,
     pub(crate) colspan: u16,
+    /// How many rows a cell stands in, from its own down.
+    pub(crate) rowspan: u16,
     pub(crate) attr_w: f32,
     pub(crate) attr_h: f32,
     pub(crate) spacer: bool,
@@ -180,6 +187,8 @@ impl Default for Style {
             repeat: 0,
             fit: 0,
             place: 0,
+            spot: [0.; 2],
+            nudge: [0.; 2],
             gradient: None,
             mso: false,
             is_backdrop: false,
@@ -188,6 +197,7 @@ impl Default for Style {
             valign: 0,
             centered: false,
             colspan: 1,
+            rowspan: 1,
             attr_w: 0.,
             attr_h: 0.,
             spacer: false,
@@ -388,6 +398,24 @@ fn turned(bg: u32) -> u32 {
     byte(r + m) << 16 | byte(g + m) << 8 | byte(b + m)
 }
 
+/// Text on a sweep from one colour to another, as the dark theme paints
+/// its two ends. Every colour of the sweep is between its ends, so a
+/// colour lighter than both, or darker than both, that can be read on
+/// each end can be read all the way. The author's is kept if it is one,
+/// then what can be read on either end, then white and black. Where none
+/// of these is read on both ends, the text gets a surface of its own
+/// behind it, the darker end, which is the second thing given back.
+pub(crate) fn legible_between(fg: u32, a: u32, b: u32, wanted: f64) -> (u32, Option<u32>) {
+    let read = |ink: u32| contrast(ink, a) >= wanted && contrast(ink, b) >= wanted;
+    for ink in [fg, legible(fg, a, wanted), legible(fg, b, wanted), 0xffffff, 0] {
+        if read(ink) {
+            return (ink, None);
+        }
+    }
+    let backing = if luminance(a) <= luminance(b) { a } else { b };
+    (legible(fg, backing, wanted), Some(backing))
+}
+
 /// The same for the body, which paints the whole page: a light body with
 /// no colour to speak of is the reader's dark paper itself, whatever grey
 /// it was, so that the page around a column of fixed width is the pane.
@@ -489,15 +517,40 @@ impl Style {
     /// is what the dark theme paints anyway.
     pub(crate) fn ink_adapted(&self, painted: Option<u32>, picture: bool) -> u32 {
         match (self.bg, painted) {
-            (Some(bg), Some(surface)) if !(self.over_image && picture) && surface != bg => {
-                let fg = self.fg.unwrap_or(0);
-                // Text nobody could see at all is shown, as it is in the
-                // light theme.
-                let fg = if contrast(fg, bg) < UNSEEN { 0xe0dce8 } else { fg };
-                legible(fg, surface, self.wanted())
-            }
+            // Every solid surface that is known, changed or kept: a strong
+            // colour the dark theme leaves as it is can be as poor under
+            // its text as a light one, and the text is made readable there
+            // too.
+            (Some(bg), Some(surface)) if !(self.over_image && picture) => legible(self.seen(bg, surface), surface, self.wanted()),
             _ => self.ink_on(DARK_PAPER, picture),
         }
+    }
+
+    /// The author's colour, or one that shows where the author's could
+    /// not be seen at all on the author's own surface, as the light theme
+    /// shows it.
+    fn seen(&self, bg: u32, surface: u32) -> u32 {
+        let fg = self.fg.unwrap_or(0);
+        if contrast(fg, bg) >= UNSEEN {
+            fg
+        } else if surface != bg {
+            0xe0dce8
+        } else if luminance(bg) <= 0.179 {
+            0xffffff
+        } else {
+            0
+        }
+    }
+
+    /// The same on a sweep of colours, of which `a` and `b` are the ends
+    /// as painted, with the surface the text needs behind it if no one
+    /// colour can be read on both.
+    pub(crate) fn ink_between(&self, a: u32, b: u32) -> (u32, Option<u32>) {
+        let fg = match self.bg {
+            Some(bg) => self.seen(bg, a),
+            None => self.fg.unwrap_or(0xe0dce8),
+        };
+        legible_between(fg, a, b, self.wanted())
     }
 
     /// A picture whose size is known before it has been decoded.
@@ -769,11 +822,35 @@ impl Style {
                 }
             }
             "background-position" => {
-                self.place = match value {
-                    "center" => 1,
-                    "top" => 2,
-                    _ => 0,
+                let (mut spot, mut nudge) = ([0f32; 2], [0f32; 2]);
+                match value {
+                    // As copies stored before both ways were kept say it.
+                    "center" => spot = [0.5, 0.5],
+                    "top" => spot = [0.5, 0.],
+                    "start" => {}
+                    _ => {
+                        for (way, part) in value.split_ascii_whitespace().take(2).enumerate() {
+                            let number = |text: &str| text.parse::<f32>().ok().filter(|n| n.is_finite());
+                            if let Some(share) = part.strip_suffix('%').and_then(number) {
+                                spot[way] = (share / 100.).clamp(0., 1.);
+                            } else if let Some(pixels) = part.strip_suffix("px").and_then(number) {
+                                nudge[way] = pixels.clamp(-4096., 4096.);
+                            }
+                        }
+                    }
                 }
+                self.spot = spot;
+                self.nudge = nudge;
+                let moved = nudge[0] != 0. || nudge[1] != 0.;
+                self.place = if moved || spot[0] != 0.5 {
+                    0
+                } else if spot[1] == 0.5 {
+                    1
+                } else if spot[1] == 0. {
+                    2
+                } else {
+                    0
+                };
             }
             "gradient" => {
                 let mut parts = value.split_ascii_whitespace();
@@ -810,6 +887,7 @@ impl Style {
             "max-width" => self.max_width = self.len(value),
             "min-height" => self.min_height = self.px(value).unwrap_or(0.),
             "colspan" => self.colspan = value.parse().unwrap_or(1).clamp(1, 64),
+            "rowspan" => self.rowspan = value.parse().unwrap_or(1).clamp(1, 64),
             _ => {
                 for (side, label) in SIDES.iter().enumerate() {
                     let Some(rest) = key.strip_suffix(label).or_else(|| {
@@ -1274,7 +1352,7 @@ impl Style {
     /// The box paints something of its own that can hide what it lies
     /// over: a colour or a picture behind it, or a border. A spacer with nothing
     /// painted hides nothing, wherever a margin pulls it.
-    fn paints(&self) -> bool {
+    pub(crate) fn paints(&self) -> bool {
         self.own_bg.is_some() || self.backdrop > 0 || self.border().iter().any(|b| *b > 0.)
     }
 }

@@ -308,21 +308,61 @@ fn gradient(part: &str) -> Option<String> {
     Some(format!("{side} #{:06x} #{:06x}", colours[0], colours[colours.len() - 1]))
 }
 
-/// Where a picture behind a box sits: `center` in its middle, `top` in
-/// the middle of its top edge, or `start` at its top left corner, which
-/// is also what any other place is read as.
-fn placed(words: &[&str]) -> &'static str {
-    let middle = |w: &str| matches!(w, "center" | "50%");
-    let named = |w: &str| matches!(w, "left" | "right" | "top" | "bottom" | "center");
-    let sideways = words.iter().any(|w| matches!(*w, "left" | "right"))
-        || words.first().is_some_and(|w| !named(w) && !middle(w));
-    let upright = words.iter().any(|w| matches!(*w, "top" | "bottom"))
-        || words.get(1).is_some_and(|w| !named(w) && !middle(w));
-    match (words.is_empty() || sideways, upright) {
-        (true, _) => "start",
-        (false, true) => "top",
-        (false, false) => "center",
+/// Where a picture behind a box sits, sideways and then downwards, each
+/// as a share of the room left over (`50%`) or as pixels from the start
+/// (`12px`). One word says one way and leaves the other in the middle;
+/// `top` and `bottom` say the second way wherever they are written. With
+/// more than two words only the named sides are read.
+fn placed(words: &[&str]) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Part {
+        Across(f32),
+        Down(f32),
+        Middle,
+        Share(f32),
+        Pixels(f32),
     }
+    let number = |text: &str| text.parse::<f32>().ok().filter(|n| n.is_finite() && n.abs() <= 4096.);
+    let read = |word: &str| -> Option<Part> {
+        match word {
+        "left" => Some(Part::Across(0.)),
+        "right" => Some(Part::Across(100.)),
+        "top" => Some(Part::Down(0.)),
+        "bottom" => Some(Part::Down(100.)),
+        "center" => Some(Part::Middle),
+        _ => match word.strip_suffix('%') {
+            Some(share) => number(share).map(Part::Share),
+            None => number(word.strip_suffix("px").unwrap_or(word)).map(Part::Pixels),
+        },
+        }
+    };
+    let mut parts: Vec<Part> = words.iter().filter_map(|word| read(*word)).collect();
+    if parts.len() > 2 {
+        parts.retain(|part| matches!(part, Part::Across(_) | Part::Down(_) | Part::Middle));
+        parts.truncate(2);
+    }
+    let said = |part: Part| match part {
+        Part::Across(share) | Part::Down(share) | Part::Share(share) => format!("{share}%"),
+        Part::Middle => "50%".to_owned(),
+        Part::Pixels(pixels) => format!("{pixels}px"),
+    };
+    let (across, down) = match parts.as_slice() {
+        [] => return "0% 0%".to_owned(),
+        [Part::Down(share)] => (Part::Middle, Part::Down(*share)),
+        [one] => (*one, Part::Middle),
+        [first, second, ..] => {
+            let (first, second) = (*first, *second);
+            if matches!(first, Part::Down(_)) || matches!(second, Part::Across(_)) {
+                (second, first)
+            } else {
+                (first, second)
+            }
+        }
+    };
+    // Two words for one way say nothing of the other.
+    let across = if matches!(across, Part::Down(_)) { Part::Middle } else { across };
+    let down = if matches!(down, Part::Across(_)) { Part::Middle } else { down };
+    format!("{} {}", said(across), said(down))
 }
 
 /// The colour half way between two.
@@ -478,9 +518,8 @@ fn property(name: &str, value: &str) -> Option<String> {
                 _ => None,
             }
         }
-        // A picture behind a box starts at its top left corner or sits in
-        // its middle. Nothing in between is told apart.
-        "background-position" => Some(placed(&v.split_ascii_whitespace().collect::<Vec<_>>()).into()),
+        // Where a picture behind a box sits, each way for itself.
+        "background-position" => Some(placed(&v.split_ascii_whitespace().collect::<Vec<_>>())),
         // Word hides what says this. A browser does not, and neither does
         // the reader: it is only kept as a sign of what the author meant.
         "mso-hide" if v == "all" => Some(value),
@@ -667,10 +706,15 @@ fn parse_declarations(css: &str, recover: bool) -> String {
                     // Where the picture sits, from the words that say so.
                     if key == "background" {
                         let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+                        // What follows a stroke is how large it is, not where.
                         let words: Vec<&str> = lower
                             .iter()
                             .map(String::as_str)
-                            .filter(|w| matches!(*w, "left" | "right" | "top" | "bottom" | "center"))
+                            .take_while(|w| !w.contains('/'))
+                            .filter(|w| {
+                                matches!(*w, "left" | "right" | "top" | "bottom" | "center")
+                                    || w.strip_suffix('%').or_else(|| w.strip_suffix("px")).is_some_and(|n| n.parse::<f32>().is_ok())
+                            })
                             .collect();
                         if !words.is_empty() {
                             out.push(format!("background-position:{}", placed(&words)));

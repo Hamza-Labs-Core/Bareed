@@ -9917,9 +9917,14 @@ mod view_tests {
 
     /// How many pixels of the page are white or nearly white in the window
     /// as it is painted now, and how many pixels of the page there are.
-    /// Surfaces are what is asked about: where the page draws letters or a
-    /// picture, the pixels are the author's ink and artwork, and white
-    /// there is no white surface. Those places are left out of both counts.
+    /// Surfaces are what is asked about. A picture of the message is the
+    /// author's artwork, and so is a picture behind a box where it covers
+    /// the box: those places are left out of both counts. A picture that
+    /// stands in a part of its box leaves the rest of the box to be seen,
+    /// and that is counted. So is the room of every run of words: white
+    /// letters are the author's ink, but a run that is white over more
+    /// than two fifths of its room stands on a white surface, and then its
+    /// white is counted.
     fn white_in_page(v: &View) -> (usize, usize) {
         use i_slint_backend_testing::ElementHandle;
         use slint::ComponentHandle;
@@ -9928,23 +9933,37 @@ mod view_tests {
         let canvas = ElementHandle::find_by_element_type_name(&v.ui, "MailCanvas").next().expect("the page is on screen");
         let (at, size) = (canvas.absolute_position(), canvas.size());
         let row = v.ui.get_body_blocks().row_data(0).unwrap();
-        let inked: Vec<[f32; 4]> = crate::pictures::mail::items(&row)
+        let shown = crate::pictures::mail::items(&row);
+        let room = |i: &crate::MailItem| [at.x + i.x - 1., at.y + i.y - 1., i.w + 2., i.h + 2.];
+        let artwork: Vec<[f32; 4]> = shown
             .iter()
-            .filter(|i| i.kind != 0 || i.backdrop.size().width > 0)
-            .map(|i| [at.x + i.x - 1., at.y + i.y - 1., i.w + 2., i.h + 2.])
+            .filter(|i| i.kind == 3 || i.kind == 0 && i.backdrop.size().width > 0 && (i.fit == 1 || i.fit == 3 || i.fit == 0 && i.repeat == 0))
+            .map(room)
             .collect();
+        let words: Vec<[f32; 4]> = shown.iter().filter(|i| i.kind != 0 && i.kind != 3).map(room).collect();
+        // The white pixels and all pixels of each run of words.
+        let mut written = vec![(0usize, 0usize); words.len()];
+        let holds = |r: &[f32; 4], x: f32, y: f32| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3];
         let width = shot.width() as usize;
         let (mut white, mut all) = (0, 0);
         for (n, px) in shot.as_bytes().chunks_exact(4).enumerate() {
             let (x, y) = ((n % width) as f32, (n / width) as f32);
-            if inked.iter().any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]) {
+            if !(x >= at.x && x < at.x + size.width && y >= at.y && y < at.y + size.height) || artwork.iter().any(|r| holds(r, x, y)) {
                 continue;
             }
-            if x >= at.x && x < at.x + size.width && y >= at.y && y < at.y + size.height {
-                all += 1;
-                if px[..3].iter().all(|c| *c >= 0xf0) {
-                    white += 1;
+            let is_white = px[..3].iter().all(|c| *c >= 0xf0);
+            all += 1;
+            match words.iter().position(|r| holds(r, x, y)) {
+                Some(run) => {
+                    written[run].1 += 1;
+                    written[run].0 += usize::from(is_white);
                 }
+                None => white += usize::from(is_white),
+            }
+        }
+        for (light, room) in written {
+            if light * 5 > room * 2 {
+                white += light;
             }
         }
         (white, all)
@@ -9992,6 +10011,96 @@ mod view_tests {
             assert_eq!((colour(0.25), colour(0.75)), wanted, "{position}: the upper and the lower half of the box");
             v.ui.hide().unwrap();
         }
+    }
+
+    /// A picture behind a box that is drawn once, at its own size, stands
+    /// where its position says, each way for itself. The artwork is a red
+    /// strip of 60 by 30 in a box of 300 by 100: the pixels of the window
+    /// say where it is, and that it is not where it would be the other
+    /// way round.
+    #[test]
+    fn twenty_second_h_a_picture_drawn_once_stands_where_its_position_says() {
+        use slint::ComponentHandle;
+        let art = image::RgbaImage::from_pixel(60, 30, image::Rgba([200, 0, 0, 255]));
+        for (position, across, down) in [
+            ("left top", 0., 0.),
+            ("center top", 0.5, 0.),
+            ("right top", 1., 0.),
+            ("left center", 0., 0.5),
+            ("center center", 0.5, 0.5),
+            ("right center", 1., 0.5),
+            ("left bottom", 0., 1.),
+            ("center bottom", 0.5, 1.),
+            ("right bottom", 1., 1.),
+            ("50% 100%", 0.5, 1.),
+            ("bottom", 0.5, 1.),
+            ("right", 1., 0.5),
+        ] {
+            let html = format!(
+                r##"<table width="300" cellpadding="0" cellspacing="0"><tr><td width="300" height="100" bgcolor="#222222" style="width:300px;height:100px;background-image:url(https://img.example.test/art.png);background-repeat:no-repeat;background-position:{position}">&nbsp;</td></tr></table>"##
+            );
+            let mut v = reading(&html, (1500, 800));
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_painted_fixture(&mut v.w, &v.ui, &job, &art);
+            settled(&v);
+            let (origin, items) = canvas(&v);
+            let boxed = items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0).unwrap_or_else(|| panic!("{position}: the box has its picture"));
+            assert!((boxed.w - 300.).abs() <= 1. && (boxed.h - 100.).abs() <= 1., "{position}: the box is {}x{}", boxed.w, boxed.h);
+            assert_eq!((boxed.place_x, boxed.place_y), (across, down), "{position}");
+            let shot = v.ui.window().take_snapshot().unwrap();
+            let red = |across: f32, down: f32| {
+                let (x, y) = ((origin.x + boxed.x + (boxed.w - 60.) * across + 30.) as usize, (origin.y + boxed.y + (boxed.h - 30.) * down + 15.) as usize);
+                let px = &shot.as_bytes()[(y * shot.width() as usize + x) * 4..][..3];
+                px[0] > 140 && px[1] < 90 && px[2] < 90
+            };
+            assert!(red(across, down), "{position}: the picture is not where its position says");
+            for (other_across, other_down) in [(1. - across, down), (across, 1. - down), (1. - across, 1. - down)] {
+                if (other_across, other_down) != (across, down) {
+                    assert!(!red(other_across, other_down), "{position}: the picture is also at {other_across} across and {other_down} down");
+                }
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+
+    /// A white hero with a picture behind it that stands whole at its far
+    /// end, opened in the dark theme: the picture is where its position
+    /// says, and nothing of the hero around it is white, on the frame the
+    /// picture comes in and after.
+    #[test]
+    fn twenty_second_p3_the_surface_around_a_picture_that_stands_in_a_part_of_its_box_is_dark() {
+        use slint::ComponentHandle;
+        let html = r##"<html><body bgcolor="#ffffff" style="margin:0"><table width="600" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="600" height="200" valign="top" style="width:600px;height:200px;background-image:url(https://img.example.test/mark.png);background-size:contain;background-repeat:no-repeat;background-position:right center;color:#000000;font-family:Arial,sans-serif;font-size:16px;line-height:24px">Words over art</td></tr></table></body></html>"##;
+        let art = image::RgbaImage::from_pixel(50, 50, image::Rgba([200, 0, 0, 255]));
+        let mut v = reading(html, (1500, 800));
+        v.ui.set_dark(true);
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_painted_fixture(&mut v.w, &v.ui, &job, &art);
+        for frame in ["the frame the picture comes in", "settled"] {
+            let (white, all) = white_in_page(&v);
+            assert!(all > 20_000, "{frame}: the page is on screen, {all} pixels of it");
+            assert_eq!(white, 0, "{frame}: {white} of {all} pixels are white");
+            let (origin, items) = canvas(&v);
+            let hero = items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0).expect("the hero has its picture");
+            assert!((hero.w - 600.).abs() <= 1. && (hero.h - 200.).abs() <= 1., "{frame}: the hero is {}x{}", hero.w, hero.h);
+            let shot = v.ui.window().take_snapshot().unwrap();
+            let at = |across: f32| {
+                let (x, y) = ((origin.x + hero.x + across) as usize, (origin.y + hero.y + hero.h / 2.) as usize);
+                let px = &shot.as_bytes()[(y * shot.width() as usize + x) * 4..][..3];
+                (px[0], px[1], px[2])
+            };
+            // The picture is as high as the hero, 200 by 200, at its right end.
+            let (r, g, b) = at(500.);
+            assert!(r > 140 && g < 90 && b < 90, "{frame}: the picture is not at the right end: {r},{g},{b}");
+            let (r, g, b) = at(300.);
+            assert!(r < 90 && g < 90 && b < 90, "{frame}: the middle of the hero is {r},{g},{b}");
+            // The words are light on the dark surface that shows.
+            let words = items.iter().find(|i| (i.kind == 1 || i.kind == 2) && i.label.contains("Words over art")).expect("the words are on the page");
+            let ink = words.adapted.as_argb_encoded() & 0xffffff;
+            assert!(crate::pictures::mail::tree::contrast(ink, crate::pictures::mail::tree::DARK_PAPER) >= 4.5, "{frame}: the words are #{ink:06x}");
+            settled(&v);
+        }
+        v.ui.hide().unwrap();
     }
 
     /// The bar about colours says one thing while the message is adapted
