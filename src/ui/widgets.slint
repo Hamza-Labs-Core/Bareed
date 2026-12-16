@@ -136,16 +136,18 @@ export component Action inherits Rectangle {
     // thicker accent ring.
     border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
     border-width: keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
-    background: joined ? transparent : primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
-        : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    in property <bool> native-hovered;
+    in property <bool> native-pressed;
+    background: joined ? transparent : primary ? (down ? Colors.accent.darker(0.18) : hovered ? Colors.accent.darker(0.09) : Colors.accent)
+        : down ? Colors.hover.darker(0.1) : hovered ? Colors.hover : selected ? Colors.paper : transparent;
     horizontal-stretch: 0;
     clip: true;
     forward-focus: keys;
     in property <bool> ribbon;
     in property <bool> joined;
     in property <bool> chevron;
-    out property <bool> hovered: hit.has-hover;
-    out property <bool> down: hit.pressed;
+    out property <bool> hovered: hit.has-hover || native-hovered;
+    out property <bool> down: hit.pressed || native-pressed;
     // Match the icon, label and optional dropdown glyph with 6px gaps.
     out property <length> ribbon-width: Toolbar.button-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
     in property <bool> menu-indicator;
