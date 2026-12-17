@@ -26897,7 +26897,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
 
     #[test]
     fn outlook_style_favorite_folders_default_toggle_remove_navigate_and_persist() {
-        let mut v = harness();
+        let mut v = View::new(false, &[]);
         v.w.refresh(&v.ui).unwrap();
 
         // Starter defaults mirror Outlook: Inbox, Drafts, Sent (whichever exist on the account).
