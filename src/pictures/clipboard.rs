@@ -18,7 +18,7 @@ impl Write for Capped {
         Ok(())
     }
 }
-fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     dimensions(w, h)?;
     if rgba.len() != w as usize * h as usize * 4 {
         return Err("Incomplete clipboard picture.".into());
@@ -205,6 +205,147 @@ fn read() -> Result<Vec<u8>> {
     receive(rx)
 }
 
+/// Build a standard bottom-up 32-bit BGRA `CF_DIB` payload (`BITMAPINFOHEADER` + pixels)
+/// accepted by Windows Paint, Office, browsers, Slack, Discord, and Bareed's own `dib()` reader.
+#[cfg(any(windows, test))]
+fn build_dib_v5(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    dimensions(w, h)?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Picture dimensions overflow.")?;
+    if rgba.len() != expected {
+        return Err("Incomplete clipboard picture.".into());
+    }
+    let header_len = 124usize; // BITMAPV5HEADER (preserves alpha masks & readable as CF_DIBV5)
+    let mut out = vec![0u8; header_len + expected];
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    put_u32(&mut out, 0, header_len as u32); // bV5Size
+    put_u32(&mut out, 4, w); // bV5Width
+    put_u32(&mut out, 8, h); // bV5Height (positive = bottom-up)
+    out[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
+    out[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+    put_u32(&mut out, 16, 3); // BI_BITFIELDS
+    put_u32(&mut out, 20, expected as u32); // bV5SizeImage
+    put_u32(&mut out, 40, 0x00ff_0000); // bV5RedMask
+    put_u32(&mut out, 44, 0x0000_ff00); // bV5GreenMask
+    put_u32(&mut out, 48, 0x0000_00ff); // bV5BlueMask
+    put_u32(&mut out, 52, 0xff00_0000); // bV5AlphaMask
+    put_u32(&mut out, 56, 0x7352_4742); // LCS_sRGB ("sRGB")
+    let row_bytes = w as usize * 4;
+    for y in 0..h as usize {
+        let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        let dst_off = header_len + (h as usize - 1 - y) * row_bytes;
+        for (x, px) in src_row.chunks_exact(4).enumerate() {
+            let p = dst_off + x * 4;
+            out[p] = px[2]; // B
+            out[p + 1] = px[1]; // G
+            out[p + 2] = px[0]; // R
+            out[p + 3] = px[3]; // A
+        }
+    }
+    Ok(out)
+}
+
+/// Write an RGBA8 picture to the system clipboard (PNG + DIBV5 on Windows, PNG on macOS/Linux).
+#[cfg(windows)]
+pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let png_bytes = encode(w, h, rgba)?;
+    let dib_bytes = build_dib_v5(w, h, rgba)?;
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    let set_bytes = |format_id: u32, data: &[u8]| -> bool {
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            if hmem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(format_id, hmem).is_null() {
+                GlobalFree(hmem);
+                return false;
+            }
+            true
+        }
+    };
+    let png_fmt = unsafe { RegisterClipboardFormatA(c"PNG".as_ptr().cast()) };
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Could not open the clipboard.".into());
+        }
+        let _open = Open;
+        if EmptyClipboard() == 0 {
+            return Err("Could not clear the clipboard.".into());
+        }
+        let mut ok = false;
+        if png_fmt != 0 {
+            ok |= set_bytes(png_fmt, &png_bytes);
+        }
+        // CF_DIBV5 = 17
+        ok |= set_bytes(17, &dib_bytes);
+        if !ok {
+            return Err("Could not write the image to the clipboard.".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+    use objc2_foundation::NSData;
+    let png_bytes = encode(w, h, rgba)?;
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    let data = NSData::with_bytes(&png_bytes);
+    let ok = board.setData_forType(Some(&data), unsafe { NSPasteboardTypePNG });
+    if !ok {
+        return Err("Could not write the image to the clipboard.".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    require_loop(crate::unix::GTK_RUNNING.load(std::sync::atomic::Ordering::Acquire))?;
+    let png_bytes = encode(w, h, rgba)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    gtk::glib::idle_add_once(move || {
+        if !gtk::is_initialized() {
+            let _ = tx.send(false);
+            return;
+        }
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        let targets = [gtk::TargetEntry::new("image/png", gtk::TargetFlags::empty(), 0)];
+        let data = std::sync::Arc::new(png_bytes);
+        let ok = clipboard.set_with_data(&targets, move |_, selection, _| {
+            selection.set(&gtk::gdk::Atom::intern("image/png"), 8, &data);
+        });
+        let _ = tx.send(ok);
+    });
+    if rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err("Could not write the image to the clipboard.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +396,17 @@ mod tests {
         let mut out = Capped(vec![0; BYTES - 1]);
         assert!(out.write_all(&[1, 2]).is_err());
         assert_eq!(out.0.len(), BYTES - 1);
+
+        // Verify build_dib_v5 round-trips cleanly through dib() with full alpha intact!
+        let rgba = [
+            10u8, 20, 30, 255, 200, 100, 50, 128,
+            0, 255, 0, 64, 255, 0, 255, 255,
+        ];
+        let v5 = build_dib_v5(2, 2, &rgba).expect("build CF_DIBV5");
+        let rt_png = dib(&v5).expect("decode CF_DIBV5 back to PNG");
+        let rt_rgba = read_image(&rt_png, ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(rt_rgba.as_raw().as_slice(), &rgba);
     }
 }

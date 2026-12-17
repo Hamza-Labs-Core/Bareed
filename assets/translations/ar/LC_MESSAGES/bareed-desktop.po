@@ -5124,3 +5124,30 @@ msgstr "من مزوّد البريد"
 
 msgid "Your mail server doesn't mark its Sent folder, so replies from it show initials instead of photos."
 msgstr "لا يحدّد خادم البريد مجلد الرسائل المرسلة، لذلك تعرض الردود منه الأحرف الأولى بدلاً من الصور."
+
+msgid "Copy image"
+msgstr "نسخ الصورة"
+
+msgid "Save image as..."
+msgstr "حفظ الصورة باسم..."
+
+msgid "Save image"
+msgstr "حفظ الصورة"
+
+msgid "Image copied"
+msgstr "تم نسخ الصورة"
+
+msgid "Image saved"
+msgstr "تم حفظ الصورة"
+
+msgid "Could not save image."
+msgstr "تعذّر حفظ الصورة."
+
+msgid "Favorites"
+msgstr "المفضلة"
+
+msgid "Add to Favorites"
+msgstr "إضافة إلى المفضلة"
+
+msgid "Remove from Favorites"
+msgstr "إزالة من المفضلة"

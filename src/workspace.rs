@@ -3270,6 +3270,42 @@ impl Workspace {
         folders.sort_by_key(rank);
         folders
     }
+    /// Returns the ordered favorite folder IDs for the active account, falling back to Outlook-style
+    /// starter defaults (`Inbox`, `Drafts`, `Sent`) until the user customizes their Favorites list.
+    fn favorite_ids(&self, folders: &[(String, String, String)]) -> Vec<String> {
+        let account_id = &self.current().id;
+        if let Ok(Some(saved)) = self.store.favorite_folders(account_id) {
+            return saved;
+        }
+        let mut defaults = Vec::new();
+        for want in ["inbox", "draft", "sent"] {
+            if let Some(f) = folders.iter().find(|f| {
+                if want == "draft" {
+                    f.0 == "@draft"
+                } else {
+                    f.2 == want
+                }
+            }) {
+                defaults.push(f.0.clone());
+            }
+        }
+        defaults
+    }
+
+    /// Resolves the active account's Favorites list against the live folder list, preserving order.
+    fn favorites_sidebar(&self, folders: &[(String, String, String)]) -> Vec<(String, String, String)> {
+        let fav_ids = self.favorite_ids(folders);
+        let mut out = Vec::with_capacity(fav_ids.len());
+        for id in &fav_ids {
+            if let Some(found) = folders.iter().find(|f| &f.0 == id) {
+                if !out.iter().any(|existing: &(String, String, String)| existing.0 == found.0) {
+                    out.push(found.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn pick_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if let Some(f) = self.sidebar().get(i) {
             self.folder = f.0.clone();
@@ -3283,6 +3319,54 @@ impl Workspace {
             )?;
         }
         Ok(())
+    }
+
+    /// Opens the `i`-th folder from the Outlook-style Favorites list.
+    pub fn pick_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let folders = self.sidebar();
+        if let Some(f) = self.favorites_sidebar(&folders).get(i) {
+            self.folder = f.0.clone();
+            self.navigate(
+                if matches!(self.folder.as_str(), "@draft" | "@scheduled") {
+                    "Drafts"
+                } else {
+                    "Mail"
+                },
+                ui,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Adds or removes the `i`-th folder from the active account's Favorites list and persists it.
+    pub fn toggle_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let folders = self.sidebar();
+        let Some(target) = folders.get(i) else {
+            return Ok(());
+        };
+        let mut fav_ids = self.favorite_ids(&folders);
+        if let Some(pos) = fav_ids.iter().position(|id| id == &target.0) {
+            fav_ids.remove(pos);
+        } else {
+            fav_ids.push(target.0.clone());
+        }
+        let account_id = self.current().id.clone();
+        self.store.save_favorite_folders(&account_id, &fav_ids)?;
+        self.refresh(ui)
+    }
+
+    /// Removes the `i`-th entry directly from the active account's Favorites list and persists it.
+    pub fn remove_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let folders = self.sidebar();
+        let favs = self.favorites_sidebar(&folders);
+        let Some(target) = favs.get(i) else {
+            return Ok(());
+        };
+        let mut fav_ids = self.favorite_ids(&folders);
+        fav_ids.retain(|id| id != &target.0);
+        let account_id = self.current().id.clone();
+        self.store.save_favorite_folders(&account_id, &fav_ids)?;
+        self.refresh(ui)
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
         self.page = 0;
@@ -3323,7 +3407,7 @@ impl Workspace {
         ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
         self.show_account_names(ui);
         let folders = self.sidebar();
-        let nav = folders.iter().map(|f| Nav {
+        let to_nav = |f: &(String, String, String)| Nav {
             name: crate::i18n::format_folder_name(&f.0, &f.1, &f.2).into(),
             icon_index: match f.2.as_str() {
                 "inbox" => 0,
@@ -3333,9 +3417,22 @@ impl Workspace {
                 "trash" => 5,
                 _ => 4,
             },
-        });
+        };
+        let nav = folders.iter().map(to_nav);
         if !ui.get_folders().iter().eq(nav.clone()) {
             ui.set_folders(model(nav.collect()));
+        }
+        let favorites = self.favorites_sidebar(&folders);
+        let fav_nav = favorites.iter().map(to_nav);
+        if !ui.get_favorites().iter().eq(fav_nav.clone()) {
+            ui.set_favorites(model(fav_nav.collect()));
+        }
+        let fav_flags: Vec<bool> = folders
+            .iter()
+            .map(|f| favorites.iter().any(|fav| fav.0 == f.0))
+            .collect();
+        if !ui.get_folder_favorites().iter().eq(fav_flags.iter().copied()) {
+            ui.set_folder_favorites(model(fav_flags));
         }
         ui.set_mode(self.section.clone().into());
         self.show_auto_replies(ui);
@@ -26782,5 +26879,75 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.command("Next period").unwrap();
         assert!(v.run(Lane::List));
         assert_eq!(v.w.selected_id, "", "abandoned pending selection must not leak");
+    }
+
+    #[test]
+    fn outlook_style_favorite_folders_default_toggle_remove_navigate_and_persist() {
+        let mut v = harness();
+        v.w.refresh(&v.ui).unwrap();
+
+        // Starter defaults mirror Outlook: Inbox, Drafts, Sent (whichever exist on the account).
+        let default_favs: Vec<String> = v
+            .ui
+            .get_favorites()
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect();
+        assert!(
+            default_favs.iter().any(|n| n == "Inbox"),
+            "default Favorites must include Inbox, got {default_favs:?}"
+        );
+        assert!(
+            default_favs.iter().any(|n| n == "Drafts"),
+            "default Favorites must include Drafts, got {default_favs:?}"
+        );
+
+        // Pin Archive (or first non-favorite folder) into Favorites via toggle_favorite_folder.
+        let folders: Vec<String> = v.ui.get_folders().iter().map(|f| f.name.to_string()).collect();
+        let flags: Vec<bool> = v.ui.get_folder_favorites().iter().collect();
+        let non_fav_idx = flags
+            .iter()
+            .position(|&is_fav| !is_fav)
+            .expect("at least one non-favorite folder exists");
+        let added_name = folders[non_fav_idx].clone();
+        v.w.toggle_favorite_folder(non_fav_idx, &v.ui).unwrap();
+        let after_add: Vec<String> = v
+            .ui
+            .get_favorites()
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect();
+        assert!(
+            after_add.contains(&added_name),
+            "toggling folder '{added_name}' must add it to Favorites: {after_add:?}"
+        );
+        assert!(
+            v.ui.get_folder_favorites().row_data(non_fav_idx).unwrap(),
+            "folder_favorites flag must reflect pinned state"
+        );
+
+        // Selecting from Favorites navigates directly to that folder!
+        let added_fav_pos = after_add.iter().position(|n| n == &added_name).unwrap();
+        v.w.pick_favorite_folder(added_fav_pos, &v.ui).unwrap();
+        assert_eq!(v.ui.get_heading().as_str(), added_name);
+
+        // Persistence: encrypted store retains exact customized Favorites list!
+        let persisted = v
+            .store
+            .favorite_folders(&v.w.current().id)
+            .unwrap()
+            .expect("favorites saved in store");
+        assert_eq!(persisted.len(), after_add.len());
+
+        // Removing directly from Favorites removes it and clears its star flag!
+        v.w.remove_favorite_folder(added_fav_pos, &v.ui).unwrap();
+        let after_rm: Vec<String> = v
+            .ui
+            .get_favorites()
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect();
+        assert!(!after_rm.contains(&added_name));
+        assert!(!v.ui.get_folder_favorites().row_data(non_fav_idx).unwrap());
     }
 }

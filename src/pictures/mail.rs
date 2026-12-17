@@ -828,6 +828,10 @@ struct Screen {
     active: i32,
     /// The link the menu was opened on.
     menu_link: String,
+    /// The full-resolution picture the menu was opened on (plus its label), if any.
+    menu_picture: Option<(CachedImage, String)>,
+    /// Bounded cache of display-resampled RGBA buffers keyed by `(digest, target_w, target_h)`.
+    scaled: VecDeque<([u8; 32], u32, u32, super::Pixels)>,
     /// The link the keyboard is on.
     ring: Option<Ring>,
     /// How tall the reading pane is.
@@ -928,6 +932,8 @@ thread_local! {
         down: None,
         active: 0,
         menu_link: String::new(),
+        menu_picture: None,
+        scaled: VecDeque::new(),
         ring: None,
         view: 0.,
         expect: true,
@@ -1259,18 +1265,26 @@ pub(crate) fn wire(ui: &crate::Desktop) {
         let mut items: Vec<slint::SharedString> = Vec::new();
         if let (Some(ui), Some((map, fit))) = (weak.upgrade(), mapped(doc)) {
             // Without a place the menu is for the link the keyboard is on.
-            let link = if x < 0. {
-                SCREEN
+            let (link, picture) = if x < 0. {
+                let l = SCREEN
                     .with(|screen| screen.borrow().ring.clone())
                     .filter(|ring| ring.doc == doc)
                     .and_then(|ring| map.stops().get(ring.at))
-                    .map_or(String::new(), |stop| stop.link.clone())
+                    .map_or(String::new(), |stop| stop.link.clone());
+                (l, None)
             } else {
                 unring(&ui);
-                map.link_at(x / fit, y / fit).to_owned()
+                (
+                    map.link_at(x / fit, y / fit).to_owned(),
+                    picture_at(doc, x, y),
+                )
             };
             if ui.get_mail_chosen() {
                 items.push("Copy".into());
+            }
+            if picture.is_some() {
+                items.push("Copy image".into());
+                items.push("Save image as...".into());
             }
             if !link.is_empty() {
                 items.push("Copy link address".into());
@@ -1281,6 +1295,7 @@ pub(crate) fn wire(ui: &crate::Desktop) {
                 let mut screen = screen.borrow_mut();
                 screen.active = doc;
                 screen.menu_link = link;
+                screen.menu_picture = picture;
             });
             ui.set_mail_active(true);
         }
@@ -1745,16 +1760,104 @@ fn release(doc: i32, x: f32, y: f32) -> String {
     })
 }
 
+/// Returns the topmost loaded full-resolution picture under `(x, y)` in `doc`'s display coordinates.
+fn picture_at(doc: i32, x: f32, y: f32) -> Option<(CachedImage, String)> {
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        let pane = screen.width;
+        let shown = screen
+            .shown
+            .iter()
+            .find(|(k, _)| *k == doc)
+            .map(|(_, s)| Shown::at(s, pane))?;
+        let (width, scale) = (
+            screen.width.max(240.),
+            if screen.scale > 0. { screen.scale } else { 1. },
+        );
+        let (page, fit) = match &screen.laid {
+            Some((id, w, s, p, f)) if *id == doc && (*w - width).abs() < 0.5 && *s == scale => {
+                (Rc::clone(p), *f)
+            }
+            _ => {
+                let p = Rc::new(engine_page(&mut screen, &shown, width, scale));
+                let f = fit(&p, width);
+                screen.laid = Some((doc, width, scale, Rc::clone(&p), f));
+                (p, f)
+            }
+        };
+        if fit <= 0. {
+            return None;
+        }
+        let (px, py) = (x / fit, y / fit);
+        for item in page.items.iter().rev() {
+            if item.w <= 0.
+                || item.h <= 0.
+                || px < item.x
+                || px > item.x + item.w
+                || py < item.y
+                || py > item.y + item.h
+            {
+                continue;
+            }
+            let leaf_id = match item.kind {
+                Kind::Image if item.leaf > 0 => item.leaf,
+                Kind::Paint if item.style.backdrop > 0 => item.style.backdrop,
+                _ => continue,
+            };
+            if let Some(image) = shown.seen.get(&leaf_id).and_then(|s| s.pixels.as_ref()) {
+                let label = shown
+                    .doc
+                    .leaves
+                    .get(leaf_id - 1)
+                    .map(|l| shown.pictured(l))
+                    .unwrap_or_default();
+                return Some((image.clone(), label));
+            }
+        }
+        None
+    })
+}
+
+/// Sanitize an image label into a safe default `.png` filename for "Save image as...".
+fn image_filename(label: &str) -> String {
+    let clean: String = label
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let trimmed = clean.trim().trim_matches('_');
+    if trimmed.is_empty() {
+        "image.png".to_string()
+    } else if trimmed.to_ascii_lowercase().ends_with(".png") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.png")
+    }
+}
+
 /// What the menu and the keys do with the message.
 fn command(ui: &crate::Desktop, name: &str) {
+    use slint::ComponentHandle;
     let copy = |text: String| {
         if !text.is_empty() {
             ui.invoke_copy_text(text.as_str().into(), text.len() as i32);
         }
     };
-    let (active, chosen, link) = SCREEN.with(|screen| {
+    let (active, chosen, link, picture) = SCREEN.with(|screen| {
         let screen = screen.borrow();
-        (screen.active, screen.chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)), screen.menu_link.clone())
+        (
+            screen.active,
+            screen.chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)),
+            screen.menu_link.clone(),
+            screen.menu_picture.clone(),
+        )
     });
     match name {
         "Copy" => {
@@ -1762,6 +1865,47 @@ fn command(ui: &crate::Desktop, name: &str) {
                 if let Some((map, _)) = mapped(doc) {
                     copy(map.text(a, b));
                 }
+            }
+        }
+        "Copy image" => {
+            if let Some((image, _)) = picture {
+                match super::clipboard::write_rgba(
+                    image.pixels.width(),
+                    image.pixels.height(),
+                    image.pixels.as_bytes(),
+                ) {
+                    Ok(()) => ui.set_status(crate::i18n::tr("Image copied").into()),
+                    Err(err) => ui.set_status(err.to_string().into()),
+                }
+            }
+        }
+        "Save image as..." => {
+            if let Some((image, label)) = picture {
+                let png = match image.encode_png() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        ui.set_status(err.to_string().into());
+                        return;
+                    }
+                };
+                let filename = image_filename(&label);
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(crate::i18n::tr("Save image"))
+                    .set_file_name(&filename)
+                    .add_filter("PNG", &["png"])
+                    .set_parent(&ui.window().window_handle())
+                    .save_file();
+                let weak = ui.as_weak();
+                std::thread::spawn(move || {
+                    let Some(file) = crate::attachments::block_on(dialog) else {
+                        return;
+                    };
+                    let res = std::fs::write(file.path(), &png);
+                    let _ = weak.upgrade_in_event_loop(move |ui| match res {
+                        Ok(()) => ui.set_status(crate::i18n::tr("Image saved").into()),
+                        Err(_) => ui.set_status(crate::i18n::tr("Could not save image.").into()),
+                    });
+                });
             }
         }
         "Copy link address" => copy(link),
@@ -1798,6 +1942,8 @@ pub(crate) fn forget(ui: &crate::Desktop) {
         screen.down = None;
         screen.active = 0;
         screen.menu_link.clear();
+        screen.menu_picture = None;
+        screen.scaled.clear();
         screen.expect = true;
     });
     unring(ui);
@@ -2045,8 +2191,17 @@ fn opaque(image: &CachedImage, part: Option<[f32; 4]>) -> bool {
 /// is another colour when the dark theme adapts it. A line around a box
 /// that turns with the theme is not worth telling the reader of.
 ///
-/// `smaller`: the page is wider than the pane and is shown smaller.
-fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper, smaller: bool) -> (Vec<crate::MailItem>, bool) {
+/// `fit` and `scale` give the physical display ratio so inline pictures are
+/// pre-resampled with Lanczos3/Catmull-Rom to crisp 1:1 device pixels.
+fn paint(
+    shown: &Shown,
+    page: &engine::Page,
+    shaper: &mut text::Shaper,
+    fit: f32,
+    scale: f32,
+    scaled: &mut VecDeque<([u8; 32], u32, u32, super::Pixels)>,
+) -> (Vec<crate::MailItem>, bool) {
+    let smaller = fit < 1.;
     let mut out = Vec::with_capacity(page.items.len());
     let mut changed = false;
     // The body paints the whole page. White or grey, it turns into the
@@ -2431,7 +2586,28 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper, smaller:
                 out.push(crate::MailItem {
                     picture: seen
                         .and_then(|seen| seen.pixels.as_ref())
-                        .map(|image| slint::Image::from_rgba8(image.pixels.clone()))
+                        .map(|image| {
+                            let pw = (item.w * fit * scale)
+                                .round()
+                                .clamp(1., super::MAX_DECODE_DIM as f32) as u32;
+                            let ph = (item.h * fit * scale)
+                                .round()
+                                .clamp(1., super::MAX_DECODE_DIM as f32) as u32;
+                            let pixels = if let Some((_, _, _, hit)) = scaled
+                                .iter()
+                                .find(|(d, w, h, _)| *d == image.digest && *w == pw && *h == ph)
+                            {
+                                hit.clone()
+                            } else {
+                                let resampled = super::resample_pixels(&image.pixels, pw, ph);
+                                if scaled.len() >= 32 {
+                                    scaled.pop_front();
+                                }
+                                scaled.push_back((image.digest, pw, ph, resampled.clone()));
+                                resampled
+                            };
+                            slint::Image::from_rgba8(pixels)
+                        })
                         .unwrap_or_default(),
                     failed: seen.is_some_and(|seen| seen.failed),
                     // A linked picture without a description says where it leads.
@@ -2529,7 +2705,11 @@ fn page(id: i32) -> crate::MailPage {
         let page = engine_page(&mut screen, &shown, width, scale);
         let (covered_shown, covered_target) = covered_here(&shown, &page).unwrap_or_default();
         let fit = fit(&page, width);
-        let (mut items, adapted) = paint(&shown, &page, &mut screen.shaper.as_mut().unwrap().1, fit < 1.);
+        let (mut items, adapted) = {
+            let screen = &mut *screen;
+            let shaper = &mut screen.shaper.as_mut().unwrap().1;
+            paint(&shown, &page, shaper, fit, scale, &mut screen.scaled)
+        };
         if fit < 1. {
             shrunk(&mut items, fit);
         }
@@ -5708,5 +5888,60 @@ mod twenty_eighth {
     fn twenty_eighth_3_the_end_tag_of_a_picture_is_no_picture() {
         let (_, leaves) = tree::parse(r#"<p>Words</p></img style="margin-top:-20px" src="https://cdn.x.io/a.png"><p style="background:#eeeeee">More</p>"#).expect("the page is read");
         assert!(leaves.iter().all(|leaf| leaf.src.is_empty() && !leaf.style.shifted), "an end tag made a picture or a pull");
+    }
+
+    /// High-resolution pictures stay crisp up to 2560px and pre-resample to exact physical device pixels
+    /// on HiDPI screens, while right-clicking an image offers Copy image and Save image as...
+    #[test]
+    fn high_dpi_image_resampling_and_image_context_menu() {
+        use slint::Model;
+        ready();
+        let make_png = |width: u32, height: u32| -> CachedImage {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(width, height, image::Rgba([20, 90, 160, 255]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            CachedImage::new(bytes.get_ref()).unwrap()
+        };
+        // 1. High-resolution decode preserves 1600x1200 instead of crushing to 1024x768.
+        let big = make_png(1600, 1200);
+        assert_eq!((big.pixels.width(), big.pixels.height()), (1600, 1200));
+
+        // 2. A 1600x800 image laid out at 400x200 at DPR 1.5 paints at exact 600x300 physical pixels!
+        let html = r#"<p>Hello</p><img alt="Chart" width="400" height="200" src="https://cdn.x.io/chart.png">"#;
+        let mut blocks = layout(html).unwrap();
+        let high = make_png(1600, 800);
+        for b in blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            b.pixels = Some(high.clone());
+        }
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 700.;
+            s.scale = 1.5;
+        });
+        let shown_rows = rows(blocks);
+        let doc_id = shown_rows[0].doc;
+        let img_item = shown_rows[0]
+            .page
+            .items
+            .iter()
+            .find(|i| i.kind == 3)
+            .expect("image item painted");
+        assert_eq!(
+            (img_item.picture.size().width, img_item.picture.size().height),
+            (600, 300),
+            "400x200 logical image at 1.5 DPR must resample cleanly to 600x300 physical pixels"
+        );
+
+        // 3. Hit-testing inside the painted image returns the FULL-RESOLUTION 1600x800 image!
+        let hit = picture_at(doc_id, img_item.x + 20., img_item.y + 20.)
+            .expect("picture_at hits loaded image");
+        assert_eq!((hit.0.pixels.width(), hit.0.pixels.height()), (1600, 800));
+        assert_eq!(hit.1, "Chart");
+        assert_eq!(image_filename(&hit.1), "Chart.png");
+        // Outside the image returns None.
+        assert!(picture_at(doc_id, 0., 0.).is_none());
+        // Reset scale so later tests see default 1.0.
+        SCREEN.with(|s| s.borrow_mut().scale = 1.);
     }
 }

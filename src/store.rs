@@ -176,6 +176,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "convstat",
     "correspondent",
     "cursor",
+    "favorite-folders",
     "sync-scan",
     "sync-seen",
     "bridge-uid",
@@ -2836,6 +2837,31 @@ impl Store {
         self.db.delete(key(&["settings", "brief-policy-index-at-v2"]))?;
         Ok(())
     }
+    /// Returns persisted favorite folder IDs for `account`, or `None` if the user has not
+    /// customized favorites yet (allowing the UI to fall back to Outlook-style starter defaults).
+    pub fn favorite_folders(&self, account: &str) -> Result<Option<Vec<String>>> {
+        let Some(raw) = self.db.get(key(&["favorite-folders", account]))? else {
+            return Ok(None);
+        };
+        let val = self.unpack(&raw)?;
+        let Some(arr) = val.as_array() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        ))
+    }
+
+    /// Persists the ordered list of favorite folder IDs for `account` encrypted at rest.
+    pub fn save_favorite_folders(&self, account: &str, ids: &[String]) -> Result<()> {
+        let val = Value::Array(ids.iter().cloned().map(Value::String).collect());
+        let tx = self.tx();
+        tx.put(key(&["favorite-folders", account]), self.pack(&val))?;
+        self.commit(tx)
+    }
+
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
         let tx = self.tx();

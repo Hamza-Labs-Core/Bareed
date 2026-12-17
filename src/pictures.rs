@@ -25,7 +25,9 @@ pub const BYTES: usize = 8 << 20;
 pub const HTML_LIMIT: usize = 512 * 1024;
 const PIXELS: u64 = 12_000_000;
 const COUNT: usize = 16;
-/// Pixels all of one message's pictures may decode to, before thumbnails.
+/// Maximum stored dimension per side for decoded mail pictures (keeps HiDPI banners & screenshots crisp).
+const MAX_DECODE_DIM: u32 = 2560;
+/// Pixels all of one message's pictures may decode to, before downsampling.
 const MESSAGE_PIXELS: u64 = 32_000_000;
 
 thread_local! {
@@ -171,8 +173,12 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
     }
     let img = read_image(bytes, format)?;
     let (w, h) = (img.width(), img.height());
-    let img = if w > 1024 || h > 768 {
-        img.thumbnail(1024, 768)
+    let img = if w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
+        img.resize(
+            MAX_DECODE_DIM,
+            MAX_DECODE_DIM,
+            image::imageops::FilterType::Lanczos3,
+        )
     } else {
         img
     }
@@ -181,6 +187,28 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
         Pixels::clone_from_slice(img.as_raw(), img.width(), img.height()),
         format,
     ))
+}
+
+/// Resamples an RGBA8 pixel buffer to `(dst_w, dst_h)` using Lanczos3 (downscale) or Catmull-Rom
+/// (upscale) so Slint's software renderer blits crisp 1:1 physical pixels without nearest-neighbor jaggies.
+pub(self) fn resample_pixels(src: &Pixels, dst_w: u32, dst_h: u32) -> Pixels {
+    let dst_w = dst_w.clamp(1, MAX_DECODE_DIM);
+    let dst_h = dst_h.clamp(1, MAX_DECODE_DIM);
+    let (sw, sh) = (src.width(), src.height());
+    if sw == 0 || sh == 0 || (sw == dst_w && sh == dst_h) {
+        return src.clone();
+    }
+    let Some(view) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(sw, sh, src.as_bytes())
+    else {
+        return src.clone();
+    };
+    let filter = if dst_w < sw || dst_h < sh {
+        image::imageops::FilterType::Lanczos3
+    } else {
+        image::imageops::FilterType::CatmullRom
+    };
+    let resized = image::imageops::resize(&view, dst_w, dst_h, filter);
+    Pixels::clone_from_slice(resized.as_raw(), resized.width(), resized.height())
 }
 
 pub fn guard_insert<T>(work: impl FnOnce() -> Result<T>) -> std::result::Result<T, String> {
@@ -343,6 +371,10 @@ impl CachedImage {
         use sha2::{Digest, Sha256};
         let (pixels, _) = decode(bytes).ok()?;
         Some(Self { pixels, digest: Sha256::digest(bytes).into() })
+    }
+
+    pub(self) fn encode_png(&self) -> Result<Vec<u8>> {
+        clipboard::encode(self.pixels.width(), self.pixels.height(), self.pixels.as_bytes())
     }
 }
 impl Cache {

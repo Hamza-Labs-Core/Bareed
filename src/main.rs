@@ -2748,6 +2748,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     }
     nav!(on_select_account, switch_account);
     nav!(on_select_folder, pick_folder);
+    nav!(on_select_favorite_folder, pick_favorite_folder);
+    nav!(on_toggle_favorite_folder, toggle_favorite_folder);
+    nav!(on_remove_favorite_folder, remove_favorite_folder);
     nav!(on_select_row, pick);
     nav!(on_thread_pick, thread_pick);
     nav!(on_pick_day, pick_day);
