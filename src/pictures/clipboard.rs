@@ -250,7 +250,10 @@ fn build_dib_v5(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
 /// Write an RGBA8 picture to the system clipboard (PNG + DIBV5 on Windows, PNG on macOS/Linux).
 #[cfg(windows)]
 pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{DataExchange::*, Memory::*},
+    };
     let png_bytes = encode(w, h, rgba)?;
     let dib_bytes = build_dib_v5(w, h, rgba)?;
     struct Open;

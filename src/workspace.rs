@@ -781,6 +781,8 @@ pub struct Workspace {
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
+    /// Per-account Outlook-style Favorite folder IDs loaded from encrypted storage.
+    pub favorite_folders: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -938,6 +940,7 @@ impl Workspace {
             recent_moves: Default::default(),
             avatars: None,
             show_contact_photos: true,
+            favorite_folders: Default::default(),
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -3273,9 +3276,8 @@ impl Workspace {
     /// Returns the ordered favorite folder IDs for the active account, falling back to Outlook-style
     /// starter defaults (`Inbox`, `Drafts`, `Sent`) until the user customizes their Favorites list.
     fn favorite_ids(&self, folders: &[(String, String, String)]) -> Vec<String> {
-        let account_id = &self.current().id;
-        if let Ok(Some(saved)) = self.store.favorite_folders(account_id) {
-            return saved;
+        if let Some(saved) = self.favorite_folders.get(&self.current().id) {
+            return saved.clone();
         }
         let mut defaults = Vec::new();
         for want in ["inbox", "draft", "sent"] {
@@ -3338,11 +3340,16 @@ impl Workspace {
         Ok(())
     }
 
-    /// Adds or removes the `i`-th folder from the active account's Favorites list and persists it.
-    pub fn toggle_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+    /// Adds or removes the `i`-th folder from the active account's Favorites list and returns
+    /// `(account_id, favorite_ids)` for asynchronous persistence.
+    pub fn toggle_favorite_folder(
+        &mut self,
+        i: usize,
+        ui: &Desktop,
+    ) -> Result<Option<(String, Vec<String>)>> {
         let folders = self.sidebar();
         let Some(target) = folders.get(i) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut fav_ids = self.favorite_ids(&folders);
         if let Some(pos) = fav_ids.iter().position(|id| id == &target.0) {
@@ -3351,22 +3358,29 @@ impl Workspace {
             fav_ids.push(target.0.clone());
         }
         let account_id = self.current().id.clone();
-        self.store.save_favorite_folders(&account_id, &fav_ids)?;
-        self.refresh(ui)
+        self.favorite_folders.insert(account_id.clone(), fav_ids.clone());
+        self.refresh(ui)?;
+        Ok(Some((account_id, fav_ids)))
     }
 
-    /// Removes the `i`-th entry directly from the active account's Favorites list and persists it.
-    pub fn remove_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+    /// Removes the `i`-th entry directly from the active account's Favorites list and returns
+    /// `(account_id, favorite_ids)` for asynchronous persistence.
+    pub fn remove_favorite_folder(
+        &mut self,
+        i: usize,
+        ui: &Desktop,
+    ) -> Result<Option<(String, Vec<String>)>> {
         let folders = self.sidebar();
         let favs = self.favorites_sidebar(&folders);
         let Some(target) = favs.get(i) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut fav_ids = self.favorite_ids(&folders);
         fav_ids.retain(|id| id != &target.0);
         let account_id = self.current().id.clone();
-        self.store.save_favorite_folders(&account_id, &fav_ids)?;
-        self.refresh(ui)
+        self.favorite_folders.insert(account_id.clone(), fav_ids.clone());
+        self.refresh(ui)?;
+        Ok(Some((account_id, fav_ids)))
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
         self.page = 0;
@@ -26910,7 +26924,11 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             .position(|&is_fav| !is_fav)
             .expect("at least one non-favorite folder exists");
         let added_name = folders[non_fav_idx].clone();
-        v.w.toggle_favorite_folder(non_fav_idx, &v.ui).unwrap();
+        let (acct_id, fav_ids) = v
+            .w
+            .toggle_favorite_folder(non_fav_idx, &v.ui)
+            .unwrap()
+            .expect("toggle returns updated favorites");
         let after_add: Vec<String> = v
             .ui
             .get_favorites()
@@ -26932,15 +26950,23 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(v.ui.get_heading().as_str(), added_name);
 
         // Persistence: encrypted store retains exact customized Favorites list!
+        v.store.save_favorite_folders(&acct_id, &fav_ids).unwrap();
         let persisted = v
             .store
-            .favorite_folders(&v.w.current().id)
+            .favorite_folders(&acct_id)
             .unwrap()
             .expect("favorites saved in store");
+        assert_eq!(persisted, fav_ids);
         assert_eq!(persisted.len(), after_add.len());
 
         // Removing directly from Favorites removes it and clears its star flag!
-        v.w.remove_favorite_folder(added_fav_pos, &v.ui).unwrap();
+        let (acct_id2, fav_ids2) = v
+            .w
+            .remove_favorite_folder(added_fav_pos, &v.ui)
+            .unwrap()
+            .expect("remove returns updated favorites");
+        assert_eq!(acct_id2, acct_id);
+        assert_eq!(fav_ids2.len(), fav_ids.len() - 1);
         let after_rm: Vec<String> = v
             .ui
             .get_favorites()

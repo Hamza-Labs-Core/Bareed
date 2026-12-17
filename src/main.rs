@@ -1827,6 +1827,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let adapt_mail = store.adapt_mail()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
+            let mut favorite_folders = std::collections::HashMap::new();
+            for acc in &accounts {
+                if let Ok(Some(favs)) = store.favorite_folders(&acc.id) {
+                    favorite_folders.insert(acc.id.clone(), favs);
+                }
+            }
             Ok((
                 resolved_root,
                 store,
@@ -1834,7 +1840,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh, favorite_folders),
             ))
         });
         let reveal = move |ui: &Desktop| {
@@ -1852,7 +1858,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh),
+                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh, favorite_folders),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
                 apply_theme(&ui, &theme);
@@ -2033,6 +2039,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_bimi_use_doh(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("favorite-folders:") {
+                                    serde_json::from_str::<(String, Vec<String>)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
+                                        .and_then(|(acct, ids)| settings_store.save_favorite_folders(&acct, &ids))
                                 } else {
                                     settings_store.set_theme(&mode).and_then(|_| save_theme_hint(&settings_store.root, &mode))
                                 };
@@ -2174,6 +2184,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
                         w.hijri_dates = hijri;
+                        w.favorite_folders = favorite_folders;
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
@@ -2749,8 +2760,44 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     nav!(on_select_account, switch_account);
     nav!(on_select_folder, pick_folder);
     nav!(on_select_favorite_folder, pick_favorite_folder);
-    nav!(on_toggle_favorite_folder, toggle_favorite_folder);
-    nav!(on_remove_favorite_folder, remove_favorite_folder);
+    ui.on_toggle_favorite_folder({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |i| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| match w.toggle_favorite_folder(i.max(0) as usize, &ui) {
+                        Ok(Some((acct, ids))) => {
+                            if let Ok(payload) = serde_json::to_string(&(acct, ids)) {
+                                let _ = theme_tx.send(format!("favorite-folders:{payload}"));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => ui.set_status(e.to_string().into()),
+                    });
+                }
+            }
+        }
+    });
+    ui.on_remove_favorite_folder({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |i| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| match w.remove_favorite_folder(i.max(0) as usize, &ui) {
+                        Ok(Some((acct, ids))) => {
+                            if let Ok(payload) = serde_json::to_string(&(acct, ids)) {
+                                let _ = theme_tx.send(format!("favorite-folders:{payload}"));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => ui.set_status(e.to_string().into()),
+                    });
+                }
+            }
+        }
+    });
     nav!(on_select_row, pick);
     nav!(on_thread_pick, thread_pick);
     nav!(on_pick_day, pick_day);
