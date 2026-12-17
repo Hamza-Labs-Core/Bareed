@@ -1931,7 +1931,7 @@ fn picture_at(doc: i32, x: f32, y: f32) -> Option<(CachedImage, String)> {
                     }
                 }
                 // An opaque painted surface above a backdrop occludes it from pointer hit-testing.
-                Kind::Paint if item.style.background.is_some_and(|c| c >> 24 == 0xff) => {
+                Kind::Paint if item.style.bg.is_some() => {
                     return None;
                 }
                 _ => {}
@@ -2038,10 +2038,16 @@ fn command(ui: &crate::Desktop, name: &str) {
                     let Some(file) = crate::attachments::block_on(dialog) else {
                         return;
                     };
-                    let res = crate::attachments::write(file.path(), &png);
-                    let _ = weak.upgrade_in_event_loop(move |ui| match res {
-                        Ok(()) => ui.set_status(crate::i18n::tr("Image saved").into()),
-                        Err(_) => ui.set_status(crate::i18n::tr("Could not save image.").into()),
+                    let ok = crate::attachments::write(file.path(), &png).is_ok();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_status(
+                            crate::i18n::tr(if ok {
+                                "Image saved"
+                            } else {
+                                "Could not save image."
+                            })
+                            .into(),
+                        );
                     });
                 });
             }
