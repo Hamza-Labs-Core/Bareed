@@ -26028,9 +26028,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             "Ann",
             "2026-12-10T09:00:00Z",
             "<a@x>",
-            "مرحبا بكم في التحديث\nHello replacement text",
+            "",
         );
         updated["id"] = json!("a");
+        updated["body"] = json!({"content": "مرحبا بكم في التحديث\nHello replacement text"});
         v.w.show_detail(0, updated, &v.ui).unwrap();
         assert_eq!(
             crate::pictures::mail::test_unstructured_picture_count(),
