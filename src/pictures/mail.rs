@@ -6265,8 +6265,8 @@ mod twenty_eighth {
             .page
             .items
             .iter()
-            .rev()
-            .find(|i| i.kind == 0 && i.backdrop.size().width > 0)
+            .filter(|i| i.kind == 0 && i.backdrop.size().width > 0)
+            .last()
             .expect("inner opaque backdrop paint item must exist");
         let inner_hit = picture_at(nested_doc, inner_paint.x + 10., inner_paint.y + 10.)
             .expect("clicking inside inner backdrop hits inner image");
@@ -6276,7 +6276,12 @@ mod twenty_eighth {
             "opaque inner box must occlude outer background image even when inner positioned backdrop misses"
         );
 
-        // Reset scale so later tests see default 1.0.
-        SCREEN.with(|s| s.borrow_mut().scale = 1.);
+        // Reset screen test state so later tests see default values.
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.scale = 1.;
+            s.width = 0.;
+            s.unstructured_pictures.clear();
+        });
     }
 }
