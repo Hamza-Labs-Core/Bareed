@@ -1154,6 +1154,38 @@ pub(crate) fn clear_unstructured_pictures() {
     SCREEN.with(|screen| screen.borrow_mut().unstructured_pictures.clear());
 }
 
+#[cfg(test)]
+pub(crate) fn test_install_unstructured_png(ui: &crate::Desktop, width: u32, height: u32) {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x33, 0x66, 0x99, 0xff]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let cached = CachedImage::new(png.get_ref()).expect("valid test png");
+    let mut block = Block::plain_with_rtl(String::new(), false);
+    block.src = "cid:test-unstructured".into();
+    block.label = "Test".into();
+    block.pixels = Some(cached);
+    install_unstructured_pictures(&[block.clone()]);
+    ui.set_body_blocks(ModelRc::from(Rc::new(VecModel::from(rows(vec![block])))));
+}
+
+#[cfg(test)]
+pub(crate) fn test_stash_unstructured_png_only(width: u32, height: u32) {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x33, 0x66, 0x99, 0xff]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let cached = CachedImage::new(png.get_ref()).expect("valid test png");
+    let mut block = Block::plain_with_rtl(String::new(), false);
+    block.src = "cid:test-unstructured".into();
+    block.label = "Test".into();
+    block.pixels = Some(cached);
+    install_unstructured_pictures(&[block]);
+}
+
+#[cfg(test)]
+pub(crate) fn test_unstructured_picture_count() -> usize {
+    SCREEN.with(|screen| screen.borrow().unstructured_pictures.len())
+}
+
 /// The reading pane reports its width. Lay the shown messages out again
 /// when it changed.
 pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
@@ -1201,7 +1233,10 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
     let max_w = (pane_w * pane_scale).round().max(1.) as u32;
     let body_rows = ui.get_body_blocks();
     for index in 0..body_rows.row_count() {
-        let Some(mut row) = body_rows.row_data(index).filter(|row| row.doc == 0) else {
+        let Some(mut row) = body_rows
+            .row_data(index)
+            .filter(|row| row.doc == 0 && row.picture.size().width > 0)
+        else {
             continue;
         };
         let resampled = SCREEN.with(|screen| {

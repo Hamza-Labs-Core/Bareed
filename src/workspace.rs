@@ -5061,6 +5061,7 @@ impl Workspace {
             self.reading_verdict_known = false;
             if !keep_pictures {
                 self.picture_version = None;
+                crate::pictures::mail::clear_unstructured_pictures();
                 ui.set_blocked_pictures(false);
                 ui.set_picture_room(false);
                 ui.set_trusted_pictures(false);
@@ -26005,6 +26006,58 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         for action in ["Download pictures", "Always allow pictures", "Block pictures"] {
             assert_eq!(v.command(action), Err(LIST_WAIT.into()), "{action}");
         }
+    }
+
+    #[test]
+    fn same_id_body_replacement_clears_unstructured_pictures_and_blocks_resize_leak() {
+        let mut v = View::new(false, &[
+            ("a", message("First", "Ann", "2026-12-10T09:00:00Z", "<a@x>", "Original")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Display an unstructured image row and mark picture_version active on record "a".
+        crate::pictures::mail::test_install_unstructured_png(&v.ui, 400, 200);
+        v.w.picture_version = Some([7; 32]);
+        assert_eq!(v.ui.get_body_blocks().row_count(), 1);
+        assert!(v.ui.get_body_blocks().row_data(0).unwrap().picture.size().width > 0);
+        assert_eq!(crate::pictures::mail::test_unstructured_picture_count(), 1);
+
+        // Replace the same message ID ("a") with mixed-direction text-only body content.
+        let mut updated = message(
+            "First",
+            "Ann",
+            "2026-12-10T09:00:00Z",
+            "<a@x>",
+            "مرحبا بكم في التحديث\nHello replacement text",
+        );
+        updated["id"] = json!("a");
+        v.w.show_detail(0, updated, &v.ui).unwrap();
+        assert_eq!(
+            crate::pictures::mail::test_unstructured_picture_count(),
+            0,
+            "same-ID content replacement must discard retained unstructured picture originals"
+        );
+        let replaced = v.ui.get_body_blocks();
+        assert!(replaced.row_count() > 0, "mixed-direction replacement should populate text rows");
+        for idx in 0..replaced.row_count() {
+            assert_eq!(replaced.row_data(idx).unwrap().picture.size().width, 0);
+        }
+
+        // Resizing must never inject pixels into text-only rows.
+        crate::pictures::mail::resize(&v.ui, 620.);
+        let after_resize = v.ui.get_body_blocks();
+        for idx in 0..after_resize.row_count() {
+            assert_eq!(after_resize.row_data(idx).unwrap().picture.size().width, 0);
+        }
+
+        // Defense in depth: even if a stashed entry exists at index 0, resize() ignores text-only rows.
+        crate::pictures::mail::test_stash_unstructured_png_only(400, 200);
+        crate::pictures::mail::resize(&v.ui, 540.);
+        let after_guarded_resize = v.ui.get_body_blocks();
+        for idx in 0..after_guarded_resize.row_count() {
+            assert_eq!(after_guarded_resize.row_data(idx).unwrap().picture.size().width, 0);
+        }
+        crate::pictures::mail::clear_unstructured_pictures();
     }
 
     #[test]
