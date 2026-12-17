@@ -2041,7 +2041,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.persist_bimi_use_doh(on, rev)
                                 } else if let Some(rest) = mode.strip_prefix("favorite-folders:") {
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
-                                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
                                         .and_then(|(acct, ids)| settings_store.save_favorite_folders(&acct, &ids))
                                 } else {
                                     settings_store.set_theme(&mode).and_then(|_| save_theme_hint(&settings_store.root, &mode))
