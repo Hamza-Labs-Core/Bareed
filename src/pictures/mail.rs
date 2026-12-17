@@ -6217,7 +6217,7 @@ mod twenty_eighth {
 
         // 7. Positioned non-repeating background image hit-tests only inside its painted rect,
         //    and an opaque box (`own_bg`) with a positioned backdrop occludes any underlying image!
-        let bg_html = r#"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/icon.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></body></html>"#;
+        let bg_html = r##"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/icon.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></body></html>"##;
         let mut bg_blocks = layout(bg_html).expect("structured table layout for backdrop test");
         let icon = make_png(40, 40);
         for b in bg_blocks.iter_mut().filter(|b| !b.src.is_empty()) {
@@ -6248,7 +6248,7 @@ mod twenty_eighth {
         // Nested opaque box with its own positioned backdrop on top of a full-bleed background image:
         // clicking the inner opaque box outside its small top-left backdrop must NOT leak through
         // to the outer obscured background image!
-        let nested_html = r#"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/outer.png);background-size:cover"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#eeeeee" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/inner.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></td></tr></table></body></html>"#;
+        let nested_html = r##"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/outer.png);background-size:cover"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#eeeeee" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/inner.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></td></tr></table></body></html>"##;
         let mut nested_blocks = layout(nested_html).expect("nested opaque backdrop layout");
         let outer_img = make_png(400, 200);
         let inner_img = make_png(30, 30);
