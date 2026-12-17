@@ -4918,6 +4918,7 @@ impl Workspace {
     }
 
     pub(crate) fn hide_pictures(&self, ui: &Desktop) {
+        crate::pictures::mail::clear_unstructured_pictures();
         if let Some(text) = &self.structured_text {
             if ui.get_body_blocks() != *text {
                 ui.set_body_blocks(text.clone());

@@ -2872,10 +2872,36 @@ impl Store {
     }
 
     /// Persists the ordered list of favorite folder IDs for `account` encrypted at rest,
-    /// refusing to recreate settings if `account` has already been removed.
+    /// refusing to recreate settings if `account` has already been removed and filtering out
+    /// any non-virtual folder IDs that no longer exist in the account's live folder configuration.
     pub fn save_favorite_folders(&self, account: &str, ids: &[String]) -> Result<()> {
-        let val = Value::Array(ids.iter().cloned().map(Value::String).collect());
-        self.put_account_setting("favorite-folders", account, &val)
+        self.retrying(|| {
+            let tx = self.tx();
+            let Some(raw_acct) = tx.get_for_update(key(&["account", account]), true)? else {
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
+            };
+            let config = self.unpack(&raw_acct)?;
+            let live_ids: BTreeSet<&str> = config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["id"].as_str())
+                .collect();
+            let filtered: Vec<Value> = if live_ids.is_empty() {
+                ids.iter().cloned().map(Value::String).collect()
+            } else {
+                ids.iter()
+                    .filter(|fid| fid.starts_with('@') || live_ids.contains(fid.as_str()))
+                    .cloned()
+                    .map(Value::String)
+                    .collect()
+            };
+            tx.put(
+                key(&["favorite-folders", account]),
+                self.pack(&Value::Array(filtered)),
+            )?;
+            self.commit(tx)
+        })
     }
 
     #[cfg(test)]
@@ -16823,6 +16849,18 @@ mod folder_checks {
             store.favorite_folders(&acct).unwrap(),
             Some(vec!["INBOX".to_string(), "@draft".to_string()]),
             "deleted/renamed IMAP folder must be pruned from persisted favorites"
+        );
+        // A delayed settings write carrying the pre-deletion snapshot must NOT resurrect "Projects".
+        store
+            .save_favorite_folders(
+                &acct,
+                &["INBOX".into(), "@draft".into(), "Projects".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.favorite_folders(&acct).unwrap(),
+            Some(vec!["INBOX".to_string(), "@draft".to_string()]),
+            "delayed save_favorite_folders with stale snapshot must not resurrect deleted folders"
         );
 
         // 3. Removing the account deletes favorites, and a late save_favorite_folders refuses to recreate keys!

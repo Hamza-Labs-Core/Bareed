@@ -1011,11 +1011,7 @@ const SHAPED_KEPT: usize = 3;
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let Some(doc) = blocks.iter().find_map(|b| b.doc.clone()) else {
         let (width, scale) = SCREEN.with(|screen| {
-            let mut s = screen.borrow_mut();
-            s.unstructured_pictures = blocks
-                .iter()
-                .map(|b| b.pixels.as_ref().map(|img| (img.clone(), b.label.clone())))
-                .collect();
+            let s = screen.borrow();
             (s.width.max(240.), if s.scale > 0. { s.scale } else { 1. })
         });
         return blocks
@@ -1135,6 +1131,29 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     }]
 }
 
+/// Record full-resolution pictures for displayed unstructured (`doc == 0`) body rows.
+/// Called only when installing a displayed picture model so text-only refreshes never erase
+/// Copy/Save Image targets for pictures that remain on screen.
+pub(crate) fn install_unstructured_pictures(blocks: &[Block]) {
+    let has_doc = blocks.iter().any(|b| b.doc.is_some());
+    SCREEN.with(|screen| {
+        let mut s = screen.borrow_mut();
+        if has_doc {
+            s.unstructured_pictures.clear();
+        } else {
+            s.unstructured_pictures = blocks
+                .iter()
+                .map(|b| b.pixels.as_ref().map(|img| (img.clone(), b.label.clone())))
+                .collect();
+        }
+    });
+}
+
+/// Clear stashed unstructured pictures when pictures are hidden in favor of text-only blocks.
+pub(crate) fn clear_unstructured_pictures() {
+    SCREEN.with(|screen| screen.borrow_mut().unstructured_pictures.clear());
+}
+
 /// The reading pane reports its width. Lay the shown messages out again
 /// when it changed.
 pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
@@ -1171,6 +1190,44 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
                 row.page = page(row.doc);
                 rows.set_row_data(index, row);
             }
+        }
+    }
+    // Re-resample displayed unstructured (`doc == 0`) image rows from retained full-resolution
+    // originals whenever pane width or device scale changes so widening restores crisp detail.
+    let (pane_w, pane_scale) = SCREEN.with(|screen| {
+        let s = screen.borrow();
+        (s.width.max(240.), if s.scale > 0. { s.scale } else { 1. })
+    });
+    let max_w = (pane_w * pane_scale).round().max(1.) as u32;
+    let body_rows = ui.get_body_blocks();
+    for index in 0..body_rows.row_count() {
+        let Some(mut row) = body_rows.row_data(index).filter(|row| row.doc == 0) else {
+            continue;
+        };
+        let resampled = SCREEN.with(|screen| {
+            let mut s = screen.borrow_mut();
+            let image = s
+                .unstructured_pictures
+                .get(index)
+                .and_then(|entry| entry.as_ref())
+                .map(|(img, _)| img.clone())?;
+            let (sw, sh) = (image.pixels.width(), image.pixels.height());
+            if sw == 0 || sh == 0 {
+                return None;
+            }
+            let (tw, th) = if sw > max_w {
+                let h = ((sh as f64) * (max_w as f64) / (sw as f64))
+                    .round()
+                    .max(1.0) as u32;
+                (max_w, h)
+            } else {
+                (sw, sh)
+            };
+            Some(s.scaled.get_or_resample(&image, tw, th))
+        });
+        if let Some(pixels) = resampled {
+            row.picture = slint::Image::from_rgba8(pixels);
+            body_rows.set_row_data(index, row);
         }
     }
     // A pane of another width breaks the lines elsewhere, or shows the
@@ -1906,33 +1963,37 @@ fn picture_at(doc: i32, x: f32, y: f32) -> Option<(CachedImage, String)> {
                         return Some((image.clone(), label));
                     }
                 }
-                Kind::Paint if !over_text && item.style.backdrop > 0 => {
-                    if let Some(image) =
-                        shown.seen.get(&item.style.backdrop).and_then(|s| s.pixels.as_ref())
-                    {
-                        let nat = (image.pixels.width() as f32, image.pixels.height() as f32);
-                        let [bx, by, bw, bh] =
-                            pictured([item.x, item.y, item.w, item.h], &item.style, nat);
-                        if bw > 0.
-                            && bh > 0.
-                            && px >= bx
-                            && px <= bx + bw
-                            && py >= by
-                            && py <= by + bh
+                Kind::Paint => {
+                    if !over_text && item.style.backdrop > 0 {
+                        if let Some(image) =
+                            shown.seen.get(&item.style.backdrop).and_then(|s| s.pixels.as_ref())
                         {
-                            let label = shown
-                                .doc
-                                .leaves
-                                .get(item.style.backdrop - 1)
-                                .map(|l| shown.pictured(l))
-                                .unwrap_or_default();
-                            return Some((image.clone(), label));
+                            let nat = (image.pixels.width() as f32, image.pixels.height() as f32);
+                            let [bx, by, bw, bh] =
+                                pictured([item.x, item.y, item.w, item.h], &item.style, nat);
+                            if bw > 0.
+                                && bh > 0.
+                                && px >= bx
+                                && px <= bx + bw
+                                && py >= by
+                                && py <= by + bh
+                            {
+                                let label = shown
+                                    .doc
+                                    .leaves
+                                    .get(item.style.backdrop - 1)
+                                    .map(|l| shown.pictured(l))
+                                    .unwrap_or_default();
+                                return Some((image.clone(), label));
+                            }
                         }
                     }
-                }
-                // An opaque painted surface above a backdrop occludes it from pointer hit-testing.
-                Kind::Paint if item.style.bg.is_some() => {
-                    return None;
+                    // An opaque painted surface (`own_bg`, including gradients which require `own_bg`)
+                    // occludes anything beneath it even if this box also had a positioned backdrop
+                    // that missed `(px, py)`.
+                    if item.style.own_bg.is_some() {
+                        return None;
+                    }
                 }
                 _ => {}
             }
@@ -6100,6 +6161,21 @@ mod twenty_eighth {
                 cache.bytes
             );
         }
+        // Verify 32-item ceiling and FIFO eviction independently of byte ceiling.
+        let mut fifo_cache = ScaledCache::default();
+        for i in 0..34u8 {
+            let mut src = make_png(16, 16);
+            src.digest = [i; 32];
+            let out = fifo_cache.get_or_resample(&src, 8, 8);
+            assert_eq!((out.width(), out.height()), (8, 8));
+        }
+        assert_eq!(fifo_cache.entries.len(), SCALED_CACHE_MAX_ITEMS);
+        assert_eq!(
+            fifo_cache.entries.front().unwrap().0,
+            [2u8; 32],
+            "oldest entries 0 and 1 must be evicted FIFO"
+        );
+        assert_eq!(fifo_cache.entries.back().unwrap().0, [33u8; 32]);
 
         // 5. image_filename neutralizes Windows reserved device names, traversal, and bidi controls.
         assert_eq!(image_filename("CON"), "_CON.png");
@@ -6107,7 +6183,8 @@ mod twenty_eighth {
         assert_eq!(image_filename("..."), "image.png");
         assert!(!image_filename("hero\u{202E}exe").contains('\u{202E}'));
 
-        // 6. Unstructured `<img src="cid:photo">` downsamples to pane width and populates unstructured_pictures.
+        // 6. Unstructured `<img src="cid:photo">` downsamples to pane width, retains full-res original
+        //    via `install_unstructured_pictures`, and is NOT wiped by text-only `rows()` refreshes.
         let mut unstruct_block = Block::plain_with_rtl(String::new(), false);
         unstruct_block.src = "cid:photo".into();
         unstruct_block.label = "Photo".into();
@@ -6117,6 +6194,7 @@ mod twenty_eighth {
             s.width = 400.;
             s.scale = 1.0;
         });
+        install_unstructured_pictures(&[unstruct_block.clone()]);
         let unstruct_rows = rows(vec![unstruct_block]);
         assert_eq!(unstruct_rows.len(), 1);
         assert_eq!(unstruct_rows[0].doc, 0);
@@ -6125,38 +6203,78 @@ mod twenty_eighth {
             (400, 200),
             "unstructured image must downsample cleanly to pane width"
         );
+        // Calling `rows()` with text-only fallback blocks (as `workspace.rs` does on detail refresh)
+        // must NOT wipe `unstructured_pictures` while existing pictures remain displayed.
+        let _ = rows(vec![Block::plain_with_rtl("Text refresh".into(), false)]);
         SCREEN.with(|s| {
             let s = s.borrow();
-            let entry = s.unstructured_pictures[0].as_ref().expect("full-res stashed for context menu");
+            let entry = s.unstructured_pictures[0]
+                .as_ref()
+                .expect("full-res stash must survive text-only rows() refresh");
             assert_eq!((entry.0.pixels.width(), entry.0.pixels.height()), (1600, 800));
             assert_eq!(entry.1, "Photo");
         });
 
-        // 7. Positioned non-repeating background image hit-tests only inside its painted rect, not container blank area.
-        let bg_html = r#"<div style="width:400px;height:200px;background-image:url('https://cdn.x.io/icon.png');background-repeat:no-repeat;background-position:left top;"></div>"#;
-        if let Some(mut bg_blocks) = layout(bg_html) {
-            let icon = make_png(40, 40);
-            for b in bg_blocks.iter_mut().filter(|b| !b.src.is_empty()) {
-                b.pixels = Some(icon.clone());
-            }
-            SCREEN.with(|s| {
-                let mut s = s.borrow_mut();
-                s.width = 700.;
-                s.scale = 1.0;
-            });
-            let bg_rows = rows(bg_blocks);
-            let bg_doc = bg_rows[0].doc;
-            if let Some(paint_item) = bg_rows[0].page.items.iter().find(|i| i.kind == 0 && i.backdrop.size().width > 0) {
-                assert!(
-                    picture_at(bg_doc, paint_item.x + 10., paint_item.y + 10.).is_some(),
-                    "clicking inside painted backdrop rect must hit"
-                );
-                assert!(
-                    picture_at(bg_doc, paint_item.x + 250., paint_item.y + 150.).is_none(),
-                    "clicking container blank space outside positioned backdrop must NOT hit"
-                );
+        // 7. Positioned non-repeating background image hit-tests only inside its painted rect,
+        //    and an opaque box (`own_bg`) with a positioned backdrop occludes any underlying image!
+        let bg_html = r#"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/icon.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></body></html>"#;
+        let mut bg_blocks = layout(bg_html).expect("structured table layout for backdrop test");
+        let icon = make_png(40, 40);
+        for b in bg_blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            b.pixels = Some(icon.clone());
+        }
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 700.;
+            s.scale = 1.0;
+        });
+        let bg_rows = rows(bg_blocks);
+        let bg_doc = bg_rows[0].doc;
+        let paint_item = bg_rows[0]
+            .page
+            .items
+            .iter()
+            .find(|i| i.kind == 0 && i.backdrop.size().width > 0)
+            .expect("painted backdrop item must exist");
+        assert!(
+            picture_at(bg_doc, paint_item.x + 10., paint_item.y + 10.).is_some(),
+            "clicking inside painted backdrop rect must hit"
+        );
+        assert!(
+            picture_at(bg_doc, paint_item.x + 250., paint_item.y + 150.).is_none(),
+            "clicking container blank space outside positioned backdrop must NOT hit"
+        );
+
+        // Nested opaque box with its own positioned backdrop on top of a full-bleed background image:
+        // clicking the inner opaque box outside its small top-left backdrop must NOT leak through
+        // to the outer obscured background image!
+        let nested_html = r#"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/outer.png);background-size:cover"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#eeeeee" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/inner.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></td></tr></table></body></html>"#;
+        let mut nested_blocks = layout(nested_html).expect("nested opaque backdrop layout");
+        let outer_img = make_png(400, 200);
+        let inner_img = make_png(30, 30);
+        for b in nested_blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            if b.src.contains("outer") {
+                b.pixels = Some(outer_img.clone());
+            } else {
+                b.pixels = Some(inner_img.clone());
             }
         }
+        let nested_rows = rows(nested_blocks);
+        let nested_doc = nested_rows[0].doc;
+        let inner_paint = nested_rows[0]
+            .page
+            .items
+            .iter()
+            .rev()
+            .find(|i| i.kind == 0 && i.backdrop.size().width > 0)
+            .expect("inner opaque backdrop paint item must exist");
+        let inner_hit = picture_at(nested_doc, inner_paint.x + 10., inner_paint.y + 10.)
+            .expect("clicking inside inner backdrop hits inner image");
+        assert_eq!((inner_hit.0.pixels.width(), inner_hit.0.pixels.height()), (30, 30));
+        assert!(
+            picture_at(nested_doc, inner_paint.x + 250., inner_paint.y + 150.).is_none(),
+            "opaque inner box must occlude outer background image even when inner positioned backdrop misses"
+        );
 
         // Reset scale so later tests see default 1.0.
         SCREEN.with(|s| s.borrow_mut().scale = 1.);

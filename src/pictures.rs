@@ -4548,6 +4548,7 @@ fn install(
         return;
     }
     if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+        mail::install_unstructured_pictures(&blocks);
         let rows = mail::rows(blocks);
         // A picture arriving above what is being read pushes it down: the
         // pane scrolls by as much, and the reader's place stays put.

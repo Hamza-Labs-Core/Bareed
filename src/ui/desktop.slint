@@ -3562,9 +3562,17 @@ export component Desktop inherits Window {
                                 // end: that is not the reader's scrolling, and is not made up
                                 // for a second time.
                                 property <length> pane-y: readerscroll.content-y;
+                                property <length> pane-w: self.width;
                                 property <length> steady-y;
                                 property <length> from-y;
-                                init => { self.was-above = self.above; self.steady-y = readerscroll.content-y; }
+                                init => {
+                                    self.was-above = self.above;
+                                    self.steady-y = readerscroll.content-y;
+                                    if (self.width >= 1px) { root.mail-width(self.width); }
+                                }
+                                changed pane-w => {
+                                    if (self.pane-w >= 1px) { root.mail-width(self.pane-w); }
+                                }
                                 changed pane-y => {
                                     if (abs((self.above - self.was-above) / 1px) <= 0.5) { self.steady-y = self.pane-y; }
                                 }
