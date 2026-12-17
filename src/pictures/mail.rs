@@ -803,6 +803,58 @@ fn carried(src: &str) -> Option<(f32, f32)> {
 
 /// The messages on screen. A page is laid out again whenever its width
 /// changes, so the parsed message has to outlive the call that showed it.
+const SCALED_CACHE_MAX_ITEMS: usize = 32;
+const SCALED_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct ScaledCache {
+    entries: VecDeque<([u8; 32], u32, u32, super::Pixels)>,
+    bytes: usize,
+}
+
+impl ScaledCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn get_or_resample(&mut self, image: &CachedImage, pw: u32, ph: u32) -> super::Pixels {
+        let sw = image.pixels.width();
+        let sh = image.pixels.height();
+        if sw == 0 || sh == 0 {
+            return image.pixels.clone();
+        }
+        let tw = pw.clamp(1, sw.min(super::MAX_DECODE_DIM));
+        let th = ph.clamp(1, sh.min(super::MAX_DECODE_DIM));
+        if tw == sw && th == sh {
+            return image.pixels.clone();
+        }
+        if let Some((_, _, _, hit)) = self
+            .entries
+            .iter()
+            .find(|(d, w, h, _)| *d == image.digest && *w == tw && *h == th)
+        {
+            return hit.clone();
+        }
+        let resampled = super::resample_pixels(&image.pixels, tw, th);
+        let cost = resampled.as_bytes().len();
+        if cost <= SCALED_CACHE_MAX_BYTES {
+            while self.entries.len() >= SCALED_CACHE_MAX_ITEMS
+                || self.bytes.saturating_add(cost) > SCALED_CACHE_MAX_BYTES
+            {
+                let Some((_, _, _, evicted)) = self.entries.pop_front() else {
+                    break;
+                };
+                self.bytes = self.bytes.saturating_sub(evicted.as_bytes().len());
+            }
+            self.bytes = self.bytes.saturating_add(cost);
+            self.entries
+                .push_back((image.digest, tw, th, resampled.clone()));
+        }
+        resampled
+    }
+}
+
 struct Screen {
     next: i32,
     shown: VecDeque<(i32, Rc<Shown>)>,
@@ -828,6 +880,12 @@ struct Screen {
     active: i32,
     /// The link the menu was opened on.
     menu_link: String,
+    /// The full-resolution picture the menu was opened on (plus its label), if any.
+    menu_picture: Option<(CachedImage, String)>,
+    /// Full-resolution pictures for unstructured `BodyBlock` rows (`doc == 0`), indexed by row.
+    unstructured_pictures: Vec<Option<(CachedImage, String)>>,
+    /// Aggregate-byte-bounded cache of downsampled RGBA buffers keyed by `(digest, target_w, target_h)`.
+    scaled: ScaledCache,
     /// The link the keyboard is on.
     ring: Option<Ring>,
     /// How tall the reading pane is.
@@ -928,6 +986,9 @@ thread_local! {
         down: None,
         active: 0,
         menu_link: String::new(),
+        menu_picture: None,
+        unstructured_pictures: Vec::new(),
+        scaled: ScaledCache::default(),
         ring: None,
         view: 0.,
         expect: true,
@@ -949,8 +1010,16 @@ const SHAPED_KEPT: usize = 3;
 /// pane is resized.
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let Some(doc) = blocks.iter().find_map(|b| b.doc.clone()) else {
-        return blocks.into_iter().map(Block::display).collect();
+        let (width, scale) = SCREEN.with(|screen| {
+            let s = screen.borrow();
+            (s.width.max(240.), if s.scale > 0. { s.scale } else { 1. })
+        });
+        return blocks
+            .into_iter()
+            .map(|b| b.display_scaled(width, scale))
+            .collect();
     };
+    SCREEN.with(|screen| screen.borrow_mut().unstructured_pictures.clear());
     let rtl = blocks.iter().find(|b| !b.text.is_empty()).is_some_and(|b| b.rtl);
     // A narrow page has leaves of its own. Its pictures are those of the
     // wide page: the same address, counted in the order they come. One
@@ -1062,6 +1131,61 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     }]
 }
 
+/// Record full-resolution pictures for displayed unstructured (`doc == 0`) body rows.
+/// Called only when installing a displayed picture model so text-only refreshes never erase
+/// Copy/Save Image targets for pictures that remain on screen.
+pub(crate) fn install_unstructured_pictures(blocks: &[Block]) {
+    let has_doc = blocks.iter().any(|b| b.doc.is_some());
+    SCREEN.with(|screen| {
+        let mut s = screen.borrow_mut();
+        if has_doc {
+            s.unstructured_pictures.clear();
+        } else {
+            s.unstructured_pictures = blocks
+                .iter()
+                .map(|b| b.pixels.as_ref().map(|img| (img.clone(), b.label.clone())))
+                .collect();
+        }
+    });
+}
+
+/// Clear stashed unstructured pictures when pictures are hidden in favor of text-only blocks.
+pub(crate) fn clear_unstructured_pictures() {
+    SCREEN.with(|screen| screen.borrow_mut().unstructured_pictures.clear());
+}
+
+#[cfg(test)]
+pub(crate) fn test_install_unstructured_png(ui: &crate::Desktop, width: u32, height: u32) {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x33, 0x66, 0x99, 0xff]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let cached = CachedImage::new(png.get_ref()).expect("valid test png");
+    let mut block = Block::plain_with_rtl(String::new(), false);
+    block.src = "cid:test-unstructured".into();
+    block.label = "Test".into();
+    block.pixels = Some(cached);
+    install_unstructured_pictures(&[block.clone()]);
+    ui.set_body_blocks(ModelRc::from(Rc::new(VecModel::from(rows(vec![block])))));
+}
+
+#[cfg(test)]
+pub(crate) fn test_stash_unstructured_png_only(width: u32, height: u32) {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x33, 0x66, 0x99, 0xff]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let cached = CachedImage::new(png.get_ref()).expect("valid test png");
+    let mut block = Block::plain_with_rtl(String::new(), false);
+    block.src = "cid:test-unstructured".into();
+    block.label = "Test".into();
+    block.pixels = Some(cached);
+    install_unstructured_pictures(&[block]);
+}
+
+#[cfg(test)]
+pub(crate) fn test_unstructured_picture_count() -> usize {
+    SCREEN.with(|screen| screen.borrow().unstructured_pictures.len())
+}
+
 /// The reading pane reports its width. Lay the shown messages out again
 /// when it changed.
 pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
@@ -1098,6 +1222,47 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
                 row.page = page(row.doc);
                 rows.set_row_data(index, row);
             }
+        }
+    }
+    // Re-resample displayed unstructured (`doc == 0`) image rows from retained full-resolution
+    // originals whenever pane width or device scale changes so widening restores crisp detail.
+    let (pane_w, pane_scale) = SCREEN.with(|screen| {
+        let s = screen.borrow();
+        (s.width.max(240.), if s.scale > 0. { s.scale } else { 1. })
+    });
+    let max_w = (pane_w * pane_scale).round().max(1.) as u32;
+    let body_rows = ui.get_body_blocks();
+    for index in 0..body_rows.row_count() {
+        let Some(mut row) = body_rows
+            .row_data(index)
+            .filter(|row| row.doc == 0 && row.picture.size().width > 0)
+        else {
+            continue;
+        };
+        let resampled = SCREEN.with(|screen| {
+            let mut s = screen.borrow_mut();
+            let image = s
+                .unstructured_pictures
+                .get(index)
+                .and_then(|entry| entry.as_ref())
+                .map(|(img, _)| img.clone())?;
+            let (sw, sh) = (image.pixels.width(), image.pixels.height());
+            if sw == 0 || sh == 0 {
+                return None;
+            }
+            let (tw, th) = if sw > max_w {
+                let h = ((sh as f64) * (max_w as f64) / (sw as f64))
+                    .round()
+                    .max(1.0) as u32;
+                (max_w, h)
+            } else {
+                (sw, sh)
+            };
+            Some(s.scaled.get_or_resample(&image, tw, th))
+        });
+        if let Some(pixels) = resampled {
+            row.picture = slint::Image::from_rgba8(pixels);
+            body_rows.set_row_data(index, row);
         }
     }
     // A pane of another width breaks the lines elsewhere, or shows the
@@ -1259,18 +1424,26 @@ pub(crate) fn wire(ui: &crate::Desktop) {
         let mut items: Vec<slint::SharedString> = Vec::new();
         if let (Some(ui), Some((map, fit))) = (weak.upgrade(), mapped(doc)) {
             // Without a place the menu is for the link the keyboard is on.
-            let link = if x < 0. {
-                SCREEN
+            let (link, picture) = if x < 0. {
+                let l = SCREEN
                     .with(|screen| screen.borrow().ring.clone())
                     .filter(|ring| ring.doc == doc)
                     .and_then(|ring| map.stops().get(ring.at))
-                    .map_or(String::new(), |stop| stop.link.clone())
+                    .map_or(String::new(), |stop| stop.link.clone());
+                (l, None)
             } else {
                 unring(&ui);
-                map.link_at(x / fit, y / fit).to_owned()
+                (
+                    map.link_at(x / fit, y / fit).to_owned(),
+                    picture_at(doc, x, y),
+                )
             };
             if ui.get_mail_chosen() {
                 items.push("Copy".into());
+            }
+            if picture.is_some() {
+                items.push("Copy image".into());
+                items.push("Save image as...".into());
             }
             if !link.is_empty() {
                 items.push("Copy link address".into());
@@ -1281,8 +1454,35 @@ pub(crate) fn wire(ui: &crate::Desktop) {
                 let mut screen = screen.borrow_mut();
                 screen.active = doc;
                 screen.menu_link = link;
+                screen.menu_picture = picture;
             });
             ui.set_mail_active(true);
+        }
+        ModelRc::from(Rc::new(VecModel::from(items)))
+    });
+    let weak = ui.as_weak();
+    ui.on_mail_image_context(move |row_idx| {
+        let mut items: Vec<slint::SharedString> = Vec::new();
+        if let Some(ui) = weak.upgrade() {
+            unring(&ui);
+            let picture = usize::try_from(row_idx).ok().and_then(|idx| {
+                SCREEN.with(|screen| {
+                    screen
+                        .borrow()
+                        .unstructured_pictures
+                        .get(idx)
+                        .and_then(|entry| entry.clone())
+                })
+            });
+            if picture.is_some() {
+                items.push("Copy image".into());
+                items.push("Save image as...".into());
+            }
+            SCREEN.with(|screen| {
+                let mut screen = screen.borrow_mut();
+                screen.menu_link.clear();
+                screen.menu_picture = picture;
+            });
         }
         ModelRc::from(Rc::new(VecModel::from(items)))
     });
@@ -1745,16 +1945,136 @@ fn release(doc: i32, x: f32, y: f32) -> String {
     })
 }
 
+/// Returns the topmost loaded full-resolution picture under `(x, y)` in `doc`'s display coordinates.
+fn picture_at(doc: i32, x: f32, y: f32) -> Option<(CachedImage, String)> {
+    // Check whether foreground selectable text lies under `(x, y)` before mutably borrowing `SCREEN`.
+    let over_text = mapped(doc).is_some_and(|(map, f)| f > 0. && map.text_at(x / f, y / f));
+    SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        let pane = screen.width;
+        let shown = screen
+            .shown
+            .iter()
+            .find(|(k, _)| *k == doc)
+            .map(|(_, s)| Shown::at(s, pane))?;
+        let (width, scale) = (
+            screen.width.max(240.),
+            if screen.scale > 0. { screen.scale } else { 1. },
+        );
+        let (page, fit) = match &screen.laid {
+            Some((id, w, s, p, f)) if *id == doc && (*w - width).abs() < 0.5 && *s == scale => {
+                (Rc::clone(p), *f)
+            }
+            _ => {
+                let p = Rc::new(engine_page(&mut screen, &shown, width, scale));
+                let f = fit(&p, width);
+                screen.laid = Some((doc, width, scale, Rc::clone(&p), f));
+                (p, f)
+            }
+        };
+        if fit <= 0. {
+            return None;
+        }
+        let (px, py) = (x / fit, y / fit);
+        for item in page.items.iter().rev() {
+            if item.w <= 0.
+                || item.h <= 0.
+                || px < item.x
+                || px > item.x + item.w
+                || py < item.y
+                || py > item.y + item.h
+            {
+                continue;
+            }
+            match item.kind {
+                Kind::Image if item.leaf > 0 => {
+                    if let Some(image) = shown.seen.get(&item.leaf).and_then(|s| s.pixels.as_ref()) {
+                        let label = shown
+                            .doc
+                            .leaves
+                            .get(item.leaf - 1)
+                            .map(|l| shown.pictured(l))
+                            .unwrap_or_default();
+                        return Some((image.clone(), label));
+                    }
+                }
+                Kind::Paint => {
+                    if !over_text && item.style.backdrop > 0 {
+                        if let Some(image) =
+                            shown.seen.get(&item.style.backdrop).and_then(|s| s.pixels.as_ref())
+                        {
+                            let nat = (image.pixels.width() as f32, image.pixels.height() as f32);
+                            let [bx, by, bw, bh] =
+                                pictured([item.x, item.y, item.w, item.h], &item.style, nat);
+                            if bw > 0.
+                                && bh > 0.
+                                && px >= bx
+                                && px <= bx + bw
+                                && py >= by
+                                && py <= by + bh
+                            {
+                                let label = shown
+                                    .doc
+                                    .leaves
+                                    .get(item.style.backdrop - 1)
+                                    .map(|l| shown.pictured(l))
+                                    .unwrap_or_default();
+                                return Some((image.clone(), label));
+                            }
+                        }
+                    }
+                    // An opaque painted surface (`own_bg`, including gradients which require `own_bg`)
+                    // occludes anything beneath it even if this box also had a positioned backdrop
+                    // that missed `(px, py)`.
+                    if item.style.own_bg.is_some() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Sanitize an image label into a safe default `.png` filename for "Save image as...",
+/// reusing `attachments::safe_name` so Windows reserved device names, bidi overrides, and
+/// path separators are neutralized consistently.
+fn image_filename(label: &str) -> String {
+    let truncated: String = label.trim().chars().take(48).collect();
+    let base = crate::attachments::safe_name(&truncated);
+    if base.is_empty() || base == "attachment" {
+        return "image.png".to_string();
+    }
+    let with_ext = if base.to_ascii_lowercase().ends_with(".png") {
+        base
+    } else {
+        format!("{base}.png")
+    };
+    let safe = crate::attachments::safe_name(&with_ext);
+    if safe.is_empty() || safe == "attachment" || safe == "png" {
+        "image.png".to_string()
+    } else {
+        safe
+    }
+}
+
 /// What the menu and the keys do with the message.
 fn command(ui: &crate::Desktop, name: &str) {
+    use slint::ComponentHandle;
     let copy = |text: String| {
         if !text.is_empty() {
             ui.invoke_copy_text(text.as_str().into(), text.len() as i32);
         }
     };
-    let (active, chosen, link) = SCREEN.with(|screen| {
+    let (active, chosen, link, picture) = SCREEN.with(|screen| {
         let screen = screen.borrow();
-        (screen.active, screen.chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)), screen.menu_link.clone())
+        (
+            screen.active,
+            screen.chosen.as_ref().map(|c| (c.doc, c.anchor, c.focus)),
+            screen.menu_link.clone(),
+            screen.menu_picture.clone(),
+        )
     });
     match name {
         "Copy" => {
@@ -1762,6 +2082,70 @@ fn command(ui: &crate::Desktop, name: &str) {
                 if let Some((map, _)) = mapped(doc) {
                     copy(map.text(a, b));
                 }
+            }
+        }
+        "Copy image" => {
+            if let Some((image, _)) = picture {
+                #[cfg(windows)]
+                let res = {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let binding = ui.window().window_handle();
+                    let owner = match binding.window_handle().map(|h| h.as_raw()) {
+                        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as _,
+                        _ => std::ptr::null_mut(),
+                    };
+                    super::clipboard::write_rgba(
+                        owner,
+                        image.pixels.width(),
+                        image.pixels.height(),
+                        image.pixels.as_bytes(),
+                    )
+                };
+                #[cfg(not(windows))]
+                let res = super::clipboard::write_rgba(
+                    image.pixels.width(),
+                    image.pixels.height(),
+                    image.pixels.as_bytes(),
+                );
+                match res {
+                    Ok(()) => ui.set_status(crate::i18n::tr("Image copied").into()),
+                    Err(_) => ui.set_status(crate::i18n::tr("Could not copy image.").into()),
+                }
+            }
+        }
+        "Save image as..." => {
+            if let Some((image, label)) = picture {
+                let png = match image.encode_png() {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        ui.set_status(crate::i18n::tr("Could not save image.").into());
+                        return;
+                    }
+                };
+                let filename = image_filename(&label);
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(crate::i18n::tr("Save image"))
+                    .set_file_name(&filename)
+                    .add_filter("PNG", &["png"])
+                    .set_parent(&ui.window().window_handle())
+                    .save_file();
+                let weak = ui.as_weak();
+                std::thread::spawn(move || {
+                    let Some(file) = crate::attachments::block_on(dialog) else {
+                        return;
+                    };
+                    let ok = crate::attachments::write(file.path(), &png).is_ok();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_status(
+                            crate::i18n::tr(if ok {
+                                "Image saved"
+                            } else {
+                                "Could not save image."
+                            })
+                            .into(),
+                        );
+                    });
+                });
             }
         }
         "Copy link address" => copy(link),
@@ -1789,6 +2173,10 @@ fn command(ui: &crate::Desktop, name: &str) {
 /// Another message is opened, or none: nothing of the last one is kept.
 /// Not its place in the pane, and not what was selected in it.
 pub(crate) fn forget(ui: &crate::Desktop) {
+    forget_inner(ui, false);
+}
+
+fn forget_inner(ui: &crate::Desktop, keep_unstructured: bool) {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
         screen.offset = 0.;
@@ -1798,6 +2186,11 @@ pub(crate) fn forget(ui: &crate::Desktop) {
         screen.down = None;
         screen.active = 0;
         screen.menu_link.clear();
+        screen.menu_picture = None;
+        if !keep_unstructured {
+            screen.unstructured_pictures.clear();
+        }
+        screen.scaled.clear();
         screen.expect = true;
     });
     unring(ui);
@@ -1812,7 +2205,7 @@ pub(crate) fn forget(ui: &crate::Desktop) {
 /// the places are in the text of the message, so they are on the same words.
 pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
     let Some(now) = new.iter().find(|row| row.doc > 0).map(|row| row.doc) else {
-        return forget(ui);
+        return forget_inner(ui, true);
     };
     // The keyboard stays on its link: the same part of the message in the
     // new copy. Two links may lead to the same address, and a picture
@@ -2045,8 +2438,17 @@ fn opaque(image: &CachedImage, part: Option<[f32; 4]>) -> bool {
 /// is another colour when the dark theme adapts it. A line around a box
 /// that turns with the theme is not worth telling the reader of.
 ///
-/// `smaller`: the page is wider than the pane and is shown smaller.
-fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper, smaller: bool) -> (Vec<crate::MailItem>, bool) {
+/// `fit` and `scale` give the physical display ratio so inline pictures are
+/// pre-resampled with Lanczos3/Catmull-Rom to crisp 1:1 device pixels.
+fn paint(
+    shown: &Shown,
+    page: &engine::Page,
+    shaper: &mut text::Shaper,
+    fit: f32,
+    scale: f32,
+    scaled: &mut ScaledCache,
+) -> (Vec<crate::MailItem>, bool) {
+    let smaller = fit < 1.;
     let mut out = Vec::with_capacity(page.items.len());
     let mut changed = false;
     // The body paints the whole page. White or grey, it turns into the
@@ -2431,7 +2833,16 @@ fn paint(shown: &Shown, page: &engine::Page, shaper: &mut text::Shaper, smaller:
                 out.push(crate::MailItem {
                     picture: seen
                         .and_then(|seen| seen.pixels.as_ref())
-                        .map(|image| slint::Image::from_rgba8(image.pixels.clone()))
+                        .map(|image| {
+                            let pw = (item.w * fit * scale)
+                                .round()
+                                .clamp(1., super::MAX_DECODE_DIM as f32) as u32;
+                            let ph = (item.h * fit * scale)
+                                .round()
+                                .clamp(1., super::MAX_DECODE_DIM as f32) as u32;
+                            let pixels = scaled.get_or_resample(image, pw, ph);
+                            slint::Image::from_rgba8(pixels)
+                        })
                         .unwrap_or_default(),
                     failed: seen.is_some_and(|seen| seen.failed),
                     // A linked picture without a description says where it leads.
@@ -2529,7 +2940,11 @@ fn page(id: i32) -> crate::MailPage {
         let page = engine_page(&mut screen, &shown, width, scale);
         let (covered_shown, covered_target) = covered_here(&shown, &page).unwrap_or_default();
         let fit = fit(&page, width);
-        let (mut items, adapted) = paint(&shown, &page, &mut screen.shaper.as_mut().unwrap().1, fit < 1.);
+        let (mut items, adapted) = {
+            let screen = &mut *screen;
+            let shaper = &mut screen.shaper.as_mut().unwrap().1;
+            paint(&shown, &page, shaper, fit, scale, &mut screen.scaled)
+        };
         if fit < 1. {
             shrunk(&mut items, fit);
         }
@@ -5708,5 +6123,207 @@ mod twenty_eighth {
     fn twenty_eighth_3_the_end_tag_of_a_picture_is_no_picture() {
         let (_, leaves) = tree::parse(r#"<p>Words</p></img style="margin-top:-20px" src="https://cdn.x.io/a.png"><p style="background:#eeeeee">More</p>"#).expect("the page is read");
         assert!(leaves.iter().all(|leaf| leaf.src.is_empty() && !leaf.style.shifted), "an end tag made a picture or a pull");
+    }
+
+    /// High-resolution pictures stay crisp up to 2560px and pre-resample to exact physical device pixels
+    /// on HiDPI screens, while right-clicking an image offers Copy image and Save image as...
+    #[test]
+    fn high_dpi_image_resampling_and_image_context_menu() {
+        use slint::Model;
+        ready();
+        let make_png = |width: u32, height: u32| -> CachedImage {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(width, height, image::Rgba([20, 90, 160, 255]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            CachedImage::new(bytes.get_ref()).unwrap()
+        };
+        // 1. High-resolution decode preserves 1600x1200 instead of crushing to 1024x768.
+        let big = make_png(1600, 1200);
+        assert_eq!((big.pixels.width(), big.pixels.height()), (1600, 1200));
+
+        // 2. A 1600x800 image laid out at 400x200 at DPR 1.5 paints at exact 600x300 physical pixels!
+        let html = r#"<p>Hello</p><img alt="Chart" width="400" height="200" src="https://cdn.x.io/chart.png">"#;
+        let mut blocks = layout(html).unwrap();
+        let high = make_png(1600, 800);
+        for b in blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            b.pixels = Some(high.clone());
+        }
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 700.;
+            s.scale = 1.5;
+        });
+        let shown_rows = rows(blocks);
+        let doc_id = shown_rows[0].doc;
+        let img_item = shown_rows[0]
+            .page
+            .items
+            .iter()
+            .find(|i| i.kind == 3)
+            .expect("image item painted");
+        assert_eq!(
+            (img_item.picture.size().width, img_item.picture.size().height),
+            (600, 300),
+            "400x200 logical image at 1.5 DPR must resample cleanly to 600x300 physical pixels"
+        );
+
+        // 3. Hit-testing inside the painted image returns the FULL-RESOLUTION 1600x800 image!
+        let hit = picture_at(doc_id, img_item.x + 20., img_item.y + 20.)
+            .expect("picture_at hits loaded image");
+        assert_eq!((hit.0.pixels.width(), hit.0.pixels.height()), (1600, 800));
+        assert_eq!(hit.1, "Chart");
+        assert_eq!(image_filename(&hit.1), "Chart.png");
+        // Outside the image returns None.
+        assert!(picture_at(doc_id, 0., 0.).is_none());
+
+        // 4. ScaledCache never upscales small sources and strictly enforces its 32 MiB aggregate ceiling.
+        let tiny = make_png(16, 16);
+        let mut cache = ScaledCache::default();
+        let no_upscale = cache.get_or_resample(&tiny, 2560, 2560);
+        assert_eq!((no_upscale.width(), no_upscale.height()), (16, 16));
+        assert_eq!(cache.bytes, 0, "un-downscaled natural image must not consume scaled cache bytes");
+        // Push repeated 2048x1024 downscaled buffers (8 MiB each) from 2560x1280 sources:
+        // cache must evict so total bytes never exceed 32 MiB!
+        for i in 0..8u8 {
+            let mut src = make_png(2560, 1280);
+            src.digest = [i; 32];
+            let out = cache.get_or_resample(&src, 2048, 1024);
+            assert_eq!((out.width(), out.height()), (2048, 1024));
+            assert!(
+                cache.bytes <= SCALED_CACHE_MAX_BYTES,
+                "scaled cache bytes {} exceeded 32 MiB ceiling",
+                cache.bytes
+            );
+        }
+        // Verify 32-item ceiling and FIFO eviction independently of byte ceiling.
+        let mut fifo_cache = ScaledCache::default();
+        for i in 0..34u8 {
+            let mut src = make_png(16, 16);
+            src.digest = [i; 32];
+            let out = fifo_cache.get_or_resample(&src, 8, 8);
+            assert_eq!((out.width(), out.height()), (8, 8));
+        }
+        assert_eq!(fifo_cache.entries.len(), SCALED_CACHE_MAX_ITEMS);
+        assert_eq!(
+            fifo_cache.entries.front().unwrap().0,
+            [2u8; 32],
+            "oldest entries 0 and 1 must be evicted FIFO"
+        );
+        assert_eq!(fifo_cache.entries.back().unwrap().0, [33u8; 32]);
+
+        // 5. image_filename neutralizes Windows reserved device names, traversal, and bidi controls.
+        assert_eq!(image_filename("CON"), "_CON.png");
+        assert_eq!(image_filename("..\\..\\NUL"), "_NUL.png");
+        assert_eq!(image_filename("..."), "image.png");
+        assert!(!image_filename("hero\u{202E}exe").contains('\u{202E}'));
+
+        // 6. Unstructured `<img src="cid:photo">` downsamples to pane width, retains full-res original
+        //    via `install_unstructured_pictures`, and is NOT wiped by text-only `rows()` refreshes.
+        let mut unstruct_block = Block::plain_with_rtl(String::new(), false);
+        unstruct_block.src = "cid:photo".into();
+        unstruct_block.label = "Photo".into();
+        unstruct_block.pixels = Some(make_png(1600, 800));
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 400.;
+            s.scale = 1.0;
+        });
+        install_unstructured_pictures(&[unstruct_block.clone()]);
+        let unstruct_rows = rows(vec![unstruct_block]);
+        assert_eq!(unstruct_rows.len(), 1);
+        assert_eq!(unstruct_rows[0].doc, 0);
+        assert_eq!(
+            (unstruct_rows[0].picture.size().width, unstruct_rows[0].picture.size().height),
+            (400, 200),
+            "unstructured image must downsample cleanly to pane width"
+        );
+        // Calling `rows()` with text-only fallback blocks (as `workspace.rs` does on detail refresh)
+        // must NOT wipe `unstructured_pictures` while existing pictures remain displayed.
+        let _ = rows(vec![Block::plain_with_rtl("Text refresh".into(), false)]);
+        SCREEN.with(|s| {
+            let s = s.borrow();
+            let entry = s.unstructured_pictures[0]
+                .as_ref()
+                .expect("full-res stash must survive text-only rows() refresh");
+            assert_eq!((entry.0.pixels.width(), entry.0.pixels.height()), (1600, 800));
+            assert_eq!(entry.1, "Photo");
+        });
+
+        // 7. Positioned non-repeating background image hit-tests only inside its painted rect,
+        //    and an opaque box (`own_bg`) with a positioned backdrop occludes any underlying image!
+        let bg_html = r##"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#ffffff" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/icon.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></body></html>"##;
+        let mut bg_blocks = layout(&crate::provider::mime::picture_html(bg_html))
+            .expect("structured table layout for backdrop test");
+        let icon = make_png(40, 40);
+        for b in bg_blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            b.pixels = Some(icon.clone());
+        }
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 700.;
+            s.scale = 1.0;
+        });
+        let bg_rows = rows(bg_blocks);
+        let bg_doc = bg_rows[0].doc;
+        let paint_item = bg_rows[0]
+            .page
+            .items
+            .iter()
+            .find(|i| i.kind == 0 && i.backdrop.size().width > 0)
+            .expect("painted backdrop item must exist");
+        assert!(
+            picture_at(bg_doc, paint_item.x + 10., paint_item.y + 10.).is_some(),
+            "clicking inside painted backdrop rect must hit"
+        );
+        assert!(
+            picture_at(bg_doc, paint_item.x + 250., paint_item.y + 150.).is_none(),
+            "clicking container blank space outside positioned backdrop must NOT hit"
+        );
+
+        // Nested opaque box with its own positioned backdrop on top of a full-bleed background image:
+        // clicking the inner opaque box outside its small top-left backdrop must NOT leak through
+        // to the outer obscured background image!
+        let nested_html = r##"<!DOCTYPE html><html><body style="margin:0"><table width="400" cellpadding="0" cellspacing="0"><tr><td width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/outer.png);background-size:cover"><table width="400" cellpadding="0" cellspacing="0"><tr><td bgcolor="#eeeeee" width="400" height="200" style="width:400px;height:200px;background-image:url(https://cdn.x.io/inner.png);background-repeat:no-repeat;background-position:left top">&nbsp;</td></tr></table></td></tr></table></body></html>"##;
+        let mut nested_blocks = layout(&crate::provider::mime::picture_html(nested_html))
+            .expect("nested opaque backdrop layout");
+        let outer_img = make_png(400, 200);
+        let inner_img = make_png(30, 30);
+        let mut saw_outer = false;
+        let mut saw_inner = false;
+        for b in nested_blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            if b.src.contains("outer") {
+                b.pixels = Some(outer_img.clone());
+                saw_outer = true;
+            } else if b.src.contains("inner") {
+                b.pixels = Some(inner_img.clone());
+                saw_inner = true;
+            }
+        }
+        assert!(saw_outer && saw_inner, "both outer and inner backdrops must be extracted");
+        let nested_rows = rows(nested_blocks);
+        let nested_doc = nested_rows[0].doc;
+        let inner_paint = nested_rows[0]
+            .page
+            .items
+            .iter()
+            .filter(|i| i.kind == 0 && i.backdrop.size().width > 0)
+            .last()
+            .expect("inner opaque backdrop paint item must exist");
+        let inner_hit = picture_at(nested_doc, inner_paint.x + 10., inner_paint.y + 10.)
+            .expect("clicking inside inner backdrop hits inner image");
+        assert_eq!((inner_hit.0.pixels.width(), inner_hit.0.pixels.height()), (30, 30));
+        assert!(
+            picture_at(nested_doc, inner_paint.x + 250., inner_paint.y + 150.).is_none(),
+            "opaque inner box must occlude outer background image even when inner positioned backdrop misses"
+        );
+
+        // Reset screen test state so later tests see default values.
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.scale = 1.;
+            s.width = 0.;
+            s.unstructured_pictures.clear();
+        });
     }
 }

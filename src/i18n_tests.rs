@@ -1717,8 +1717,10 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     ui.set_search("report".into());
     ui.set_tools(workspace::model(vec![slint::SharedString::from("Reply")]));
     ui.set_folders(workspace::model(vec![Nav {
+        id: "INBOX".into(),
         name: "Inbox".into(),
         icon_index: 0,
+        unread: 0,
     }]));
     ui.set_rows(workspace::model(vec![Row {
         title: "Quarterly report".into(),
@@ -1834,8 +1836,10 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     ui.set_mode("Mail".into());
     ui.set_show_folders(true);
     ui.set_folders(workspace::model(vec![Nav {
+        id: "INBOX".into(),
         name: i18n::tr("Inbox").into(),
         icon_index: 0,
+        unread: 0,
     }]));
     assert!(ui.get_rtl());
 

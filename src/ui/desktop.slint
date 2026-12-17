@@ -30,7 +30,7 @@ export struct AutocompleteItem {
     avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
     avatar-bg: color, avatar-fg: color,
 }
-export struct Nav { name: string, icon-index: int }
+export struct Nav { id: string, name: string, icon-index: int, unread: int }
 export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string], editable-choices:bool, suggestions:[string], heading:bool, removable:bool, advanced:bool, draggable:bool, node-index:int }
 export struct ConflictLine { text: string, changed: bool }
 export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
@@ -1019,6 +1019,10 @@ export component Desktop inherits Window {
     in property <string> account-provider;
     in property <[string]> account-names;
     in property <[Nav]> folders;
+    in property <[bool]> folder-favorites;
+    in property <[Nav]> favorites;
+    in property <string> current-folder;
+    in-out property <bool> favorites-open: true;
     in property <[Row]> rows;
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
@@ -1137,6 +1141,7 @@ export component Desktop inherits Window {
     // What the menu offers at a place of the message, and what was picked
     // from it or asked for with the keys.
     callback mail-context(int, length, length) -> [string];
+    callback mail-image-context(int) -> [string];
     callback mail-command(string);
     // The lines of selected text, and the message they are in.
     in property <[MailMark]> mail-marks;
@@ -1179,6 +1184,8 @@ export component Desktop inherits Window {
     }
     function mail-caption(id: string) -> string {
         if (id == "Copy") { return @tr("Copy"); }
+        if (id == "Copy image") { return @tr("Copy image"); }
+        if (id == "Save image as...") { return @tr("Save image as..."); }
         if (id == "Copy link address") { return @tr("Copy link address"); }
         if (id == "Select all message text") { return @tr("Select all message text"); }
         return @tr("Copy message text");
@@ -1590,7 +1597,7 @@ export component Desktop inherits Window {
     in property <int> sync-minutes: 1;
     callback pick-day(int); callback pick-event(int); callback pick-bar(string, int); callback sync-every(int);
     callback update(bool);
-    callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
+    callback cmd(string); callback select-row(int); callback select-folder(int); callback select-favorite-folder(int); callback toggle-favorite-folder(int); callback remove-favorite-folder(int); callback select-account(int);
     pure callback highlight-sieve(string) -> styled-text;
     pure callback rule-suggestions([string],string) -> [string];
     in property <string> form-message;
@@ -2127,17 +2134,67 @@ export component Desktop inherits Window {
                             Label { text:root.account-provider;font-size:11px;color:Colors.muted; }
                         }
                     }
-                    Label { text:@tr("Folders");height:32px;font-weight:600;color:Colors.muted; }
                     ScrollView { vertical-stretch:1; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
-                            for f[i] in root.folders: Rectangle { height:32px; border-radius:6px;
-                                background: root.heading==f.name ? Colors.paper : fh.has-hover ? Colors.hover : transparent;
-                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 8px; padding-right: Dir.rtl ? 8px : 6px; spacing:8px;
-                                    Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
-                                    Label { text:f.name; horizontal-stretch:1; }
+                            if root.favorites.length > 0: Rectangle { height:28px; border-radius:6px;
+                                background: favhdr.has-hover ? Colors.hover : transparent;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 4px : 2px; padding-right: Dir.rtl ? 2px : 4px; spacing:4px;
+                                    Text { text: root.favorites-open ? "▾" : (Dir.rtl ? "◂" : "▸"); color:Colors.muted; font-size:11px; vertical-alignment:center; width:12px; horizontal-alignment:center; }
+                                    Label { text:@tr("Favorites"); font-weight:600; color:Colors.muted; horizontal-stretch:1; }
                                 }
-                                accessible-role:button; accessible-label:f.name;accessible-action-default=>{root.kb-nav = false;root.select-folder(i);}
-                                fh:=TouchArea{mouse-cursor:pointer;clicked=>{root.kb-nav = false;root.select-folder(i);}}
+                                accessible-role:button; accessible-label:@tr("Favorites");
+                                accessible-action-default => { root.favorites-open = !root.favorites-open; }
+                                favhdr := TouchArea { mouse-cursor:pointer; clicked => { root.favorites-open = !root.favorites-open; } }
+                            }
+                            if root.favorites-open: VerticalLayout { spacing:2px;
+                                for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
+                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                    background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover) ? Colors.hover : transparent;
+                                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
+                                        Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
+                                        Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
+                                        if f.unread > 0: Rectangle { height:18px; width:favu.preferred-width + 10px; border-radius:9px; background:Colors.chip;
+                                            favu := Text { text: f.unread > 999 ? "999+" : f.unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
+                                        }
+                                        Rectangle { width:22px; border-radius:4px;
+                                            opacity: (favh.has-hover || favrm.has-hover) ? 1.0 : 0.0;
+                                            Image { width:13px; height:13px; source:@image-url("icons/starred.svg"); colorize:Colors.accent; }
+                                            accessible-role:button; accessible-label:@tr("Remove from Favorites");
+                                            accessible-action-default => { root.kb-nav = false; root.remove-favorite-folder(i); }
+                                            favrm := TouchArea { mouse-cursor:pointer; clicked => { root.kb-nav = false; root.remove-favorite-folder(i); } }
+                                        }
+                                    }
+                                    accessible-role:button; accessible-label: f.unread > 0 ? @tr("{}, {} unread", f.name, f.unread) : f.name; accessible-action-default=>{root.kb-nav = false;root.select-favorite-folder(i);}
+                                    favh:=TouchArea{
+                                        x: Dir.rtl ? 26px : 0px; width: parent.width - 26px; height: parent.height;
+                                        mouse-cursor:pointer; clicked=>{root.kb-nav = false;root.select-favorite-folder(i);}
+                                    }
+                                }
+                            }
+                            Label { text:@tr("Folders");height:30px;font-weight:600;color:Colors.muted; }
+                            for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
+                                property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
+                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover) ? Colors.hover : transparent;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
+                                    Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
+                                    Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
+                                    if f.unread > 0: Rectangle { height:18px; width:fu2.preferred-width + 10px; border-radius:9px; background:Colors.chip;
+                                        fu2 := Text { text: f.unread > 999 ? "999+" : f.unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
+                                    }
+                                    Rectangle { width:22px; border-radius:4px;
+                                        opacity: (fh.has-hover || fstar.has-hover || frow.is-fav) ? (frow.is-fav ? 0.9 : 0.6) : 0.0;
+                                        Image { width:13px; height:13px; source:@image-url("icons/starred.svg"); colorize: frow.is-fav ? Colors.accent : Colors.muted; }
+                                        accessible-role:button; accessible-label: frow.is-fav ? @tr("Remove from Favorites") : @tr("Add to Favorites");
+                                        accessible-action-default => { root.kb-nav = false; root.toggle-favorite-folder(i); }
+                                        fstar := TouchArea { mouse-cursor:pointer; clicked => { root.kb-nav = false; root.toggle-favorite-folder(i); } }
+                                    }
+                                }
+                                accessible-role:button; accessible-label: f.unread > 0 ? @tr("{}, {} unread", f.name, f.unread) : f.name; accessible-action-default=>{root.kb-nav = false;root.select-folder(i);}
+                                fh:=TouchArea{
+                                    x: Dir.rtl ? 26px : 0px; width: parent.width - 26px; height: parent.height;
+                                    mouse-cursor:pointer;clicked=>{root.kb-nav = false;root.select-folder(i);}
+                                }
                             }
                         }
                     }
@@ -3505,9 +3562,17 @@ export component Desktop inherits Window {
                                 // end: that is not the reader's scrolling, and is not made up
                                 // for a second time.
                                 property <length> pane-y: readerscroll.content-y;
+                                property <length> pane-w: self.width;
                                 property <length> steady-y;
                                 property <length> from-y;
-                                init => { self.was-above = self.above; self.steady-y = readerscroll.content-y; }
+                                init => {
+                                    self.was-above = self.above;
+                                    self.steady-y = readerscroll.content-y;
+                                    if (self.width >= 1px) { root.mail-width(self.width); }
+                                }
+                                changed pane-w => {
+                                    if (self.pane-w >= 1px) { root.mail-width(self.pane-w); }
+                                }
                                 changed pane-y => {
                                     if (abs((self.above - self.was-above) / 1px) <= 0.5) { self.steady-y = self.pane-y; }
                                 }
@@ -3534,7 +3599,7 @@ export component Desktop inherits Window {
                                         self.steady-y = readerscroll.content-y;
                                     }
                                 }
-                                for block in root.body-blocks: VerticalLayout {
+                                for block[bi] in root.body-blocks: VerticalLayout {
                                     if block.doc > 0: MailCanvas {
                                         page:block.page; junk-message:root.junk-message;
                                         original:root.mail-original || !root.adapt-mail;
@@ -3573,11 +3638,22 @@ export component Desktop inherits Window {
                                     if block.doc == 0 && block.picture.width > 0: Rectangle {
                                         min-width:0px;
                                         height:min(self.width, block.picture.width * 1px) * block.picture.height / max(1, block.picture.width);
-                                        Image {
+                                        imgbox := Image {
                                             source:block.picture; image-fit:fill;
                                             width:min(parent.width, block.picture.width * 1px); height:parent.height;
                                             x:block.rtl ? parent.width - self.width : 0px;
                                             accessible-role:image; accessible-label:block.label;
+                                        }
+                                        TouchArea {
+                                            x:imgbox.x; width:imgbox.width; height:imgbox.height;
+                                            pointer-event(e) => {
+                                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                                    shortcuts.focus();
+                                                    root.mail-menu-show(root.mail-image-context(bi),
+                                                        self.absolute-position.x + self.mouse-x,
+                                                        self.absolute-position.y + self.mouse-y, true);
+                                                }
+                                            }
                                         }
                                     }
                                     if block.doc == 0 && block.failed: Label {
@@ -3960,7 +4036,9 @@ export component Desktop inherits Window {
             item-index: at; item-count: mails.count;
             rtl: root.rtl; active: mails.current == at; hover => { mails.current = at; }
             text: root.mail-caption(item);
-            icon: item == "Select all message text" ? @image-url("icons/accept.svg") : @image-url("icons/copy.svg");
+            icon: item == "Select all message text" ? @image-url("icons/accept.svg")
+                : (item == "Copy image" || item == "Save image as...") ? @image-url("icons/picture.svg")
+                : @image-url("icons/copy.svg");
             trigger => { root.mail-menu-take(at); }
         }
     }

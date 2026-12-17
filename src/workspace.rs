@@ -781,6 +781,8 @@ pub struct Workspace {
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
+    /// Per-account Outlook-style Favorite folder IDs loaded from encrypted storage.
+    pub favorite_folders: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -938,6 +940,7 @@ impl Workspace {
             recent_moves: Default::default(),
             avatars: None,
             show_contact_photos: true,
+            favorite_folders: Default::default(),
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -3270,6 +3273,41 @@ impl Workspace {
         folders.sort_by_key(rank);
         folders
     }
+    /// Returns the ordered favorite folder IDs for the active account, falling back to Outlook-style
+    /// starter defaults (`Inbox`, `Drafts`, `Sent`) until the user customizes their Favorites list.
+    fn favorite_ids(&self, folders: &[(String, String, String)]) -> Vec<String> {
+        if let Some(saved) = self.favorite_folders.get(&self.current().id) {
+            return saved.clone();
+        }
+        let mut defaults = Vec::new();
+        for want in ["inbox", "draft", "sent"] {
+            if let Some(f) = folders.iter().find(|f| {
+                if want == "draft" {
+                    f.0 == "@draft"
+                } else {
+                    f.2 == want
+                }
+            }) {
+                defaults.push(f.0.clone());
+            }
+        }
+        defaults
+    }
+
+    /// Resolves the active account's Favorites list against the live folder list, preserving order.
+    fn favorites_sidebar(&self, folders: &[(String, String, String)]) -> Vec<(String, String, String)> {
+        let fav_ids = self.favorite_ids(folders);
+        let mut out = Vec::with_capacity(fav_ids.len());
+        for id in &fav_ids {
+            if let Some(found) = folders.iter().find(|f| &f.0 == id) {
+                if !out.iter().any(|existing: &(String, String, String)| existing.0 == found.0) {
+                    out.push(found.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn pick_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if let Some(f) = self.sidebar().get(i) {
             self.folder = f.0.clone();
@@ -3283,6 +3321,66 @@ impl Workspace {
             )?;
         }
         Ok(())
+    }
+
+    /// Opens the `i`-th folder from the Outlook-style Favorites list.
+    pub fn pick_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let folders = self.sidebar();
+        if let Some(f) = self.favorites_sidebar(&folders).get(i) {
+            self.folder = f.0.clone();
+            self.navigate(
+                if matches!(self.folder.as_str(), "@draft" | "@scheduled") {
+                    "Drafts"
+                } else {
+                    "Mail"
+                },
+                ui,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Adds or removes the `i`-th folder from the active account's Favorites list and returns
+    /// `(account_id, favorite_ids)` for asynchronous persistence.
+    pub fn toggle_favorite_folder(
+        &mut self,
+        i: usize,
+        ui: &Desktop,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let folders = self.sidebar();
+        let Some(target) = folders.get(i) else {
+            return Ok(None);
+        };
+        let mut fav_ids = self.favorite_ids(&folders);
+        if let Some(pos) = fav_ids.iter().position(|id| id == &target.0) {
+            fav_ids.remove(pos);
+        } else {
+            fav_ids.push(target.0.clone());
+        }
+        let account_id = self.current().id.clone();
+        self.favorite_folders.insert(account_id.clone(), fav_ids.clone());
+        self.refresh(ui)?;
+        Ok(Some((account_id, fav_ids)))
+    }
+
+    /// Removes the `i`-th entry directly from the active account's Favorites list and returns
+    /// `(account_id, favorite_ids)` for asynchronous persistence.
+    pub fn remove_favorite_folder(
+        &mut self,
+        i: usize,
+        ui: &Desktop,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let folders = self.sidebar();
+        let favs = self.favorites_sidebar(&folders);
+        let Some(target) = favs.get(i) else {
+            return Ok(None);
+        };
+        let mut fav_ids = self.favorite_ids(&folders);
+        fav_ids.retain(|id| id != &target.0);
+        let account_id = self.current().id.clone();
+        self.favorite_folders.insert(account_id.clone(), fav_ids.clone());
+        self.refresh(ui)?;
+        Ok(Some((account_id, fav_ids)))
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
         self.page = 0;
@@ -3313,17 +3411,11 @@ impl Workspace {
         }
     }
 
-    pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
-        ui.set_profile_loaded(true);
-        let acc = self.current();
-        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
-        ui.set_account_provider(provider_label(&acc.provider).into());
-        ui.set_has_account(self.connected());
-        self.show_sync_state(ui);
-        ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
-        self.show_account_names(ui);
+    fn sync_sidebar_nav(&self, ui: &Desktop) {
         let folders = self.sidebar();
-        let nav = folders.iter().map(|f| Nav {
+        let folder_unread = &self.current().folder_unread;
+        let to_nav = |f: &(String, String, String)| Nav {
+            id: f.0.clone().into(),
             name: crate::i18n::format_folder_name(&f.0, &f.1, &f.2).into(),
             icon_index: match f.2.as_str() {
                 "inbox" => 0,
@@ -3333,10 +3425,45 @@ impl Workspace {
                 "trash" => 5,
                 _ => 4,
             },
-        });
+            unread: folder_unread
+                .get(&f.0)
+                .copied()
+                .unwrap_or(0)
+                .min(i32::MAX as u64) as i32,
+        };
+        let nav = folders.iter().map(to_nav);
         if !ui.get_folders().iter().eq(nav.clone()) {
             ui.set_folders(model(nav.collect()));
         }
+        let favorites = self.favorites_sidebar(&folders);
+        let fav_nav = favorites.iter().map(to_nav);
+        if !ui.get_favorites().iter().eq(fav_nav.clone()) {
+            ui.set_favorites(model(fav_nav.collect()));
+        }
+        let fav_flags: Vec<bool> = folders
+            .iter()
+            .map(|f| favorites.iter().any(|fav| fav.0 == f.0))
+            .collect();
+        if !ui.get_folder_favorites().iter().eq(fav_flags.iter().copied()) {
+            ui.set_folder_favorites(model(fav_flags));
+        }
+        let current_folder: SharedString = self.folder.clone().into();
+        if ui.get_current_folder() != current_folder {
+            ui.set_current_folder(current_folder);
+        }
+    }
+
+    pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
+        ui.set_profile_loaded(true);
+        let acc = self.current();
+        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
+        ui.set_account_provider(provider_label(&acc.provider).into());
+        ui.set_has_account(self.connected());
+        self.show_sync_state(ui);
+        ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
+        self.show_account_names(ui);
+        self.sync_sidebar_nav(ui);
+        let folders = self.sidebar();
         ui.set_mode(self.section.clone().into());
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
@@ -3469,6 +3596,16 @@ impl Workspace {
         self.accounts = accounts;
         for gone in removed_ids {
             self.purge_account_avatars(&gone);
+            self.favorite_folders.remove(&gone);
+        }
+        for acc in &self.accounts {
+            if !acc.folders.is_empty() {
+                if let Some(favs) = self.favorite_folders.get_mut(&acc.id) {
+                    favs.retain(|fid| {
+                        fid.starts_with('@') || acc.folders.iter().any(|f| f.0 == *fid)
+                    });
+                }
+            }
         }
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
         if self.current().id != aid && ui.get_cat_manage_open() {
@@ -3479,6 +3616,7 @@ impl Workspace {
             self.sync_category_ui(ui);
         }
         self.show_account_names(ui);
+        self.sync_sidebar_nav(ui);
         if self.folder=="@snoozed" && self.current().id==aid {
             if let Some(f)=self.current().folders.iter().find(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))) {
                 self.folder=f.0.clone();
@@ -4780,6 +4918,7 @@ impl Workspace {
     }
 
     pub(crate) fn hide_pictures(&self, ui: &Desktop) {
+        crate::pictures::mail::clear_unstructured_pictures();
         if let Some(text) = &self.structured_text {
             if ui.get_body_blocks() != *text {
                 ui.set_body_blocks(text.clone());
@@ -4922,6 +5061,7 @@ impl Workspace {
             self.reading_verdict_known = false;
             if !keep_pictures {
                 self.picture_version = None;
+                crate::pictures::mail::clear_unstructured_pictures();
                 ui.set_blocked_pictures(false);
                 ui.set_picture_room(false);
                 ui.set_trusted_pictures(false);
@@ -25869,6 +26009,59 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
+    fn same_id_body_replacement_clears_unstructured_pictures_and_blocks_resize_leak() {
+        let mut v = View::new(false, &[
+            ("a", message("First", "Ann", "2026-12-10T09:00:00Z", "<a@x>", "Original")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Display an unstructured image row and mark picture_version active on record "a".
+        crate::pictures::mail::test_install_unstructured_png(&v.ui, 400, 200);
+        v.w.picture_version = Some([7; 32]);
+        assert_eq!(v.ui.get_body_blocks().row_count(), 1);
+        assert!(v.ui.get_body_blocks().row_data(0).unwrap().picture.size().width > 0);
+        assert_eq!(crate::pictures::mail::test_unstructured_picture_count(), 1);
+
+        // Replace the same message ID ("a") with mixed-direction text-only body content.
+        let mut updated = message(
+            "First",
+            "Ann",
+            "2026-12-10T09:00:00Z",
+            "<a@x>",
+            "",
+        );
+        updated["id"] = json!("a");
+        updated["body"] = json!({"content": "مرحبا بكم في التحديث\nHello replacement text"});
+        v.w.show_detail(0, updated, &v.ui).unwrap();
+        assert_eq!(
+            crate::pictures::mail::test_unstructured_picture_count(),
+            0,
+            "same-ID content replacement must discard retained unstructured picture originals"
+        );
+        let replaced = v.ui.get_body_blocks();
+        assert!(replaced.row_count() > 0, "mixed-direction replacement should populate text rows");
+        for idx in 0..replaced.row_count() {
+            assert_eq!(replaced.row_data(idx).unwrap().picture.size().width, 0);
+        }
+
+        // Resizing must never inject pixels into text-only rows.
+        crate::pictures::mail::resize(&v.ui, 620.);
+        let after_resize = v.ui.get_body_blocks();
+        for idx in 0..after_resize.row_count() {
+            assert_eq!(after_resize.row_data(idx).unwrap().picture.size().width, 0);
+        }
+
+        // Defense in depth: even if a stashed entry exists at index 0, resize() ignores text-only rows.
+        crate::pictures::mail::test_stash_unstructured_png_only(400, 200);
+        crate::pictures::mail::resize(&v.ui, 540.);
+        let after_guarded_resize = v.ui.get_body_blocks();
+        for idx in 0..after_guarded_resize.row_count() {
+            assert_eq!(after_guarded_resize.row_data(idx).unwrap().picture.size().width, 0);
+        }
+        crate::pictures::mail::clear_unstructured_pictures();
+    }
+
+    #[test]
     fn handoff_retry_and_cancel_retire_previous_attempts() {
         let mut v = View::new(false, &[]);
         v.w.google_setup(&v.ui);
@@ -26782,5 +26975,87 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.command("Next period").unwrap();
         assert!(v.run(Lane::List));
         assert_eq!(v.w.selected_id, "", "abandoned pending selection must not leak");
+    }
+
+    #[test]
+    fn outlook_style_favorite_folders_default_toggle_remove_navigate_and_persist() {
+        let mut v = View::new(false, &[]);
+        v.w.refresh(&v.ui).unwrap();
+
+        // Starter defaults mirror Outlook: Inbox, Drafts, Sent (whichever exist on the account).
+        let default_favs: Vec<String> = v
+            .ui
+            .get_favorites()
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect();
+        assert!(
+            default_favs.iter().any(|n| n == "Inbox"),
+            "default Favorites must include Inbox, got {default_favs:?}"
+        );
+        assert!(
+            default_favs.iter().any(|n| n == "Drafts"),
+            "default Favorites must include Drafts, got {default_favs:?}"
+        );
+
+        // Pin Archive (or first non-favorite folder) into Favorites via toggle_favorite_folder.
+        let folders: Vec<String> = v.ui.get_folders().iter().map(|f| f.name.to_string()).collect();
+        let flags: Vec<bool> = v.ui.get_folder_favorites().iter().collect();
+        let non_fav_idx = flags
+            .iter()
+            .position(|&is_fav| !is_fav)
+            .expect("at least one non-favorite folder exists");
+        let added_name = folders[non_fav_idx].clone();
+        let (acct_id, fav_ids) = v
+            .w
+            .toggle_favorite_folder(non_fav_idx, &v.ui)
+            .unwrap()
+            .expect("toggle returns updated favorites");
+        let after_add: Vec<String> = v
+            .ui
+            .get_favorites()
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect();
+        assert!(
+            after_add.contains(&added_name),
+            "toggling folder '{added_name}' must add it to Favorites: {after_add:?}"
+        );
+        assert!(
+            v.ui.get_folder_favorites().row_data(non_fav_idx).unwrap(),
+            "folder_favorites flag must reflect pinned state"
+        );
+
+        // Selecting from Favorites navigates directly to that folder!
+        let added_fav_pos = after_add.iter().position(|n| n == &added_name).unwrap();
+        v.w.pick_favorite_folder(added_fav_pos, &v.ui).unwrap();
+        assert_eq!(v.ui.get_heading().as_str(), added_name);
+
+        // Persistence: encrypted store retains exact customized Favorites list!
+        v.store.save_favorite_folders(&acct_id, &fav_ids).unwrap();
+        let persisted = v
+            .store
+            .favorite_folders(&acct_id)
+            .unwrap()
+            .expect("favorites saved in store");
+        assert_eq!(persisted, fav_ids);
+        assert_eq!(persisted.len(), after_add.len());
+
+        // Removing directly from Favorites removes it and clears its star flag!
+        let (acct_id2, fav_ids2) = v
+            .w
+            .remove_favorite_folder(added_fav_pos, &v.ui)
+            .unwrap()
+            .expect("remove returns updated favorites");
+        assert_eq!(acct_id2, acct_id);
+        assert_eq!(fav_ids2.len(), fav_ids.len() - 1);
+        let after_rm: Vec<String> = v
+            .ui
+            .get_favorites()
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect();
+        assert!(!after_rm.contains(&added_name));
+        assert!(!v.ui.get_folder_favorites().row_data(non_fav_idx).unwrap());
     }
 }

@@ -25,7 +25,9 @@ pub const BYTES: usize = 8 << 20;
 pub const HTML_LIMIT: usize = 512 * 1024;
 const PIXELS: u64 = 12_000_000;
 const COUNT: usize = 16;
-/// Pixels all of one message's pictures may decode to, before thumbnails.
+/// Maximum stored dimension per side for decoded mail pictures (keeps HiDPI banners & screenshots crisp).
+const MAX_DECODE_DIM: u32 = 2560;
+/// Pixels all of one message's pictures may decode to, before downsampling.
 const MESSAGE_PIXELS: u64 = 32_000_000;
 
 thread_local! {
@@ -171,8 +173,12 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
     }
     let img = read_image(bytes, format)?;
     let (w, h) = (img.width(), img.height());
-    let img = if w > 1024 || h > 768 {
-        img.thumbnail(1024, 768)
+    let img = if w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
+        img.resize(
+            MAX_DECODE_DIM,
+            MAX_DECODE_DIM,
+            image::imageops::FilterType::Lanczos3,
+        )
     } else {
         img
     }
@@ -181,6 +187,27 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
         Pixels::clone_from_slice(img.as_raw(), img.width(), img.height()),
         format,
     ))
+}
+
+/// Downsamples an RGBA8 pixel buffer to `(dst_w, dst_h)` using Lanczos3 so Slint's renderer
+/// blits crisp 1:1 physical pixels without nearest-neighbor aliasing. Never upscales beyond the
+/// natural source dimensions so small images or spacers cannot trigger large RGBA allocations.
+pub(self) fn resample_pixels(src: &Pixels, dst_w: u32, dst_h: u32) -> Pixels {
+    let (sw, sh) = (src.width(), src.height());
+    if sw == 0 || sh == 0 {
+        return src.clone();
+    }
+    let dst_w = dst_w.clamp(1, sw.min(MAX_DECODE_DIM));
+    let dst_h = dst_h.clamp(1, sh.min(MAX_DECODE_DIM));
+    if sw == dst_w && sh == dst_h {
+        return src.clone();
+    }
+    let Some(view) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(sw, sh, src.as_bytes())
+    else {
+        return src.clone();
+    };
+    let resized = image::imageops::resize(&view, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+    Pixels::clone_from_slice(resized.as_raw(), resized.width(), resized.height())
 }
 
 pub fn guard_insert<T>(work: impl FnOnce() -> Result<T>) -> std::result::Result<T, String> {
@@ -344,6 +371,10 @@ impl CachedImage {
         let (pixels, _) = decode(bytes).ok()?;
         Some(Self { pixels, digest: Sha256::digest(bytes).into() })
     }
+
+    pub(self) fn encode_png(&self) -> Result<Vec<u8>> {
+        clipboard::encode_output(self.pixels.width(), self.pixels.height(), self.pixels.as_bytes())
+    }
 }
 impl Cache {
     fn load(&mut self, files: &Value, src: &str, allowed: bool, scope: &str) -> Option<CachedImage> {
@@ -421,6 +452,14 @@ impl Block {
     }
 
     pub fn display(self) -> crate::BodyBlock {
+        self.display_with_pane(None)
+    }
+
+    pub(self) fn display_scaled(self, pane_width: f32, scale: f32) -> crate::BodyBlock {
+        self.display_with_pane(Some((pane_width, scale)))
+    }
+
+    fn display_with_pane(self, pane: Option<(f32, f32)>) -> crate::BodyBlock {
         // A standalone button has a native click target. Never feed its URL
         // to the Markdown parser or expose generated markup on parse failure.
         let native = !self.link.is_empty() && (self.style.button || self.style.undecorated);
@@ -438,12 +477,29 @@ impl Block {
             .then(|| slint::StyledText::from_markdown(&raw_text).ok())
             .flatten()
             .unwrap_or_else(|| slint::StyledText::from_plain_text(if self.is_markdown { &label } else { &raw_text }));
+        let picture = self
+            .pixels
+            .map(|image| {
+                let pixels = if let Some((pane_w, scale)) = pane {
+                    let max_w = (pane_w.max(240.) * scale.max(1.)).round() as u32;
+                    let (sw, sh) = (image.pixels.width(), image.pixels.height());
+                    if sw > max_w && sw > 0 && sh > 0 {
+                        let dst_h = ((sh as f64) * (max_w as f64) / (sw as f64))
+                            .round()
+                            .max(1.0) as u32;
+                        resample_pixels(&image.pixels, max_w, dst_h)
+                    } else {
+                        image.pixels
+                    }
+                } else {
+                    image.pixels
+                };
+                slint::Image::from_rgba8(pixels)
+            })
+            .unwrap_or_default();
         crate::BodyBlock {
             text,
-            picture: self
-                .pixels
-                .map(|image| slint::Image::from_rgba8(image.pixels))
-                .unwrap_or_default(),
+            picture,
             has_text: !raw_text.is_empty(),
             label: label.into(),
             font_px: self.font_px,
@@ -4492,6 +4548,7 @@ fn install(
         return;
     }
     if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+        mail::install_unstructured_pictures(&blocks);
         let rows = mail::rows(blocks);
         // A picture arriving above what is being read pushes it down: the
         // pane scrolls by as much, and the reader's place stays put.

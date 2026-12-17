@@ -6474,8 +6474,10 @@ mod tests {
         ui.set_account_name("alex@gmail.com".into());
         ui.set_account_provider("Gmail".into());
         ui.set_folders(crate::workspace::model(vec![Nav {
+            id: "INBOX".into(),
             name: "Inbox".into(),
             icon_index: 0,
+            unread: 0,
         }]));
         ui.set_show_sender_logos(true);
         ui.set_dark(false);
@@ -20541,8 +20543,8 @@ mod tests {
             "two@example.com".into(),
         ]));
         ui.set_folders(crate::workspace::model(vec![
-            Nav { name: "Inbox".into(), icon_index: 0 },
-            Nav { name: "Projects".into(), icon_index: 4 },
+            Nav { id: "INBOX".into(), name: "Inbox".into(), icon_index: 0, unread: 0 },
+            Nav { id: "Projects".into(), name: "Projects".into(), icon_index: 4, unread: 0 },
         ]));
         ui.set_tools(crate::workspace::model(vec!["Reply".into()]));
         ui.set_show_sender_logos(true);

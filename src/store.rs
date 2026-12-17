@@ -176,6 +176,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "convstat",
     "correspondent",
     "cursor",
+    "favorite-folders",
     "sync-scan",
     "sync-seen",
     "bridge-uid",
@@ -504,6 +505,8 @@ pub struct Account {
     pub receiving_provider: crate::pictures::ReceivingProvider,
     /// Provider id, display name, role and virtual mailbox marker.
     pub folders: Vec<(String, String, String, bool)>,
+    /// Unread message counts per folder ID from the same consistent store snapshot.
+    pub folder_unread: std::collections::HashMap<String, u64>,
     /// Verified role provenance (`server`, `provider`, or `name`) per folder ID.
     pub folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource>,
     /// User-configured manual email aliases belonging to this account (never overwritten by sync/reconnect).
@@ -2655,6 +2658,25 @@ impl Store {
                         Some((fid, src))
                     })
                     .collect();
+            let folders: Vec<(String, String, String, bool)> = v["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
+                .collect();
+            let mut folder_unread = std::collections::HashMap::new();
+            for (fid, _, _, _) in &folders {
+                if fid.is_empty() {
+                    continue;
+                }
+                let u = counts(snapshot.get(key(&["tabstat", &id, fid, crate::focused::FOCUSED]))?).1
+                    .saturating_add(
+                        counts(snapshot.get(key(&["tabstat", &id, fid, crate::focused::OTHER]))?).1,
+                    );
+                if u > 0 {
+                    folder_unread.insert(fid.clone(), u);
+                }
+            }
             out.push(Account {
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
                 signature,
@@ -2674,12 +2696,8 @@ impl Store {
                 own_domain: crate::pictures::address_domain(&val(&v, "/email")).unwrap_or_default(),
                 own_tenant: crate::pictures::OwnTenant::from_config(&v),
                 receiving_provider: crate::pictures::ReceivingProvider::from_account_config(&v),
-                folders: v["folders"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
-                    .collect(),
+                folders,
+                folder_unread,
                 folder_role_sources,
                 aliases,
                 aliases_version,
@@ -2836,6 +2854,56 @@ impl Store {
         self.db.delete(key(&["settings", "brief-policy-index-at-v2"]))?;
         Ok(())
     }
+    /// Returns persisted favorite folder IDs for `account`, or `None` if the user has not
+    /// customized favorites yet (allowing the UI to fall back to Outlook-style starter defaults).
+    pub fn favorite_folders(&self, account: &str) -> Result<Option<Vec<String>>> {
+        let Some(raw) = self.db.get(key(&["favorite-folders", account]))? else {
+            return Ok(None);
+        };
+        let val = self.unpack(&raw)?;
+        let Some(arr) = val.as_array() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        ))
+    }
+
+    /// Persists the ordered list of favorite folder IDs for `account` encrypted at rest,
+    /// refusing to recreate settings if `account` has already been removed and filtering out
+    /// any non-virtual folder IDs that no longer exist in the account's live folder configuration.
+    pub fn save_favorite_folders(&self, account: &str, ids: &[String]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let Some(raw_acct) = tx.get_for_update(key(&["account", account]), true)? else {
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
+            };
+            let config = self.unpack(&raw_acct)?;
+            let live_ids: BTreeSet<&str> = config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["id"].as_str())
+                .collect();
+            let filtered: Vec<Value> = if live_ids.is_empty() {
+                ids.iter().cloned().map(Value::String).collect()
+            } else {
+                ids.iter()
+                    .filter(|fid| fid.starts_with('@') || live_ids.contains(fid.as_str()))
+                    .cloned()
+                    .map(Value::String)
+                    .collect()
+            };
+            tx.put(
+                key(&["favorite-folders", account]),
+                self.pack(&Value::Array(filtered)),
+            )?;
+            self.commit(tx)
+        })
+    }
+
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
         let tx = self.tx();
@@ -3114,6 +3182,27 @@ impl Store {
                     for f in config["folders"].as_array().into_iter().flatten() {
                         if !f["id"].as_str().is_some_and(|id| ids.contains(id)) {
                             tx.delete(key(&["folder-coverage", account, &val(f, "/id")]))?;
+                        }
+                    }
+                    // Prune deleted/renamed non-virtual folder IDs from persisted favorites atomically
+                    // so recreating an IMAP folder with the same name later never resurrects a stale pin.
+                    if !ids.is_empty() {
+                        let fav_key = key(&["favorite-folders", account]);
+                        if let Some(raw) = tx.get_for_update(&fav_key, true)? {
+                            if let Some(arr) = self.unpack(&raw)?.as_array() {
+                                let kept: Vec<Value> = arr
+                                    .iter()
+                                    .filter(|v| {
+                                        v.as_str().is_some_and(|fid| {
+                                            fid.starts_with('@') || ids.contains(fid)
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if kept.len() != arr.len() {
+                                    tx.put(fav_key, self.pack(&Value::Array(kept)))?;
+                                }
+                            }
                         }
                     }
                     config["folders"] = next;
@@ -16705,5 +16794,81 @@ mod folder_checks {
             0,
             "lock order account -> pictures -> junk-senders -> junk-version must never deadlock"
         );
+    }
+
+    #[test]
+    fn favorites_respect_account_removal_prune_deleted_folders_and_expose_unread_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = store
+            .connect_account(json!({
+                "email": "favs@example.test",
+                "provider": "imap",
+                "folders": [
+                    {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                    {"id": "Projects", "name": "Projects", "role": ""},
+                    {"id": "Sent", "name": "Sent", "role": "sent"}
+                ]
+            }))
+            .unwrap();
+
+        // 1. Unread counts flow into Account::folder_unread from tabstat.
+        let msg = json!({
+            "id": "m1",
+            "folder": "INBOX",
+            "subject": "Unread test",
+            "isRead": false,
+            "receivedDateTime": "2026-12-17T10:00:00Z"
+        });
+        store.merge_remote(&acct, "m1", &msg, &[]).unwrap();
+        let accounts = store.accounts().unwrap();
+        let found = accounts.iter().find(|a| a.id == acct).unwrap();
+        assert_eq!(found.folder_unread.get("INBOX").copied(), Some(1));
+        assert_eq!(found.folder_unread.get("Projects").copied(), None);
+
+        // 2. Saving favorites persists encrypted; deleting/renaming an IMAP folder prunes stale IDs
+        //    while keeping virtual `@draft` intact!
+        store
+            .save_favorite_folders(
+                &acct,
+                &["INBOX".into(), "@draft".into(), "Projects".into()],
+            )
+            .unwrap();
+        store
+            .change_folders(
+                &acct,
+                Some(&json!([
+                    {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                    {"id": "ProjectsRenamed", "name": "ProjectsRenamed", "role": ""},
+                    {"id": "Sent", "name": "Sent", "role": "sent"}
+                ])),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.favorite_folders(&acct).unwrap(),
+            Some(vec!["INBOX".to_string(), "@draft".to_string()]),
+            "deleted/renamed IMAP folder must be pruned from persisted favorites"
+        );
+        // A delayed settings write carrying the pre-deletion snapshot must NOT resurrect "Projects".
+        store
+            .save_favorite_folders(
+                &acct,
+                &["INBOX".into(), "@draft".into(), "Projects".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.favorite_folders(&acct).unwrap(),
+            Some(vec!["INBOX".to_string(), "@draft".to_string()]),
+            "delayed save_favorite_folders with stale snapshot must not resurrect deleted folders"
+        );
+
+        // 3. Removing the account deletes favorites, and a late save_favorite_folders refuses to recreate keys!
+        store.remove_account(&acct).unwrap();
+        assert!(
+            store.save_favorite_folders(&acct, &["INBOX".into()]).is_err(),
+            "late save_favorite_folders must fail after account removal"
+        );
+        assert_eq!(store.all_keys_for_account(&acct), 0);
     }
 }
