@@ -3411,17 +3411,11 @@ impl Workspace {
         }
     }
 
-    pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
-        ui.set_profile_loaded(true);
-        let acc = self.current();
-        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
-        ui.set_account_provider(provider_label(&acc.provider).into());
-        ui.set_has_account(self.connected());
-        self.show_sync_state(ui);
-        ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
-        self.show_account_names(ui);
+    fn sync_sidebar_nav(&self, ui: &Desktop) {
         let folders = self.sidebar();
+        let folder_unread = &self.current().folder_unread;
         let to_nav = |f: &(String, String, String)| Nav {
+            id: f.0.clone().into(),
             name: crate::i18n::format_folder_name(&f.0, &f.1, &f.2).into(),
             icon_index: match f.2.as_str() {
                 "inbox" => 0,
@@ -3431,6 +3425,11 @@ impl Workspace {
                 "trash" => 5,
                 _ => 4,
             },
+            unread: folder_unread
+                .get(&f.0)
+                .copied()
+                .unwrap_or(0)
+                .min(i32::MAX as u64) as i32,
         };
         let nav = folders.iter().map(to_nav);
         if !ui.get_folders().iter().eq(nav.clone()) {
@@ -3448,6 +3447,23 @@ impl Workspace {
         if !ui.get_folder_favorites().iter().eq(fav_flags.iter().copied()) {
             ui.set_folder_favorites(model(fav_flags));
         }
+        let current_folder: SharedString = self.folder.clone().into();
+        if ui.get_current_folder() != current_folder {
+            ui.set_current_folder(current_folder);
+        }
+    }
+
+    pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
+        ui.set_profile_loaded(true);
+        let acc = self.current();
+        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
+        ui.set_account_provider(provider_label(&acc.provider).into());
+        ui.set_has_account(self.connected());
+        self.show_sync_state(ui);
+        ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
+        self.show_account_names(ui);
+        self.sync_sidebar_nav(ui);
+        let folders = self.sidebar();
         ui.set_mode(self.section.clone().into());
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
@@ -3580,6 +3596,16 @@ impl Workspace {
         self.accounts = accounts;
         for gone in removed_ids {
             self.purge_account_avatars(&gone);
+            self.favorite_folders.remove(&gone);
+        }
+        for acc in &self.accounts {
+            if !acc.folders.is_empty() {
+                if let Some(favs) = self.favorite_folders.get_mut(&acc.id) {
+                    favs.retain(|fid| {
+                        fid.starts_with('@') || acc.folders.iter().any(|f| f.0 == *fid)
+                    });
+                }
+            }
         }
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
         if self.current().id != aid && ui.get_cat_manage_open() {
@@ -3590,6 +3616,7 @@ impl Workspace {
             self.sync_category_ui(ui);
         }
         self.show_account_names(ui);
+        self.sync_sidebar_nav(ui);
         if self.folder=="@snoozed" && self.current().id==aid {
             if let Some(f)=self.current().folders.iter().find(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))) {
                 self.folder=f.0.clone();

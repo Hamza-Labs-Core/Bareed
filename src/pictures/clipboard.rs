@@ -4,33 +4,54 @@ use super::{dimensions, read_image, ImageFormat, Result, BYTES};
 use image::ImageEncoder;
 use std::io::{self, Write};
 
-#[derive(Default)]
-struct Capped(Vec<u8>);
+/// Outbound PNG encoding ceiling for Copy Image / Save Image As (valid compressed JPEGs
+/// decoded up to 2560x2560 can legitimately exceed the 8 MiB inbound upload limit as lossless PNG).
+const OUTPUT_PNG_BYTES: usize = 32 << 20;
+
+struct Capped {
+    buf: Vec<u8>,
+    limit: usize,
+}
+impl Capped {
+    fn new(limit: usize) -> Self {
+        Self { buf: Vec::new(), limit }
+    }
+}
 impl Write for Capped {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > BYTES - self.0.len() {
-            return Err(io::Error::other("Encoded picture exceeds 8 MB."));
+        if buf.len() > self.limit.saturating_sub(self.buf.len()) {
+            return Err(io::Error::other("Encoded picture exceeds limit."));
         }
-        self.0.extend_from_slice(buf);
+        self.buf.extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
-pub(super) fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+fn encode_with_limit(w: u32, h: u32, rgba: &[u8], limit: usize) -> Result<Vec<u8>> {
     dimensions(w, h)?;
-    if rgba.len() != w as usize * h as usize * 4 {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Picture dimensions overflow.")?;
+    if rgba.len() != expected {
         return Err("Incomplete clipboard picture.".into());
     }
-    let mut out = Capped::default();
+    let mut out = Capped::new(limit);
     image::codecs::png::PngEncoder::new(&mut out).write_image(
         rgba,
         w,
         h,
         image::ExtendedColorType::Rgba8,
     )?;
-    Ok(out.0)
+    Ok(out.buf)
+}
+pub(super) fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    encode_with_limit(w, h, rgba, BYTES)
+}
+pub(super) fn encode_output(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    encode_with_limit(w, h, rgba, OUTPUT_PNG_BYTES)
 }
 fn normalize(data: &[u8]) -> Result<Vec<u8>> {
     let img = read_image(data, ImageFormat::Png)?.into_rgba8();
@@ -249,12 +270,20 @@ fn build_dib_v5(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
 
 /// Write an RGBA8 picture to the system clipboard (PNG + DIBV5 on Windows, PNG on macOS/Linux).
 #[cfg(windows)]
-pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+pub(super) fn write_rgba(
+    owner: windows_sys::Win32::Foundation::HWND,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         System::{DataExchange::*, Memory::*},
     };
-    let png_bytes = encode(w, h, rgba)?;
+    if owner.is_null() {
+        return Err("Clipboard owner window unavailable.".into());
+    }
+    let png_bytes = encode_output(w, h, rgba)?;
     let dib_bytes = build_dib_v5(w, h, rgba)?;
     struct Open;
     impl Drop for Open {
@@ -286,7 +315,9 @@ pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     };
     let png_fmt = unsafe { RegisterClipboardFormatA(c"PNG".as_ptr().cast()) };
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        // Microsoft docs: passing NULL to OpenClipboard before EmptyClipboard leaves the
+        // clipboard unowned and causes SetClipboardData to fail. Always pass a valid HWND.
+        if OpenClipboard(owner) == 0 {
             return Err("Could not open the clipboard.".into());
         }
         let _open = Open;
@@ -310,7 +341,7 @@ pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
 pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
     use objc2_foundation::NSData;
-    let png_bytes = encode(w, h, rgba)?;
+    let png_bytes = encode_output(w, h, rgba)?;
     let board = NSPasteboard::generalPasteboard();
     board.clearContents();
     let data = NSData::with_bytes(&png_bytes);
@@ -324,7 +355,7 @@ pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub(super) fn write_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     require_loop(crate::unix::GTK_RUNNING.load(std::sync::atomic::Ordering::Acquire))?;
-    let png_bytes = encode(w, h, rgba)?;
+    let png_bytes = encode_output(w, h, rgba)?;
     let (tx, rx) = std::sync::mpsc::channel();
     gtk::glib::idle_add_once(move || {
         if !gtk::is_initialized() {
@@ -396,9 +427,21 @@ mod tests {
         raw[4..8].copy_from_slice(&8193u32.to_le_bytes());
         assert!(dib(&raw).is_err());
         assert!(encode(4000, 3001, &[]).is_err());
-        let mut out = Capped(vec![0; BYTES - 1]);
+        let mut out = Capped {
+            buf: vec![0; BYTES - 1],
+            limit: BYTES,
+        };
         assert!(out.write_all(&[1, 2]).is_err());
-        assert_eq!(out.0.len(), BYTES - 1);
+        assert_eq!(out.buf.len(), BYTES - 1);
+        // Outbound Copy/Save PNG limit allows >8 MiB valid decoded images up to OUTPUT_PNG_BYTES.
+        let mut out_big = Capped {
+            buf: vec![0; BYTES],
+            limit: OUTPUT_PNG_BYTES,
+        };
+        assert!(out_big.write_all(&[1, 2, 3, 4]).is_ok());
+        assert_eq!(out_big.buf.len(), BYTES + 4);
+        #[cfg(windows)]
+        assert!(write_rgba(std::ptr::null_mut(), 1, 1, &[0, 0, 0, 255]).is_err());
 
         // Verify build_dib_v5 round-trips cleanly through dib() with full alpha intact!
         let rgba = [

@@ -15998,11 +15998,11 @@ fn capture_picture_screenshots() {
     ui.set_account_provider("Outlook".into());
     ui.set_account_names(workspace::strings(&["alex@contoso.com"]));
     ui.set_folders(workspace::model(vec![
-        Nav { name: "Inbox".into(), icon_index: 0 },
-        Nav { name: "Sent Items".into(), icon_index: 2 },
-        Nav { name: "Drafts".into(), icon_index: 3 },
-        Nav { name: "Archive".into(), icon_index: 4 },
-        Nav { name: "Junk Email".into(), icon_index: 5 },
+        Nav { id: "INBOX".into(), name: "Inbox".into(), icon_index: 0, unread: 0 },
+        Nav { id: "Sent".into(), name: "Sent Items".into(), icon_index: 2, unread: 0 },
+        Nav { id: "@draft".into(), name: "Drafts".into(), icon_index: 3, unread: 0 },
+        Nav { id: "Archive".into(), name: "Archive".into(), icon_index: 4, unread: 0 },
+        Nav { id: "Junk".into(), name: "Junk Email".into(), icon_index: 5, unread: 0 },
     ]));
     ui.set_rows(workspace::model(vec![
         Row {

@@ -5143,6 +5143,12 @@ msgstr "تم حفظ الصورة"
 msgid "Could not save image."
 msgstr "تعذّر حفظ الصورة."
 
+msgid "Could not copy image."
+msgstr "تعذّر نسخ الصورة."
+
+msgid "{}, {} unread"
+msgstr "{}، {} غير مقروءة"
+
 msgid "Favorites"
 msgstr "المفضلة"
 
