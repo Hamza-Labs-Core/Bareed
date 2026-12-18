@@ -675,6 +675,7 @@ impl Workspace {
                     token,
                     reconcile_token: None,
                     reconcile_gen: None,
+                    list_gen: None,
                 },
             );
         }
