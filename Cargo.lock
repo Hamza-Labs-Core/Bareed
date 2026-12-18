@@ -662,6 +662,7 @@ dependencies = [
  "tao",
  "tar",
  "tempfile",
+ "tracing",
  "tray-icon",
  "unicode-casefold",
  "unicode-segmentation",

@@ -5157,3 +5157,26 @@ msgstr "إضافة إلى المفضلة"
 
 msgid "Remove from Favorites"
 msgstr "إزالة من المفضلة"
+
+# --- Message list and reading pane ---
+msgctxt "row"
+msgid "Mark as read"
+msgstr "تحديد كمقروء"
+
+msgctxt "row"
+msgid "Mark as unread"
+msgstr "تحديد كغير مقروء"
+
+msgctxt "row"
+msgid "Flag"
+msgstr "إضافة علامة"
+
+msgctxt "row"
+msgid "Junk"
+msgstr "بريد عشوائي"
+
+msgid "Reading pane"
+msgstr "جزء القراءة"
+
+msgid "Automatically mark messages as read when opened"
+msgstr "تحديد الرسائل كمقروءة تلقائياً عند الفتح"

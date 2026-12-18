@@ -670,6 +670,10 @@ pub struct Workspace {
     pub inbox_tab: String,
     /// The conversation whose messages the list shows under it.
     expanded: String,
+    /// Message to open and optional reply command. Only deliberate opens
+    /// arm a read. A refresh removing a row from the unread filter must
+    /// never mark the next message as read.
+    open_intent: Option<(String, Option<String>)>,
     /// The list row picked: its message id and whether it is a message
     /// under an expanded conversation.
     row_id: String,
@@ -912,6 +916,7 @@ impl Workspace {
             focused_enabled: true,
             inbox_tab: crate::focused::FOCUSED.into(),
             expanded: String::new(),
+            open_intent: None,
             row_id: String::new(),
             row_child: false,
             thread: vec![],
@@ -3035,6 +3040,8 @@ impl Workspace {
     /// switching tabs, views, or sections never leaves stale rows or actions on
     /// screen while the fresh `List` read is in flight.
     fn clear_list_view(&mut self, ui: &Desktop) {
+        self.open_intent = None;
+        ui.set_mail_menu(ModelRc::default());
         ui.set_flyout(ModelRc::default());
         self.page = 0;
         self.cursors.clear();
@@ -3078,6 +3085,7 @@ impl Workspace {
         if i >= self.accounts.len() {
             return Ok(());
         }
+        tracing::debug!("Switching mailbox and clearing mail selection");
         self.account = i;
         self.folder = self.role("inbox").unwrap_or_default();
         self.navigate("Mail", ui)
@@ -3391,6 +3399,35 @@ impl Workspace {
         self.refresh(ui)
     }
     fn show_account_names(&self, ui: &Desktop) {
+        ui.set_active_account(self.account as i32);
+        // Keep the same identity in the switcher, header and message list.
+        // Inbox totals exclude virtual folders and duplicate label views.
+        let unread: Vec<i32> = self
+            .accounts
+            .iter()
+            .map(|a| {
+                a.folders
+                    .iter()
+                    .find(|f| f.2 == "inbox")
+                    .and_then(|f| a.folder_unread.get(&f.0))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(i32::MAX as u64) as i32
+            })
+            .collect();
+        if !ui.get_account_unread().iter().eq(unread.iter().copied()) {
+            tracing::trace!("Refreshing mailbox badges");
+            ui.set_account_unread(model(unread));
+        }
+        if ui.get_account_colors().row_count() != self.accounts.len() {
+            let colors = (0..self.accounts.len())
+                .map(|i| {
+                    let hue = (258.0 + 137.508 * i as f32) % 360.0;
+                    slint::Color::from_hsva(hue, 0.69, 0.76, 1.0)
+                })
+                .collect();
+            ui.set_account_colors(model(colors));
+        }
         let names = ui.get_account_names();
         let expected: Vec<SharedString> = self
             .accounts
@@ -4509,6 +4546,11 @@ impl Workspace {
                     }
                 })
                 .collect();
+            // Indices and conversation membership are valid only for the
+            // list that opened the popup. Never retarget an open menu.
+            if ui.get_row_menu_index() >= 0 {
+                ui.set_mail_menu(ModelRc::default());
+            }
             let rm = std::rc::Rc::new(slint::VecModel::from(built));
             ui.set_rows(ModelRc::from(rm.clone()));
             self.row_model = Some(rm);
@@ -4637,12 +4679,81 @@ impl Workspace {
             .unwrap_or(0);
         self.open_row(idx, ui)
     }
+    pub fn row_context(&self, i: usize) -> Vec<&'static str> {
+        if self.section != "Mail" || self.loading.rows_stale() {
+            return vec![];
+        }
+        let Some(row) = self.entries.get(i) else {
+            return vec![];
+        };
+        let Some(target) = list_target(
+            "Mail",
+            &self.entries,
+            &row.id,
+            row.child,
+            &self.selected_id,
+            &self.selected,
+        ) else {
+            return vec![];
+        };
+        tracing::trace!(
+            group = !target.conversation.is_empty(),
+            "Building message menu"
+        );
+        vec![
+            "Reply",
+            "Reply all",
+            "Forward",
+            if target.unread {
+                "Mark read"
+            } else {
+                "Mark unread"
+            },
+            if target.flagged { "Unflag" } else { "Flag" },
+            if row.pinned { "Unpin" } else { "Pin" },
+            "Move",
+            "Archive",
+            if self.in_junk() { "Not junk" } else { "Junk" },
+            "Trash",
+        ]
+    }
+
+    pub fn row_command(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if !self.row_context(i).contains(&action) {
+            tracing::debug!("Ignoring stale message menu");
+            return Ok(None);
+        }
+        let compose = matches!(action, "Reply" | "Reply all" | "Forward");
+        tracing::debug!(compose, "Dispatching message menu action");
+        self.open_intent = None;
+        self.focus.clear();
+        self.focus_open = true;
+        self.thread_open.clear();
+        // Avoid pick(): right-click must not expand or collapse conversations.
+        // Replies need the clicked message's detail, even if a different
+        // message in the same conversation is currently in the reading pane.
+        if compose {
+            self.open_intent = Some((self.entries[i].id.clone(), Some(action.to_owned())));
+            self.open_row(i, ui)?;
+            return Ok(None);
+        }
+        self.open_row(i, ui)?;
+        self.command(
+            match action {
+                "Flag" | "Unflag" => "Toggle star",
+                other => other,
+            },
+            ui,
+        )
+    }
+
     /// A click on a list row. A conversation's row also shows or hides its
     /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let Some(row) = self.entries.get(i).cloned() else {
             return self.open_row(i, ui);
         };
+        self.open_intent = (self.section == "Mail").then(|| (row.id.clone(), None));
         let again = self.row_id == row.id && self.row_child == row.child;
         self.focus.clear();
         self.focus_open = true;
@@ -4777,6 +4888,8 @@ impl Workspace {
             self.show_day(ui);
             return;
         }
+        self.open_intent = None;
+        ui.set_mail_menu(ModelRc::default());
         self.entries.clear();
         self.row_model = None;
         ui.set_rows(model(vec![]));
@@ -4791,13 +4904,44 @@ impl Workspace {
     /// A detail read answered.
     pub fn detail_arrived(&mut self, token: u64, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         if self.section == "Rules" && self.row_id.starts_with("@rules/") { return Ok(()) }
-        self.loading.detail_done(token);
-        self.show_detail(i, v, ui)
+        if !self.loading.detail_done(token) {
+            return Ok(());
+        }
+        let intent = self.open_intent.take();
+        self.show_detail(i, v, ui)?;
+        if let Some((id, compose)) = intent {
+            if self.section == "Mail"
+                && self.selected_id == id
+                && !id.is_empty()
+                && !self.loading.rows_stale()
+            {
+                self.read_open_message(ui);
+                if let Some(action) = compose {
+                    self.command(&action, ui)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_open_message(&self, ui: &Desktop) {
+        if ui.get_auto_read()
+            && self.selected.is_object()
+            && self.selected["isRead"] != true
+            && !self.selected_id.is_empty()
+        {
+            let queued = ui.invoke_queue_read(
+                self.current().id.as_str().into(),
+                self.selected_id.as_str().into(),
+            );
+            tracing::debug!(queued, "Queued read on open");
+        }
     }
     /// A detail read failed: nothing of the item shown before it stays,
     /// to read or act on.
     pub fn detail_failed(&mut self, token: u64, ui: &Desktop) {
         if self.loading.detail_done(token) {
+            self.open_intent = None;
             self.clear_detail(ui);
         }
     }
@@ -4862,6 +5006,7 @@ impl Workspace {
     /// the new search runs (after a pause in typing), so nothing acts on
     /// them meanwhile.
     pub fn search_edited(&mut self) {
+        self.open_intent = None;
         self.loading.edited = true;
     }
     /// The pause after typing in the search box ended: searches, unless a
@@ -4874,6 +5019,7 @@ impl Workspace {
     }
     /// A read the view waits on was dropped while a dialog was open.
     pub fn read_dropped(&mut self, lane: crate::reader::Lane, token: u64) {
+        self.open_intent = None;
         self.loading.dropped(lane, token);
     }
     /// Asks again for reads dropped while a dialog was open.
@@ -5665,6 +5811,9 @@ impl Workspace {
         ui.set_form_title(crate::i18n::tr_str(name).into());
         ui.set_fields(model(self.fields.clone()));
         ui.set_preview_blocks(model(vec![]));
+        // A close and reopen can occur within a single frame, leaving
+        // the same Slint card alive even when the form name is unchanged.
+        ui.set_dialog_generation(self.form_version as i32);
         ui.set_form(name.into());
         ui.set_has_body(body.is_some());
         ui.set_editor_body(body.unwrap_or_default().into());
@@ -5948,6 +6097,9 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if matches!(action, "Mark unread" | "Toggle read" | "Mark read") {
+            self.open_intent = None;
+        }
         if action == "Create rule from this message" && self.section == "Mail" {
             return self.rule_from_message(ui);
         }
@@ -9542,6 +9694,8 @@ impl Workspace {
                 };
                 if Some(i) != picked {
                     // Like a click, but moving never expands a conversation.
+                    self.open_intent =
+                        (self.section == "Mail").then(|| (self.entries[i].id.clone(), None));
                     self.focus.clear();
                     self.focus_open = true;
                     self.thread_open.clear();
@@ -9678,6 +9832,9 @@ impl Workspace {
         };
         if id == self.selected_id {
             self.focus_open = !self.focus_open;
+            if self.focus_open {
+                self.read_open_message(ui);
+            }
             ui.set_focus_open(self.focus_open);
             return Ok(());
         }
@@ -9691,6 +9848,7 @@ impl Workspace {
         self.thread_open.insert(self.selected_id.clone());
         self.thread_open.insert(id.clone());
         ui.set_flyout(ModelRc::default());
+        self.open_intent = Some((id.clone(), None));
         self.focus = id;
         self.focus_open = true;
         match self.picked_row() {
@@ -11821,6 +11979,304 @@ mod view_tests {
             "body":{"content":format!("{subject} from {from}")},"receivedDateTime":at,
             "internetMessageId":own,"inReplyTo":in_reply_to,"references":in_reply_to})
     }
+    fn parity_view() -> View {
+        View::new(
+            false,
+            &[
+                (
+                    "a",
+                    message("First", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""),
+                ),
+                (
+                    "b",
+                    message("Second", "Bob", "2026-12-08T09:00:00Z", "<b@x>", ""),
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn row_menu_targets_the_clicked_message_without_reading_it_on_right_click() {
+        let mut v = parity_view();
+        let items = v.w.row_context(1);
+        assert_eq!(
+            items,
+            [
+                "Reply",
+                "Reply all",
+                "Forward",
+                "Mark read",
+                "Flag",
+                "Pin",
+                "Move",
+                "Archive",
+                "Junk",
+                "Trash"
+            ]
+        );
+        assert_eq!(v.w.selected_id(), "a");
+        assert!(v.w.row_context(99).is_empty());
+        for (action, kind) in [
+            ("Mark read", "mark read"),
+            ("Flag", "flag"),
+            ("Pin", "pin"),
+            ("Archive", "move"),
+            ("Trash", "move"),
+        ] {
+            let job = v.w.row_command(1, action, &v.ui).unwrap().unwrap();
+            assert_eq!(job["id"], "b");
+            assert_eq!(job["body"]["type"], kind);
+        }
+        v.w.accounts[0]
+            .folders
+            .push(("Spam".into(), "Spam".into(), "junk".into(), false));
+        let job = v.w.row_command(1, "Junk", &v.ui).unwrap().unwrap();
+        assert_eq!(job["id"], "b");
+        assert_eq!(job["body"]["report"], "junk");
+        v.run(Lane::Detail);
+        v.w.selected["isRead"] = json!(true);
+        v.w.selected["flagged"] = json!(true);
+        v.w.entries[1].pinned = true;
+        assert_eq!(
+            &v.w.row_context(1)[3..6],
+            &["Mark unread", "Unflag", "Unpin"]
+        );
+        assert!(v.w.row_command(1, "Flag", &v.ui).unwrap().is_none());
+        assert_eq!(
+            v.w.row_command(1, "Unflag", &v.ui).unwrap().unwrap()["body"]["type"],
+            "unflag"
+        );
+        v.w.row_command(1, "Move", &v.ui).unwrap();
+        assert_eq!(v.ui.get_form(), "Move");
+    }
+
+    #[test]
+    fn row_replies_wait_for_the_right_detail_and_cancel_on_navigation() {
+        for action in ["Reply", "Reply all", "Forward"] {
+            let mut v = parity_view();
+            v.w.row_command(1, action, &v.ui).unwrap();
+            assert!(v.ui.get_form().is_empty());
+            assert!(v.run(Lane::Detail));
+            assert_eq!(v.w.selected_id(), "b");
+            assert_eq!(v.ui.get_form(), "New message");
+        }
+        let mut v = parity_view();
+        v.w.row_command(1, "Reply", &v.ui).unwrap();
+        v.w.pick(0, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert!(v.ui.get_form().is_empty());
+    }
+
+    #[test]
+    fn row_context_uses_the_listed_conversation_members() {
+        let mut v = parity_view();
+        v.w.entries[1].count = 2;
+        v.w.entries[1].conversation = "thread".into();
+        v.w.entries[1].members = vec!["b".into(), "c".into()];
+        let job = v.w.row_command(1, "Mark read", &v.ui).unwrap().unwrap();
+        assert_eq!(job["op"], "conversation");
+        assert_eq!(job["body"]["messages"], json!(["b", "c"]));
+    }
+
+    #[test]
+    fn opening_mail_queues_seen_once_and_explicit_unread_survives_refresh() {
+        let mut v = parity_view();
+        assert!(v.store.auto_read().unwrap() && v.ui.get_auto_read());
+        v.store.set_auto_read(false).unwrap();
+        v.ui.set_auto_read(v.store.auto_read().unwrap());
+        let requests = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = requests.clone();
+        v.ui.on_queue_read(move |account, id| {
+            log.borrow_mut().push((account.to_string(), id.to_string()));
+            true
+        });
+        v.w.pick(1, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert!(requests.borrow().is_empty());
+        v.store.set_auto_read(true).unwrap();
+        v.ui.set_auto_read(v.store.auto_read().unwrap());
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(requests.borrow().is_empty());
+        v.run(Lane::Detail);
+        assert_eq!(*requests.borrow(), vec![("a".to_string(), "b".to_string())]);
+        crate::jobs::execute(&v.store, "a", crate::automatic_read("b")).unwrap();
+        assert_eq!(
+            v.store.pending("a").unwrap().last().unwrap().1["action"]["type"],
+            "mark read"
+        );
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert!(!v.w.entries[1].unread);
+        assert_eq!(v.ui.get_account_unread().row_data(0), Some(1));
+        assert_eq!(
+            v.ui.get_folders()
+                .iter()
+                .find(|f| f.id == "Inbox")
+                .unwrap()
+                .unread,
+            1
+        );
+        let job = v.command("Mark unread").unwrap().unwrap();
+        crate::jobs::execute(&v.store, "a", job).unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert!(v.w.entries[1].unread);
+        assert_eq!(requests.borrow().len(), 1);
+        v.w.pick(1, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert_eq!(requests.borrow().len(), 2);
+    }
+
+    #[test]
+    fn only_the_latest_keyboard_open_can_mark_mail_read() {
+        let mut v = parity_view();
+        let requests = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = requests.clone();
+        v.ui.on_queue_read(move |_, id| {
+            log.borrow_mut().push(id.to_string());
+            true
+        });
+        v.w.shortcut("Next item", &v.ui).unwrap();
+        v.w.shortcut("Previous item", &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert_eq!(*requests.borrow(), ["a"]);
+        v.w.pick(1, &v.ui).unwrap();
+        v.command("Mark unread").unwrap();
+        v.run(Lane::Detail);
+        assert_eq!(*requests.borrow(), ["a"]);
+        v.w.pick(1, &v.ui).unwrap();
+        v.w.switch_account(0, &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!(*requests.borrow(), ["a"]);
+    }
+
+    #[test]
+    fn mailbox_switch_replaces_badges_favorites_and_open_menu() {
+        let mut v = parity_view();
+        let mut second = v.w.accounts[0].clone();
+        second.id = "second".into();
+        second.folder_unread.insert("Inbox".into(), 7);
+        second.folder_unread.insert("Trash".into(), 9);
+        v.w.accounts.push(second);
+        v.w.favorite_folders
+            .insert("second".into(), vec!["Trash".into()]);
+        v.w.refresh(&v.ui).unwrap();
+        assert_eq!(v.ui.get_account_unread().iter().collect::<Vec<_>>(), [2, 7]);
+        assert_ne!(
+            v.ui.get_account_colors().row_data(0),
+            v.ui.get_account_colors().row_data(1)
+        );
+        v.ui.set_mail_menu(strings(&["Reply"]));
+        v.w.switch_account(1, &v.ui).unwrap();
+        assert_eq!(v.ui.get_active_account(), 1);
+        assert_eq!(v.ui.get_mail_menu().row_count(), 0);
+        assert_eq!(v.ui.get_rows().row_count(), 0);
+        let fav = v.ui.get_favorites().row_data(0).unwrap();
+        assert_eq!(fav.id, "Trash");
+        assert_eq!(fav.unread, 9);
+    }
+
+    #[test]
+    fn right_click_menu_owns_the_backdrop_and_escape_in_both_directions() {
+        use slint::platform::{update_timers_and_animations, Key, PointerEventButton, WindowEvent};
+        for rtl in [false, true] {
+            let v = parity_view();
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            v.ui.on_row_context(|_| strings(&["Reply", "Mark read", "Flag"]));
+            let clicks = Rc::new(std::cell::Cell::new(0));
+            let log = clicks.clone();
+            v.ui.on_select_row(move |_| log.set(log.get() + 1));
+            v.ui.show().unwrap();
+            v.ui.window().set_size(slint::PhysicalSize::new(1500, 900));
+            update_timers_and_animations();
+            let first = v.ui.get_rows().row_data(0).unwrap();
+            let label = format!("{} {}", first.subtitle, first.title);
+            let row =
+                i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &label)
+                    .next()
+                    .unwrap();
+            let position = pointer(&v, row.absolute_position(), row.size().width / 2., 15.);
+            let open = || {
+                let button = PointerEventButton::Right;
+                v.ui.window()
+                    .dispatch_event(WindowEvent::PointerMoved { position });
+                v.ui.window()
+                    .dispatch_event(WindowEvent::PointerPressed { position, button });
+                v.ui.window()
+                    .dispatch_event(WindowEvent::PointerReleased { position, button });
+                update_timers_and_animations();
+                assert_eq!(v.ui.get_mail_menu().row_count(), 3);
+            };
+            open();
+            press_keys(&v, &[Key::Escape.into()]);
+            assert_eq!(v.ui.get_mail_menu().row_count(), 0);
+            open();
+            click(&v, pointer(&v, position, if rtl { 80. } else { -80. }, 0.));
+            assert_eq!(v.ui.get_mail_menu().row_count(), 0);
+            assert_eq!(clicks.get(), 0);
+            v.ui.hide().unwrap();
+        }
+    }
+
+    #[test]
+    fn compose_drag_clamps_and_resets_on_resize_and_reopen() {
+        use slint::platform::update_timers_and_animations;
+        use slint::{LogicalPosition, PhysicalSize};
+        for rtl in [false, true] {
+            let mut v = parity_view();
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            v.ui.show().unwrap();
+            v.ui.window().set_size(PhysicalSize::new(1500, 900));
+            v.command("Compose").unwrap();
+            let card = |ui: &Desktop| {
+                update_timers_and_animations();
+                let c = i_slint_backend_testing::ElementHandle::find_by_element_id(
+                    ui,
+                    "Desktop::formcard",
+                )
+                .next()
+                .unwrap();
+                (c.absolute_position(), c.size())
+            };
+            let (start, _) = card(&v.ui);
+            drag(
+                &v,
+                pointer(&v, start, 60., 30.),
+                LogicalPosition::new(1., 1.),
+            );
+            let (top, _) = card(&v.ui);
+            assert!(top.x < start.x && top.x >= 0. && top.y >= 38.);
+            drag(
+                &v,
+                pointer(&v, top, 60., 30.),
+                LogicalPosition::new(1499., 899.),
+            );
+            let (end, size) = card(&v.ui);
+            assert!(
+                end.x > start.x && end.x + size.width <= 1500.5 && end.y + size.height <= 900.5
+            );
+            v.ui.window().set_size(PhysicalSize::new(1300, 800));
+            update_timers_and_animations();
+            let (reset, size) = card(&v.ui);
+            assert!((reset.x * 2. + size.width - 1300.).abs() < 2.);
+            drag(
+                &v,
+                pointer(&v, reset, 60., 30.),
+                LogicalPosition::new(1., 1.),
+            );
+            v.w.close_form(&v.ui);
+            update_timers_and_animations();
+            v.command("Compose").unwrap();
+            assert!((card(&v.ui).0.x - reset.x).abs() < 1.);
+            v.ui.hide().unwrap();
+        }
+    }
+
     #[test]
     fn sync_ticks_preserve_reader_and_list_models_until_content_changes() {
         let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");

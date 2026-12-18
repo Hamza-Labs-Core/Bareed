@@ -142,6 +142,7 @@ component VerifiedBadge inherits Rectangle {
     in property <length> badge-size: 14px;
     in property <color> ring-color: Colors.paper;
     callback clicked;
+    callback context(length, length);
     callback tip-shown;
     property <int> tip-req: -1;
     property <bool> tip-active: badge-hit.has-hover || root.focused;
@@ -219,11 +220,65 @@ component VerifiedBadge inherits Rectangle {
         enabled: root.shown;
         mouse-cursor: pointer;
         clicked => { Tips.dismiss(); root.clicked(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
         changed has-hover => {
             if (self.has-hover && root.shown) { root.schedule-tip(); } else if (!self.has-hover && !root.focused) { root.cancel-tip(); }
         }
     }
 }
+// The card stays in the workspace below the native caption. Pointer coordinates
+// are local to the moving title bar, so each delta is measured from the grab
+// point, including after the pointer crosses an edge and comes back.
+component FloatingCard inherits Rectangle {
+    in property <length> viewport-width;
+    in property <length> viewport-height;
+    in property <int> generation;
+    in property <length> initial-y: (viewport-height - self.height) / 2;
+    property <length> offset-x;
+    property <length> offset-y;
+    property <bool> dragging;
+    callback drag-state(bool);
+    x: clamp((viewport-width - self.width) / 2 + offset-x, 0px, max(0px, viewport-width - self.width));
+    y: clamp(initial-y + offset-y, 0px, max(0px, viewport-height - self.height));
+    function reset-position() {
+        root.dragging = false;
+        root.offset-x = 0px;
+        root.offset-y = 0px;
+    }
+    changed viewport-width => { root.reset-position(); }
+    changed viewport-height => { root.reset-position(); }
+    changed generation => { root.reset-position(); }
+    changed dragging => { root.drag-state(root.dragging); }
+    // Catch empty space inside the card before the dismissible backdrop.
+    TouchArea {}
+    TouchArea {
+        x: 0px; y: 0px; width: parent.width; height: min(56px, parent.height);
+        mouse-cursor: root.dragging ? grabbing : grab;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.dragging = true;
+                Tips.dismiss();
+            }
+            if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+        moved => {
+            if (root.dragging && self.pressed) {
+                root.offset-x = clamp(root.x + self.mouse-x - self.pressed-x, 0px,
+                    max(0px, root.viewport-width - root.width)) - (root.viewport-width - root.width) / 2;
+                root.offset-y = clamp(root.y + self.mouse-y - self.pressed-y, 0px,
+                    max(0px, root.viewport-height - root.height)) - root.initial-y;
+            }
+        }
+    }
+    @children
+}
+
 component Section inherits VerticalLayout {
     in property <string> title; in property <string> note;
     spacing: 8px; alignment: start;
@@ -1018,6 +1073,13 @@ export component Desktop inherits Window {
     in property <string> account-name;
     in property <string> account-provider;
     in property <[string]> account-names;
+    in property <[color]> account-colors;
+    in property <[int]> account-unread;
+    in property <int> active-account;
+    pure function account-accent(i: int) -> color {
+        if (i < 0 || i >= account-colors.length) { return Colors.accent; }
+        return Colors.dark ? account-colors[i].brighter(0.38) : account-colors[i];
+    }
     in property <[Nav]> folders;
     in property <[bool]> folder-favorites;
     in property <[Nav]> favorites;
@@ -1070,6 +1132,11 @@ export component Desktop inherits Window {
     callback pick-contact-photo(bool);
     in property <[BodyBlock]> body-blocks;
     // The dark theme adapts the colours of messages made for a light page.
+    in-out property <bool> auto-read: true;
+    callback toggle-auto-read(bool);
+    callback dialog-drag(bool);
+    in property <int> dialog-generation;
+    callback queue-read(string, string) -> bool;
     in-out property <bool> adapt-mail: true;
     callback toggle-adapt-mail(bool);
     // The open message is shown in the colours its sender chose.
@@ -1149,7 +1216,25 @@ export component Desktop inherits Window {
     // Text is selected in the message; the pointer last worked in it.
     in property <bool> mail-chosen;
     in property <bool> mail-active;
-    property <[string]> mail-menu;
+    in-out property <[string]> mail-menu;
+    out property <int> row-menu-index: -1;
+    callback row-context(int) -> [string];
+    callback row-command(int, string);
+    function show-row-menu(i: int, px: length, py: length) {
+        if (root.mode != "Mail" || root.modal-open) { return; }
+        shortcuts.focus();
+        root.mail-menu-show(root.row-context(i), root.rtl ? px - 250px : px, py, true);
+        if (root.mail-menu.length > 0) { root.row-menu-index = i; }
+    }
+    pure function row-caption(item: string) -> string {
+        if (item == "Mark read") { return @tr("row" => "Mark as read"); }
+        if (item == "Mark unread") { return @tr("row" => "Mark as unread"); }
+        if (item == "Flag") { return @tr("row" => "Flag"); }
+        if (item == "Unflag") { return @tr("Unflag"); }
+        if (item == "Move") { return @tr("Move to folder"); }
+        if (item == "Junk") { return @tr("row" => "Junk"); }
+        return root.caption(item);
+    }
     // The item of the menu the keys are on.
     property <int> mail-menu-at;
     property <string> mail-menu-pick;
@@ -1165,6 +1250,7 @@ export component Desktop inherits Window {
         Modal.pending-restore = "";
         root.flyout = [];
         root.cat-menu-open = false;
+        root.row-menu-index = -1;
         root.mail-menu-at = 0;
         root.mail-menu-x = x;
         root.mail-menu-y = y;
@@ -1173,14 +1259,24 @@ export component Desktop inherits Window {
     function mail-menu-close() { root.mail-menu = []; shortcuts.focus(); }
     // A menu taken away with its view or by a form gives the keys back too.
     changed mail-menu => {
+        if (mail-menu.length == 0) { root.row-menu-index = -1; }
         if (mail-menu.length == 0 && form == "" && flyout.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
+        if (root.row-menu-index >= 0) {
+            root.take-row-action(root.row-menu-index, root.mail-menu[at]);
+            return;
+        }
         root.mail-menu-pick = root.mail-menu[at];
         root.mail-menu = [];
         shortcuts.focus();
         root.mail-command(root.mail-menu-pick);
+    }
+    function take-row-action(i: int, item: string) {
+        root.mail-menu = [];
+        shortcuts.focus();
+        root.row-command(i, item);
     }
     function mail-caption(id: string) -> string {
         if (id == "Copy") { return @tr("Copy"); }
@@ -2127,7 +2223,7 @@ export component Desktop inherits Window {
             if root.show-folders: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
                 VerticalLayout { padding: 12px; spacing: 5px;
                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height: 52px; spacing:8px;
-                        Rectangle { width:32px;height:32px;border-radius:16px;background:Colors.accent;
+                        Rectangle { width:32px;height:32px;border-radius:16px;background:root.account-accent(root.active-account);
                             Text { text: "@";color:Colors.dark ? #1d1633 : white;horizontal-alignment:center;vertical-alignment:center;font-weight:700; } }
                         VerticalLayout { spacing:0px; horizontal-stretch: 1;
                             Label { text:root.account-name; font-weight:600; }
@@ -2199,7 +2295,33 @@ export component Desktop inherits Window {
                         }
                     }
                     Label {text:@tr("Accounts");height:28px;color:Colors.muted;font-weight:600;}
-                    for name[i] in root.account-names: Action { text:name; hint:@tr("Switch to {}", name);height:30px;selected:root.account-name==name;trigger=>{root.kb-nav = false;root.select-account(i);} }
+                    ScrollView { content-width: self.visible-width; height: min(144px, root.account-names.length * 36px);
+                        VerticalLayout { alignment: start; spacing: 2px;
+                            for name[i] in root.account-names: mailbox := Rectangle {
+                                height: 34px; border-radius: 6px;
+                                property <int> unread: i < root.account-unread.length ? root.account-unread[i] : 0;
+                                property <bool> active: i == root.active-account;
+                                Action {
+                                    width: parent.width; height: parent.height; selected: mailbox.active;
+                                    hint: @tr("Switch to {}", name); show-tip: true;
+                                    description: mailbox.unread > 0 ? @tr("{}, {} unread", name, mailbox.unread) : name;
+                                    checkable: true; checked: mailbox.active;
+                                    trigger => { root.kb-nav = false; root.select-account(i); }
+                                }
+                                FlexboxLayout { flex-direction: Dir.row; alignment: stretch; cross-axis-alignment: center;
+                                    padding-left: 8px; padding-right: 8px; spacing: 7px;
+                                    Rectangle { width: 9px; height: 9px; border-radius: 5px; background: root.account-accent(i); }
+                                    Label { text: name; font-weight: mailbox.active ? 600 : 400; horizontal-stretch: 1; accessible-role: none; }
+                                    if mailbox.unread > 0: Rectangle {
+                                        width: max(20px, total.preferred-width + 10px); height: 19px; border-radius: 10px; background: Colors.chip;
+                                        total := Text { text: mailbox.unread;
+                                            color: Colors.chip-ink; font-size: 11px; font-weight: 600;
+                                            horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
@@ -2352,6 +2474,9 @@ export component Desktop inherits Window {
                                 rh := TouchArea {
                                     mouse-cursor: pointer;
                                     pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                            root.show-row-menu(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        }
                                         if (root.mode == "Rules" && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                                             root.drag-rule(i, round((self.mouse-y - self.pressed-y) / 60px));
                                         }
@@ -2407,6 +2532,7 @@ export component Desktop inherits Window {
                                                 badge-size: r.child ? 12px : 14px;
                                                 ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                                 clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
+                                                context(x, y) => { root.show-row-menu(i, x, y); }
                                             }
                                         }
                                     }
@@ -2417,6 +2543,9 @@ export component Desktop inherits Window {
                                             Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
+                                            }
+                                            if root.mode == "Mail" && root.account-names.length > 1: Rectangle {
+                                                width: 8px; height: 8px; border-radius: 4px; background: root.account-accent(root.active-account);
                                             }
                                             Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
                                         }
@@ -2479,6 +2608,7 @@ export component Desktop inherits Window {
                                                 badge-size: r.child ? 12px : 14px;
                                                 ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                                 clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
+                                                context(x, y) => { root.show-row-menu(i, x, y); }
                                             }
                                         }
                                     }
@@ -3944,6 +4074,17 @@ export component Desktop inherits Window {
                             if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
+                                Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
+                                    description:@tr("Automatically mark messages as read when opened");
+                                    trigger => { root.toggle-auto-read(false); } }
+                                Action { text:@tr("On"); primary:root.auto-read; checkable:true; checked:root.auto-read;
+                                    description:@tr("Automatically mark messages as read when opened");
+                                    trigger => { root.toggle-auto-read(true); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("About Bareed"); note:@tr("Bareed is free and open-source software under the Mozilla Public License 2.0. It is built with Slint and other open-source components.");
                             Label{text:@tr("Bareed {}", root.release-version);color:Colors.body;height:22px;}
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:6px; height:32px;
@@ -4028,15 +4169,17 @@ export component Desktop inherits Window {
     // screen reader as the selected one, and Escape gives the keys back.
     if root.mail-menu-open: mails := RibbonMenu {
         anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: 250px;
-        title: @tr("Message text"); count: root.mail-menu.length;
+        title: root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
         current <=> root.mail-menu-at;
         close => { root.mail-menu-close(); }
         activate(i) => { root.mail-menu-take(i); }
         for item[at] in root.mail-menu: MenuRow {
             item-index: at; item-count: mails.count;
             rtl: root.rtl; active: mails.current == at; hover => { mails.current = at; }
-            text: root.mail-caption(item);
-            icon: item == "Select all message text" ? @image-url("icons/accept.svg")
+            text: root.row-menu-index >= 0 ? root.row-caption(item) : root.mail-caption(item);
+            divider: root.row-menu-index >= 0 && (at == 3 || at == 6);
+            icon: root.row-menu-index >= 0 ? Toolbar.lookup(item == "Flag" || item == "Unflag" ? "Toggle star" : item).icon
+                : item == "Select all message text" ? @image-url("icons/accept.svg")
                 : (item == "Copy image" || item == "Save image as...") ? @image-url("icons/picture.svg")
                 : @image-url("icons/copy.svg");
             trigger => { root.mail-menu-take(at); }
@@ -4085,7 +4228,9 @@ export component Desktop inherits Window {
             return reject;
         }
         Rectangle { background:#0006; TouchArea {} }
-        Rectangle { width:min(540px, parent.width - 60px); height:min(580px, parent.height - 50px);
+        FloatingCard { width:min(540px, parent.width - 60px); height:min(580px, parent.height - 50px);
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
             background:Colors.paper; border-radius:8px; border-color:Colors.edge; border-width:1px;
             VerticalLayout { padding:20px; spacing:10px;
                 VerticalLayout { spacing:2px;
@@ -4163,11 +4308,13 @@ export component Desktop inherits Window {
             return reject;
         }
         Rectangle { background: #0006; TouchArea {} }
-        Rectangle {
+        FloatingCard {
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
+            generation: root.dialog-generation;
             width: min(parent.width - 48px, inspect.source ? 860px : 680px);
             height: min(parent.height - 48px, inspect.source ? 720px : 570px);
             background: Colors.paper; border-radius: 8px; border-color: Colors.edge; border-width: 1px;
-            TouchArea {}
             VerticalLayout { padding: 20px; spacing: 12px;
                 Label {
                     height: 30px; font-size: 20px; font-weight: 600;
@@ -4336,11 +4483,14 @@ export component Desktop inherits Window {
             return reject;
         }
         Rectangle {background:#0006; TouchArea {}
-        formcard := Rectangle {
+        formcard := FloatingCard {
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
+            generation: root.dialog-generation;
             property <bool> rule-editor-form: root.mode == "Rules" && root.fields.length > 0;
             width: min(root.rule-conflict-server != "" ? 760px : 580px, parent.width - 60px);
             height: min(root.form-height + (self.rule-editor-form ? 24px : 0px) + (root.status-details != "" && root.status-details-open ? 84px : 0px), parent.height - (self.rule-editor-form ? 40px : 60px));
-            y: self.rule-editor-form
+            initial-y: self.rule-editor-form
                 ? min(max(12px, (parent.height - min(root.form-height, parent.height - 60px)) / 2), parent.height - self.height - 12px)
                 : (parent.height - self.height) / 2;
             background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
@@ -5091,8 +5241,9 @@ export component Desktop inherits Window {
     // The keyboard shortcuts list (Settings, F1 or ?). Escape or a click outside closes it.
     if root.help-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;
         TouchArea { clicked => { root.help-open = false; } }
-        Rectangle { width:min(600px,parent.width - 60px);height:min(600px,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
-            TouchArea {}
+        FloatingCard { width:min(600px,parent.width - 60px);height:min(600px,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
             VerticalLayout{padding:20px;spacing:10px;
                 FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:38px;
                     Label{text:@tr("Keyboard shortcuts");font-size:20px;font-weight:600;horizontal-stretch:1;}
@@ -5114,8 +5265,9 @@ export component Desktop inherits Window {
     // The open-source licences, read-only. Escape, Close or a click outside closes them.
     if root.notices-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;
         TouchArea { clicked => { root.notices-open = false; shortcuts.focus(); } }
-        Rectangle { width:min(760px,parent.width - 60px);height:parent.height - 60px;background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
-            TouchArea {}
+        FloatingCard { width:min(760px,parent.width - 60px);height:parent.height - 60px;background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
             notice-keys := FocusScope {
                 init => { self.focus(); }
                 key-pressed(e) => {
