@@ -674,15 +674,20 @@ pub struct Workspace {
     /// arm a read. A refresh removing a row from the unread filter must
     /// never mark the next message as read.
     open_intent: Option<(String, Option<String>)>,
-    /// Account, message id, and page kept open in the reading pane when automatic
-    /// read removes the message from an Unread-filtered list, until explicit navigation.
-    auto_read_keep: Option<(String, String, usize)>,
+    /// Account, message id, page, and provisional flag kept open in the reading
+    /// pane when automatic read removes the message from an Unread-filtered list,
+    /// until explicit navigation (`provisional == true` means promoted while the
+    /// auto-read job is still in flight and revoked if that job fails).
+    auto_read_keep: Option<(String, String, usize, bool)>,
     /// Account, message id, view version, and page of an in-flight automatic read
     /// so a late completion cannot restore retention after the user navigated.
     auto_read_pending: Option<(String, String, u64, usize)>,
     /// Outstanding retained-detail reload (`Some(consent)`) to reissue if a
     /// same-view list refresh supersedes it before delivery.
     retained_detail_replay: Option<Option<(String, String)>>,
+    /// Picture consent attached to an in-flight indexed detail request so
+    /// provisional retention promotion can preserve it when reissuing.
+    pending_detail_consent: Option<(String, String)>,
     /// The list row picked: its message id and whether it is a message
     /// under an expanded conversation.
     row_id: String,
@@ -929,6 +934,7 @@ impl Workspace {
             auto_read_keep: None,
             auto_read_pending: None,
             retained_detail_replay: None,
+            pending_detail_consent: None,
             row_id: String::new(),
             row_child: false,
             thread: vec![],
@@ -3093,6 +3099,7 @@ impl Workspace {
         self.auto_read_keep = None;
         self.auto_read_pending = None;
         self.retained_detail_replay = None;
+        self.pending_detail_consent = None;
         ui.set_mail_menu(ModelRc::default());
         ui.set_flyout(ModelRc::default());
         self.page = 0;
@@ -4751,10 +4758,15 @@ impl Workspace {
                             && *page == self.page
                     })
             {
-                self.auto_read_pending = None;
-                self.selected["isRead"] = json!(true);
-                self.auto_read_keep =
-                    Some((self.current().id.clone(), self.selected_id.clone(), self.page));
+                // Provisionally retain while the queued auto-read is still in
+                // flight; preserve `auto_read_pending` and defer `isRead` until
+                // the job reports success so a failed read revokes retention.
+                self.auto_read_keep = Some((
+                    self.current().id.clone(),
+                    self.selected_id.clone(),
+                    self.page,
+                    true,
+                ));
             }
             if self.retained_open_mail() {
                 // Automatic read excluded this message from an Unread-filtered list.
@@ -4768,6 +4780,14 @@ impl Workspace {
                     // Reissue a retained-detail reload (Next/Previous text, picture
                     // consent, thread pick) that was superseded by this list refresh.
                     self.consent = consent;
+                    self.request_retained_detail(ui);
+                    self.consent = None;
+                } else if self.loading.detail.is_some() {
+                    // Reissue an outstanding indexed detail reload (e.g. Next text
+                    // or Download pictures clicked before promotion removed the row)
+                    // through the retained path so its old row index cannot clear
+                    // the reading pane.
+                    self.consent = self.pending_detail_consent.take();
                     self.request_retained_detail(ui);
                     self.consent = None;
                 } else {
@@ -4790,11 +4810,15 @@ impl Workspace {
             && !self.selected_id.is_empty()
             && self.detail_account == self.current().id
             && self.selected.is_object()
-            && self.auto_read_keep.as_ref().is_some_and(|(acc, id, page)| {
-                acc == &self.current().id
-                    && *page == self.page
-                    && (id == &self.selected_id || (!self.focus.is_empty() && id == &self.focus))
-            })
+            && self
+                .auto_read_keep
+                .as_ref()
+                .is_some_and(|(acc, id, page, _)| {
+                    acc == &self.current().id
+                        && *page == self.page
+                        && (id == &self.selected_id
+                            || (!self.focus.is_empty() && id == &self.focus))
+                })
     }
     fn request_retained_detail(&mut self, ui: &Desktop) {
         let id = if !self.thread_tag.is_empty() && !self.focus.is_empty() {
@@ -4806,6 +4830,7 @@ impl Workspace {
             self.text_part = 0;
         }
         let consent = self.consent.take();
+        self.pending_detail_consent = None;
         self.retained_detail_replay = Some(consent.clone());
         let token = self.reader.request(crate::reader::Query::Detail {
             account: self.current().id.clone(),
@@ -4865,16 +4890,32 @@ impl Workspace {
             // completion drop the open message early.
             return Ok(());
         }
-        if ok
-            && pending_matches
+        if pending_matches
             && self.section == "Mail"
             && !id.is_empty()
             && self.selected_id == id
             && self.detail_account == self.current().id
             && self.selected.is_object()
         {
-            self.selected["isRead"] = json!(true);
-            self.auto_read_keep = Some((self.current().id.clone(), id.to_owned(), self.page));
+            if ok {
+                self.selected["isRead"] = json!(true);
+                self.auto_read_keep =
+                    Some((self.current().id.clone(), id.to_owned(), self.page, false));
+            } else if self
+                .auto_read_keep
+                .as_ref()
+                .is_some_and(|(acc, kept_id, page, provisional)| {
+                    *provisional
+                        && acc == &self.current().id
+                        && kept_id == id
+                        && *page == self.page
+                })
+            {
+                // The queued read failed (e.g. concurrent sync deleted the
+                // message); revoke provisional retention so the refresh clears it.
+                self.auto_read_keep = None;
+                self.retained_detail_replay = None;
+            }
         }
         self.refresh(ui)
     }
@@ -5038,13 +5079,15 @@ impl Workspace {
                     self.auto_read_pending = None;
                     self.selection_id = self.selection_id.saturating_add(1);
                 }
+                let consent = self.consent.take();
+                self.pending_detail_consent = consent.clone();
                 let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
                     id,
                     index: i,
                     part: self.text_part,
-                    consent: self.consent.take(),
+                    consent,
                     selection: self.selection_id,
                     thread,
                 });
@@ -5132,6 +5175,7 @@ impl Workspace {
             return Ok(());
         }
         self.retained_detail_replay = None;
+        self.pending_detail_consent = None;
         let intent = self.open_intent.take();
         self.show_detail(i, v, ui)?;
         if let Some((id, deferred)) = intent {
@@ -5186,6 +5230,7 @@ impl Workspace {
         self.auto_read_keep = None;
         self.auto_read_pending = None;
         self.retained_detail_replay = None;
+        self.pending_detail_consent = None;
         ui.set_flyout(ModelRc::default());
         ui.set_reading_chips(model(vec![]));
         ui.set_cat_menu_open(false);
@@ -10109,8 +10154,11 @@ impl Workspace {
         self.thread_open.insert(self.selected_id.clone());
         self.thread_open.insert(id.clone());
         ui.set_flyout(ModelRc::default());
-        if self.retained_open_mail() {
-            self.auto_read_keep = Some((self.current().id.clone(), id.clone(), self.page));
+        if let Some((_, _, _, provisional)) = self.auto_read_keep {
+            if self.retained_open_mail() {
+                self.auto_read_keep =
+                    Some((self.current().id.clone(), id.clone(), self.page, provisional));
+            }
         }
         self.open_intent = Some((id.clone(), None));
         self.focus = id;
@@ -12697,6 +12745,76 @@ mod view_tests {
         assert_eq!(r.rows(), ["c"]);
         assert_eq!(r.w.selected_id(), "b");
         assert_eq!(r.ui.get_picked(), -1);
+
+        // Interleaving 5: Provisional promotion reissues an in-flight indexed
+        // Next text reload so its stale row index cannot clear B.
+        let mut long_b2 = message("Long B2", "Bob", "2026-12-08T09:00:00Z", "<b2@x>", "");
+        long_b2["body"]["content"] =
+            json!(format!("{}{}", "B".repeat(8192), "PROMOTED-CHUNK2".repeat(120)));
+        let mut p = View::new(
+            false,
+            &[
+                ("a", message("First A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+                ("b", long_b2),
+                ("c", message("Third C", "Cal", "2026-12-07T09:00:00Z", "<c@x>", "")),
+            ],
+        );
+        p.ui.on_queue_read(|_, _| true);
+        p.ui.set_search("is:unread".into());
+        p.w.refresh(&p.ui).unwrap();
+        p.run(Lane::List);
+        p.run(Lane::Detail);
+        p.w.pick(1, &p.ui).unwrap();
+        p.run(Lane::Detail);
+        // B commits in SQLite; background refresh starts before B's UI completion,
+        // and user clicks Next text (indexed at row 1) before that list arrives.
+        crate::jobs::execute(&p.store, "a", crate::automatic_read("a")).unwrap();
+        crate::jobs::execute(&p.store, "a", crate::automatic_read("b")).unwrap();
+        p.w.refresh(&p.ui).unwrap();
+        p.command("Next text").unwrap();
+        p.run(Lane::List);
+        assert_eq!(p.rows(), ["c"]);
+        assert_eq!(p.w.selected_id(), "b");
+        assert_eq!(p.ui.get_picked(), -1);
+        assert!(p.run(Lane::Detail));
+        assert_eq!(p.w.selected_id(), "b");
+        assert!(p.ui.get_body().as_str().contains("PROMOTED-CHUNK2"));
+        assert!(p.ui.get_text_previous());
+
+        // Interleaving 6: Provisional retention is revoked if the queued auto-read
+        // fails (e.g. concurrent sync deleted B before the read executed).
+        let mut d = View::new(
+            false,
+            &[
+                ("a", message("First A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+                ("b", message("Deleted B", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "")),
+                ("c", message("Third C", "Cal", "2026-12-07T09:00:00Z", "<c@x>", "")),
+            ],
+        );
+        d.ui.on_queue_read(|_, _| true);
+        d.ui.set_search("is:unread".into());
+        d.w.refresh(&d.ui).unwrap();
+        d.run(Lane::List);
+        d.run(Lane::Detail);
+        d.w.pick(1, &d.ui).unwrap();
+        d.run(Lane::Detail);
+        // Simulate B disappearing from Inbox before its auto-read executes.
+        crate::jobs::execute(
+            &d.store,
+            "a",
+            json!({"op":"mail","id":"b","body":{"type":"move","value":"Trash"}}),
+        )
+        .unwrap();
+        d.w.refresh(&d.ui).unwrap();
+        d.run(Lane::List);
+        assert_eq!(d.w.selected_id(), "b");
+        assert_eq!(d.ui.get_picked(), -1);
+        // Queued read fails -> provisional retention is revoked and list selects row 0.
+        d.w.refresh_after_auto_read("b", false, &d.ui).unwrap();
+        d.run(Lane::List);
+        d.run(Lane::Detail);
+        assert_eq!(d.w.selected_id(), "a");
+        assert_eq!(d.ui.get_picked(), 0);
     }
 
     #[test]
