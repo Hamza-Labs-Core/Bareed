@@ -2035,6 +2035,56 @@ fn gmail_filters_list_create_update_and_delete() {
     }
 }
 #[test]
+fn gmail_update_that_keeps_the_old_filter_reports_both_filters() {
+    let f1 = json!({"id":"f1","criteria":{"from":"a@x.test"},"action":{"addLabelIds":["Label_1"]}});
+    let filters = Arc::new(Mutex::new(vec![f1.clone()]));
+    let held = filters.clone();
+    // Gmail makes the new filter, then fails to delete the old one.
+    let (url, _log) = http(move |req| {
+        let (method, path, _, body) = parts(req);
+        let Some(rest) = path.strip_prefix(GMAIL_API) else {
+            return (404, "{}".into());
+        };
+        let mut fs = held.lock().unwrap();
+        match (method.as_str(), rest) {
+            ("GET", "/labels") => (200, json!({"labels":[{"id":"Label_1","name":"Receipts"}]}).to_string()),
+            ("GET", "/settings/filters") => (200, json!({"filter": *fs}).to_string()),
+            ("POST", "/settings/filters") => {
+                let mut f = body;
+                f["id"] = json!("new1");
+                fs.push(f.clone());
+                (200, f.to_string())
+            }
+            ("GET", p) if p.starts_with("/settings/filters/") => {
+                let id = &p["/settings/filters/".len()..];
+                match fs.iter().find(|f| f["id"] == id) {
+                    Some(f) => (200, f.to_string()),
+                    None => (404, json!({"error":{"code":404}}).to_string()),
+                }
+            }
+            ("DELETE", _) => (500, json!({"error":{"code":500,"status":"INTERNAL"}}).to_string()),
+            _ => (400, "{}".into()),
+        }
+    });
+    let reply = request(
+        gmail_config(&url, GMAIL_SCOPE),
+        json!({"kind":"update","before":f1,"patch":{"criteria":{"from":"b@x.test"}}}),
+    )
+    .unwrap();
+    assert_eq!(reply["oldFilterKept"], true, "{reply}");
+    assert_eq!(reply["createdId"], "new1", "{reply}");
+    assert!(reply["deleteError"].as_str().unwrap().contains("500"), "{reply}");
+    assert!(reply.get("outcomeUnknown").is_none() && reply.get("error").is_none(), "{reply}");
+    let ids: Vec<&str> = reply["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["f1", "new1"], "the reload shows both filters");
+    assert_eq!(filters.lock().unwrap().len(), 2);
+}
+#[test]
 fn gmail_app_password_accounts_report_unsupported() {
     let reply = request(
         json!({"provider":"imap","email":"me@gmail.com","username":"me@gmail.com","password":"x",

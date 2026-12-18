@@ -77,6 +77,9 @@ impl Editor {
     pub(super) fn account(&self) -> &str {
         &self.account
     }
+    pub(super) fn is_update_for(&self, account: &str) -> bool {
+        self.account == account && self.kind == "update"
+    }
     pub(super) fn accepts_reconcile_missing(
         &self,
         account: &str,
@@ -475,10 +478,12 @@ fn summarize_sieve_args(ast: &Script, n: &Node, ui: &Desktop) -> String {
     }
     parts.join(" ")
 }
-pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
+/// A rule as readable lines. `caps` is the account's server rules
+/// capabilities: Gmail label names come from its `labels`.
+pub(super) fn summary(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> String {
     let mut lines = vec![];
     if r["criteria"].is_object() || r["action"].is_object() {
-        return gmail_summary(r, ui);
+        return gmail_summary(r, caps, ui);
     }
     if a.provider == "outlook" {
         for group in ["conditions", "exceptions", "actions"] {
@@ -637,7 +642,7 @@ fn gmail_seed(seed: &Value) -> Value {
     }
     c
 }
-fn gmail_summary(r: &Value, ui: &Desktop) -> String {
+fn gmail_summary(r: &Value, caps: &Value, ui: &Desktop) -> String {
     let mut lines = vec![];
     let c = &r["criteria"];
     for (k, title) in GMAIL_CRITERIA {
@@ -654,12 +659,56 @@ fn gmail_summary(r: &Value, ui: &Desktop) -> String {
         }
     }
     if let Some(id) = gmail_applied_label(r) {
-        lines.push(format!("{}  {}", tr(ui, "Apply the label"), id));
+        // The label's name, not Gmail's `Label_<n>` ID, when it is known.
+        let name = caps["labels"][id.as_str()]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id.as_str());
+        lines.push(format!("{}  {}", tr(ui, "Apply the label"), name));
     }
     if let Some(to) = r["action"]["forward"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr(ui, "Forward it to"), to));
     }
     lines.join("\n")
+}
+/// What changed in a Gmail filter's `criteria` or `action`, one line a field.
+fn gmail_changes(old: &Value, new: &Value, ui: &Desktop) -> Vec<String> {
+    let mut names: Vec<&String> = old
+        .as_object()
+        .into_iter()
+        .flatten()
+        .chain(new.as_object().into_iter().flatten())
+        .map(|(k, _)| k)
+        .collect();
+    names.sort();
+    names.dedup();
+    let shown = |v: &Value| match v {
+        Value::Null => "\u{2014}".to_owned(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    names
+        .into_iter()
+        .filter(|name| old[name.as_str()] != new[name.as_str()])
+        .map(|name| {
+            let title = GMAIL_CRITERIA
+                .iter()
+                .find(|(k, _)| *k == name.as_str())
+                .map(|(_, t)| tr(ui, t))
+                .unwrap_or_else(|| match name.as_str() {
+                    "addLabelIds" => tr(ui, "Labels added"),
+                    "removeLabelIds" => tr(ui, "Labels removed"),
+                    "forward" => tr(ui, "Forward it to"),
+                    "hasAttachment" => tr(ui, "Has attachment"),
+                    _ => tr(ui, &friendly(name)),
+                });
+            format!(
+                "{title}  {} \u{2192} {}",
+                shown(&old[name.as_str()]),
+                shown(&new[name.as_str()])
+            )
+        })
+        .collect()
 }
 fn source(r: &Value) -> &str {
     r["script"]
@@ -1953,7 +2002,8 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
             if !merged[key].is_object() {
                 merged[key] = json!({})
             }
-            for (name, field) in value.as_object().ok_or("Invalid rule field")? {
+            let mine_fields = value.as_object().ok_or("Invalid rule field")?;
+            for (name, field) in mine_fields {
                 if *field != old[key][name] {
                     if fresh[key][name] != old[key][name] && fresh[key][name] != *field {
                         return Err(
@@ -1962,6 +2012,25 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
                         );
                     }
                     merged[key][name] = field.clone()
+                }
+            }
+            // A Gmail field cleared in the draft is gone from it: the merge
+            // keeps it cleared, unless the server changed that same field.
+            if matches!(key.as_str(), "criteria" | "action") {
+                for (name, was) in old[key].as_object().into_iter().flatten() {
+                    if mine_fields.contains_key(name) {
+                        continue;
+                    }
+                    let server = &fresh[key][name];
+                    if server != was && !server.is_null() {
+                        return Err(
+                            "The same part changed on the server. Review both versions before saving."
+                                .into(),
+                        );
+                    }
+                    if let Some(o) = merged[key].as_object_mut() {
+                        o.remove(name);
+                    }
                 }
             }
         } else if matches!(key.as_str(), "script" | "Sieve") && old[key] != fresh[key] {
@@ -2705,6 +2774,8 @@ impl Workspace {
             "conditions",
             "exceptions",
             "actions",
+            "criteria",
+            "action",
             "script",
             "Sieve",
         ] {
@@ -2713,7 +2784,10 @@ impl Workspace {
             if old == new {
                 continue;
             }
-            if matches!(key, "script" | "Sieve") {
+            if matches!(key, "criteria" | "action") {
+                // A Gmail filter changes field by field.
+                changes.extend(gmail_changes(old, new, ui));
+            } else if matches!(key, "script" | "Sieve") {
                 let a_src = old.as_str().unwrap_or_default();
                 let b_src = new.as_str().unwrap_or_default();
                 for (span, replacement) in differences(a_src, b_src) {
@@ -2744,15 +2818,17 @@ impl Workspace {
                 changes.push(format!("{}  {} \u{2192} {}", tr(ui, name), old, new));
             }
         }
-        let draft_text = if a.provider == "outlook" {
-            summary(&preview.draft, &a, ui)
+        // Outlook rules and Gmail filters have no script: compare their summaries.
+        let readable = a.provider == "outlook" || preview.is_gmail();
+        let draft_text = if readable {
+            summary(&preview.draft, &a, &preview.caps, ui)
         } else {
             source(&preview.draft).to_owned()
         };
         let server_text = if fresh.is_null() {
             String::new()
-        } else if a.provider == "outlook" {
-            summary(&fresh, &a, ui)
+        } else if readable {
+            summary(&fresh, &a, &preview.caps, ui)
         } else {
             source(&fresh).to_owned()
         };
@@ -3196,14 +3272,14 @@ impl Workspace {
                 let mut preview = e.clone();
                 let draft_copy = if preview.collect(&self.fields, &a, "Check").is_ok() {
                     if a.provider == "outlook" || e.is_gmail() {
-                        summary(&preview.draft, &a, ui)
+                        summary(&preview.draft, &a, &e.caps, ui)
                     } else {
                         source(&preview.draft).to_owned()
                     }
                 } else if let Some(saved) = e.conflict_draft_text.clone() {
                     saved
                 } else if a.provider == "outlook" || e.is_gmail() {
-                    summary(&e.draft, &a, ui)
+                    summary(&e.draft, &a, &e.caps, ui)
                 } else {
                     source(&e.draft).to_owned()
                 };
@@ -3246,12 +3322,12 @@ impl Workspace {
                 }
                 Err(err) => {
                     let draft_copy = if a.provider == "outlook" || e.is_gmail() {
-                        summary(&e.draft, &a, ui)
+                        summary(&e.draft, &a, &e.caps, ui)
                     } else {
                         source(&e.draft).to_owned()
                     };
                     let server_copy = if a.provider == "outlook" || e.is_gmail() {
-                        summary(&fresh, &a, ui)
+                        summary(&fresh, &a, &e.caps, ui)
                     } else {
                         source(&fresh).to_owned()
                     };

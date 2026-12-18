@@ -3179,8 +3179,11 @@ export component Desktop inherits Window {
                     // Same height as the list header beside it, so the two line up.
                     // Rules and Accounts name every action: their actions have no
                     // icon a reader would know, and they wrap rather than clip.
-                    if root.mode == "Rules" || root.mode == "Accounts": Rectangle { min-height:42px; background:Colors.toolbar;
-                        if root.tools.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center;
+                    // The wrapping row is the Rectangle's own layout (never behind an
+                    // `if`), so its height follows the rows it wraps into; the reader
+                    // below takes the rest of the height.
+                    if root.mode == "Rules" || root.mode == "Accounts": Rectangle { min-height:42px; vertical-stretch:0; background:Colors.toolbar;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center;
                             padding-left:8px; padding-right:8px; padding-top:5px; padding-bottom:5px; spacing:6px;
                             for action in root.tools: Action {
                                 focus-id: action; text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint;

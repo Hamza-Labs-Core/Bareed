@@ -303,6 +303,7 @@ fn token(env: &Env, params: &[(&str, &str)]) -> Result<Value> {
     Ok(reply)
 }
 
+#[cfg(test)]
 pub(super) fn authorize(env: &Env, hint: &str, cancelled: impl Fn() -> bool) -> Result<oauth::Grant> {
     authorize_with(env, hint, false, false, cancelled)
 }
@@ -332,6 +333,7 @@ pub(super) fn authorize_with(
     oauth::authorize(env, "Google", AUTH, &id, scopes, options, hint, cancelled)
 }
 
+#[cfg(test)]
 pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
     sign_in_with(env, grant, &Value::Null)
 }

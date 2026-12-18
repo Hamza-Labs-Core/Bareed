@@ -19,6 +19,8 @@ pub(crate) struct ServerRuleOp {
     pub(crate) token: Option<u64>,
     pub(crate) reconcile_token: Option<u64>,
     pub(crate) reconcile_gen: Option<u64>,
+    /// The account's list generation a `list` was sent at (see `State::list_gen`).
+    pub(crate) list_gen: Option<u64>,
 }
 #[derive(Clone, Debug)]
 struct FilteringWarning {
@@ -48,6 +50,10 @@ pub(super) struct State {
     /// Background list requests waiting for the app to send them (see
     /// `take_pending_server_rule_loads`).
     pending_auto_loads: Vec<Value>,
+    /// Per account, the generation of the newest list Bareed asked for. A
+    /// new load, Refresh or reconnect starts a new one; a reply to a list of
+    /// an older generation changes nothing.
+    list_gen: HashMap<String, u64>,
 }
 /// How long a fetched server rules list is shown without fetching it again.
 const RULES_FRESH_SECS: u64 = 300;
@@ -83,8 +89,25 @@ fn label(r: &Value) -> String {
         .unwrap_or_default()
         .into()
 }
+/// A rule's name for messages about an operation on it: a Gmail filter is
+/// named by what it matches, never by its opaque ID (empty when it matches
+/// nothing Bareed can name).
+pub(crate) fn op_label(r: &Value) -> String {
+    if r["criteria"].is_object() && r["displayName"].is_null() {
+        return gmail_title(r);
+    }
+    label(r)
+}
 /// Gmail filters have no name: their title is what they match.
 pub(super) fn gmail_label(r: &Value) -> String {
+    let title = gmail_title(r);
+    if title.is_empty() {
+        rid(r).to_owned()
+    } else {
+        title
+    }
+}
+fn gmail_title(r: &Value) -> String {
     let c = &r["criteria"];
     let mut parts = vec![];
     for (key, title) in [
@@ -101,9 +124,6 @@ pub(super) fn gmail_label(r: &Value) -> String {
     }
     if parts.is_empty() && c["hasAttachment"] == true {
         parts.push(crate::i18n::tr_str("Has attachment"));
-    }
-    if parts.is_empty() {
-        return rid(r).to_owned();
     }
     parts.join(", ")
 }
@@ -172,7 +192,13 @@ impl Workspace {
             let unavailable = !supported(a) || data["unsupported"] == true;
             let app_password_gmail =
                 (gmail(a) && !gmail_oauth(a)) || data["reason"] == "gmail-app-password";
-            let loading = self.server.loading_accounts.contains(&a.id);
+            // A load waiting to be sent is already loading.
+            let loading = self.server.loading_accounts.contains(&a.id)
+                || self
+                    .server
+                    .pending_auto_loads
+                    .iter()
+                    .any(|r| r["account"] == a.id.as_str());
             let failed = self.server.last_errors.get(&a.id);
             let no_toggle = data["capabilities"]["toggle"] == false;
             let single_active = data["capabilities"]["singleActive"] == true;
@@ -381,7 +407,7 @@ impl Workspace {
                     tools.extend(["Move up", "Move down"])
                 }
                 tools.push("Delete");
-                ui.set_body(editor::summary(&r, &account, ui).into());
+                ui.set_body(editor::summary(&r, &account, &data["capabilities"], ui).into());
             }
             sync_tools(ui, &tools);
             return Ok(());
@@ -481,11 +507,33 @@ impl Workspace {
         if !force && (self.server.loading_accounts.contains(account) || self.rule_cache_fresh(account)) {
             return false;
         }
+        let generation = self.bump_list_gen(account);
         let mut req = job(account, json!({"kind":"list"}));
         req["backgroundRefresh"] = json!(true);
         req["autoLoad"] = json!(true);
+        req["listGen"] = json!(generation);
         self.server.pending_auto_loads.push(req);
         true
+    }
+    /// Starts a newer list generation for `account`: replies to lists sent
+    /// before it no longer change what Rules shows.
+    fn bump_list_gen(&mut self, account: &str) -> u64 {
+        let generation = self.server.list_gen.entry(account.to_owned()).or_default();
+        *generation = generation.saturating_add(1);
+        *generation
+    }
+    fn current_list_gen(&self, account: &str) -> u64 {
+        self.server.list_gen.get(account).copied().unwrap_or(0)
+    }
+    /// A list of `account`'s rules at its current generation.
+    fn list_job(&self, account: &str, change: Value) -> Value {
+        let mut req = job(account, change);
+        req["listGen"] = json!(self.current_list_gen(account));
+        req
+    }
+    /// A list sent before the account's newest one began.
+    fn stale_list(&self, account: &str, list_gen: Option<u64>) -> bool {
+        list_gen.is_some_and(|g| g < self.current_list_gen(account))
     }
     /// Entering Rules loads every supported account whose rules aren't
     /// fresh. An account whose last load failed waits for Refresh or Reconnect.
@@ -506,7 +554,7 @@ impl Workspace {
         !self.server.pending_auto_loads.is_empty()
     }
     /// The queued background loads, now marked as loading. The app sends
-    /// each one and calls `server_rule_load_not_started` for any it couldn't.
+    /// each one and calls `server_rule_load_not_dispatched` for any it couldn't.
     pub(crate) fn take_pending_server_rule_loads(&mut self) -> Vec<Value> {
         let loads = std::mem::take(&mut self.server.pending_auto_loads);
         for r in &loads {
@@ -514,15 +562,54 @@ impl Workspace {
         }
         loads
     }
-    pub(crate) fn server_rule_load_not_started(&mut self, account: &str) {
-        self.server.loading_accounts.remove(account);
+    /// A list that won't be answered is no longer loading, unless a newer
+    /// list for the account has started since. True when it stopped loading.
+    pub(crate) fn server_rule_load_not_started(
+        &mut self,
+        account: &str,
+        list_gen: Option<u64>,
+    ) -> bool {
+        if self.stale_list(account, list_gen) {
+            return false;
+        }
+        self.server.loading_accounts.remove(account)
+    }
+    /// A list the app couldn't send: Rules says so (Refresh tries again)
+    /// rather than showing "Loading…" for a list that never runs.
+    pub(crate) fn server_rule_load_not_dispatched(
+        &mut self,
+        account: &str,
+        list_gen: Option<u64>,
+        ui: Option<&Desktop>,
+    ) {
+        if !self.server_rule_load_not_started(account, list_gen) {
+            return;
+        }
+        self.server.last_errors.insert(
+            account.to_owned(),
+            (
+                crate::i18n::tr_str("Background workers are busy. Try again shortly."),
+                false,
+            ),
+        );
+        if let Some(ui) = ui {
+            if self.section == "Rules" && ui.get_form().is_empty() {
+                let _ = self.refresh(ui);
+                self.rerender_rule_header(account, ui);
+            }
+        }
     }
     /// A reconnected account starts over: its old error and rules are
-    /// dropped, and Rules loads them again with the new sign-in.
+    /// dropped, and Rules loads them again with the new sign-in. Lists sent
+    /// with the old sign-in no longer count.
     pub(crate) fn server_account_reconnected(&mut self, account: &str) {
         self.server.last_errors.remove(account);
         self.server.cache.remove(account);
         self.server.loading_accounts.remove(account);
+        self.server
+            .pending_auto_loads
+            .retain(|r| r["account"] != account);
+        self.bump_list_gen(account);
         if self.section == "Rules" {
             self.queue_rule_load(account, true);
         }
@@ -568,9 +655,9 @@ impl Workspace {
             .get(account)
             .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
         let rule_label = if kind == "create" {
-            label(&change["patch"])
+            op_label(&change["patch"])
         } else {
-            label(&change["before"])
+            op_label(&change["before"])
         };
         if matches!(
             kind.as_str(),
@@ -628,7 +715,7 @@ impl Workspace {
             .retain(|r| r["account"] != id.as_str());
         self.row_id = header(&id);
         self.server.seed = Some((id.clone(), seed));
-        Ok(Some(job(
+        Ok(Some(self.list_job(
             &id,
             json!({"kind":"list","sourceMessage":remote}),
         )))
@@ -645,9 +732,21 @@ impl Workspace {
         }
         let account = &row.folder;
         if action == "Server rules" {
+            // Refresh: this list replaces any older one, and Rules shows it
+            // loading right away instead of the last error.
             self.server.last_errors.remove(account);
             self.server.loading_accounts.insert(account.to_owned());
-            return Ok(Some(job(account, json!({"kind":"list"}))));
+            self.server
+                .pending_auto_loads
+                .retain(|r| r["account"] != account.as_str());
+            let generation = self.bump_list_gen(account);
+            let mut req = job(account, json!({"kind":"list"}));
+            req["listGen"] = json!(generation);
+            if self.section == "Rules" && ui.get_form().is_empty() {
+                let _ = self.refresh(ui);
+                self.rerender_rule_header(account, ui);
+            }
+            return Ok(Some(req));
         }
         let before = self.rule_at(&row);
         if action == "New"
@@ -1298,6 +1397,58 @@ impl Workspace {
         self.focus_form_target("first-field", ui);
         true
     }
+    /// A Gmail edit saved the updated filter but couldn't delete the old one,
+    /// so both exist. The editor closes (Save again would add a third filter),
+    /// both filters show at once, and the status says what to do.
+    fn finish_old_filter_kept(
+        &mut self,
+        account: &str,
+        same_context: bool,
+        data: Value,
+        ui: &Desktop,
+    ) -> Option<Value> {
+        let delete_err = val(&data, "/deleteError");
+        let reload_err = val(&data, "/reloadError");
+        let created = val(&data, "/createdId");
+        if data["reloadFailed"] == true || !data["rules"].is_array() {
+            self.server.cache.remove(account);
+        } else {
+            let listed = data["rules"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(|r| !created.is_empty() && rid(r) == created));
+            if listed && same_context {
+                self.row_id = format!("{}/{created}", header(account));
+            }
+            self.server
+                .cache
+                .insert(account.into(), (std::time::Instant::now(), data));
+            self.repair_deleted_rule_selection(account);
+        }
+        if self
+            .server
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.is_update_for(account))
+        {
+            self.close_form(ui);
+        }
+        if self.section == "Rules" && ui.get_form().is_empty() {
+            if let Err(e) = self.refresh(ui) {
+                ui.set_status(e.to_string().into());
+            }
+        }
+        if same_context || ui.get_form().is_empty() {
+            let details = if reload_err.is_empty() {
+                delete_err
+            } else {
+                format!("{delete_err}\n{reload_err}")
+            };
+            ui.set_status(tr(ui, OLD_FILTER_KEPT).into());
+            ui.set_status_details(details.into());
+            ui.set_status_details_open(false);
+        }
+        None
+    }
     fn show_reconnect_dialog(&mut self, account: &str, ui: &Desktop) {
         if self
             .server
@@ -1368,12 +1519,21 @@ impl Workspace {
         let op_ref = op.or(tracked.as_ref());
         let is_bg = op_ref.is_some_and(|o| o.background);
         let list_reply = op_ref.is_some_and(|o| o.kind == "list");
+        // A list sent before a newer load, Refresh or reconnect began is out
+        // of date: it neither shows its rules or error nor ends the loading.
+        if list_reply && op_ref.is_some_and(|o| self.stale_list(account, o.list_gen)) {
+            return None;
+        }
         if list_reply
             || result
                 .as_ref()
                 .is_ok_and(|d| d["rules"].is_array() || d["unsupported"] == true)
         {
             self.server.loading_accounts.remove(account);
+            // This answer stands in for a load still waiting to be sent.
+            self.server
+                .pending_auto_loads
+                .retain(|r| r["account"] != account);
         }
         match &result {
             Ok(d) if (d["rules"].is_array() && d["reloadFailed"] != true) || d["unsupported"] == true => {
@@ -1410,9 +1570,14 @@ impl Workspace {
                 .is_some_and(|(_, d)| d["capabilities"]["singleActive"] == true);
         let per_rule_op = !is_single_active
             && op_ref.is_some_and(|o| matches!(o.kind.as_str(), "toggle" | "delete"));
+        // A Gmail filter's ID means nothing to a reader: it goes unnamed.
+        let gmail_filters = self
+            .accounts
+            .iter()
+            .any(|a| a.id == account && gmail_oauth(a));
         let rule_name = op_ref
             .map(|o| {
-                if !o.label.is_empty() {
+                if !o.label.is_empty() || gmail_filters {
                     o.label.as_str()
                 } else {
                     o.id.as_str()
@@ -1564,7 +1729,7 @@ impl Workspace {
                         ui.set_status_details(e.into());
                         ui.set_status_details_open(false);
                     }
-                    let mut req = job(account, json!({"kind": "list"}));
+                    let mut req = self.list_job(account, json!({"kind": "list"}));
                     req["backgroundRefresh"] = json!(true);
                     return Some(req);
                 }
@@ -1873,7 +2038,7 @@ impl Workspace {
             } else if self.section == "Rules" && ui.get_form().is_empty() {
                 ui.set_status(tr(ui, "Rule created.").into());
             }
-            let mut req = job(account, json!({"kind": "list"}));
+            let mut req = self.list_job(account, json!({"kind": "list"}));
             req["backgroundRefresh"] = json!(true);
             return Some(req);
         }
@@ -1951,7 +2116,7 @@ impl Workspace {
                     ui.set_status_details(details.into());
                     ui.set_status_details_open(false);
                 }
-                let mut req = job(account, json!({"kind": "list"}));
+                let mut req = self.list_job(account, json!({"kind": "list"}));
                 req["backgroundRefresh"] = json!(true);
                 return Some(req);
             }
@@ -2042,6 +2207,9 @@ impl Workspace {
                     );
                 }
             }
+        }
+        if data["oldFilterKept"] == true {
+            return self.finish_old_filter_kept(account, same_context, data, ui);
         }
         if data["deactivatedButDeleteFailed"] == true {
             let deact_id = val(&data, "/deactivatedId");

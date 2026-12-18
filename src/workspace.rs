@@ -480,7 +480,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
-pub(crate) use server::{LiveCheck, ServerRuleOp};
+pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
     source_account: String,
@@ -4867,6 +4867,7 @@ impl Workspace {
         }
         Ok(false)
     }
+    #[cfg(test)]
     pub fn refresh_after_auto_read(&mut self, id: &str, ok: bool, ui: &Desktop) -> Result<()> {
         let account = self.current().id.clone();
         self.finish_auto_read(&account, id, ok, true, ui)
@@ -7772,6 +7773,14 @@ impl Workspace {
                 }
                 if let Some(id) = &self.reconnect_account {
                     config["expectedAccount"] = json!(id);
+                    // A reconnect keeps the address book unless the form showed
+                    // it and it was cleared there.
+                    if !is_proton
+                        && self.setup_keys.contains(&"carddavUrl")
+                        && config["carddavUrl"].is_null()
+                    {
+                        config["carddavUrl"] = json!("");
+                    }
                 }
                 return Ok(Some(json!({"op":"account","body":config})));
             }
@@ -7945,13 +7954,27 @@ impl Workspace {
             return Ok(Some(json!({"op":"account","body":body})));
         }
         self.setup_email = acc.email.clone();
+        // The form starts from the account's own server settings (never a
+        // secret), so a reconnect changes only the password.
+        let saved = |settings: &mut Value| {
+            for (k, v) in acc.connection.as_object().into_iter().flatten() {
+                if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    settings[k] = v.clone();
+                }
+            }
+        };
         let form = match acc.provider.as_str() {
             "proton-native" => {
                 self.proton_form(ui);
                 "Proton Mail"
             }
             "proton" => {
-                self.setup_form("Proton Mail Bridge", &json!({"email": acc.email}), true, ui);
+                let mut settings = json!({"email": acc.email});
+                saved(&mut settings);
+                if let Some(o) = settings.as_object_mut() {
+                    o.remove("carddavUrl");
+                }
+                self.setup_form("Proton Mail Bridge", &settings, true, ui);
                 "Proton Mail Bridge"
             }
             "imap" => {
@@ -7960,6 +7983,7 @@ impl Workspace {
                 if !acc.trusted_auth_host.is_empty() {
                     settings["imapHost"] = json!(acc.trusted_auth_host);
                 }
+                saved(&mut settings);
                 self.setup_form("IMAP / SMTP", &settings, true, ui);
                 "IMAP / SMTP"
             }
@@ -25488,8 +25512,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let rows = v.ui.get_rows();
         assert!(rows.iter().any(|r| r.title == "Bareed rules"));
         assert!(!rows.iter().any(|r| r.subtitle.contains("coming soon")));
-        let g = rows.iter().find(|r| r.folder == "g").unwrap();
-        assert_eq!(g.tab, "header", "Gmail accounts signed in with Google manage filters");
+        // Rows carry no account or kind: those are on the workspace entries.
+        let gi = v.w.entries.iter().position(|e| e.folder == "g").unwrap();
+        assert_eq!(v.w.entries[gi].tab, "header", "Gmail accounts signed in with Google manage filters");
+        let g = rows.row_data(gi).unwrap();
         assert!(g.subtitle.contains("Gmail"), "{}", g.subtitle);
         let i = rows.iter().position(|r| r.title.starts_with("Server rules") && r.title.contains("me@x.test")).unwrap();
         v.w.pick(i, &v.ui).unwrap();
@@ -25590,6 +25616,8 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             v.run(Lane::List);
             let header = |v: &View| v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
             let subtitle = |v: &View| v.ui.get_rows().row_data(header(v)).unwrap().subtitle.to_string();
+            // A load waiting to be sent already reads as loading.
+            assert_eq!(subtitle(&v), crate::i18n::tr_str("Loading…"));
             // Entering Rules loads each account's server rules in the background.
             let i = header(&v);
             v.w.pick(i, &v.ui).unwrap();
@@ -25638,9 +25666,13 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert!(v.ui.get_body().contains(&crate::i18n::tr_str(
                 "Choose Reconnect to sign in again and allow Bareed to manage server rules."
             )));
-            // Refresh clears the error and shows the load again.
+            // Refresh clears the error and shows the load again, at once.
             let job = v.command("Server rules").unwrap().unwrap();
             assert_eq!(job["change"]["kind"], "list");
+            assert!(job["listGen"].is_u64(), "{job}");
+            assert_eq!(v.ui.get_body().as_str(), crate::i18n::tr_str("Loading server rules…"));
+            v.run(Lane::List);
+            assert_eq!(subtitle(&v), crate::i18n::tr_str("Loading…"));
             // Loaded: an empty account says how to start, a full one counts its rules.
             v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto"},"rules":[]})), &v.ui);
             v.run(Lane::List);
@@ -25734,6 +25766,223 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             req["change"]["patch"],
             json!({"criteria":{"subject":"Invoice"},"action":{"removeLabelIds":["UNREAD"]}})
         );
+    }
+
+    /// A Gmail account `a` showing one filter, `f1`, with the label names.
+    fn gmail_filter_view(f1: &Value) -> View {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("a", &json!({"id":"a","provider":"imap","google":true,"email":"me@gmail.com",
+            "folders":[{"id":"INBOX","name":"Inbox","role":"inbox"}]})).unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a", Ok(json!({"capabilities":gmail_caps(),"rules":[f1]})), &v.ui);
+        v.run(Lane::List);
+        let i = v.w.entries.iter().position(|e| e.id == "@rules/a/f1").unwrap();
+        v.w.pick(i, &v.ui).unwrap();
+        v
+    }
+    fn gmail_caps() -> Value {
+        json!({"gmail":true,"reorder":false,"toggle":false,
+            "labels":{"Label_1":"Receipts","INBOX":"INBOX"}})
+    }
+
+    #[test]
+    fn gmail_filter_summary_names_its_label() {
+        let f1 = json!({"id":"f1","criteria":{"from":"shop@x.test"},"action":{"addLabelIds":["Label_1"]}});
+        let v = gmail_filter_view(&f1);
+        let body = v.ui.get_body().to_string();
+        assert!(
+            body.contains(&format!("{}  Receipts", crate::i18n::tr_str("Apply the label"))),
+            "{body}"
+        );
+        assert!(!body.contains("Label_1"), "{body}");
+    }
+
+    /// Edits `f1` (From changed, Subject cleared), saves, and answers that
+    /// the filter changed on the server to `server`.
+    fn gmail_conflict(server: Value) -> View {
+        let f1 = json!({"id":"f1","criteria":{"from":"shop@x.test","subject":"Sale"},
+            "action":{"addLabelIds":["Label_1"]}});
+        let mut v = gmail_filter_view(&f1);
+        v.command("Edit").unwrap();
+        v.w.fields.iter_mut().find(|f| f.key == "From").unwrap().value = "store@x.test".into();
+        v.w.fields.iter_mut().find(|f| f.key == "Subject").unwrap().value = "".into();
+        let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "update");
+        v.w.server_result("a", Ok(json!({"conflict":true,"capabilities":gmail_caps(),"rules":[server]})), &v.ui);
+        v
+    }
+
+    #[test]
+    fn gmail_filter_conflict_shows_both_versions_and_the_server_changes() {
+        let v = gmail_conflict(json!({"id":"f1",
+            "criteria":{"from":"shop@x.test","subject":"Sale","query":"invoice"},
+            "action":{"addLabelIds":["Label_1"]}}));
+        assert!(v.ui.get_rule_conflict_active());
+        let mine = v.ui.get_rule_conflict_mine().to_string();
+        let server = v.ui.get_rule_conflict_server().to_string();
+        assert!(mine.contains("store@x.test") && mine.contains("Receipts"), "{mine}");
+        assert!(server.contains("shop@x.test") && server.contains("invoice"), "{server}");
+        let status = v.ui.get_status().to_string();
+        assert!(status.contains(&crate::i18n::tr_str("Server changes")), "{status}");
+        assert!(
+            status.contains(&crate::i18n::tr_str("Has the words")) && status.contains("invoice"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn gmail_reapply_keeps_cleared_fields_and_refuses_a_field_edited_on_the_server() {
+        // The server added a search: reapplying keeps it, and keeps Subject cleared.
+        let mut v = gmail_conflict(json!({"id":"f1",
+            "criteria":{"from":"shop@x.test","subject":"Sale","query":"invoice"},
+            "action":{"addLabelIds":["Label_1"]}}));
+        v.w.submit("Reapply my changes", &v.ui).unwrap();
+        assert!(!v.ui.get_rule_conflict_active());
+        assert_eq!(v.w.fields.iter().find(|f| f.key == "Subject").unwrap().value, "");
+        let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(
+            req["change"]["patch"]["criteria"],
+            json!({"from":"store@x.test","query":"invoice"})
+        );
+        assert_eq!(req["change"]["before"]["criteria"]["query"], "invoice");
+        // The server changed the Subject that was cleared here: a conflict.
+        let mut v = gmail_conflict(json!({"id":"f1",
+            "criteria":{"from":"shop@x.test","subject":"Big sale"},
+            "action":{"addLabelIds":["Label_1"]}}));
+        let err = v.w.submit("Reapply my changes", &v.ui).unwrap_err().to_string();
+        assert!(
+            err.contains(&crate::i18n::tr_str(
+                "The same part changed on the server. Review both versions before saving."
+            )),
+            "{err}"
+        );
+        assert!(v.ui.get_rule_conflict_active());
+    }
+
+    #[test]
+    fn gmail_edit_that_keeps_the_old_filter_closes_the_editor_and_shows_both() {
+        let f1 = json!({"id":"f1","criteria":{"from":"shop@x.test"},"action":{"addLabelIds":["Label_1"]}});
+        let mut v = gmail_filter_view(&f1);
+        v.command("Edit").unwrap();
+        v.w.fields.iter_mut().find(|f| f.key == "From").unwrap().value = "store@x.test".into();
+        let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "update");
+        let created = json!({"id":"new1","criteria":{"from":"store@x.test"},"action":{"addLabelIds":["Label_1"]}});
+        v.w.server_result(
+            "a",
+            Ok(json!({"capabilities":gmail_caps(),"conflict":false,"rules":[f1, created],
+                "oldFilterKept":true,"createdId":"new1","deleteError":"Gmail returned HTTP 500."})),
+            &v.ui,
+        );
+        // Save can't run again: a third filter would be made.
+        assert!(v.ui.get_form().is_empty(), "{}", v.ui.get_form());
+        assert_eq!(v.ui.get_status().as_str(), crate::i18n::tr_str(crate::server_rules::OLD_FILTER_KEPT));
+        assert!(v.ui.get_status_details().contains("HTTP 500"));
+        v.run(Lane::List);
+        let titles: Vec<String> = v.ui.get_rows().iter().map(|r| r.title.to_string()).collect();
+        assert!(titles.iter().any(|t| t.contains("shop@x.test")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("store@x.test")), "{titles:?}");
+    }
+
+    #[test]
+    fn server_rules_older_list_replies_never_replace_newer_ones() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let old = v.w.take_pending_server_rule_loads().into_iter().find(|r| r["account"] == "a").unwrap();
+        let old_gen = old["listGen"].as_u64();
+        assert!(old_gen.is_some(), "{old}");
+        let list = |list_gen: Option<u64>, background: bool| ServerRuleOp {
+            kind: "list".into(),
+            background,
+            list_gen,
+            ..Default::default()
+        };
+        let header = |v: &View| v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        let subtitle = |v: &View| v.ui.get_rows().row_data(header(v)).unwrap().subtitle.to_string();
+        let i = header(&v);
+        v.w.pick(i, &v.ui).unwrap();
+        // Refresh starts a newer list, and it answers first.
+        let job = v.command("Server rules").unwrap().unwrap();
+        let new_gen = job["listGen"].as_u64();
+        assert!(new_gen > old_gen, "{job}");
+        let rules = json!({"capabilities":{"sieve":"fileinto"},
+            "rules":[{"id":"one","enabled":true,"script":"keep;","structured":true}]});
+        v.w.finish_server_rule("a", Some(&list(new_gen, false)), true, Ok(rules), &v.ui);
+        // The older list fails late, asking for consent, then offline: nothing changes.
+        v.w.finish_server_rule(
+            "a",
+            Some(&list(old_gen, true)),
+            true,
+            Ok(json!({"notApplied":true,"needsConsent":true,"detail":crate::server_rules::CONSENT})),
+            &v.ui,
+        );
+        v.w.finish_server_rule("a", Some(&list(old_gen, true)), true, Err("offline".into()), &v.ui);
+        v.run(Lane::List);
+        let shown = subtitle(&v);
+        for state in ["Loading…", "Couldn't load server rules", "Reconnect to manage server rules"] {
+            assert_ne!(shown, crate::i18n::tr_str(state));
+        }
+        assert!(v.w.entries.iter().any(|e| e.id == "@rules/a/one"), "the newer rules stay");
+        // A reconnect starts over: a list sent before it can't end the new load.
+        let before = v.command("Server rules").unwrap().unwrap()["listGen"].as_u64();
+        v.w.server_account_reconnected("a");
+        let after = v.w.take_pending_server_rule_loads();
+        assert!(after.iter().any(|r| r["account"] == "a" && r["listGen"].as_u64() > before), "{after:?}");
+        v.w.finish_server_rule("a", Some(&list(before, false)), true, Err("old sign-in".into()), &v.ui);
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(subtitle(&v), crate::i18n::tr_str("Loading…"));
+        assert!(!v.w.entries.iter().any(|e| e.id == "@rules/a/one"), "the reconnect dropped the old rules");
+    }
+
+    #[test]
+    fn imap_reconnect_starts_from_the_saved_servers_and_keeps_the_address_book() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","username":"login-me",
+            "password":"pw","imapHost":"mail.custom.test","imapPort":1993,"imapTls":"STARTTLS",
+            "smtpHost":"out.custom.test","smtpPort":"2525","smtpTls":"STARTTLS",
+            "carddavUrl":"https://dav.custom.test/me/",
+            "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]})).unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        assert!(v.w.accounts[0].connection.get("password").is_none(), "never a secret");
+        v.command("Accounts").unwrap();
+        v.run(Lane::List);
+        let i = v.w.entries.iter().position(|e| e.id == "a").unwrap();
+        v.w.pick(i, &v.ui).unwrap();
+        assert_eq!(v.command("Reconnect").unwrap(), None);
+        assert_eq!(v.ui.get_form(), "IMAP / SMTP");
+        let field = |v: &View, key: &str| {
+            let i = v.w.setup_keys.iter().position(|k| *k == key).unwrap();
+            v.w.fields[i].value.to_string()
+        };
+        for (key, value) in [
+            ("imapHost", "mail.custom.test"),
+            ("imapPort", "1993"),
+            ("smtpHost", "out.custom.test"),
+            ("smtpPort", "2525"),
+            ("username", "login-me"),
+            ("carddavUrl", "https://dav.custom.test/me/"),
+            ("password", ""),
+        ] {
+            assert_eq!(field(&v, key), value, "{key}");
+        }
+        let p = v.w.setup_keys.iter().position(|k| *k == "password").unwrap();
+        v.w.fields[p].value = "new-pw".into();
+        let job = v.w.submit("Connect", &v.ui).unwrap().unwrap();
+        assert_eq!(job["body"]["imapHost"], "mail.custom.test");
+        assert_eq!(job["body"]["carddavUrl"], "https://dav.custom.test/me/");
+        assert_eq!(job["body"]["expectedAccount"], "a");
+        // A reconnect that leaves CardDAV out keeps the address book; an
+        // explicit empty address clears it.
+        let mut body = job["body"].clone();
+        body.as_object_mut().unwrap().remove("carddavUrl");
+        assert_eq!(v.store.connect_account_matching(body.clone(), Some("a")).unwrap(), "a");
+        assert_eq!(v.store.config("a").unwrap()["carddavUrl"], "https://dav.custom.test/me/");
+        body["carddavUrl"] = json!("");
+        v.store.connect_account_matching(body, Some("a")).unwrap();
+        assert_eq!(v.store.config("a").unwrap()["carddavUrl"], "");
     }
 
     #[test]

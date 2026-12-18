@@ -532,6 +532,9 @@ pub struct Account {
     pub directory_consent_missing: bool,
     /// Whether this IMAP account is a Google/Gmail account (`"google": true` in config).
     pub google: bool,
+    /// The account's non-secret server settings (IMAP, SMTP, username and
+    /// CardDAV address), as text, so a reconnect form starts from them.
+    pub connection: Value,
 }
 impl Account {
     /// True when an IMAP account has a Sent folder whose role was inferred only from
@@ -622,6 +625,29 @@ pub fn val(v: &Value, path: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+/// The non-secret connection settings of an account config, as text: never
+/// a password, token or certificate.
+pub fn connection_settings(config: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for k in [
+        "imapHost",
+        "imapPort",
+        "imapTls",
+        "smtpHost",
+        "smtpPort",
+        "smtpTls",
+        "username",
+        "carddavUrl",
+    ] {
+        let text = match &config[k] {
+            Value::String(s) if !s.trim().is_empty() => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        out.insert(k.to_owned(), Value::String(text));
+    }
+    Value::Object(out)
 }
 pub fn uid() -> String {
     Uuid::new_v4().simple().to_string()
@@ -2686,6 +2712,7 @@ impl Store {
                 categories,
                 directory_consent_missing: v["directoryConsentMissing"] == true,
                 google: v["google"] == true,
+                connection: connection_settings(&v),
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 id,
                 email: email_str,
@@ -2961,6 +2988,7 @@ impl Store {
             Ok(true)
         })
     }
+    #[cfg(test)]
     pub fn connect_account(&self, config: Value) -> Result<String> {
         self.connect_account_matching(config, None)
     }
@@ -3042,6 +3070,13 @@ impl Store {
             if existing_id.is_some() || expected_id.is_some_and(|s| !s.is_empty()) {
                 if let Some(old_raw) = tx.get_for_update(&ak, true)? {
                     if let Ok(old_cfg) = self.unpack(&old_raw) {
+                        // A reconnect that doesn't mention CardDAV keeps the address
+                        // book; only an explicit (even empty) value replaces it.
+                        if next_cfg.get("carddavUrl").is_none_or(Value::is_null)
+                            && old_cfg["carddavUrl"].is_string()
+                        {
+                            next_cfg["carddavUrl"] = old_cfg["carddavUrl"].clone();
+                        }
                         // Preserve user-configured manual `aliases` and their version across reconnects.
                         if old_cfg["aliases"].is_array() {
                             next_cfg["aliases"] = old_cfg["aliases"].clone();

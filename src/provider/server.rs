@@ -309,6 +309,25 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
     let outcome = match mutate(p, c) {
         Ok(outcome) => outcome,
         Err(e) => {
+            // A Gmail edit that made the new filter but kept the old one is a
+            // partial update: reload now so both filters show.
+            if let Some(kept) = e.downcast_ref::<gmail::OldFilterKept>() {
+                let mut out = match reload(p, false) {
+                    Ok(v) => v,
+                    Err(reload_err) => json!({
+                        "capabilities": caps,
+                        "conflict": false,
+                        "reloadFailed": true,
+                        "reloadError": reload_err.to_string(),
+                    }),
+                };
+                out["oldFilterKept"] = json!(true);
+                if let Some(cid) = &kept.created_id {
+                    out["createdId"] = json!(cid);
+                }
+                out["deleteError"] = json!(kept.error);
+                return Ok(out);
+            }
             if let Some(unk) = e.downcast_ref::<OutcomeUnknown>() {
                 return Ok(outcome_unknown_json(
                     caps,

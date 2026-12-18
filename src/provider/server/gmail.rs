@@ -8,8 +8,7 @@ use crate::provider::{google, net, oauth, Env, Io};
 
 pub(in crate::provider) const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const MAX_REPLY: u64 = 8 * 1024 * 1024;
-const OLD_FILTER_KEPT: &str =
-    "Saved the updated Gmail filter, but couldn't remove the old one. Delete the old filter, then refresh.";
+use crate::server_rules::OLD_FILTER_KEPT;
 
 /// Gmail answered with a status outside 2xx.
 #[derive(Debug)]
@@ -29,14 +28,20 @@ pub(in crate::provider) fn status_of(e: &(dyn std::error::Error + 'static)) -> O
 }
 
 /// The updated filter was created, but the old one is still there. Not a
-/// "nothing changed" error: the reload shows both filters.
+/// "nothing changed" error: `server::execute` reports it as a partial update
+/// and the reload shows both filters.
 #[derive(Debug)]
-struct OldFilterKept(String);
+pub(in crate::provider) struct OldFilterKept {
+    /// The new filter's ID, when Gmail returned one.
+    pub(in crate::provider) created_id: Option<String>,
+    /// Why deleting the old filter failed.
+    pub(in crate::provider) error: String,
+}
 impl std::fmt::Display for OldFilterKept {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(OLD_FILTER_KEPT)?;
-        if !self.0.is_empty() {
-            write!(f, " {}", self.0)?;
+        if !self.error.is_empty() {
+            write!(f, " {}", self.error)?;
         }
         Ok(())
     }
@@ -250,11 +255,15 @@ impl ServerRules for GmailRules {
             return Ok(());
         }
         // Gmail has no update: create the new filter first, then remove the old.
-        self.create(&next)?;
+        let created_id = self.create(&next)?;
         match self.delete(identity(old)) {
             Ok(()) => Ok(()),
             Err(e) if status_of(e.as_ref()) == Some(404) => Ok(()),
-            Err(e) => Err(OldFilterKept(e.to_string()).into()),
+            Err(e) => Err(OldFilterKept {
+                created_id,
+                error: e.to_string(),
+            }
+            .into()),
         }
     }
     fn delete(&mut self, id: &str) -> Result<()> {
