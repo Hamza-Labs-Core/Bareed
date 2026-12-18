@@ -18218,7 +18218,18 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         });
         v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
         v.ui.show().unwrap();
-        let edit_pos = slint::LogicalPosition::new(487.0, 59.0);
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        let edit_btn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Edit")
+            .find(|e| {
+                e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)
+                    && e.size().width > 0.0
+                    && e.size().height > 0.0
+            })
+            .expect("Edit toolbar button must be visible");
+        let p = edit_btn.absolute_position();
+        let s = edit_btn.size();
+        let edit_pos = slint::LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0);
         v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: edit_pos });
         v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: edit_pos, button: slint::platform::PointerEventButton::Left });
         v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: edit_pos, button: slint::platform::PointerEventButton::Left });
@@ -25076,7 +25087,18 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         };
 
         // Click Rules Edit button to open the rule editor (sets Modal.opener = "Edit").
-        click(&v.ui, slint::LogicalPosition::new(487.0, 59.0));
+        update_timers_and_animations();
+        let _ = v.ui.window().take_snapshot();
+        let edit_btn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Edit")
+            .find(|e| {
+                e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)
+                    && e.size().width > 0.0
+                    && e.size().height > 0.0
+            })
+            .expect("Edit toolbar button must be visible");
+        let p = edit_btn.absolute_position();
+        let s = edit_btn.size();
+        click(&v.ui, slint::LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0));
         assert_eq!(reopened.get(), 1, "clicking Edit toolbar button should trigger Edit");
         v.command("Edit").unwrap();
         update_timers_and_animations();
