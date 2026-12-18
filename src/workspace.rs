@@ -680,6 +680,9 @@ pub struct Workspace {
     /// Account, message id, view version, and page of an in-flight automatic read
     /// so a late completion cannot restore retention after the user navigated.
     auto_read_pending: Option<(String, String, u64, usize)>,
+    /// Outstanding retained-detail reload (`Some(consent)`) to reissue if a
+    /// same-view list refresh supersedes it before delivery.
+    retained_detail_replay: Option<Option<(String, String)>>,
     /// The list row picked: its message id and whether it is a message
     /// under an expanded conversation.
     row_id: String,
@@ -925,6 +928,7 @@ impl Workspace {
             open_intent: None,
             auto_read_keep: None,
             auto_read_pending: None,
+            retained_detail_replay: None,
             row_id: String::new(),
             row_child: false,
             thread: vec![],
@@ -3088,6 +3092,7 @@ impl Workspace {
         self.open_intent = None;
         self.auto_read_keep = None;
         self.auto_read_pending = None;
+        self.retained_detail_replay = None;
         ui.set_mail_menu(ModelRc::default());
         ui.set_flyout(ModelRc::default());
         self.page = 0;
@@ -3638,6 +3643,7 @@ impl Workspace {
             // that takes up a search edit before its pause in typing ends.
             self.auto_read_keep = None;
             self.auto_read_pending = None;
+            self.retained_detail_replay = None;
             self.page = 0;
             self.cursors.clear();
             self.cursor_view = base.clone();
@@ -4723,6 +4729,11 @@ impl Workspace {
             .or_else(|| self.entries.iter().position(|e| e.id == self.row_id));
         if let Some(idx) = found {
             self.auto_read_keep = None;
+            if let Some(consent) = self.retained_detail_replay.take() {
+                if self.consent.is_none() {
+                    self.consent = consent;
+                }
+            }
             return self.open_row(idx, ui);
         }
         if self.section == "Mail"
@@ -4736,11 +4747,20 @@ impl Workspace {
             self.row_id.clear();
             self.row_child = false;
             ui.set_picked(-1);
-            self.loading.detail_settled();
+            if let Some(consent) = self.retained_detail_replay.take() {
+                // Reissue a retained-detail reload (Next/Previous text, picture
+                // consent, thread pick) that was superseded by this list refresh.
+                self.consent = consent;
+                self.request_retained_detail(ui);
+                self.consent = None;
+            } else {
+                self.loading.detail_settled();
+            }
             self.sync_ribbon(ui);
             return Ok(());
         }
         self.auto_read_keep = None;
+        self.retained_detail_replay = None;
         let idx = (self.section == "Rules")
             .then(|| self.entries.iter().position(|e| !e.id.starts_with("@rules/")))
             .flatten()
@@ -4758,14 +4778,7 @@ impl Workspace {
                     && (id == &self.selected_id || (!self.focus.is_empty() && id == &self.focus))
             })
     }
-    fn reload_open_detail(&mut self, ui: &Desktop) -> Result<bool> {
-        if let Some(i) = self.picked_row() {
-            self.open_row(i, ui)?;
-            return Ok(true);
-        }
-        if !self.retained_open_mail() {
-            return Ok(false);
-        }
+    fn request_retained_detail(&mut self, ui: &Desktop) {
         let id = if !self.thread_tag.is_empty() && !self.focus.is_empty() {
             self.focus.clone()
         } else {
@@ -4774,30 +4787,52 @@ impl Workspace {
         if id != self.selected_id {
             self.text_part = 0;
         }
+        let consent = self.consent.take();
+        self.retained_detail_replay = Some(consent.clone());
         let token = self.reader.request(crate::reader::Query::Detail {
             account: self.current().id.clone(),
             kind: self.kind().into(),
             id,
             index: usize::MAX,
             part: self.text_part,
-            consent: self.consent.take(),
+            consent,
             selection: self.selection_id,
             thread: self.thread_tag.clone(),
         });
         self.loading.detail_asked(token);
         ui.set_picked(-1);
-        Ok(true)
+    }
+    fn reload_open_detail(&mut self, ui: &Desktop) -> Result<bool> {
+        // While retention is active under Unread, prefer the retained path even
+        // before the refreshed list removes the old row so reading-pane controls
+        // never clear `auto_read_keep` via `open_row`.
+        if self.retained_open_mail() && ui.get_filter_unread() {
+            self.request_retained_detail(ui);
+            return Ok(true);
+        }
+        if let Some(i) = self.picked_row() {
+            self.open_row(i, ui)?;
+            return Ok(true);
+        }
+        if self.retained_open_mail() {
+            self.request_retained_detail(ui);
+            return Ok(true);
+        }
+        Ok(false)
     }
     pub fn refresh_after_auto_read(&mut self, id: &str, ok: bool, ui: &Desktop) -> Result<()> {
         let pending_matches = self
             .auto_read_pending
-            .take()
+            .as_ref()
             .is_some_and(|(acc, msg, ver, page)| {
-                acc == self.current().id
+                acc == &self.current().id
                     && msg == id
-                    && ver == self.view_version
-                    && page == self.page
+                    && *ver == self.view_version
+                    && *page == self.page
             });
+        if pending_matches {
+            self.auto_read_pending = None;
+        }
         if ok
             && pending_matches
             && self.section == "Mail"
@@ -4873,6 +4908,7 @@ impl Workspace {
         self.open_intent = None;
         self.auto_read_keep = None;
         self.auto_read_pending = None;
+        self.retained_detail_replay = None;
         self.focus.clear();
         self.focus_open = true;
         self.thread_open.clear();
@@ -4903,6 +4939,7 @@ impl Workspace {
         self.open_intent = (self.section == "Mail").then(|| (row.id.clone(), None));
         self.auto_read_keep = None;
         self.auto_read_pending = None;
+        self.retained_detail_replay = None;
         let again = self.row_id == row.id && self.row_child == row.child;
         self.focus.clear();
         self.focus_open = true;
@@ -4937,6 +4974,7 @@ impl Workspace {
     /// Reads row `i` into the reading pane, with its conversation for mail.
     fn open_row(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         self.auto_read_keep = None;
+        self.retained_detail_replay = None;
         if let Some(row) = self.entries.get(i) {
             // Every view's list, Accounts too, keeps the row picked, so the
             // keyboard moves on from it.
@@ -5042,6 +5080,7 @@ impl Workspace {
         self.open_intent = None;
         self.auto_read_keep = None;
         self.auto_read_pending = None;
+        self.retained_detail_replay = None;
         ui.set_mail_menu(ModelRc::default());
         self.entries.clear();
         self.row_model = None;
@@ -5060,6 +5099,7 @@ impl Workspace {
         if !self.loading.detail_done(token) {
             return Ok(());
         }
+        self.retained_detail_replay = None;
         let intent = self.open_intent.take();
         self.show_detail(i, v, ui)?;
         if let Some((id, deferred)) = intent {
@@ -5113,6 +5153,7 @@ impl Workspace {
     fn clear_detail(&mut self, ui: &Desktop) {
         self.auto_read_keep = None;
         self.auto_read_pending = None;
+        self.retained_detail_replay = None;
         ui.set_flyout(ModelRc::default());
         ui.set_reading_chips(model(vec![]));
         ui.set_cat_menu_open(false);
@@ -6639,6 +6680,7 @@ impl Workspace {
                 self.open_intent = None;
                 self.auto_read_keep = None;
                 self.auto_read_pending = None;
+                self.retained_detail_replay = None;
                 self.page = if action == "Next page" {
                     self.page + 1
                 } else {
@@ -9882,6 +9924,7 @@ impl Workspace {
                         (self.section == "Mail").then(|| (self.entries[i].id.clone(), None));
                     self.auto_read_keep = None;
                     self.auto_read_pending = None;
+                    self.retained_detail_replay = None;
                     self.focus.clear();
                     self.focus_open = true;
                     self.thread_open.clear();
@@ -12518,6 +12561,68 @@ mod view_tests {
         assert_eq!(p.w.page, 1);
         assert_ne!(p.w.selected_id(), race_id);
         assert_eq!(p.ui.get_picked(), 0);
+    }
+
+    #[test]
+    fn retained_unread_interleavings_preserve_pending_read_and_replay_superseded_detail() {
+        // Interleaving 1: Open unread A, then B before A's auto-read completes.
+        // A's late completion must NOT consume B's pending read tuple.
+        let mut long_b = message("Long B", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "");
+        long_b["body"]["content"] = json!(format!("{}{}", "B".repeat(8192), "CHUNK2-END".repeat(120)));
+        let mut v = View::new(
+            false,
+            &[
+                ("a", message("First A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+                ("b", long_b),
+                ("c", message("Third C", "Cal", "2026-12-07T09:00:00Z", "<c@x>", "")),
+            ],
+        );
+        v.ui.on_queue_read(|_, _| true);
+        v.ui.set_search("is:unread".into());
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v.w.pick(0, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.w.pick(1, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert_eq!(v.w.selected_id(), "b");
+        // A's older auto-read completes first while B is open.
+        crate::jobs::execute(&v.store, "a", crate::automatic_read("a")).unwrap();
+        v.w.refresh_after_auto_read("a", true, &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!(v.w.selected_id(), "b");
+        // Now B's auto-read completes and establishes retention.
+        crate::jobs::execute(&v.store, "a", crate::automatic_read("b")).unwrap();
+        v.w.refresh_after_auto_read("b", true, &v.ui).unwrap();
+
+        // Interleaving 2: Click Next text BEFORE the refreshed list arrives
+        // (while B's old row is still in `entries`). Retention must survive,
+        // and the arriving list must reissue the superseded Next text detail read.
+        v.command("Next text").unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.rows(), ["c"]);
+        assert_eq!(v.w.selected_id(), "b");
+        assert_eq!(v.ui.get_picked(), -1);
+        assert!(v.run(Lane::Detail));
+        assert!(v.ui.get_body().as_str().contains("CHUNK2-END"));
+        assert!(v.ui.get_text_previous());
+        assert!(!v.ui.get_text_next());
+
+        // Interleaving 3: On a retained message, click Previous text and fire a
+        // same-view background refresh BEFORE detail delivery. The list refresh
+        // invalidates the first detail generation, and present() must reissue it
+        // so chunk 1 actually loads.
+        v.command("Previous text").unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.w.selected_id(), "b");
+        assert_eq!(v.ui.get_picked(), -1);
+        assert!(v.run(Lane::Detail));
+        assert!(!v.ui.get_text_previous());
+        assert!(v.ui.get_text_next());
+        assert!(!v.ui.get_body().as_str().contains("CHUNK2-END"));
     }
 
     #[test]
