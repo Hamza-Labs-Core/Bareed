@@ -838,7 +838,8 @@ fn workers(
             let Some(store) = store.upgrade() else { break };
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
-            let auto_read = op == "mail" && work.request["automatic"] == true;
+            let auto_read_id = (op == "mail" && work.request["automatic"] == true)
+                .then(|| store::val(&work.request, "/id"));
             let check_revision = work.request["revision"].as_u64();
             let server_op = (op == "server-rules").then(|| {
                 let kind = store::val(&work.request, "/change/kind");
@@ -923,12 +924,13 @@ fn workers(
                 let mut resume_check: Option<(u64, Duration)> = None;
                 let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
-                    if auto_read {
+                    if let Some(read_id) = auto_read_id {
                         // A late completion must never close a form, clear Undo,
                         // or replace the status of a subsequent user command.
                         tracing::debug!(ok = result.is_ok(), "Automatic read completed");
                         if workspace_available(&ui) && w.current().id == account && w.section == "Mail" {
-                            let _ = w.refresh(&ui);
+                            let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                            let _ = w.refresh_after_auto_read(&read_id, ok, &ui);
                             if let Err(error) = result {
                                 ui.set_status(error.into());
                             }
