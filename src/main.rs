@@ -928,9 +928,12 @@ fn workers(
                         // A late completion must never close a form, clear Undo,
                         // or replace the status of a subsequent user command.
                         tracing::debug!(ok = result.is_ok(), "Automatic read completed");
-                        if workspace_available(&ui) && w.current().id == account && w.section == "Mail" {
-                            let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
-                            let _ = w.refresh_after_auto_read(&read_id, ok, &ui);
+                        let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        let refresh_now = workspace_available(&ui)
+                            && w.current().id == account
+                            && w.section == "Mail";
+                        let _ = w.finish_auto_read(&account, &read_id, ok, refresh_now, &ui);
+                        if refresh_now {
                             if let Err(error) = result {
                                 ui.set_status(error.into());
                             }

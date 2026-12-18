@@ -4864,58 +4864,76 @@ impl Workspace {
         Ok(false)
     }
     pub fn refresh_after_auto_read(&mut self, id: &str, ok: bool, ui: &Desktop) -> Result<()> {
+        let account = self.current().id.clone();
+        self.finish_auto_read(&account, id, ok, true, ui)
+    }
+    pub fn finish_auto_read(
+        &mut self,
+        account: &str,
+        id: &str,
+        ok: bool,
+        refresh_now: bool,
+        ui: &Desktop,
+    ) -> Result<()> {
         let pending_matches = self
             .auto_read_pending
             .as_ref()
             .is_some_and(|(acc, msg, ver, page)| {
-                acc == &self.current().id
+                acc == account
                     && msg == id
                     && *ver == self.view_version
                     && *page == self.page
             });
         if pending_matches {
             self.auto_read_pending = None;
-        } else if self
-            .auto_read_pending
-            .as_ref()
-            .is_some_and(|(acc, msg, ver, page)| {
-                acc == &self.current().id
-                    && msg == &self.selected_id
-                    && *ver == self.view_version
-                    && *page == self.page
-            })
+            if self.section == "Mail"
+                && !id.is_empty()
+                && self.selected_id == id
+                && self.detail_account == account
+                && self.selected.is_object()
+            {
+                if ok {
+                    self.selected["isRead"] = json!(true);
+                    self.auto_read_keep =
+                        Some((account.to_owned(), id.to_owned(), self.page, false));
+                } else if self
+                    .auto_read_keep
+                    .as_ref()
+                    .is_some_and(|(acc, kept_id, page, provisional)| {
+                        *provisional
+                            && acc == account
+                            && kept_id == id
+                            && *page == self.page
+                    })
+                {
+                    // The queued read failed (e.g. concurrent sync deleted the
+                    // message); revoke provisional retention so the refresh clears it.
+                    self.auto_read_keep = None;
+                    self.retained_detail_replay = None;
+                }
+            }
+        }
+        if !refresh_now {
+            if self.current().id == account && self.section == "Mail" {
+                self.loading.list_dropped = true;
+            }
+            return Ok(());
+        }
+        if !pending_matches
+            && self
+                .auto_read_pending
+                .as_ref()
+                .is_some_and(|(acc, msg, ver, page)| {
+                    acc == &self.current().id
+                        && msg == &self.selected_id
+                        && *ver == self.view_version
+                        && *page == self.page
+                })
         {
             // Another auto-read for the currently open message is still pending;
             // let that completion refresh the list rather than letting an older
             // completion drop the open message early.
             return Ok(());
-        }
-        if pending_matches
-            && self.section == "Mail"
-            && !id.is_empty()
-            && self.selected_id == id
-            && self.detail_account == self.current().id
-            && self.selected.is_object()
-        {
-            if ok {
-                self.selected["isRead"] = json!(true);
-                self.auto_read_keep =
-                    Some((self.current().id.clone(), id.to_owned(), self.page, false));
-            } else if self
-                .auto_read_keep
-                .as_ref()
-                .is_some_and(|(acc, kept_id, page, provisional)| {
-                    *provisional
-                        && acc == &self.current().id
-                        && kept_id == id
-                        && *page == self.page
-                })
-            {
-                // The queued read failed (e.g. concurrent sync deleted the
-                // message); revoke provisional retention so the refresh clears it.
-                self.auto_read_keep = None;
-                self.retained_detail_replay = None;
-            }
         }
         self.refresh(ui)
     }
@@ -12815,6 +12833,40 @@ mod view_tests {
         d.run(Lane::Detail);
         assert_eq!(d.w.selected_id(), "a");
         assert_eq!(d.ui.get_picked(), 0);
+
+        // Interleaving 7: A failed auto-read completing while a Reply dialog is
+        // open still clears `auto_read_pending` and defers the list refresh until
+        // dismissal so deleted B is never provisionally retained afterwards.
+        let mut m = View::new(
+            false,
+            &[
+                ("a", message("First A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+                ("b", message("Deleted B", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "")),
+            ],
+        );
+        m.ui.on_queue_read(|_, _| true);
+        m.ui.set_search("is:unread".into());
+        m.w.refresh(&m.ui).unwrap();
+        m.run(Lane::List);
+        m.run(Lane::Detail);
+        m.w.pick(1, &m.ui).unwrap();
+        m.run(Lane::Detail);
+        m.command("Reply").unwrap();
+        assert!(!crate::workspace_available(&m.ui));
+        crate::jobs::execute(
+            &m.store,
+            "a",
+            json!({"op":"mail","id":"b","body":{"type":"move","value":"Trash"}}),
+        )
+        .unwrap();
+        m.w.finish_auto_read("a", "b", false, false, &m.ui).unwrap();
+        assert!(!m.run(Lane::List));
+        // Dismiss Reply -> deferred refresh runs and selects "a" without retaining "b".
+        m.w.submit("Cancel", &m.ui).unwrap();
+        assert!(m.run(Lane::List));
+        assert!(m.run(Lane::Detail));
+        assert_eq!(m.w.selected_id(), "a");
+        assert_eq!(m.ui.get_picked(), 0);
     }
 
     #[test]
