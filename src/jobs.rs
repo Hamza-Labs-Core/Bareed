@@ -3628,6 +3628,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "undo-mail" => return Ok(json!({"ok":true, "messages":s.undo_mail(account)?})),
         "mail" => {
+            // Use the same transactional provider queue, without replacing the
+            // last user-initiated action in Undo.
+            if req["automatic"] == true && b["type"] == "mark read" {
+                let _span = tracing::debug_span!("mail.auto_read").entered();
+                s.mail_action(account, &id, json!({"type":"mark read"}))?;
+                return Ok(json!({"ok":true}));
+            }
             let recorded = s.user_mail_action(account, &id, b)?;
             if val(b, "/type") == "categorize" && account != crate::calendar::LOCAL {
                 let name = crate::categories::clean_name(&val(b, "/value"))?;

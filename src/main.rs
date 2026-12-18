@@ -500,6 +500,10 @@ fn setup_hint(ui: &Desktop) {
         "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.");
 }
 
+fn automatic_read(id: &str) -> Value {
+    json!({"op":"mail","automatic":true,"id":id,"body":{"type":"mark read"}})
+}
+
 fn workspace_available(ui: &Desktop) -> bool {
     ui.get_form().is_empty() && !ui.get_cat_manage_open()
 }
@@ -834,6 +838,8 @@ fn workers(
             let Some(store) = store.upgrade() else { break };
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
+            let auto_read_id = (op == "mail" && work.request["automatic"] == true)
+                .then(|| store::val(&work.request, "/id"));
             let check_revision = work.request["revision"].as_u64();
             let server_op = (op == "server-rules").then(|| {
                 let kind = store::val(&work.request, "/change/kind");
@@ -918,6 +924,22 @@ fn workers(
                 let mut resume_check: Option<(u64, Duration)> = None;
                 let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
+                    if let Some(read_id) = auto_read_id {
+                        // A late completion must never close a form, clear Undo,
+                        // or replace the status of a subsequent user command.
+                        tracing::debug!(ok = result.is_ok(), "Automatic read completed");
+                        let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        let refresh_now = workspace_available(&ui)
+                            && w.current().id == account
+                            && w.section == "Mail";
+                        let _ = w.finish_auto_read(&account, &read_id, ok, refresh_now, &ui);
+                        if refresh_now {
+                            if let Err(error) = result {
+                                ui.set_status(error.into());
+                            }
+                        }
+                        return;
+                    }
                     if op == "rule-check" {
                         if w.form_version == form && w.view_version == view {
                             if w.rule_checked(check_revision, result, &ui) {
@@ -1825,6 +1847,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             let adapt_mail = store.adapt_mail()?;
+            let auto_read = store.auto_read()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
             let mut favorite_folders = std::collections::HashMap::new();
@@ -1840,7 +1863,21 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh, favorite_folders),
+                (
+                    sync,
+                    conversations,
+                    focused,
+                    cal_view,
+                    show_contact_photos,
+                    language,
+                    hijri,
+                    ask_pictures,
+                    adapt_mail,
+                    auto_read,
+                    show_logos,
+                    bimi_use_doh,
+                    favorite_folders,
+                ),
             ))
         });
         let reveal = move |ui: &Desktop| {
@@ -1858,7 +1895,21 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, show_contact_photos, language, hijri, ask_pictures, adapt_mail, show_logos, bimi_use_doh, favorite_folders),
+                (
+                    sync,
+                    conversations,
+                    focused,
+                    cal_view,
+                    show_contact_photos,
+                    language,
+                    hijri,
+                    ask_pictures,
+                    adapt_mail,
+                    auto_read,
+                    show_logos,
+                    bimi_use_doh,
+                    favorite_folders,
+                ),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
                 apply_theme(&ui, &theme);
@@ -1870,6 +1921,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
+                ui.set_auto_read(auto_read);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
@@ -2017,6 +2069,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
                                     settings_store.set_hijri_dates(on == "1")
+                                } else if let Some(on) = mode.strip_prefix("auto-read:") {
+                                    settings_store.set_auto_read(on == "1")
                                 } else if let Some(on) = mode.strip_prefix("adapt-mail:") {
                                     settings_store.set_adapt_mail(on == "1")
                                 } else if let Some(rest) = mode.strip_prefix("contact-photos:") {
@@ -2227,6 +2281,43 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_adapt_mail(on);
                 let _ = theme_tx.send(format!("adapt-mail:{}", u8::from(on)));
             }
+        }
+    });
+    ui.on_dialog_drag(|active| tracing::trace!(active, "Dialog drag changed"));
+    ui.on_toggle_auto_read({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                ui.set_auto_read(on);
+                let _ = theme_tx.send(format!("auto-read:{}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_queue_read({
+        let send = send.clone();
+        let weak = ui.as_weak();
+        move |account, id| {
+            let work = Work {
+                account: account.to_string(),
+                request: automatic_read(&id),
+                pending: None,
+                sign_in: None,
+                category_toggle: None,
+                view: 0,
+                form: 0,
+                _files: vec![],
+            };
+            // All mail actions share the ordered toggle queue.
+            let queued = send.submit(work, "");
+            if !queued {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_status(
+                        i18n::tr("Background workers are busy. Try again shortly.").into(),
+                    );
+                }
+            }
+            queued
         }
     });
     ui.on_sync_every({
@@ -2706,6 +2797,28 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         let result = w.drag_server_rule(index as usize,delta as isize);
                         dispatch(&send,w,&ui,result);
                     }
+                });
+            }
+        }
+    });
+    ui.on_row_context({
+        let weak = ui.as_weak();
+        move |i| {
+            let mut menu = Default::default();
+            if weak.upgrade().is_some_and(|ui| workspace_available(&ui)) {
+                with_state(|w| menu = workspace::strings(&w.row_context(i as usize)));
+            }
+            menu
+        }
+    });
+    ui.on_row_command({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |i, action| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.row_command(i as usize, &action, &ui);
+                    dispatch(&send, w, &ui, result);
                 });
             }
         }
