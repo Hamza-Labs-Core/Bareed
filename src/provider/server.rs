@@ -2,6 +2,7 @@
 use super::graph::{self, Graph};
 use crate::{store::val, Result};
 use serde_json::{json, Value};
+pub(super) mod gmail;
 pub(super) mod manage;
 pub(super) trait ServerRules {
     fn capabilities(&self) -> Value;
@@ -165,7 +166,10 @@ fn is_definitely_not_applied(e: &(dyn std::error::Error + 'static)) -> bool {
     {
         return true;
     }
-    if let Some(status) = graph::status_of(e).or_else(|| super::proton::status_of(e)) {
+    if let Some(status) = graph::status_of(e)
+        .or_else(|| super::proton::status_of(e))
+        .or_else(|| gmail::status_of(e))
+    {
         return (400..500).contains(&status) && status != 408;
     }
     if let Some(ue) = e.downcast_ref::<ureq::Error>() {
@@ -187,11 +191,14 @@ pub(super) fn classify_mutation_error(
         outcome_unknown_json(caps, id, activating, &msg, needs_consent, false)
     }
 }
+fn http_status(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    graph::status_of(e).or_else(|| gmail::status_of(e))
+}
 fn is_conflict_err(e: &(dyn std::error::Error + 'static), kind: &str) -> bool {
     e.is::<Changed>()
         || e.is::<super::proton::FilterConflict>()
-        || matches!(graph::status_of(e), Some(409 | 412))
-        || (kind != "list" && graph::status_of(e) == Some(404))
+        || matches!(http_status(e), Some(409 | 412))
+        || (kind != "list" && http_status(e) == Some(404))
 }
 fn verify_current(p: &mut dyn ServerRules, old: &Value, id: &str) -> Result<Value> {
     let current = p.get(id)?;
@@ -383,7 +390,10 @@ pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<MutateOutcome
             Err(e) if is_conflict_err(e.as_ref(), &kind) => {
                 return Ok(MutateOutcome::PreWriteConflict);
             }
-            Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
+            Err(e)
+                if matches!(http_status(e.as_ref()), Some(401 | 403))
+                    || super::oauth::is_consent_required(e.as_ref()) =>
+            {
                 return Err(e);
             }
             Err(e) => return Err(PreWriteError(e).into()),

@@ -551,10 +551,7 @@ impl SignIn {
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
 pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
-    let expected_account = config
-        .as_object_mut()
-        .and_then(|o| o.remove("expectedAccount"))
-        .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
+    let expected_account = take_expected_account(&mut config);
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
     }
@@ -788,6 +785,14 @@ pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, pat
     })
 }
 
+/// Removes the account a reconnect must sign in to from a connect request,
+/// so the provider never sees it and the store can hold the sign-in to it.
+fn take_expected_account(config: &mut Value) -> Option<String> {
+    config
+        .as_object_mut()
+        .and_then(|o| o.remove("expectedAccount"))
+        .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+}
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
@@ -3360,10 +3365,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 c["certificate"] = json!(cert);
             }
+            // Reconnecting updates that mailbox in place: never a duplicate,
+            // and never a different mailbox that happens to sign in.
+            let expected_account = take_expected_account(&mut c);
             let connected = call(s, &c, json!({"op":"connect"}))?;
             let c = connected["account"].clone();
             required(&c, "/email")?;
-            let aid = s.connect_account(c)?;
+            let aid = s.connect_account_matching(c, expected_account.as_deref())?;
             return Ok(json!({"account":aid}));
         }
         "remove-account" => {
@@ -4556,6 +4564,41 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         _ => return Err(crate::i18n::tr("Unknown operation.").into()),
     }
     Ok(json!({"ok":true}))
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::take_expected_account;
+    use crate::store::Store;
+    use serde_json::json;
+
+    #[test]
+    fn reconnect_updates_the_expected_mailbox_and_refuses_another() {
+        let mut request = json!({"provider":"imap","email":"me@x.test","expectedAccount":"a"});
+        assert_eq!(take_expected_account(&mut request).as_deref(), Some("a"));
+        assert!(request.get("expectedAccount").is_none(), "the provider never sees it");
+        let mut plain = json!({"provider":"imap","expectedAccount":""});
+        assert_eq!(take_expected_account(&mut plain), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let imap = |email: &str, password: &str| {
+            json!({"provider":"imap","email":email,"username":email,"password":password,
+                "imapHost":"imap.x.test","imapPort":993,"smtpHost":"smtp.x.test","smtpPort":465})
+        };
+        let id = s.connect_account(imap("me@x.test", "old")).unwrap();
+        let other = s.connect_account(imap("other@x.test", "pw")).unwrap();
+        // The same mailbox signs in again: updated in place, never duplicated.
+        let again = s.connect_account_matching(imap("me@x.test", "new"), Some(&id)).unwrap();
+        assert_eq!(again, id);
+        assert_eq!(s.config(&id).unwrap()["password"], "new");
+        assert_eq!(s.accounts().unwrap().len(), 2);
+        // A different mailbox is refused and nothing changes.
+        assert!(s.connect_account_matching(imap("other@x.test", "x"), Some(&id)).is_err());
+        assert!(s.connect_account_matching(imap("third@x.test", "x"), Some(&id)).is_err());
+        assert_eq!(s.config(&other).unwrap()["password"], "pw");
+        assert_eq!(s.accounts().unwrap().len(), 2);
+    }
 }
 
 #[cfg(test)]

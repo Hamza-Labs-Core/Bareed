@@ -350,3 +350,56 @@ fn concurrent_sends_share_one_refresh_and_persist_rotation() {
         .unwrap());
     assert_eq!(store.config(&id).unwrap()["oauth"], saved);
 }
+
+#[test]
+fn gmail_filter_consent_is_incremental_verified_and_held_to_the_account() {
+    static URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn browser(url: &str) -> Result<()> {
+        URLS.lock().unwrap().push(url.to_owned());
+        oauth::tests::follow_redirect(url)
+    }
+    let filters_scope = "https://mail.google.com/ openid email https://www.googleapis.com/auth/gmail.settings.basic";
+    let mail_scope = "https://mail.google.com/ openid email";
+    let cases = [
+        // (filters, keep granted, granted scope, signed-in email, request, error)
+        (true, true, filters_scope, "me@gmail.com",
+            json!({"expectedEmail":"me@gmail.com","gmailFiltersConsent":true}), None),
+        (true, true, mail_scope, "me@gmail.com",
+            json!({"expectedEmail":"me@gmail.com","gmailFiltersConsent":true}),
+            Some("manage Gmail filters")),
+        (false, true, mail_scope, "other@gmail.com",
+            json!({"expectedEmail":"me@gmail.com"}), Some("different account")),
+        (false, false, mail_scope, "new@gmail.com", json!({}), None),
+    ];
+    for (filters, keep, scope, email, request, error) in cases {
+        let reply = json!({"access_token":"a","refresh_token":"r","scope":scope,
+            "id_token":jwt(json!({"iss":"accounts.google.com","aud":"fixture-id","email":email,"email_verified":true}))})
+        .to_string();
+        let (url, _) = http(move |_| (200, reply.clone()));
+        let env = Env {
+            browser,
+            ..test_env(&url)
+        };
+        URLS.lock().unwrap().clear();
+        let grant = crate::provider::google::authorize_with(&env, "me@gmail.com", filters, keep, || false).unwrap();
+        let asked = URLS.lock().unwrap()[0].clone();
+        let p: HashMap<_, _> = oauth::query(asked.split_once('?').unwrap().1).into_iter().collect();
+        assert_eq!(p["scope"].contains("gmail.settings.basic"), filters, "{asked}");
+        assert_eq!(p.get("include_granted_scopes").map(String::as_str), (filters || keep).then_some("true"));
+        let result = crate::provider::google::sign_in_with(&env, grant, &request);
+        match error {
+            Some(text) => {
+                let e = result.unwrap_err().to_string();
+                assert!(e.contains(text), "{e}");
+            }
+            None => {
+                let c = result.unwrap();
+                assert_eq!(c["email"], email);
+                assert_eq!(crate::provider::google::has_filters_scope(&c), filters);
+                for temporary in ["gmailFiltersConsent", "expectedEmail", "expectedAccount", "loginHint"] {
+                    assert!(c.get(temporary).is_none(), "{temporary} is never saved");
+                }
+            }
+        }
+    }
+}

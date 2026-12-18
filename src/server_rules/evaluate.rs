@@ -868,6 +868,79 @@ pub enum Evaluator {
         regex_cache: RegexCache,
     },
     Graph(Value),
+    Gmail(Value),
+}
+/// Plain search words of a Gmail filter field. Search operators (quotes,
+/// groups, `OR`, negation, `field:` terms) are decided only by Gmail.
+fn gmail_terms(q: &str) -> Option<Vec<String>> {
+    if q.contains(['{', '}', '(', ')', '"', '*', ':', '|']) {
+        return None;
+    }
+    let mut terms = vec![];
+    for t in q.split_whitespace() {
+        if matches!(t, "OR" | "AND" | "AROUND") || t.starts_with('-') || t.starts_with('+') {
+            return None;
+        }
+        terms.push(t.to_lowercase());
+    }
+    Some(terms)
+}
+fn gmail_contains(hay: &str, q: &str) -> Decision {
+    let hay = hay.to_lowercase();
+    let terms = gmail_terms(q).ok_or(SERVER)?;
+    Ok(terms.iter().all(|t| hay.contains(t.as_str())))
+}
+/// A Gmail filter's `criteria`, all of which must match. What only Gmail can
+/// decide locally (full-text queries, sizes) answers `server`, never a guess.
+fn gmail_match(rule: &Value, m: &Value) -> Decision {
+    let mut pending: Decision = Ok(true);
+    for (k, v) in rule["criteria"].as_object().into_iter().flatten() {
+        let text = v.as_str().unwrap_or_default().trim();
+        let result = match k.as_str() {
+            "from" | "to" | "subject" | "query" | "negatedQuery" if text.is_empty() => continue,
+            "excludeChats" => continue,
+            "hasAttachment" if v != true => continue,
+            "sizeComparison" if rule["criteria"]["size"].is_null() => continue,
+            "from" => {
+                let from = format!(
+                    "{} {}",
+                    val(m, "/from/emailAddress/address"),
+                    val(m, "/from/emailAddress/name")
+                );
+                if from.trim().is_empty() {
+                    Err(SERVER)
+                } else {
+                    gmail_contains(&from, text)
+                }
+            }
+            "to" => {
+                let to = ["To", "Cc"]
+                    .iter()
+                    .flat_map(|h| headers(m, h))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if to.trim().is_empty() {
+                    Err(SERVER)
+                } else {
+                    gmail_contains(&to, text)
+                }
+            }
+            "subject" => gmail_contains(&val(m, "/subject"), text),
+            "hasAttachment" => m["hasAttachments"].as_bool().ok_or(SERVER),
+            "query" | "negatedQuery" | "size" | "sizeComparison" => Err(SERVER),
+            _ => Err(UNSUPPORTED),
+        };
+        match result {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(e) => {
+                if pending.is_ok() || e == UNSUPPORTED {
+                    pending = Err(e)
+                }
+            }
+        }
+    }
+    pending
 }
 impl Evaluator {
     pub fn prepare(rule: &Value) -> std::result::Result<Self, &'static str> {
@@ -884,6 +957,8 @@ impl Evaluator {
                 encoded_char,
                 regex_cache: RegexCache::new(),
             })
+        } else if rule["criteria"].is_object() {
+            Ok(Self::Gmail(rule.clone()))
         } else {
             Ok(Self::Graph(rule.clone()))
         }
@@ -935,10 +1010,38 @@ impl Evaluator {
                 }
                 Ok(condition? && !except?)
             }
+            Self::Gmail(rule) => gmail_match(rule, m),
         }
     }
 }
 #[cfg(test)]
 pub fn outcome(rule: &Value, m: &Value) -> Decision {
     Evaluator::prepare(rule)?.outcome(m)
+}
+#[cfg(test)]
+mod gmail_tests {
+    use super::*;
+
+    #[test]
+    fn gmail_filters_match_what_bareed_can_see_and_leave_the_rest_to_gmail() {
+        let m = json!({"from":{"emailAddress":{"address":"Shop@X.test","name":"The Shop"}},
+            "subject":"Your Invoice 42","hasAttachments":true});
+        let rule = |c: Value| json!({"id":"f","criteria":c,"action":{"removeLabelIds":["INBOX"]}});
+        assert_eq!(outcome(&rule(json!({"from":"shop@x.test"})), &m), Ok(true));
+        assert_eq!(outcome(&rule(json!({"from":"the shop","subject":"invoice"})), &m), Ok(true));
+        assert_eq!(outcome(&rule(json!({"from":"other@x.test"})), &m), Ok(false));
+        assert_eq!(outcome(&rule(json!({"subject":"invoice","hasAttachment":true})), &m), Ok(true));
+        assert_eq!(
+            outcome(&rule(json!({"subject":"receipt","query":"anything"})), &m),
+            Ok(false),
+            "a sure miss decides"
+        );
+        assert!(
+            outcome(&rule(json!({"subject":"invoice","query":"label:x"})), &m).is_err(),
+            "full-text queries are Gmail's call"
+        );
+        assert!(outcome(&rule(json!({"from":"a OR b"})), &m).is_err());
+        assert!(outcome(&rule(json!({"future":"x"})), &m).is_err());
+        assert_eq!(outcome(&rule(json!({"from":"","excludeChats":true,"subject":"42"})), &m), Ok(true));
+    }
 }

@@ -245,9 +245,42 @@ thread_local! {
 fn with_state(f: impl FnOnce(&mut Workspace)) {
     STATE.with(|cell| {
         if let Some(w) = cell.borrow_mut().as_mut() {
-            f(w)
+            f(w);
+            // Every command, pick, sign-in and refresh passes here: send the
+            // server rules lists the Rules view queued to load by themselves.
+            submit_server_rule_loads(w);
         }
     })
+}
+/// Sends the background server rules lists the workspace queued. A list
+/// that can't be queued now is no longer shown as loading.
+fn submit_server_rule_loads(w: &mut Workspace) {
+    if !w.has_pending_server_rule_loads() {
+        return;
+    }
+    let queue = RULE_CHECKER.with(|c| c.borrow().clone()).map(|(_, q)| q);
+    for request in w.take_pending_server_rule_loads() {
+        let account = store::val(&request, "/account");
+        let provider = w
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .map(|a| a.provider.clone())
+            .unwrap_or_default();
+        let work = Work {
+            pending: None,
+            sign_in: None,
+            account: account.clone(),
+            view: w.view_version,
+            form: w.form_version,
+            request,
+            category_toggle: None,
+            _files: vec![],
+        };
+        if !queue.as_ref().is_some_and(|q| q.submit(work, &provider)) {
+            w.server_rule_load_not_started(&account);
+        }
+    }
 }
 // Count queued and executing user changes, including preferences on
 // their separate FIFO. A failed enqueue drops its guard immediately.
@@ -559,6 +592,8 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let bg_server_refresh = work.request["op"] == "server-rules"
                 && work.request["backgroundRefresh"] == true;
             let reconcile_token = work.request["reconcileToken"].as_u64();
+            let server_list = work.request["op"] == "server-rules"
+                && work.request["change"]["kind"] == "list";
             let lock_dismiss = work.request["op"] == "server-rules"
                 && matches!(
                     work.request["change"]["kind"].as_str(),
@@ -586,6 +621,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     })
                 {
                 } else {
+                    if server_list {
+                        w.server_rule_load_not_started(&account);
+                    }
                     ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
             } else {
@@ -1068,6 +1106,10 @@ fn workers(
                     if let Some(toggle) = &category_toggle {
                         let confirmed = result.as_ref().ok().filter(|v| !v["error"].is_string());
                         w.finish_category_toggle(&account, op == "event-categories", toggle, confirmed, &ui);
+                    }
+                    // A list dropped below is no longer loading; it loads again later.
+                    if op == "server-rules" && ui.get_cat_manage_open() {
+                        w.server_rule_load_not_started(&account);
                     }
                     // Settle modal ownership before discarding stale view/form results.
                     if !finish_category_op(w, &ui, &account, &op, result.is_err()) {

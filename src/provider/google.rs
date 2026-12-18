@@ -12,6 +12,26 @@ const EXPIRED: &str = "Google sign-in expired. Sign in again.";
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const API: &str = "https://oauth2.googleapis.com";
 pub const PEOPLE_API: &str = "https://people.googleapis.com";
+/// The default Gmail sign-in scopes. Kept unchanged so Google's OAuth app
+/// verification for normal sign-in is not disturbed.
+pub const DEFAULT_SCOPES: &str = "https://mail.google.com/ openid email";
+/// Read and manage Gmail filters (`users.settings.filters`) and read labels.
+pub const GMAIL_FILTERS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
+/// Requested only when the user explicitly allows Bareed to manage Gmail
+/// filters. Paired with `include_granted_scopes=true` so mail access is kept.
+pub const GMAIL_FILTERS_SCOPES: &str =
+    "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email";
+const FILTERS_NOT_GRANTED: &str =
+    "Google did not grant permission to manage Gmail filters. Reconnect and allow filter access.";
+
+/// Whether the account's granted Google OAuth scopes include managing Gmail filters.
+pub fn has_filters_scope(config: &Value) -> bool {
+    config["oauth"]["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .any(|s| s == GMAIL_FILTERS_SCOPE)
+}
 
 /// Whether the Google OAuth token already carries a Contacts/People read scope.
 /// Bareed's Gmail sign-in currently requests only `https://mail.google.com/ openid email`
@@ -284,20 +304,58 @@ fn token(env: &Env, params: &[(&str, &str)]) -> Result<Value> {
 }
 
 pub(super) fn authorize(env: &Env, hint: &str, cancelled: impl Fn() -> bool) -> Result<oauth::Grant> {
+    authorize_with(env, hint, false, false, cancelled)
+}
+
+/// Browser authorization. `filters` asks, incrementally, for permission to
+/// manage Gmail filters on top of the mail access already granted.
+/// `keep_granted` (a reconnect) keeps every scope the account allowed before,
+/// so reconnecting never drops filter access granted earlier.
+pub(super) fn authorize_with(
+    env: &Env,
+    hint: &str,
+    filters: bool,
+    keep_granted: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<oauth::Grant> {
     let (id, _) = client(env)?;
-    oauth::authorize(
-        env,
-        "Google",
-        AUTH,
-        &id,
-        "https://mail.google.com/ openid email",
-        "access_type=offline&prompt=consent",
-        hint,
-        cancelled,
-    )
+    let scopes = if filters {
+        GMAIL_FILTERS_SCOPES
+    } else {
+        DEFAULT_SCOPES
+    };
+    let options = if filters || keep_granted {
+        "include_granted_scopes=true&access_type=offline&prompt=consent"
+    } else {
+        "access_type=offline&prompt=consent"
+    };
+    oauth::authorize(env, "Google", AUTH, &id, scopes, options, hint, cancelled)
 }
 
 pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
+    sign_in_with(env, grant, &Value::Null)
+}
+
+/// Redeems the grant and returns a fresh account config. Temporary request
+/// fields (`loginHint`, `gmailFiltersConsent`, `expectedAccount`) are never
+/// copied into it. When filter access was requested, the granted scopes must
+/// include it, and a reconnect must sign in to the address it was started for.
+pub fn sign_in_with(env: &Env, grant: oauth::Grant, request: &Value) -> Result<Value> {
+    let config = sign_in_grant(env, grant)?;
+    let expected = val(request, "/expectedEmail");
+    if !expected.trim().is_empty() && !val(&config, "/email").eq_ignore_ascii_case(expected.trim()) {
+        return Err(crate::i18n::tr(
+            "Sign-in matched a different account. Sign in with the original account.",
+        )
+        .into());
+    }
+    if request["gmailFiltersConsent"] == true && !has_filters_scope(&config) {
+        return Err(crate::i18n::tr(FILTERS_NOT_GRANTED).into());
+    }
+    Ok(config)
+}
+
+fn sign_in_grant(env: &Env, grant: oauth::Grant) -> Result<Value> {
     let (id, _) = client(env)?;
     let oauth::Grant { code, redirect, verifier } = grant;
     let reply = token(
@@ -381,7 +439,9 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
-fn refresh(config: &Value, env: &Env) -> Result<Value> {
+/// Refreshes the access token, keeping the scopes granted before when
+/// Google's answer leaves them out.
+pub(super) fn refresh(config: &Value, env: &Env) -> Result<Value> {
     let previous = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let prev_scope = config["oauth"]["scope"].as_str();
     let reply = token(

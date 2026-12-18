@@ -3169,6 +3169,10 @@ impl Workspace {
             self.mini_anchor = calendar::first_of_month(self.anchor);
             self.mini_picker_year = self.mini_anchor.year();
         }
+        if section == "Rules" {
+            // Server rules load by themselves; the app sends what is queued.
+            self.queue_rule_auto_loads();
+        }
         self.refresh(ui)
     }
     fn clear_calendar(&mut self, ui: &Desktop) {
@@ -5952,9 +5956,9 @@ impl Workspace {
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash"],
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) if dir_consent_missing => {
-                &["Add account", "Enable directory photos", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
+                &["Add account", "Reconnect", "Enable directory photos", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
             }
-            ("Accounts", true) => &["Add account", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
+            ("Accounts", true) => &["Add account", "Reconnect", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
@@ -6024,13 +6028,16 @@ impl Workspace {
                 None
             }
             Ok(val) => {
+                let reconnecting = matches!(
+                    ui.get_form().as_str(),
+                    "Server rules" | "Reconnect account"
+                );
                 let expected = self.pending_create_consent_account().or_else(|| {
-                    (ui.get_form() == "Server rules")
+                    reconnecting
                         .then(|| self.reconnect_account.clone())
                         .flatten()
                 });
-                let expected_required =
-                    expected.is_some() || ui.get_form() == "Server rules";
+                let expected_required = expected.is_some() || reconnecting;
                 if expected_required {
                     let returned = val["account"].as_str().filter(|s| !s.is_empty());
                     if expected.as_deref().is_none() || returned != expected.as_deref() {
@@ -6054,6 +6061,9 @@ impl Workspace {
                 }
                 if let Some(follow) = self.resume_pending_create_after_reconnect(ui) {
                     return Some(follow);
+                }
+                if let Some(aid) = val["account"].as_str().filter(|s| !s.is_empty()) {
+                    self.server_account_reconnected(aid);
                 }
                 self.close_form(ui);
                 match self.refresh(ui) {
@@ -6425,6 +6435,9 @@ impl Workspace {
         if self.section == "Rules" && self.row_id.starts_with("@rules/") && !(self.row_id == "@rules/" && action == "New") &&
             matches!(action, "New"|"Edit"|"Toggle"|"Delete"|"Server rules"|"Move up"|"Move down"|"Duplicate"|"Test rule"|"Run on folder") {
             return self.server_command(action,ui);
+        }
+        if action == "Reconnect" && matches!(self.section.as_str(), "Accounts" | "Rules") {
+            return self.reconnect_picked(ui);
         }
         if let Some(step_id) = action.strip_prefix("Quick step ") {
             if let Some(wait) = self.loading.wait("Reply") {
@@ -7366,7 +7379,7 @@ impl Workspace {
             let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
                 self.accounts
                     .iter()
-                    .find(|a| a.id == id && a.provider == "outlook")
+                    .find(|a| a.id == id && (a.provider == "outlook" || (a.google && a.provider == "imap")))
             }) else {
                 return Err(crate::i18n::tr("Account not found").into());
             };
@@ -7375,11 +7388,23 @@ impl Workspace {
             } else {
                 self.setup_email.as_str()
             };
-            let body = json!({
-                "provider": "outlook",
-                "loginHint": login_hint,
-                "expectedAccount": a.id
-            });
+            let body = if a.provider == "outlook" {
+                json!({
+                    "provider": "outlook",
+                    "loginHint": login_hint,
+                    "expectedAccount": a.id
+                })
+            } else {
+                // Gmail filters need their own permission, asked for on top of mail access.
+                json!({
+                    "provider": "imap",
+                    "google": true,
+                    "loginHint": login_hint,
+                    "expectedAccount": a.id,
+                    "expectedEmail": a.email,
+                    "gmailFiltersConsent": true
+                })
+            };
             return Ok(Some(json!({"op":"account","body":body})));
         }
         if self.server.editor.is_some() {
@@ -7679,10 +7704,12 @@ impl Workspace {
                 if f(0).is_empty() || self.fields[1].value.is_empty() {
                     return Err(crate::i18n::tr("Enter your Proton username and password.").into());
                 }
-                return Ok(Some(
-                    json!({"op":"account","body":{"provider":"proton-native","email":f(0),
-                    "password":self.fields[1].value.as_str()}}),
-                ));
+                let mut body = json!({"provider":"proton-native","email":f(0),
+                    "password":self.fields[1].value.as_str()});
+                if let Some(id) = &self.reconnect_account {
+                    body["expectedAccount"] = json!(id);
+                }
+                return Ok(Some(json!({"op":"account","body":body})));
             }
             "Google" => {
                 self.setup_email = f(0);
@@ -7709,7 +7736,13 @@ impl Workspace {
                     }
                     "Server settings" => {
                         let kind = form.clone();
+                        let reconnecting = self.reconnect_account.clone();
+                        let title = ui.get_form_title();
                         self.setup_form(&kind, &values, true, ui);
+                        if reconnecting.is_some() {
+                            self.reconnect_account = reconnecting;
+                            ui.set_form_title(title);
+                        }
                         return Ok(None);
                     }
                     _ => {}
@@ -7736,6 +7769,9 @@ impl Workspace {
                 }
                 if val(&config, "/username").is_empty() {
                     config["username"] = config["email"].clone();
+                }
+                if let Some(id) = &self.reconnect_account {
+                    config["expectedAccount"] = json!(id);
                 }
                 return Ok(Some(json!({"op":"account","body":config})));
             }
@@ -7828,6 +7864,116 @@ impl Workspace {
             body["id"] = json!(self.editing);
         }
         Ok(Some(json!({"op":"item","kind":self.kind(),"body":body})))
+    }
+    /// Reconnect for the account picked in Accounts, or the account header
+    /// picked in Rules.
+    fn reconnect_picked(&mut self, ui: &Desktop) -> Result<Option<Value>> {
+        let target = if self.section == "Rules" {
+            self.entries
+                .iter()
+                .find(|e| e.id == self.row_id && e.tab != "rule")
+                .map(|e| e.folder.clone())
+                .unwrap_or_default()
+        } else {
+            self.picked_account.clone()
+        };
+        let Some(acc) = self
+            .accounts
+            .iter()
+            .find(|a| !target.is_empty() && a.id == target)
+            .cloned()
+        else {
+            return Err(crate::i18n::tr("Select an account first.").into());
+        };
+        // From Rules a Gmail reconnect also asks to manage Gmail filters.
+        let filters = self.section == "Rules";
+        self.reconnect_account_with(&acc, filters, ui)
+    }
+    /// Signs `acc` in again in place: the same mailbox is updated, never
+    /// duplicated, and a different account that signs in is refused.
+    pub(crate) fn reconnect_account_with(
+        &mut self,
+        acc: &Account,
+        gmail_filters: bool,
+        ui: &Desktop,
+    ) -> Result<Option<Value>> {
+        let address = crate::bidi::safe_address(&acc.email);
+        let browser = acc.provider == "outlook" || (acc.provider == "imap" && acc.google);
+        if browser {
+            self.dialog(ui, "Reconnect account", vec![], None, &["Cancel"]);
+            if ui.get_form() != "Reconnect account" {
+                return Ok(None);
+            }
+            self.reconnect_account = Some(acc.id.clone());
+            self.setup_email = acc.email.clone();
+            ui.set_form_title(crate::i18n::tr1("Reconnect {}", &address).into());
+            if acc.provider == "outlook" {
+                ui.set_status(
+                    crate::i18n::tr(
+                        "Sign in with this Microsoft account in your browser to reconnect it.",
+                    )
+                    .into(),
+                );
+                let mut body = json!({
+                    "provider": "outlook",
+                    "loginHint": acc.email,
+                    "expectedAccount": acc.id
+                });
+                if !acc.home_id.is_empty() {
+                    body["expectedHomeId"] = json!(acc.home_id);
+                }
+                return Ok(Some(json!({"op":"account","body":body})));
+            }
+            ui.set_status(
+                crate::i18n::tr(if gmail_filters {
+                    "Sign in with this Google account in your browser and allow Bareed to manage Gmail filters."
+                } else {
+                    "Sign in with this Google account in your browser to reconnect it."
+                })
+                .into(),
+            );
+            let mut body = json!({
+                "provider": "imap",
+                "google": true,
+                "loginHint": acc.email,
+                "expectedAccount": acc.id,
+                "expectedEmail": acc.email
+            });
+            if gmail_filters {
+                body["gmailFiltersConsent"] = json!(true);
+            }
+            return Ok(Some(json!({"op":"account","body":body})));
+        }
+        self.setup_email = acc.email.clone();
+        let form = match acc.provider.as_str() {
+            "proton-native" => {
+                self.proton_form(ui);
+                "Proton Mail"
+            }
+            "proton" => {
+                self.setup_form("Proton Mail Bridge", &json!({"email": acc.email}), true, ui);
+                "Proton Mail Bridge"
+            }
+            "imap" => {
+                let mut settings = guess_servers(&acc.email);
+                settings["email"] = json!(acc.email);
+                if !acc.trusted_auth_host.is_empty() {
+                    settings["imapHost"] = json!(acc.trusted_auth_host);
+                }
+                self.setup_form("IMAP / SMTP", &settings, true, ui);
+                "IMAP / SMTP"
+            }
+            _ => return Err(crate::i18n::tr("This account can't be reconnected.").into()),
+        };
+        if ui.get_form() != form {
+            return Ok(None);
+        }
+        self.reconnect_account = Some(acc.id.clone());
+        ui.set_form_title(crate::i18n::tr1("Reconnect {}", &address).into());
+        ui.set_status(
+            crate::i18n::tr1("Enter the password for {} to reconnect it.", &address).into(),
+        );
+        Ok(None)
     }
     fn google_setup(&mut self, ui: &Desktop) {
         self.dialog(ui, "Google", vec![field("Email address", self.setup_email.clone())], None,
@@ -8123,6 +8269,13 @@ impl Workspace {
     /// A signature, automatic replies or master categories setting was saved or
     /// read: the account list (and any open banner/dialog) use it at once.
     pub fn account_setting_saved(&mut self, account: &str, op: &str, v: &Value, ui: &Desktop) {
+        if op == "account" {
+            if let Some(aid) = v["account"].as_str().filter(|s| !s.is_empty()) {
+                let aid = aid.to_owned();
+                self.server_account_reconnected(&aid);
+            }
+            return;
+        }
         if matches!(
             op,
             "categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync"
@@ -19721,10 +19874,12 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                     && sub3 != crate::i18n::tr_str("Filtering may be off"),
                 "rtl={rtl} active script list must clear persistent warning: {sub3}"
             );
+            let body3 = v.ui.get_body().to_string();
             assert!(
-                v.ui.get_body().is_empty(),
-                "rtl={rtl} selected account header body must clear when warning clears: {}",
-                v.ui.get_body()
+                !body3.contains(&crate::i18n::tr_str(
+                    "No server script is active. Filtering is off until you activate one."
+                )) && body3.contains(&crate::bidi::safe_identity("x.test")),
+                "rtl={rtl} selected account header body must drop the warning and summarize the rules: {body3}"
             );
             v.ui.window().set_size(slint::PhysicalSize::new(870, 510));
             v.ui.show().unwrap();
@@ -19734,8 +19889,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 .expect("detail body element must remain present");
             assert_eq!(
                 cleared_el.accessible_label().as_deref(),
-                Some(""),
-                "rtl={rtl} accessible label of selected account header body must clear"
+                Some(body3.as_str()),
+                "rtl={rtl} accessible label of selected account header body must follow the summary"
             );
             v.ui.hide().unwrap();
         }
@@ -25332,12 +25487,253 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.run(Lane::List);
         let rows = v.ui.get_rows();
         assert!(rows.iter().any(|r| r.title == "Bareed rules"));
-        assert!(rows.iter().any(|r| r.subtitle == "Gmail filters: coming soon"));
+        assert!(!rows.iter().any(|r| r.subtitle.contains("coming soon")));
+        let g = rows.iter().find(|r| r.folder == "g").unwrap();
+        assert_eq!(g.tab, "header", "Gmail accounts signed in with Google manage filters");
+        assert!(g.subtitle.contains("Gmail"), "{}", g.subtitle);
         let i = rows.iter().position(|r| r.title.starts_with("Server rules") && r.title.contains("me@x.test")).unwrap();
         v.w.pick(i, &v.ui).unwrap();
         let job = v.command("Server rules").unwrap().unwrap();
         assert_eq!(job["op"], "server-rules");
         assert_eq!(job["account"], "a");
+    }
+
+    #[test]
+    fn accounts_toolbar_reconnects_each_provider_in_place() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("o", &json!({"id":"o","email":"me@outlook.test","provider":"outlook","homeId":"home-1"})).unwrap();
+        v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();
+        v.store.save_config("p", &json!({"id":"p","email":"me@proton.me","provider":"proton-native","homeId":"proton-1"})).unwrap();
+        v.store.save_config("b", &json!({"id":"b","email":"me@pm.me","provider":"proton","imapHost":"127.0.0.1"})).unwrap();
+        v.command("Accounts").unwrap();
+        v.run(Lane::List);
+        fn pick(v: &mut View, id: &str) {
+            let i = v.w.entries.iter().position(|e| e.id == id).unwrap();
+            v.w.pick(i, &v.ui).unwrap();
+        }
+        // Outlook: a browser sign-in held to the same Microsoft account.
+        pick(&mut v, "o");
+        assert!(v.tools().iter().any(|t| t == "Reconnect"), "{:?}", v.tools());
+        let job = v.command("Reconnect").unwrap().unwrap();
+        assert_eq!(
+            job,
+            json!({"op":"account","body":{"provider":"outlook","loginHint":"me@outlook.test",
+                "expectedAccount":"o","expectedHomeId":"home-1"}})
+        );
+        assert_eq!(v.ui.get_form(), "Reconnect account");
+        assert!(v.ui.get_form_title().contains("me@outlook.test"));
+        v.w.submit("Cancel", &v.ui).unwrap();
+        // Google: the same Google account, without asking for filters here.
+        pick(&mut v, "g");
+        let job = v.command("Reconnect").unwrap().unwrap();
+        assert_eq!(
+            job["body"],
+            json!({"provider":"imap","google":true,"loginHint":"g@gmail.com",
+                "expectedAccount":"g","expectedEmail":"g@gmail.com"})
+        );
+        assert_eq!(v.ui.get_form(), "Reconnect account");
+        v.w.submit("Cancel", &v.ui).unwrap();
+        // Proton: its own form, prefilled, and the reply names the account.
+        pick(&mut v, "p");
+        assert_eq!(v.command("Reconnect").unwrap(), None);
+        assert_eq!(v.ui.get_form(), "Proton Mail");
+        assert_eq!(v.w.fields[0].value, "me@proton.me");
+        v.w.fields[1].value = "secret".into();
+        let job = v.w.submit("Sign in", &v.ui).unwrap().unwrap();
+        assert_eq!(job["body"]["expectedAccount"], "p");
+        assert_eq!(job["body"]["provider"], "proton-native");
+        v.w.submit("Cancel", &v.ui).unwrap();
+        // Proton Mail Bridge and IMAP: the setup form, prefilled.
+        pick(&mut v, "b");
+        assert_eq!(v.command("Reconnect").unwrap(), None);
+        assert_eq!(v.ui.get_form(), "Proton Mail Bridge");
+        assert_eq!(v.w.reconnect_account.as_deref(), Some("b"));
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert_eq!(v.w.reconnect_account, None);
+        pick(&mut v, "a");
+        assert_eq!(v.command("Reconnect").unwrap(), None);
+        assert_eq!(v.ui.get_form(), "IMAP / SMTP");
+        assert!(v.ui.get_form_title().contains("me@x.test"));
+        for (key, value) in [("password", "pw"), ("imapHost", "imap.x.test"), ("smtpHost", "smtp.x.test")] {
+            let i = v.w.setup_keys.iter().position(|k| *k == key).unwrap();
+            v.w.fields[i].value = value.into();
+        }
+        let email = v.w.setup_keys.iter().position(|k| *k == "email").unwrap();
+        assert_eq!(v.w.fields[email].value, "me@x.test");
+        let job = v.w.submit("Connect", &v.ui).unwrap().unwrap();
+        assert_eq!(job["op"], "account");
+        assert_eq!(job["body"]["expectedAccount"], "a");
+        assert_eq!(job["body"]["email"], "me@x.test");
+    }
+
+    #[test]
+    fn rules_reconnect_asks_gmail_for_filter_access() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let i = v.w.entries.iter().position(|e| e.id == "@rules/g").unwrap();
+        v.w.pick(i, &v.ui).unwrap();
+        let job = v.command("Reconnect").unwrap().unwrap();
+        assert_eq!(job["body"]["gmailFiltersConsent"], true);
+        assert_eq!(job["body"]["expectedAccount"], "g");
+        assert_eq!(job["body"]["expectedEmail"], "g@gmail.com");
+    }
+
+    #[test]
+    fn rules_auto_load_and_header_states_in_english_and_arabic() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            v.store.save_config("ga", &json!({"id":"ga","email":"me@gmail.com","provider":"imap","imapHost":"imap.gmail.com"})).unwrap();
+            v.command("Rules").unwrap();
+            v.run(Lane::List);
+            let header = |v: &View| v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+            let subtitle = |v: &View| v.ui.get_rows().row_data(header(v)).unwrap().subtitle.to_string();
+            // Entering Rules loads each account's server rules in the background.
+            let i = header(&v);
+            v.w.pick(i, &v.ui).unwrap();
+            let loads = v.w.take_pending_server_rule_loads();
+            assert!(
+                loads.iter().any(|r| r["account"] == "a" && r["op"] == "server-rules"
+                    && r["change"]["kind"] == "list" && r["backgroundRefresh"] == true),
+                "{loads:?}"
+            );
+            assert!(!loads.iter().any(|r| r["account"] == "ga"), "app-password Gmail has no filters to load");
+            assert!(v.w.take_pending_server_rule_loads().is_empty());
+            v.w.refresh(&v.ui).unwrap();
+            v.run(Lane::List);
+            assert_eq!(subtitle(&v), crate::i18n::tr_str("Loading…"));
+            let i = header(&v);
+            v.w.pick(i, &v.ui).unwrap();
+            assert_eq!(v.ui.get_body().as_str(), crate::i18n::tr_str("Loading server rules…"));
+            // A failed background load explains itself and offers Refresh and Reconnect.
+            let list = ServerRuleOp { kind: "list".into(), background: true, ..Default::default() };
+            v.w.finish_server_rule("a", Some(&list), true, Err("Server unavailable".into()), &v.ui);
+            v.run(Lane::List);
+            assert_eq!(subtitle(&v), crate::i18n::tr_str("Couldn't load server rules"));
+            let i = header(&v);
+            v.w.pick(i, &v.ui).unwrap();
+            let body = v.ui.get_body().to_string();
+            assert!(
+                body.contains(&crate::i18n::tr_str(
+                    "Choose Refresh to try again, or Reconnect if this account's sign-in changed."
+                )),
+                "{body}"
+            );
+            assert!(v.tools().iter().any(|t| t == "Reconnect") && v.tools().iter().any(|t| t == "Server rules"));
+            assert!(v.w.take_pending_server_rule_loads().is_empty(), "an error waits for Refresh");
+            // Missing consent asks to reconnect.
+            v.w.finish_server_rule(
+                "a",
+                Some(&list),
+                true,
+                Ok(json!({"notApplied":true,"needsConsent":true,"detail":crate::server_rules::CONSENT})),
+                &v.ui,
+            );
+            v.run(Lane::List);
+            assert_eq!(subtitle(&v), crate::i18n::tr_str("Reconnect to manage server rules"));
+            let i = header(&v);
+            v.w.pick(i, &v.ui).unwrap();
+            assert!(v.ui.get_body().contains(&crate::i18n::tr_str(
+                "Choose Reconnect to sign in again and allow Bareed to manage server rules."
+            )));
+            // Refresh clears the error and shows the load again.
+            let job = v.command("Server rules").unwrap().unwrap();
+            assert_eq!(job["change"]["kind"], "list");
+            // Loaded: an empty account says how to start, a full one counts its rules.
+            v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto"},"rules":[]})), &v.ui);
+            v.run(Lane::List);
+            let i = header(&v);
+            v.w.pick(i, &v.ui).unwrap();
+            let provider = crate::bidi::safe_identity("x.test");
+            assert_eq!(
+                v.ui.get_body().as_str(),
+                crate::i18n::tr_fmt(
+                    "No server rules yet. Choose New to create a rule that runs on {}'s servers even when Bareed is closed.",
+                    &[&provider]
+                )
+            );
+            assert!(v.tools().iter().any(|t| t == "New"));
+            v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto"},"rules":[
+                {"id":"one","enabled":true,"script":"keep;","structured":true},
+                {"id":"two","enabled":true,"script":"keep;","structured":true}]})), &v.ui);
+            v.run(Lane::List);
+            let i = header(&v);
+            v.w.pick(i, &v.ui).unwrap();
+            assert_eq!(
+                v.ui.get_body().as_str(),
+                crate::i18n::tr_n_fmt(
+                    "{0} server rule runs on {1}'s servers, even when Bareed is closed. Choose a rule to see or change it.",
+                    "{0} server rules run on {1}'s servers, even when Bareed is closed. Choose a rule to see or change it.",
+                    2,
+                    &[&"2", &provider]
+                )
+            );
+            // An app-password Gmail account explains how to reach its filters.
+            let g = v.w.entries.iter().position(|e| e.id == "@rules/ga").unwrap();
+            assert_eq!(
+                v.ui.get_rows().row_data(g).unwrap().subtitle.as_str(),
+                crate::i18n::tr_str("Sign in with Google to manage Gmail filters, or use Bareed rules.")
+            );
+            v.w.pick(g, &v.ui).unwrap();
+            assert!(v.ui.get_body().contains("Sign in with Google") || lang == crate::i18n::Lang::Ar);
+            assert!(!v.ui.get_body().is_empty());
+            if lang == crate::i18n::Lang::Ar {
+                assert!(v.ui.get_body().chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+            }
+        }
+    }
+
+    #[test]
+    fn gmail_filters_edit_new_and_round_trip_unknown_fields() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("a", &json!({"id":"a","provider":"imap","google":true,"email":"me@gmail.com",
+            "folders":[{"id":"INBOX","name":"Inbox","role":"inbox"}]})).unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let caps = json!({"gmail":true,"reorder":false,"toggle":false,
+            "labels":{"Label_1":"Receipts","INBOX":"INBOX","STARRED":"STARRED"}});
+        v.w.server_result("a", Ok(json!({"capabilities":caps,"rules":[{"id":"f1",
+            "criteria":{"from":"shop@x.test","size":1000,"sizeComparison":"larger"},
+            "action":{"removeLabelIds":["INBOX"],"addLabelIds":["IMPORTANT"]}}]})), &v.ui);
+        v.run(Lane::List);
+        let rows = v.ui.get_rows();
+        let i = rows.iter().position(|r| r.title.contains("shop@x.test")).unwrap();
+        assert_eq!(rows.row_data(i).unwrap().subtitle.as_str(), crate::i18n::tr_str("Active"));
+        v.w.pick(i, &v.ui).unwrap();
+        assert!(!v.tools().iter().any(|t| t == "Toggle"), "Gmail filters can't be turned off: {:?}", v.tools());
+        assert!(v.ui.get_body().contains(&crate::i18n::tr_str("Skip the Inbox (Archive it)")));
+        v.command("Edit").unwrap();
+        assert!(!v.w.fields.iter().any(|f| f.key == "Rule name"));
+        v.w.fields.iter_mut().find(|f| f.value == "shop@x.test").unwrap().value = "store@x.test".into();
+        v.w.fields.iter_mut().find(|f| f.key == "Star it").unwrap().value = "Yes".into();
+        let label = v.w.fields.iter_mut().find(|f| f.key == "Apply the label").unwrap();
+        assert!(label.choices.iter().any(|c| c == "Receipts"));
+        assert!(!label.choices.iter().any(|c| c == "STARRED"), "system labels are actions, not choices");
+        label.value = "Receipts".into();
+        let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "update");
+        assert_eq!(
+            req["change"]["patch"],
+            json!({"criteria":{"from":"store@x.test","size":1000,"sizeComparison":"larger"},
+                "action":{"removeLabelIds":["INBOX"],"addLabelIds":["IMPORTANT","STARRED","Label_1"]}})
+        );
+        assert_eq!(req["change"]["before"]["id"], "f1");
+        v.w.submit("Cancel", &v.ui).unwrap();
+        // New: one condition and one action at least.
+        let h = v.w.entries.iter().position(|e| e.id == "@rules/a").unwrap();
+        v.w.pick(h, &v.ui).unwrap();
+        v.command("New").unwrap();
+        assert_eq!(v.ui.get_form_actions().iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["Cancel", "Test rule", "Save"]);
+        assert!(v.w.submit("Save", &v.ui).unwrap_err().to_string().contains(&crate::i18n::tr_str("Enter at least one condition")));
+        v.w.fields.iter_mut().find(|f| f.key == "Subject").unwrap().value = "Invoice".into();
+        let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["kind"], "create");
+        assert_eq!(
+            req["change"]["patch"],
+            json!({"criteria":{"subject":"Invoice"},"action":{"removeLabelIds":["UNREAD"]}})
+        );
     }
 
     #[test]

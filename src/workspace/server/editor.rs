@@ -123,6 +123,8 @@ impl Editor {
             } else {
                 &["Cancel", "Refresh"]
             }
+        } else if self.is_gmail() {
+            &["Cancel", "Test rule", "Save"]
         } else if self.can_check() {
             &["Cancel", "Add", "Test rule", "Check", "Save"]
         } else {
@@ -141,6 +143,9 @@ enum Binding {
     Option(sieve::options::OptionField),
     Add(Vec<(String, String)>),
     Target(Vec<usize>),
+    /// One field of a Gmail filter: a criteria text, the attachment flag, a
+    /// system label action, the user label to apply, or the forward address.
+    Gmail(&'static str),
 }
 #[derive(Clone, Copy)]
 enum Token {
@@ -472,6 +477,9 @@ fn summarize_sieve_args(ast: &Script, n: &Node, ui: &Desktop) -> String {
 }
 pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
     let mut lines = vec![];
+    if r["criteria"].is_object() || r["action"].is_object() {
+        return gmail_summary(r, ui);
+    }
     if a.provider == "outlook" {
         for group in ["conditions", "exceptions", "actions"] {
             for (k, v) in r[group].as_object().into_iter().flatten() {
@@ -528,6 +536,131 @@ pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
     }
     lines.join("\n")
 }
+/// The Gmail filter criteria Bareed edits, with their field titles.
+const GMAIL_CRITERIA: [(&str, &str); 5] = [
+    ("from", "From"),
+    ("to", "To"),
+    ("subject", "Subject"),
+    ("query", "Has the words"),
+    ("negatedQuery", "Doesn't have"),
+];
+/// Gmail actions that add or remove a system label: (field, title, add, label).
+const GMAIL_LABEL_ACTIONS: [(&str, &str, bool, &str); 5] = [
+    ("archive", "Skip the Inbox (Archive it)", false, "INBOX"),
+    ("read", "Mark as read", false, "UNREAD"),
+    ("star", "Star it", true, "STARRED"),
+    ("trash", "Delete it", true, "TRASH"),
+    ("notSpam", "Never send it to Spam", false, "SPAM"),
+];
+/// Gmail names user labels `Label_<n>`; every other ID is a system label.
+fn gmail_user_labels(caps: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = caps["labels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| id.starts_with("Label_"))
+        .map(|(id, name)| (id.clone(), name.as_str().unwrap_or(id.as_str()).to_owned()))
+        .collect();
+    out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    out
+}
+fn gmail_has_label(r: &Value, add: bool, label: &str) -> bool {
+    let key = if add { "addLabelIds" } else { "removeLabelIds" };
+    r["action"][key]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v == label))
+}
+fn gmail_set_label(r: &mut Value, add: bool, label: &str, on: bool) {
+    let key = if add { "addLabelIds" } else { "removeLabelIds" };
+    if !r["action"].is_object() {
+        r["action"] = json!({});
+    }
+    let mut ids: Vec<Value> = r["action"][key].as_array().cloned().unwrap_or_default();
+    ids.retain(|v| v != label);
+    if on {
+        ids.push(json!(label));
+    }
+    let action = r["action"].as_object_mut().expect("action is an object");
+    if ids.is_empty() {
+        action.remove(key);
+    } else {
+        action.insert(key.to_owned(), Value::Array(ids));
+    }
+}
+/// The user label a Gmail filter applies, if any.
+fn gmail_applied_label(r: &Value) -> Option<String> {
+    r["action"]["addLabelIds"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|id| id.starts_with("Label_"))
+        .map(str::to_owned)
+}
+fn gmail_criteria_set(r: &Value) -> bool {
+    let c = &r["criteria"];
+    GMAIL_CRITERIA
+        .iter()
+        .any(|(k, _)| c[*k].as_str().is_some_and(|s| !s.trim().is_empty()))
+        || c["hasAttachment"] == true
+        || c["size"].is_number()
+}
+fn gmail_action_set(r: &Value) -> bool {
+    let a = &r["action"];
+    ["addLabelIds", "removeLabelIds"]
+        .iter()
+        .any(|k| a[*k].as_array().is_some_and(|ids| !ids.is_empty()))
+        || a["forward"].as_str().is_some_and(|s| !s.trim().is_empty())
+}
+/// A new Gmail filter's criteria from a message (see `server_rules::prefill`).
+fn gmail_seed(seed: &Value) -> Value {
+    let mut c = json!({});
+    let first = |k: &str| seed[k][0].clone();
+    if let Some(from) = first("fromAddresses")["emailAddress"]["address"].as_str() {
+        c["from"] = json!(from);
+    }
+    if let Some(subject) = first("subjectContains").as_str() {
+        c["subject"] = json!(subject);
+    }
+    if let Some(list) = first("headerContains").as_str() {
+        // A List-Id reads `Name <id.example.com>`; Gmail's `list:` wants the id.
+        let id = list
+            .rsplit_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .map_or(list, |(id, _)| id)
+            .trim();
+        if !id.is_empty() {
+            c["query"] = json!(format!("list:{id}"));
+        }
+    }
+    if c.as_object().is_some_and(|o| o.is_empty()) {
+        c["from"] = json!("");
+    }
+    c
+}
+fn gmail_summary(r: &Value, ui: &Desktop) -> String {
+    let mut lines = vec![];
+    let c = &r["criteria"];
+    for (k, title) in GMAIL_CRITERIA {
+        if let Some(v) = c[k].as_str().filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("{}  {}", tr(ui, title), v));
+        }
+    }
+    if c["hasAttachment"] == true {
+        lines.push(tr(ui, "Has attachment"));
+    }
+    for (_, title, add, label) in GMAIL_LABEL_ACTIONS {
+        if gmail_has_label(r, add, label) {
+            lines.push(tr(ui, title));
+        }
+    }
+    if let Some(id) = gmail_applied_label(r) {
+        lines.push(format!("{}  {}", tr(ui, "Apply the label"), id));
+    }
+    if let Some(to) = r["action"]["forward"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("{}  {}", tr(ui, "Forward it to"), to));
+    }
+    lines.join("\n")
+}
 fn source(r: &Value) -> &str {
     r["script"]
         .as_str()
@@ -535,6 +668,117 @@ fn source(r: &Value) -> &str {
         .unwrap_or("")
 }
 impl Editor {
+    fn is_gmail(&self) -> bool {
+        self.caps["gmail"] == true
+    }
+    fn gmail(&mut self, fields: &mut Vec<Field>, ui: &Desktop) {
+        let yes_no = |ui: &Desktop| {
+            vec![
+                ("No".to_owned(), tr(ui, "No")),
+                ("Yes".to_owned(), tr(ui, "Yes")),
+            ]
+        };
+        for (k, title) in GMAIL_CRITERIA {
+            let text = self.draft["criteria"][k]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let mut f = field(&tr(ui, title), text);
+            if matches!(k, "from" | "to") {
+                f.suggestions = model(self.contacts.iter().map(|x| x.as_str().into()).collect());
+            }
+            self.push(fields, f, Binding::Gmail(k))
+        }
+        let attachment = if self.draft["criteria"]["hasAttachment"] == true {
+            "Yes"
+        } else {
+            "No"
+        };
+        let f = choose_mapped_value(&tr(ui, "Has attachment"), &yes_no(ui), attachment);
+        self.push(fields, f, Binding::Gmail("hasAttachment"));
+        for (k, title, add, label) in GMAIL_LABEL_ACTIONS {
+            let on = if gmail_has_label(&self.draft, add, label) {
+                "Yes"
+            } else {
+                "No"
+            };
+            let f = choose_mapped_value(&tr(ui, title), &yes_no(ui), on);
+            self.push(fields, f, Binding::Gmail(k))
+        }
+        let mut labels = vec![(String::new(), tr(ui, "None"))];
+        labels.extend(gmail_user_labels(&self.caps));
+        let current = gmail_applied_label(&self.draft).unwrap_or_default();
+        if !current.is_empty() && !labels.iter().any(|(id, _)| *id == current) {
+            labels.push((current.clone(), current.clone()));
+        }
+        let f = choose_mapped_value(&tr(ui, "Apply the label"), &labels, &current);
+        self.push(fields, f, Binding::Gmail("label"));
+        let forward = self.draft["action"]["forward"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut f = field(&tr(ui, "Forward it to"), forward);
+        f.suggestions = model(self.contacts.iter().map(|x| x.as_str().into()).collect());
+        self.push(fields, f, Binding::Gmail("forward"))
+    }
+    /// Reads the Gmail fields into the draft. Criteria and action fields that
+    /// Bareed does not show (such as `size` or `excludeChats`) stay as they were.
+    fn collect_gmail(&mut self, fields: &[Field]) {
+        if !self.draft["criteria"].is_object() {
+            self.draft["criteria"] = json!({});
+        }
+        if !self.draft["action"].is_object() {
+            self.draft["action"] = json!({});
+        }
+        let set_text = |obj: &mut Value, k: &str, v: &str| {
+            let o = obj.as_object_mut().expect("object");
+            if v.trim().is_empty() {
+                o.remove(k);
+            } else {
+                o.insert(k.to_owned(), json!(v.trim()));
+            }
+        };
+        for (b, f) in self.bindings.clone().iter().zip(fields) {
+            let Binding::Gmail(k) = b else {
+                continue;
+            };
+            let canonical;
+            let s = if f.choice_keys.iter().next().is_some() {
+                canonical = canonical_field_value(f);
+                canonical.as_str()
+            } else {
+                f.value.as_str()
+            };
+            match *k {
+                "hasAttachment" => {
+                    let o = self.draft["criteria"].as_object_mut().expect("object");
+                    if s == "Yes" {
+                        o.insert("hasAttachment".into(), json!(true));
+                    } else {
+                        o.remove("hasAttachment");
+                    }
+                }
+                "label" => {
+                    if let Some(old) = gmail_applied_label(&self.draft) {
+                        gmail_set_label(&mut self.draft, true, &old, false);
+                    }
+                    if !s.trim().is_empty() {
+                        gmail_set_label(&mut self.draft, true, s.trim(), true);
+                    }
+                }
+                "forward" => set_text(&mut self.draft["action"], "forward", s),
+                k => {
+                    if let Some((_, _, add, label)) =
+                        GMAIL_LABEL_ACTIONS.iter().find(|(key, ..)| *key == k)
+                    {
+                        gmail_set_label(&mut self.draft, *add, label, s == "Yes");
+                    } else {
+                        set_text(&mut self.draft["criteria"], k, s);
+                    }
+                }
+            }
+        }
+    }
     fn can_check(&self) -> bool {
         self.caps["proton"] == true || self.caps["checkScript"] == true
     }
@@ -659,6 +903,11 @@ impl Editor {
         a: &Account,
         action: &str,
     ) -> Result<Option<CheckedSnapshot>> {
+        if self.is_gmail() {
+            self.last_error_field = None;
+            self.collect_gmail(fields);
+            return Ok(None);
+        }
         let mut edits = vec![];
         let src = source(&self.draft);
         let parsed_src = if a.provider != "outlook" {
@@ -1697,7 +1946,10 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
         if value == &old[key] || value == &fresh[key] {
             continue;
         }
-        if matches!(key.as_str(), "conditions" | "actions" | "exceptions") {
+        if matches!(
+            key.as_str(),
+            "conditions" | "actions" | "exceptions" | "criteria" | "action"
+        ) {
             if !merged[key].is_object() {
                 merged[key] = json!({})
             }
@@ -2168,7 +2420,19 @@ impl Workspace {
         let mut create = matches!(action, "New" | "Duplicate");
         let single_active = data["capabilities"]["singleActive"] == true;
         let mut inactive_notice = None;
-        if create {
+        let gmail = data["capabilities"]["gmail"] == true;
+        if create && gmail {
+            draft = if action == "New" {
+                json!({"criteria": gmail_seed(&seed), "action": {"removeLabelIds": ["UNREAD"]}})
+            } else {
+                let mut copy = json!({});
+                for k in ["criteria", "action"] {
+                    copy[k] = before[k].clone();
+                }
+                copy
+            };
+            before = Value::Null;
+        } else if create {
             if action == "New" {
                 let active_sieve = if single_active && a.provider != "outlook" && a.provider != "proton-native" {
                     rules
@@ -2723,6 +2987,23 @@ impl Workspace {
             };
             self.dialog(ui, &title, fields, None, actions);
             custom_height = Some(confirm_dialog_height(&form_message, !details_text.is_empty()));
+        } else if e.is_gmail() {
+            e.gmail(&mut fields, ui);
+            let buttons = e.editor_actions();
+            self.dialog(
+                ui,
+                &tr(
+                    ui,
+                    if e.kind == "create" {
+                        "New Gmail filter"
+                    } else {
+                        "Edit Gmail filter"
+                    },
+                ),
+                fields,
+                None,
+                buttons,
+            );
         } else {
             if e.kind == "create" || matches!(a.provider.as_str(), "outlook" | "proton-native") {
                 e.push(
@@ -2869,6 +3150,20 @@ impl Workspace {
                         }
                     })));
                 }
+                if action == "Reconnect" && gmail_oauth(&a) {
+                    self.setup_email = a.email.clone();
+                    return Ok(Some(json!({
+                        "op": "account",
+                        "body": {
+                            "provider": "imap",
+                            "google": true,
+                            "loginHint": a.email,
+                            "expectedAccount": a.id,
+                            "expectedEmail": a.email,
+                            "gmailFiltersConsent": true
+                        }
+                    })));
+                }
                 return Ok(None);
             }
             if action == "Refresh" {
@@ -2900,14 +3195,14 @@ impl Workspace {
                 }
                 let mut preview = e.clone();
                 let draft_copy = if preview.collect(&self.fields, &a, "Check").is_ok() {
-                    if a.provider == "outlook" {
+                    if a.provider == "outlook" || e.is_gmail() {
                         summary(&preview.draft, &a, ui)
                     } else {
                         source(&preview.draft).to_owned()
                     }
                 } else if let Some(saved) = e.conflict_draft_text.clone() {
                     saved
-                } else if a.provider == "outlook" {
+                } else if a.provider == "outlook" || e.is_gmail() {
                     summary(&e.draft, &a, ui)
                 } else {
                     source(&e.draft).to_owned()
@@ -2950,12 +3245,12 @@ impl Workspace {
                     return Ok(None);
                 }
                 Err(err) => {
-                    let draft_copy = if a.provider == "outlook" {
+                    let draft_copy = if a.provider == "outlook" || e.is_gmail() {
                         summary(&e.draft, &a, ui)
                     } else {
                         source(&e.draft).to_owned()
                     };
-                    let server_copy = if a.provider == "outlook" {
+                    let server_copy = if a.provider == "outlook" || e.is_gmail() {
                         summary(&fresh, &a, ui)
                     } else {
                         source(&fresh).to_owned()
@@ -3025,7 +3320,31 @@ impl Workspace {
         if action != "Save" {
             return Ok(None);
         }
-        if label(&e.draft).trim().is_empty() {
+        if e.is_gmail() {
+            let (missing, key) = if !gmail_criteria_set(&e.draft) {
+                (Some("Enter at least one condition"), "from")
+            } else if !gmail_action_set(&e.draft) {
+                (Some("Choose an action"), "archive")
+            } else {
+                (None, "")
+            };
+            if let Some(missing) = missing {
+                let msg = tr(ui, missing);
+                if let Some(fi) = e
+                    .bindings
+                    .iter()
+                    .position(|b| matches!(b, Binding::Gmail(k) if *k == key))
+                {
+                    ui.set_rule_error_index(fi as i32);
+                    ui.set_rule_error_rule_index(-1);
+                    ui.set_rule_error(msg.clone().into());
+                    ui.set_rule_error_reveal(ui.get_rule_error_reveal() + 1);
+                    ui.set_rule_error_focus_pending(true);
+                    ui.set_rule_error_focus(ui.get_rule_error_focus() + 1);
+                }
+                return Err(msg.into());
+            }
+        } else if label(&e.draft).trim().is_empty() {
             let msg = tr(ui, "Enter a rule name");
             if let Some(fi) = e
                 .bindings
