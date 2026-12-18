@@ -4736,28 +4736,46 @@ impl Workspace {
             }
             return self.open_row(idx, ui);
         }
-        if self.section == "Mail"
-            && ui.get_filter_unread()
-            && self.retained_open_mail()
-        {
-            // Automatic read excluded this message from an Unread-filtered list.
-            // Keep it in the reading pane until explicit navigation, while
-            // leaving list selection unbound so list actions never target a
-            // vanished row or jump to another message.
-            self.row_id.clear();
-            self.row_child = false;
-            ui.set_picked(-1);
-            if let Some(consent) = self.retained_detail_replay.take() {
-                // Reissue a retained-detail reload (Next/Previous text, picture
-                // consent, thread pick) that was superseded by this list refresh.
-                self.consent = consent;
-                self.request_retained_detail(ui);
-                self.consent = None;
-            } else {
-                self.loading.detail_settled();
+        if self.section == "Mail" && ui.get_filter_unread() {
+            if !self.retained_open_mail()
+                && !self.selected_id.is_empty()
+                && self.detail_account == self.current().id
+                && self.selected.is_object()
+                && self
+                    .auto_read_pending
+                    .as_ref()
+                    .is_some_and(|(acc, msg, ver, page)| {
+                        acc == &self.current().id
+                            && msg == &self.selected_id
+                            && *ver == self.view_version
+                            && *page == self.page
+                    })
+            {
+                self.auto_read_pending = None;
+                self.selected["isRead"] = json!(true);
+                self.auto_read_keep =
+                    Some((self.current().id.clone(), self.selected_id.clone(), self.page));
             }
-            self.sync_ribbon(ui);
-            return Ok(());
+            if self.retained_open_mail() {
+                // Automatic read excluded this message from an Unread-filtered list.
+                // Keep it in the reading pane until explicit navigation, while
+                // leaving list selection unbound so list actions never target a
+                // vanished row or jump to another message.
+                self.row_id.clear();
+                self.row_child = false;
+                ui.set_picked(-1);
+                if let Some(consent) = self.retained_detail_replay.take() {
+                    // Reissue a retained-detail reload (Next/Previous text, picture
+                    // consent, thread pick) that was superseded by this list refresh.
+                    self.consent = consent;
+                    self.request_retained_detail(ui);
+                    self.consent = None;
+                } else {
+                    self.loading.detail_settled();
+                }
+                self.sync_ribbon(ui);
+                return Ok(());
+            }
         }
         self.auto_read_keep = None;
         self.retained_detail_replay = None;
@@ -4832,6 +4850,20 @@ impl Workspace {
             });
         if pending_matches {
             self.auto_read_pending = None;
+        } else if self
+            .auto_read_pending
+            .as_ref()
+            .is_some_and(|(acc, msg, ver, page)| {
+                acc == &self.current().id
+                    && msg == &self.selected_id
+                    && *ver == self.view_version
+                    && *page == self.page
+            })
+        {
+            // Another auto-read for the currently open message is still pending;
+            // let that completion refresh the list rather than letting an older
+            // completion drop the open message early.
+            return Ok(());
         }
         if ok
             && pending_matches
@@ -12623,6 +12655,48 @@ mod view_tests {
         assert!(!v.ui.get_text_previous());
         assert!(v.ui.get_text_next());
         assert!(!v.ui.get_body().as_str().contains("CHUNK2-END"));
+
+        // Interleaving 4: Open unread A, then B; commit BOTH A and B in the
+        // store before delivering A's completion (and even across a concurrent
+        // background refresh). A's completion defers its refresh while B is
+        // pending, and B stays open until explicit navigation.
+        let mut r = View::new(
+            false,
+            &[
+                ("a", message("First A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+                ("b", message("Second B", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "")),
+                ("c", message("Third C", "Cal", "2026-12-07T09:00:00Z", "<c@x>", "")),
+            ],
+        );
+        r.ui.on_queue_read(|_, _| true);
+        r.ui.set_search("is:unread".into());
+        r.w.refresh(&r.ui).unwrap();
+        r.run(Lane::List);
+        r.run(Lane::Detail);
+        r.w.pick(0, &r.ui).unwrap();
+        r.run(Lane::Detail);
+        r.w.pick(1, &r.ui).unwrap();
+        r.run(Lane::Detail);
+        assert_eq!(r.w.selected_id(), "b");
+        // Both A and B commit in the store before either UI completion arrives.
+        crate::jobs::execute(&r.store, "a", crate::automatic_read("a")).unwrap();
+        crate::jobs::execute(&r.store, "a", crate::automatic_read("b")).unwrap();
+        // A's completion arrives first and defers its refresh because B is pending.
+        r.w.refresh_after_auto_read("a", true, &r.ui).unwrap();
+        assert!(!r.run(Lane::List));
+        assert_eq!(r.w.selected_id(), "b");
+        // Even an unrelated background refresh before B's UI completion keeps B open.
+        r.w.refresh(&r.ui).unwrap();
+        r.run(Lane::List);
+        assert_eq!(r.rows(), ["c"]);
+        assert_eq!(r.w.selected_id(), "b");
+        assert_eq!(r.ui.get_picked(), -1);
+        // B's completion then finishes cleanly without dislodging B.
+        r.w.refresh_after_auto_read("b", true, &r.ui).unwrap();
+        r.run(Lane::List);
+        assert_eq!(r.rows(), ["c"]);
+        assert_eq!(r.w.selected_id(), "b");
+        assert_eq!(r.ui.get_picked(), -1);
     }
 
     #[test]
