@@ -241,13 +241,50 @@ thread_local! {
     static SYSTEM_DARK: Cell<bool> = const {Cell::new(false)};
     static STATE: RefCell<Option<Workspace>>=const {RefCell::new(None)};
     static RULE_CHECKER: RefCell<Option<(Rc<Timer>, WorkQueues)>> = const { RefCell::new(None) };
+    /// The window, for server rules loads that couldn't be sent.
+    static RULES_UI: RefCell<Option<slint::Weak<Desktop>>> = const { RefCell::new(None) };
 }
 fn with_state(f: impl FnOnce(&mut Workspace)) {
     STATE.with(|cell| {
         if let Some(w) = cell.borrow_mut().as_mut() {
-            f(w)
+            f(w);
+            // Every command, pick, sign-in and refresh passes here: send the
+            // server rules lists the Rules view queued to load by themselves.
+            submit_server_rule_loads(w);
         }
     })
+}
+/// Sends the background server rules lists the workspace queued. A list
+/// that can't be queued now is no longer shown as loading: Rules says so.
+fn submit_server_rule_loads(w: &mut Workspace) {
+    if !w.has_pending_server_rule_loads() {
+        return;
+    }
+    let queue = RULE_CHECKER.with(|c| c.borrow().clone()).map(|(_, q)| q);
+    let ui = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade()));
+    for request in w.take_pending_server_rule_loads() {
+        let account = store::val(&request, "/account");
+        let list_gen = request["listGen"].as_u64();
+        let provider = w
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .map(|a| a.provider.clone())
+            .unwrap_or_default();
+        let work = Work {
+            pending: None,
+            sign_in: None,
+            account: account.clone(),
+            view: w.view_version,
+            form: w.form_version,
+            request,
+            category_toggle: None,
+            _files: vec![],
+        };
+        if !queue.as_ref().is_some_and(|q| q.submit(work, &provider)) {
+            w.server_rule_load_not_dispatched(&account, list_gen, ui.as_ref());
+        }
+    }
 }
 // Count queued and executing user changes, including preferences on
 // their separate FIFO. A failed enqueue drops its guard immediately.
@@ -559,6 +596,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let bg_server_refresh = work.request["op"] == "server-rules"
                 && work.request["backgroundRefresh"] == true;
             let reconcile_token = work.request["reconcileToken"].as_u64();
+            let server_list = work.request["op"] == "server-rules"
+                && work.request["change"]["kind"] == "list";
+            let list_gen = work.request["listGen"].as_u64();
             let lock_dismiss = work.request["op"] == "server-rules"
                 && matches!(
                     work.request["change"]["kind"].as_str(),
@@ -586,6 +626,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     })
                 {
                 } else {
+                    if server_list {
+                        w.server_rule_load_not_dispatched(&account, list_gen, Some(ui));
+                    }
                     ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
             } else {
@@ -849,11 +892,8 @@ fn workers(
                 } else {
                     before
                 };
-                let label = ["displayName", "Name", "id"]
-                    .iter()
-                    .find_map(|k| source[*k].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
+                // A Gmail filter is named by what it matches, never its ID.
+                let label = workspace::server_rule_op_label(source);
                 workspace::ServerRuleOp {
                     kind,
                     enabled: work.request["change"]["enabled"].as_bool(),
@@ -868,6 +908,7 @@ fn workers(
                     token: work.request["token"].as_u64(),
                     reconcile_token: work.request["reconcileToken"].as_u64(),
                     reconcile_gen: work.request["reconcileGen"].as_u64(),
+                    list_gen: work.request["listGen"].as_u64(),
                 }
             });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
@@ -1068,6 +1109,13 @@ fn workers(
                     if let Some(toggle) = &category_toggle {
                         let confirmed = result.as_ref().ok().filter(|v| !v["error"].is_string());
                         w.finish_category_toggle(&account, op == "event-categories", toggle, confirmed, &ui);
+                    }
+                    // A list dropped below is no longer loading; it loads again later.
+                    if op == "server-rules" && ui.get_cat_manage_open() {
+                        w.server_rule_load_not_started(
+                            &account,
+                            server_op.as_ref().and_then(|o| o.list_gen),
+                        );
                     }
                     // Settle modal ownership before discarding stale view/form results.
                     if !finish_category_op(w, &ui, &account, &op, result.is_err()) {
@@ -2604,6 +2652,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let rule_timer = std::rc::Rc::new(Timer::default());
     let check_queue = send.clone();
     RULE_CHECKER.with(|c| *c.borrow_mut() = Some((rule_timer.clone(), check_queue.clone())));
+    RULES_UI.with(|c| *c.borrow_mut() = Some(ui.as_weak()));
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
             let idx = i.max(0) as usize;

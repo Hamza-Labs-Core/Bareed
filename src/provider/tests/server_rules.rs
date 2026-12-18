@@ -1873,3 +1873,224 @@ fn r16_successful_but_stale_first_reload_carries_created_id_for_graph_proton_and
         "ManageSieve stale reload omits created id: {s_val}"
     );
 }
+
+const GMAIL_SCOPE: &str =
+    "https://mail.google.com/ openid email https://www.googleapis.com/auth/gmail.settings.basic";
+const GMAIL_API: &str = "/gmail/v1/users/me";
+fn gmail_config(url: &str, scope: &str) -> Value {
+    json!({"provider":"imap","google":true,"email":"me@gmail.com","username":"me@gmail.com",
+           "imapHost":"imap.gmail.com","imapPort":993,
+           "oauth":{"accessToken":"live","refreshToken":"r1",
+                    "expiresAt":chrono::Utc::now().timestamp() + 3600,"scope":scope},
+           "testEnv":{"gmail":format!("{url}{GMAIL_API}")}})
+}
+/// A Gmail settings API holding `filters`; it answers like Google does.
+fn gmail_server(filters: Arc<Mutex<Vec<Value>>>) -> (String, Arc<Mutex<Vec<Request>>>) {
+    http(move |req| {
+        let (method, path, _, body) = parts(req);
+        let Some(rest) = path.strip_prefix(GMAIL_API) else {
+            return (404, "{}".into());
+        };
+        let mut fs = filters.lock().unwrap();
+        let missing = || (404, json!({"error":{"code":404,"status":"NOT_FOUND"}}).to_string());
+        match (method.as_str(), rest) {
+            ("GET", "/labels") => (
+                200,
+                json!({"labels":[{"id":"INBOX","name":"INBOX"},{"id":"Label_1","name":"Receipts"}]})
+                    .to_string(),
+            ),
+            ("GET", "/settings/filters") if fs.is_empty() => (200, "{}".into()),
+            ("GET", "/settings/filters") => (200, json!({"filter": *fs}).to_string()),
+            ("POST", "/settings/filters") => {
+                let mut f = body;
+                f["id"] = json!(format!("new{}", fs.len()));
+                fs.push(f.clone());
+                (200, f.to_string())
+            }
+            (m, p) if p.starts_with("/settings/filters/") => {
+                let id = &p["/settings/filters/".len()..];
+                let Some(i) = fs.iter().position(|f| f["id"] == id) else {
+                    return missing();
+                };
+                if m == "DELETE" {
+                    fs.remove(i);
+                    (200, String::new())
+                } else {
+                    (200, fs[i].to_string())
+                }
+            }
+            _ => (400, "{}".into()),
+        }
+    })
+}
+#[test]
+fn gmail_filters_without_the_filters_scope_ask_for_consent() {
+    let filters = Arc::new(Mutex::new(vec![]));
+    let (url, log) = gmail_server(filters);
+    let config = gmail_config(&url, "https://mail.google.com/ openid email");
+    let err = request(config.clone(), json!({"kind":"list"})).unwrap_err();
+    assert_eq!(err.to_string(), crate::server_rules::CONSENT);
+    assert!(oauth::is_consent_required(err.as_ref()));
+    let reply = request(
+        config,
+        json!({"kind":"create","patch":{"criteria":{"from":"a@x.test"},"action":{"removeLabelIds":["UNREAD"]}}}),
+    )
+    .unwrap();
+    assert_eq!(reply["notApplied"], true, "{reply}");
+    assert_eq!(reply["needsConsent"], true, "{reply}");
+    assert!(log.lock().unwrap().is_empty(), "nothing reaches Gmail without the scope");
+}
+#[test]
+fn gmail_insufficient_scope_reply_asks_for_consent() {
+    let (url, _log) = http(|_| {
+        (
+            403,
+            json!({"error":{"code":403,"status":"PERMISSION_DENIED",
+                "message":"Request had insufficient authentication scopes.",
+                "details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}})
+            .to_string(),
+        )
+    });
+    let err = request(gmail_config(&url, GMAIL_SCOPE), json!({"kind":"list"})).unwrap_err();
+    assert!(oauth::is_consent_required(err.as_ref()), "{err}");
+}
+#[test]
+fn gmail_filters_list_create_update_and_delete() {
+    let f1 = json!({"id":"f1","criteria":{"from":"a@x.test","size":10,"sizeComparison":"larger"},
+        "action":{"addLabelIds":["Label_1"]}});
+    let filters = Arc::new(Mutex::new(vec![f1.clone()]));
+    let (url, log) = gmail_server(filters.clone());
+    let config = gmail_config(&url, GMAIL_SCOPE);
+
+    let listed = request(config.clone(), json!({"kind":"list"})).unwrap();
+    assert_eq!(listed["rules"], json!([f1]));
+    assert_eq!(listed["capabilities"]["gmail"], true);
+    assert_eq!(listed["capabilities"]["toggle"], false);
+    assert_eq!(listed["capabilities"]["reorder"], false);
+    assert_eq!(listed["capabilities"]["labels"]["Label_1"], "Receipts");
+    assert!(log.lock().unwrap().iter().all(|r| r.headers.contains("Bearer live")));
+
+    // Create sends only the criteria and the action.
+    let created = request(
+        config.clone(),
+        json!({"kind":"create","patch":{"id":"ignored","criteria":{"subject":"Invoice"},
+            "action":{"removeLabelIds":["UNREAD"]}}}),
+    )
+    .unwrap();
+    assert_eq!(created["created"], true, "{created}");
+    assert_eq!(created["createdId"], "new1");
+    let post = log.lock().unwrap().iter().find(|r| r.method == "POST").cloned().unwrap();
+    assert_eq!(
+        parts(&post).3,
+        json!({"criteria":{"subject":"Invoice"},"action":{"removeLabelIds":["UNREAD"]}})
+    );
+
+    // Update: Gmail has no update, so the new filter is made before the old one goes.
+    log.lock().unwrap().clear();
+    let updated = request(
+        config.clone(),
+        json!({"kind":"update","before":f1,"patch":{"criteria":{"from":"b@x.test","size":10,"sizeComparison":"larger"}}}),
+    )
+    .unwrap();
+    assert!(updated["rules"].is_array(), "{updated}");
+    let writes: Vec<(String, String)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| (r.method.clone(), parts(r).1))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            ("POST".to_owned(), format!("{GMAIL_API}/settings/filters")),
+            ("DELETE".to_owned(), format!("{GMAIL_API}/settings/filters/f1")),
+        ]
+    );
+    let now = filters.lock().unwrap().clone();
+    assert!(!now.iter().any(|f| f["id"] == "f1"));
+    let replaced = now.iter().find(|f| f["criteria"]["from"] == "b@x.test").unwrap().clone();
+    assert_eq!(replaced["action"], json!({"addLabelIds":["Label_1"]}), "the action is kept");
+
+    // A filter changed elsewhere is not overwritten.
+    let stale = json!({"id":replaced["id"],"criteria":{"from":"old@x.test"},"action":{}});
+    let conflict = request(
+        config.clone(),
+        json!({"kind":"update","before":stale,"patch":{"criteria":{"from":"c@x.test"}}}),
+    )
+    .unwrap();
+    assert_eq!(conflict["conflict"], true, "{conflict}");
+
+    // Delete, then reorder and toggle are refused before any write.
+    let deleted = request(config.clone(), json!({"kind":"delete","before":replaced})).unwrap();
+    assert!(deleted["rules"].as_array().unwrap().iter().all(|f| f["criteria"]["from"] != "b@x.test"));
+    for change in [
+        json!({"kind":"reorder","before":now[0],"sequence":1}),
+        json!({"kind":"toggle","enabled":false,"before":now[0]}),
+    ] {
+        let before = filters.lock().unwrap().clone();
+        let reply = request(config.clone(), change).unwrap();
+        assert_eq!(reply["notApplied"], true, "{reply}");
+        assert_eq!(*filters.lock().unwrap(), before);
+    }
+}
+#[test]
+fn gmail_update_that_keeps_the_old_filter_reports_both_filters() {
+    let f1 = json!({"id":"f1","criteria":{"from":"a@x.test"},"action":{"addLabelIds":["Label_1"]}});
+    let filters = Arc::new(Mutex::new(vec![f1.clone()]));
+    let held = filters.clone();
+    // Gmail makes the new filter, then fails to delete the old one.
+    let (url, _log) = http(move |req| {
+        let (method, path, _, body) = parts(req);
+        let Some(rest) = path.strip_prefix(GMAIL_API) else {
+            return (404, "{}".into());
+        };
+        let mut fs = held.lock().unwrap();
+        match (method.as_str(), rest) {
+            ("GET", "/labels") => (200, json!({"labels":[{"id":"Label_1","name":"Receipts"}]}).to_string()),
+            ("GET", "/settings/filters") => (200, json!({"filter": *fs}).to_string()),
+            ("POST", "/settings/filters") => {
+                let mut f = body;
+                f["id"] = json!("new1");
+                fs.push(f.clone());
+                (200, f.to_string())
+            }
+            ("GET", p) if p.starts_with("/settings/filters/") => {
+                let id = &p["/settings/filters/".len()..];
+                match fs.iter().find(|f| f["id"] == id) {
+                    Some(f) => (200, f.to_string()),
+                    None => (404, json!({"error":{"code":404}}).to_string()),
+                }
+            }
+            ("DELETE", _) => (500, json!({"error":{"code":500,"status":"INTERNAL"}}).to_string()),
+            _ => (400, "{}".into()),
+        }
+    });
+    let reply = request(
+        gmail_config(&url, GMAIL_SCOPE),
+        json!({"kind":"update","before":f1,"patch":{"criteria":{"from":"b@x.test"}}}),
+    )
+    .unwrap();
+    assert_eq!(reply["oldFilterKept"], true, "{reply}");
+    assert_eq!(reply["createdId"], "new1", "{reply}");
+    assert!(reply["deleteError"].as_str().unwrap().contains("500"), "{reply}");
+    assert!(reply.get("outcomeUnknown").is_none() && reply.get("error").is_none(), "{reply}");
+    let ids: Vec<&str> = reply["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["f1", "new1"], "the reload shows both filters");
+    assert_eq!(filters.lock().unwrap().len(), 2);
+}
+#[test]
+fn gmail_app_password_accounts_report_unsupported() {
+    let reply = request(
+        json!({"provider":"imap","email":"me@gmail.com","username":"me@gmail.com","password":"x",
+               "imapHost":"imap.gmail.com","imapPort":993}),
+        json!({"kind":"list"}),
+    )
+    .unwrap();
+    assert_eq!(reply, json!({"unsupported":true,"reason":"gmail-app-password"}));
+}

@@ -1959,7 +1959,8 @@ export component Desktop inherits Window {
         if (id == "Duplicate") { return @tr("Duplicate"); }
         if (id == "Move up") { return @tr("Move up"); }
         if (id == "Move down") { return @tr("Move down"); }
-        if (id == "Server rules") { return @tr("Server rules"); }
+        // The command keeps its name (shortcuts, tests); the button says what it does.
+        if (id == "Server rules") { return @tr("Refresh"); }
         if (id == "Activate") { return @tr("Activate"); }
         if (id == "Turn off") { return @tr("Turn off"); }
         if (id == "Turn off and delete") { return @tr("Turn off and delete"); }
@@ -3176,7 +3177,21 @@ export component Desktop inherits Window {
             if root.mode != "Calendar": Rectangle { layout-order: Dir.rtl ? 0 : 6; horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
                     // Same height as the list header beside it, so the two line up.
-                    if root.mode != "Mail" || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
+                    // Rules and Accounts name every action: their actions have no
+                    // icon a reader would know, and they wrap rather than clip.
+                    // The wrapping row is the Rectangle's own layout (never behind an
+                    // `if`), so its height follows the rows it wraps into; the reader
+                    // below takes the rest of the height.
+                    if root.mode == "Rules" || root.mode == "Accounts": Rectangle { min-height:42px; vertical-stretch:0; background:Colors.toolbar;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center;
+                            padding-left:8px; padding-right:8px; padding-top:5px; padding-bottom:5px; spacing:6px;
+                            for action in root.tools: Action {
+                                focus-id: action; text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint;
+                                primary: action == "New" || action == "Add account" || action == "Reconnect";
+                                trigger=>{root.cmd(action);} }
+                        }
+                    }
+                    if (root.mode != "Mail" && root.mode != "Rules" && root.mode != "Accounts") || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
                         if root.tools.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
                             // Groups are split by a thin divider: answers, replies,
                             // categorize, filing, more. Invitation answers keep their
@@ -3242,6 +3257,8 @@ export component Desktop inherits Window {
                         }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
+                            // Rules and Accounts read as a page: its title, then what it is.
+                            if root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts"): Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
                             readerhdrbox := Rectangle {
@@ -3408,7 +3425,10 @@ export component Desktop inherits Window {
                                                 x: root.rtl && parent.has-menu ? 38px : 0px;
                                                 width: parent.width - (parent.has-menu ? 38px : 0px);
                                                 horizontal-alignment: root.rtl ? right : left;
-                                                text: root.sender; font-weight: 600; font-size: 14px;
+                                                text: root.sender;
+                                                property <bool> description: root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts");
+                                                font-weight: self.description ? 400 : 600; font-size: 14px;
+                                                color: self.description ? Colors.muted : Colors.ink;
                                                 accessible-role: text;
                                                 accessible-label: root.sender-verified ? (
                                                     root.sender-verified-org != "" ? @tr("{}, verified brand {}", root.sender, root.sender-verified-org)
@@ -3478,7 +3498,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.thread-focus < 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
+                            if root.thread-focus < 0 && root.mode != "Rules" && root.mode != "Accounts": Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             if root.reading-chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:6px; alignment:start; height:24px;
                                 for c in root.reading-chips: Rectangle {
                                     height:24px; border-radius:12px;

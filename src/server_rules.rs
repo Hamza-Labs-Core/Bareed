@@ -4,6 +4,9 @@ use crate::{store::val, Result};
 use serde_json::{json, Value};
 use std::ops::Range;
 pub const CONSENT: &str = "Reconnect this account to allow Bareed to manage server rules.";
+/// A Gmail edit made the updated filter but couldn't remove the old one.
+pub const OLD_FILTER_KEPT: &str =
+    "Saved the updated Gmail filter, but couldn't remove the old one. Delete the old filter, then refresh.";
 pub fn graph_fields(actions: bool) -> &'static [&'static str] {
     if actions {
         &[

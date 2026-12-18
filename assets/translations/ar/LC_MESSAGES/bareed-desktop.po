@@ -3650,9 +3650,6 @@ msgstr "العنوان الكامل"
 msgid "Global"
 msgstr "عام"
 
-msgid "Gmail filters: coming soon"
-msgstr "فلاتر Gmail قريبًا"
-
 msgid "Group"
 msgstr "مجموعة"
 
@@ -5180,3 +5177,144 @@ msgstr "جزء القراءة"
 
 msgid "Automatically mark messages as read when opened"
 msgstr "تحديد الرسائل كمقروءة تلقائياً عند الفتح"
+
+msgid "Signed in with a different Microsoft account. Sign in with the selected account."
+msgstr "تم تسجيل الدخول بحساب Microsoft مختلف. سجّل الدخول بالحساب المحدد."
+
+msgid "Google did not grant permission to manage Gmail filters. Reconnect and allow filter access."
+msgstr "لم يمنح Google إذن إدارة فلاتر Gmail. أعد الاتصال واسمح بالوصول إلى الفلاتر."
+
+msgid "Reconnect account"
+msgstr "إعادة توصيل الحساب"
+
+msgid "Reconnect {}"
+msgstr "إعادة توصيل {}"
+
+msgid "Sign in with this Microsoft account in your browser to reconnect it."
+msgstr "سجّل الدخول بحساب Microsoft هذا في المتصفح لإعادة توصيله."
+
+msgid "Sign in with this Google account in your browser and allow Bareed to manage Gmail filters."
+msgstr "سجّل الدخول بحساب Google هذا في المتصفح واسمح لبريد بإدارة فلاتر Gmail."
+
+msgid "Sign in with this Google account in your browser to reconnect it."
+msgstr "سجّل الدخول بحساب Google هذا في المتصفح لإعادة توصيله."
+
+msgid "Enter the password for {} to reconnect it."
+msgstr "أدخل كلمة مرور {} لإعادة توصيله."
+
+msgid "This account can't be reconnected."
+msgstr "لا يمكن إعادة توصيل هذا الحساب."
+
+msgid "Sign in to this account again"
+msgstr "سجّل الدخول إلى هذا الحساب مجددًا"
+
+msgid "Loading…"
+msgstr "جارٍ التحميل…"
+
+msgid "Loading server rules…"
+msgstr "جارٍ تحميل قواعد الخادم…"
+
+msgid "Reconnect to manage server rules"
+msgstr "أعد التوصيل لإدارة قواعد الخادم"
+
+msgid "Couldn't load server rules"
+msgstr "تعذّر تحميل قواعد الخادم"
+
+msgid "Couldn't load server rules. {}"
+msgstr "تعذّر تحميل قواعد الخادم. {}"
+
+msgid "Sign in with Google to manage Gmail filters, or use Bareed rules."
+msgstr "سجّل الدخول باستخدام Google لإدارة فلاتر Gmail، أو استخدم قواعد بريد."
+
+msgid "This Gmail account was added with an app password, so Bareed can't reach its Gmail filters. To manage Gmail filters here, remove it and add it again with Sign in with Google. You can also use Bareed rules."
+msgstr "أُضيف حساب Gmail هذا بكلمة مرور تطبيق، لذا لا يستطيع بريد الوصول إلى فلاتر Gmail الخاصة به. لإدارة فلاتر Gmail هنا، أزِل الحساب ثم أضفه مجددًا عبر تسجيل الدخول باستخدام Google. يمكنك أيضًا استخدام قواعد بريد."
+
+msgid "Proton Mail Bridge doesn't share filters with other apps. Manage filters in Proton, or use Bareed rules."
+msgstr "لا يشارك Proton Mail Bridge الفلاتر مع التطبيقات الأخرى. أدِر الفلاتر في Proton، أو استخدم قواعد بريد."
+
+msgid "This server doesn't offer server rules. Use Bareed rules instead. They run while Bareed is open."
+msgstr "لا يوفّر هذا الخادم قواعد خادم. استخدم قواعد بريد بدلًا منها، فهي تعمل ما دام بريد مفتوحًا."
+
+msgid "Bareed rules run on this computer while Bareed is open, for all your accounts. Choose New to create one."
+msgstr "تعمل قواعد بريد على هذا الجهاز ما دام بريد مفتوحًا، لجميع حساباتك. اختر «جديد» لإنشاء قاعدة."
+
+msgid "No server rules yet. Choose New to create a rule that runs on {}'s servers even when Bareed is closed."
+msgstr "لا توجد قواعد خادم بعد. اختر «جديد» لإنشاء قاعدة تعمل على خوادم {} حتى عندما يكون بريد مغلقًا."
+
+msgid "Choose Reconnect to sign in again and allow Bareed to manage server rules."
+msgstr "اختر «إعادة الاتصال» لتسجيل الدخول مجددًا والسماح لبريد بإدارة قواعد الخادم."
+
+msgid "Choose Refresh to try again, or Reconnect if this account's sign-in changed."
+msgstr "اختر «تحديث» للمحاولة مجددًا، أو «إعادة الاتصال» إذا تغيّر تسجيل الدخول لهذا الحساب."
+
+msgid "Choose Refresh to load server rules."
+msgstr "اختر «تحديث» لتحميل قواعد الخادم."
+
+msgid "Active"
+msgstr "نشطة"
+
+msgid "Has the words"
+msgstr "يحتوي على الكلمات"
+
+msgid "Doesn't have"
+msgstr "لا يحتوي على"
+
+msgid "Has attachment"
+msgstr "يحتوي على مرفق"
+
+msgid "Gmail filters can't be reordered."
+msgstr "لا يمكن تغيير ترتيب فلاتر Gmail."
+
+msgid "Gmail filters can't be turned off. Delete the filter instead."
+msgstr "لا يمكن إيقاف فلاتر Gmail. احذف الفلتر بدلًا من ذلك."
+
+msgid "Saved the updated Gmail filter, but couldn't remove the old one. Delete the old filter, then refresh."
+msgstr "حُفظ فلتر Gmail المحدَّث، لكن تعذّرت إزالة الفلتر القديم. احذف الفلتر القديم ثم حدِّث."
+
+msgid "New Gmail filter"
+msgstr "فلتر Gmail جديد"
+
+msgid "Edit Gmail filter"
+msgstr "تعديل فلتر Gmail"
+
+msgid "Skip the Inbox (Archive it)"
+msgstr "تخطي البريد الوارد (أرشفته)"
+
+msgid "Star it"
+msgstr "تمييزه بنجمة"
+
+msgid "Delete it"
+msgstr "حذفه"
+
+msgid "Never send it to Spam"
+msgstr "عدم إرساله إلى البريد العشوائي مطلقًا"
+
+msgid "Apply the label"
+msgstr "تطبيق التصنيف"
+
+msgid "Forward it to"
+msgstr "إعادة توجيهه إلى"
+
+msgid "Enter at least one condition"
+msgstr "أدخل شرطًا واحدًا على الأقل"
+
+msgid "{0} server rule runs on {1}'s servers, even when Bareed is closed. Choose a rule to see or change it."
+msgid_plural "{0} server rules run on {1}'s servers, even when Bareed is closed. Choose a rule to see or change it."
+msgstr[0] "لا توجد قواعد خادم تعمل على خوادم {1}."
+msgstr[1] "قاعدة خادم واحدة تعمل على خوادم {1} حتى عندما يكون بريد مغلقًا. اختر قاعدة لعرضها أو تغييرها."
+msgstr[2] "قاعدتا خادم تعملان على خوادم {1} حتى عندما يكون بريد مغلقًا. اختر قاعدة لعرضها أو تغييرها."
+msgstr[3] "{0} قواعد خادم تعمل على خوادم {1} حتى عندما يكون بريد مغلقًا. اختر قاعدة لعرضها أو تغييرها."
+msgstr[4] "{0} قاعدة خادم تعمل على خوادم {1} حتى عندما يكون بريد مغلقًا. اختر قاعدة لعرضها أو تغييرها."
+msgstr[5] "{0} قاعدة خادم تعمل على خوادم {1} حتى عندما يكون بريد مغلقًا. اختر قاعدة لعرضها أو تغييرها."
+
+msgid "Gmail returned a response Bareed couldn't read."
+msgstr "أرسل Gmail ردًا لم يتمكن بريد من قراءته."
+
+msgid "Labels added"
+msgstr "التصنيفات المضافة"
+
+msgid "Labels removed"
+msgstr "التصنيفات المزالة"
+
+msgid "Unsupported request."
+msgstr "طلب غير مدعوم."

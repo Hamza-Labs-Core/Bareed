@@ -963,9 +963,17 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 return fetch_imap_contact_photo(io, &mut config, env, &data);
             }
             if op == "connect" && config["google"] == true {
-                config = google::sign_in(env, grant(&config)?)?;
+                config = google::sign_in_with(env, grant(&config)?, &config)?;
             }
             if op == "server-rules" {
+                // Gmail filters live behind the Gmail API, not ManageSieve.
+                if config["google"] == true {
+                    let rules = server::gmail::run(&mut config, &data["change"], io, env)?;
+                    return io.emit(&rules);
+                }
+                if server::gmail::app_password_host(&config) {
+                    return io.emit(&json!({"unsupported":true,"reason":"gmail-app-password"}));
+                }
                 let rules=server::manage::run(&mut config, &data["change"],io,env)?;
                 return io.emit(&rules);
             }

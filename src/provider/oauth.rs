@@ -395,7 +395,13 @@ pub struct Grant {
 pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) -> Result<Grant> {
     let hint = val(config, "/loginHint");
     if config["google"] == true {
-        return super::google::authorize(env, &hint, cancelled);
+        return super::google::authorize_with(
+            env,
+            &hint,
+            config["gmailFiltersConsent"] == true,
+            !val(config, "/expectedEmail").trim().is_empty(),
+            cancelled,
+        );
     }
     let scopes = if config["directoryConsent"] == true {
         DIRECTORY_SIGN_IN_SCOPES
@@ -641,9 +647,11 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
         .into());
     }
     if !expected_home.trim().is_empty() && !home.eq_ignore_ascii_case(expected_home.trim()) {
-        return Err(crate::i18n::tr(
-            "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos.",
-        )
+        return Err(crate::i18n::tr(if requested_dir {
+            "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos."
+        } else {
+            "Signed in with a different Microsoft account. Sign in with the selected account."
+        })
         .into());
     }
     let creds = credentials_with_scope(&token, None, None)?;
