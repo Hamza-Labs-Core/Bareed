@@ -12386,12 +12386,18 @@ mod view_tests {
         assert!(!v.w.row_context(1).contains(&"Delete permanently"));
         // Inside Trash: right-click offers "Delete permanently" and opens the
         // existing confirmation dialog after loading the clicked message's detail.
-        let mut trashed = message("Trashed", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "");
-        trashed["folder"] = json!("Trash");
-        v.store.ingest("a", "b", trashed, &[]).unwrap();
+        for id in ["a", "b"] {
+            crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op":"mail","id":id,"body":{"type":"move","value":"Trash"}}),
+            )
+            .unwrap();
+        }
         v.w.folder = "Trash".into();
-        v.w.entries[0].folder = "Trash".into();
-        v.w.entries[1].folder = "Trash".into();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
         let trash_menu = v.w.row_context(1);
         assert!(!trash_menu.contains(&"Trash"));
         assert!(trash_menu.contains(&"Delete permanently"));
