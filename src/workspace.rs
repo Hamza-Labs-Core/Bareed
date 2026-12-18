@@ -8306,6 +8306,11 @@ impl Workspace {
         ui.set_cat_manage_open(false);
         ui.set_busy(false);
         ui.set_status("".into());
+        if ui.get_form().is_empty() {
+            if let Err(e) = self.ask_again(ui) {
+                ui.set_status(e.to_string().into());
+            }
+        }
     }
     pub fn pick_category_color(&self, code: &str, ui: &Desktop) {
         if let Some(p) = categories::preset(code) {
@@ -12867,6 +12872,42 @@ mod view_tests {
         assert!(m.run(Lane::Detail));
         assert_eq!(m.w.selected_id(), "a");
         assert_eq!(m.ui.get_picked(), 0);
+
+        // Interleaving 8: Manage Categories dismissal runs the deferred refresh
+        // after a failed auto-read revokes provisional retention while open.
+        let mut c = View::new(
+            false,
+            &[
+                ("a", message("First A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+                ("b", message("Deleted B", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "")),
+            ],
+        );
+        c.ui.on_queue_read(|_, _| true);
+        c.ui.set_search("is:unread".into());
+        c.w.refresh(&c.ui).unwrap();
+        c.run(Lane::List);
+        c.run(Lane::Detail);
+        c.w.pick(1, &c.ui).unwrap();
+        c.run(Lane::Detail);
+        crate::jobs::execute(
+            &c.store,
+            "a",
+            json!({"op":"mail","id":"b","body":{"type":"move","value":"Trash"}}),
+        )
+        .unwrap();
+        c.w.refresh(&c.ui).unwrap();
+        c.run(Lane::List);
+        assert_eq!(c.w.selected_id(), "b");
+        assert_eq!(c.ui.get_picked(), -1);
+        c.w.open_category_dialog(false, &c.ui);
+        assert!(!crate::workspace_available(&c.ui));
+        c.w.finish_auto_read("a", "b", false, false, &c.ui).unwrap();
+        assert!(!c.run(Lane::List));
+        c.w.close_category_dialog(&c.ui);
+        assert!(c.run(Lane::List));
+        assert!(c.run(Lane::Detail));
+        assert_eq!(c.w.selected_id(), "a");
+        assert_eq!(c.ui.get_picked(), 0);
     }
 
     #[test]
