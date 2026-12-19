@@ -16,6 +16,10 @@ export global Colors {
     out property <color> chip: dark ? #40366a : #ddd4ff;
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
     out property <color> chip-disabled: dark ? #aba2d2 : #5d5480;
+    // States: something failed, something needs the reader, all is well.
+    out property <color> danger: dark ? #ff9288 : #b42318;
+    out property <color> warning: dark ? #ffd27d : #8a5a00;
+    out property <color> success: dark ? #8ad7a0 : #1a7f37;
 }
 export global Modal {
     in-out property <string> form;

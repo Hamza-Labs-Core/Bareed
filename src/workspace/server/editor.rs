@@ -480,6 +480,137 @@ fn summarize_sieve_args(ast: &Script, n: &Node, ui: &Desktop) -> String {
 }
 /// A rule as readable lines. `caps` is the account's server rules
 /// capabilities: Gmail label names come from its `labels`.
+/// A copy of `before` to create: what Duplicate starts from, named as a copy.
+pub(super) fn duplicate_draft(before: &Value, a: &Account, ui: &Desktop) -> Value {
+    if before["criteria"].is_object() || before["action"].is_object() {
+        let mut copy = json!({});
+        for k in ["criteria", "action"] {
+            copy[k] = before[k].clone();
+        }
+        return copy;
+    }
+    let mut draft = before.clone();
+    let key = match a.provider.as_str() {
+        "outlook" => "displayName",
+        "proton-native" => "Name",
+        _ => "id",
+    };
+    draft[key] = json!(format!("{} ({})", label(before), tr(ui, "Copy")));
+    if a.provider == "outlook" {
+        if let Some(o) = draft.as_object_mut() {
+            o.retain(|k, _| matches!(k.as_str(), "displayName" | "actions" | "conditions" | "exceptions"));
+        }
+    }
+    draft
+}
+/// An Outlook rule's condition, exception or action value as shown.
+fn outlook_value(group: &str, k: &str, v: &Value, a: &Account, ui: &Desktop) -> String {
+    if graph_fields(group == "actions").contains(&k) {
+        let text = graph_text(k, v, a);
+        if !k.ends_with("Folder") && graph_options(k, a).contains(&text) {
+            rule_choice(ui, &text)
+        } else {
+            text
+        }
+    } else if let Some(s) = v.as_str() {
+        s.to_owned()
+    } else if let Some(items) = v.as_array() {
+        items
+            .iter()
+            .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_owned))
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        v.to_string()
+    }
+}
+/// One Outlook condition or action as read: its name, and its value when it
+/// is not simply on.
+fn outlook_item(group: &str, k: &str, v: &Value, a: &Account, ui: &Desktop) -> String {
+    if k == "stopProcessingRules" {
+        return tr(ui, "Stop processing more rules");
+    }
+    let name = tr(ui, &friendly(k));
+    if *v == true {
+        name
+    } else {
+        format!("{name} {}", outlook_value(group, k, v, a, ui))
+    }
+}
+fn outlook_items(r: &Value, group: &str, a: &Account, ui: &Desktop) -> Vec<String> {
+    r[group]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !(v.is_null() || *v == false || v.as_array().is_some_and(Vec::is_empty)))
+        .map(|(k, v)| outlook_item(group, k, v, a, ui))
+        .collect()
+}
+/// A rule as the reading pane lists it: when it runs, and what it does.
+/// None for a Sieve script, which is shown as written.
+pub(super) fn when_do(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> Option<(Vec<String>, Vec<String>)> {
+    if r["criteria"].is_object() || r["action"].is_object() {
+        let c = &r["criteria"];
+        let mut when: Vec<String> = GMAIL_CRITERIA
+            .iter()
+            .filter_map(|(k, title)| {
+                c[*k].as_str().filter(|s| !s.trim().is_empty()).map(|v| format!("{} {v}", tr(ui, title)))
+            })
+            .collect();
+        if c["hasAttachment"] == true {
+            when.push(tr(ui, "Has attachment"));
+        }
+        let mut then: Vec<String> = GMAIL_LABEL_ACTIONS
+            .iter()
+            .filter(|(_, _, add, label)| gmail_has_label(r, *add, label))
+            .map(|(_, title, _, _)| tr(ui, title))
+            .collect();
+        if let Some(id) = gmail_applied_label(r) {
+            let name = caps["labels"][id.as_str()].as_str().filter(|s| !s.is_empty()).unwrap_or(id.as_str());
+            then.push(format!("{} {name}", tr(ui, "Apply the label")));
+        }
+        if let Some(to) = r["action"]["forward"].as_str().filter(|s| !s.is_empty()) {
+            then.push(format!("{} {to}", tr(ui, "Forward it to")));
+        }
+        return Some((when, then));
+    }
+    if a.provider != "outlook" {
+        return None;
+    }
+    let mut when = outlook_items(r, "conditions", a, ui);
+    when.extend(
+        outlook_items(r, "exceptions", a, ui)
+            .into_iter()
+            .map(|x| crate::i18n::tr1("Except {}", &x)),
+    );
+    Some((when, outlook_items(r, "actions", a, ui)))
+}
+/// A server rule on one line, for its row in the rules list: what it
+/// matches, then what it does.
+pub(super) fn one_line(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> String {
+    let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
+    if a.provider == "outlook" && !(r["criteria"].is_object() || r["action"].is_object()) {
+        let part = |group: &str| -> String { outlook_items(r, group, a, ui).join(", ") };
+        let mut when = part("conditions");
+        let except = part("exceptions");
+        if !except.is_empty() {
+            let except = format!("{} {except}", tr(ui, "Exceptions"));
+            when = if when.is_empty() { except } else { format!("{when}; {except}") };
+        }
+        let then = part("actions");
+        return [when, then]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(arrow);
+    }
+    summary(r, a, caps, ui)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
 pub(super) fn summary(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> String {
     let mut lines = vec![];
     if r["criteria"].is_object() || r["action"].is_object() {
@@ -491,16 +622,7 @@ pub(super) fn summary(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> Str
                 if v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) {
                     continue;
                 }
-                let value = if graph_fields(group == "actions").contains(&k.as_str()) {
-                    let text = graph_text(k, v, a);
-                    if !k.ends_with("Folder") && graph_options(k, a).contains(&text) {
-                        rule_choice(ui, &text)
-                    } else {
-                        text
-                    }
-                } else {
-                    v.to_string()
-                };
+                let value = outlook_value(group, k, v, a, ui);
                 lines.push(format!(
                     "{} · {}  {}",
                     tr(ui, &friendly(group)),
