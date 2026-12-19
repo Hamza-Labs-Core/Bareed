@@ -31,7 +31,7 @@ struct FilteringWarning {
 pub(super) struct State {
     revision: u64,
     next_token: u64,
-    cache: HashMap<String, (std::time::Instant, Value)>,
+    pub(super) cache: HashMap<String, (std::time::Instant, Value)>,
     live_check_times: VecDeque<std::time::Instant>,
     last_live_checked: Option<String>,
     in_flight_live_check: Option<(u64, String)>,
@@ -42,6 +42,15 @@ pub(super) struct State {
     unconfirmed_rules: std::collections::HashSet<(String, String)>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
+    /// A Bareed rule to open in Edit once its details are shown.
+    pub(super) edit_when_shown: Option<String>,
+    /// Rule sources (Bareed rules, or an account's server rules) folded
+    /// shut, by their row's ID. Kept while Bareed runs.
+    pub(super) collapsed: std::collections::HashSet<String>,
+    /// How many Bareed rules the last unsearched list had.
+    local_total: usize,
+    /// The pane's list: filter, sort, page and rules picked together.
+    pub(super) view: super::rules_view::RulesView,
     /// Accounts whose server rules list is being fetched right now.
     loading_accounts: std::collections::HashSet<String>,
     /// The last failed list per account, and whether it needs a reconnect
@@ -150,12 +159,53 @@ fn job(account: &str, change: Value) -> Value {
 fn header(account: &str) -> String {
     format!("@rules/{account}")
 }
+/// A copy of a server rule to create, as Duplicate starts one.
+pub(super) fn duplicate_draft(before: &Value, a: &Account, ui: &Desktop) -> Value {
+    editor::duplicate_draft(before, a, ui)
+}
+/// A server's error about one rule, as Bareed says it.
+pub(super) fn friendly_rule_error(raw: &str, ui: &Desktop) -> String {
+    editor::friendly_server_error(raw, ui).0
+}
+/// "1,000 rules", or "12 of 1,000 rules" while searching.
+fn rule_count(shown: usize, total: usize, searching: bool) -> String {
+    if searching {
+        crate::i18n::tr_n_fmt(
+            "{0} of {1} rule",
+            "{0} of {1} rules",
+            total as i64,
+            &[&group_digits(shown), &group_digits(total)],
+        )
+    } else {
+        crate::i18n::tr_n_fmt("{0} rule", "{0} rules", total as i64, &[&group_digits(total)])
+    }
+}
+/// A count with its thousands marked, as the language marks them.
+pub(crate) fn group_digits(n: usize) -> String {
+    let digits = n.to_string();
+    let sep = if crate::i18n::is_rtl() { '\u{066C}' } else { ',' };
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+/// A source of rules in the Rules list: Bareed rules, or one account's
+/// server rules. Every other row there is a rule of the source above it.
+pub(super) fn rule_source(e: &Entry) -> bool {
+    e.id == "@rules/" || (e.id.starts_with("@rules/") && e.tab != "rule")
+}
 fn rid(r: &Value) -> &str {
     r["id"]
         .as_str()
         .or_else(|| r["ID"].as_str())
         .unwrap_or_default()
 }
+/// Puts `rows` in the model shown, in place when it is ours, and only when
+/// they changed.
 impl Workspace {
     pub(super) fn rules_supported(&self) -> bool {
         supported(self.current())
@@ -165,18 +215,34 @@ impl Workspace {
             at.elapsed().as_secs() < RULES_FRESH_SECS && self.accounts.iter().any(|a| &a.id == id)
         });
         let accounts = &self.accounts;
+        // Search rules finds server rules too, by name, state or what they do.
+        let query = crate::search::normalize(ui.get_search().as_str());
         self.server
             .last_errors
             .retain(|id, _| accounts.iter().any(|a| &a.id == id));
         self.server
             .loading_accounts
             .retain(|id| accounts.iter().any(|a| &a.id == id));
+        // A source folded shut lists none of its rules, so the keys pass
+        // over them; it still says how many it has.
+        let local_total = rows.len();
+        // How many Bareed rules there are, from the last list read unsearched.
+        if query.is_empty() {
+            self.server.local_total = local_total;
+        }
+        let local_count = rule_count(local_total, self.server.local_total.max(local_total), !query.is_empty());
+        if self.server.collapsed.contains("@rules/") {
+            rows.clear();
+        }
         rows.insert(
             0,
             Entry {
                 id: "@rules/".into(),
+                count: local_total,
+                meta: local_count,
                 title: tr(ui, "Bareed rules"),
                 subtitle: tr(ui, "Run in Bareed while it's open, on all accounts."),
+                rule_state: "local".into(),
                 ..Default::default()
             },
         );
@@ -205,6 +271,23 @@ impl Workspace {
             let active_name = data["rules"]
                 .as_array()
                 .and_then(|rs| rs.iter().find(|r| enabled(r)).map(label));
+            let kind = if self.server.filtering_off_warning.contains_key(&a.id) {
+                "error"
+            } else if app_password_gmail {
+                "app-password"
+            } else if unavailable {
+                "unsupported"
+            } else if loading {
+                "loading"
+            } else if let Some((_, consent)) = failed {
+                if *consent {
+                    "reconnect"
+                } else {
+                    "error"
+                }
+            } else {
+                "server"
+            };
             let note = if let Some(warn) = self.server.filtering_off_warning.get(&a.id) {
                 warn.short.clone()
             } else if app_password_gmail {
@@ -251,6 +334,8 @@ impl Workspace {
                 tr(ui, "Run on %1's servers, even when Bareed is closed.")
                     .replace("%1", &crate::bidi::safe_identity(provider))
             };
+            let head = rows.len();
+            let folded = self.server.collapsed.contains(&header(&a.id));
             rows.push(Entry {
                 id: header(&a.id),
                 folder: a.id.clone(),
@@ -264,6 +349,7 @@ impl Workspace {
                     )
                 },
                 subtitle: note,
+                rule_state: kind.into(),
                 tab: if unavailable { "unsupported" } else { "header" }.into(),
                 ..Default::default()
             });
@@ -272,38 +358,81 @@ impl Workspace {
                     .server
                     .unconfirmed_rules
                     .contains(&(a.id.clone(), rid(r).to_owned()));
+                let state = if is_unconfirmed {
+                    "Unconfirmed — refresh to check"
+                } else if locked(r) {
+                    "Edit in Outlook on the web"
+                } else if single_active {
+                    if enabled(r) {
+                        "Active — runs on server"
+                    } else {
+                        "Inactive — does not run"
+                    }
+                } else if no_toggle || enabled(r) {
+                    // Gmail filters are always on while they exist.
+                    if no_toggle {
+                        "Active"
+                    } else {
+                        "Enabled"
+                    }
+                } else {
+                    "Disabled"
+                };
+                let title = crate::bidi::strip_bidi_controls(&label(r));
+                let line = editor::one_line(r, a, &data["capabilities"], ui);
+                if !query.is_empty()
+                    && !crate::search::normalize(&format!("{title} {} {line}", tr(ui, state)))
+                        .contains(&query)
+                {
+                    continue;
+                }
+                rows[head].count += 1;
+                if folded {
+                    continue;
+                }
                 rows.push(Entry {
                     id: format!("{}/{}", header(&a.id), rid(r)),
                     folder: a.id.clone(),
-                    title: crate::bidi::strip_bidi_controls(&label(r)),
-                    subtitle: tr(
-                        ui,
-                        if is_unconfirmed {
-                            "Unconfirmed — refresh to check"
-                        } else if locked(r) {
-                            "Edit in Outlook on the web"
-                        } else if single_active {
-                            if enabled(r) {
-                                "Active — runs on server"
-                            } else {
-                                "Inactive — does not run"
-                            }
-                        } else if no_toggle || enabled(r) {
-                            // Gmail filters are always on while they exist.
-                            if no_toggle {
-                                "Active"
-                            } else {
-                                "Enabled"
-                            }
-                        } else {
-                            "Disabled"
-                        },
-                    ),
+                    title,
+                    subtitle: tr(ui, state),
+                    // On or off shows in the row's box; any other state
+                    // is named beside it.
+                    meta: if matches!(state, "Enabled" | "Disabled") {
+                        String::new()
+                    } else {
+                        tr(ui, state)
+                    },
+                    preview: line,
+                    // The box turns the rule on or off as Toggle does, where
+                    // Toggle can.
+                    rule_on: (!locked(r) && !no_toggle).then(|| enabled(r)),
+                    rule_enabled: no_toggle || enabled(r),
+                    rule_problem: is_unconfirmed || r["hasError"] == true,
+                    rule_locked: locked(r),
+                    rule_state: if is_unconfirmed {
+                        "conflict"
+                    } else if r["hasError"] == true {
+                        "error"
+                    } else if locked(r) {
+                        "locked"
+                    } else if no_toggle || enabled(r) {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                    .into(),
                     tab: "rule".into(),
                     ..Default::default()
                 })
             }
+            if let Some(all) = data["rules"].as_array() {
+                rows[head].meta = rule_count(rows[head].count, all.len(), !query.is_empty());
+            }
         }
+    }
+    /// The server rule of rule row `row`, as last listed.
+    pub(super) fn server_rule(&self, row: &Entry) -> Value {
+        self.rule_at(row)
     }
     fn rule_at(&self, row: &Entry) -> Value {
         self.server
@@ -327,10 +456,12 @@ impl Workspace {
         }
         let row = &self.entries[i];
         ui.set_picked(i as i32);
+        self.sync_rule_list(ui);
         ui.set_subject(row.title.as_str().into());
         ui.set_subject_rtl(crate::i18n::is_rtl());
         ui.set_sender(row.subtitle.as_str().into());
         ui.set_body_rtl(crate::i18n::is_rtl());
+        super::rules_view::show_rule_parts(ui, &row.rule_state, vec![], vec![]);
         if row.folder.is_empty() {
             ui.set_body(
                 tr(
@@ -403,11 +534,19 @@ impl Workspace {
                     tools.push("Toggle");
                 }
                 tools.extend(["Duplicate", "Test rule"]);
-                if data["capabilities"]["reorder"] == true {
+                if data["capabilities"]["reorder"] == true && self.server.view.sort == "Run order" {
                     tools.extend(["Move up", "Move down"])
                 }
                 tools.push("Delete");
-                ui.set_body(editor::summary(&r, &account, &data["capabilities"], ui).into());
+                // When it runs and what it does, as two lists; a Sieve
+                // script as written.
+                match editor::when_do(&r, &account, &data["capabilities"], ui) {
+                    Some((when, then)) => {
+                        ui.set_body("".into());
+                        super::rules_view::show_rule_parts(ui, &self.entries[i].rule_state, when, then);
+                    }
+                    None => ui.set_body(editor::summary(&r, &account, &data["capabilities"], ui).into()),
+                }
             }
             sync_tools(ui, &tools);
             return Ok(());
@@ -837,6 +976,112 @@ impl Workspace {
             json!({"kind":"reorder","before":r,"sequence":i+1}),
         )))
     }
+    /// The on/off box of rule row `i`: picks the rule and turns it on or
+    /// off, as Toggle does.
+    pub fn toggle_rule_row(&mut self, i: usize, ui: &Desktop) -> Result<Option<Value>> {
+        if self.section != "Rules" {
+            return Ok(None);
+        }
+        let Some(row) = self.entries.get(i).filter(|e| e.rule_on.is_some()).cloned() else {
+            return Ok(None);
+        };
+        if self.row_id != row.id {
+            self.pick(i, ui)?;
+        }
+        if row.id.starts_with("@rules/") {
+            return self.command("Toggle", ui);
+        }
+        // A Bareed rule is turned over where it is kept, so the box works
+        // before the rule's details have been read.
+        Ok(Some(json!({"op":"toggle-rule","id":row.id})))
+    }
+    /// Folds the rule source of row `i` shut ("collapse"), opens it
+    /// ("expand") or turns it over ("toggle"). On a rule, only "collapse"
+    /// acts: it folds the rule's source and picks it, as a tree does.
+    pub fn rule_group(&mut self, i: usize, how: &str, ui: &Desktop) -> Result<()> {
+        if self.section != "Rules" {
+            return Ok(());
+        }
+        let Some(source) = self.entries.get(..=i).and_then(|s| s.iter().rposition(rule_source)) else {
+            return Ok(());
+        };
+        let id = self.entries[source].id.clone();
+        let folded = self.server.collapsed.contains(&id);
+        let fold = match how {
+            "collapse" => true,
+            "expand" => false,
+            _ => !folded,
+        };
+        if source != i && !fold {
+            return Ok(());
+        }
+        // The rule picked folds away with its source: the source is picked.
+        if fold
+            && self.row_id != id
+            && self.picked_row().is_some_and(|p| p > source && self.entries.get(source + 1..=p).is_some_and(|s| !s.iter().any(rule_source)))
+        {
+            self.pick(source, ui)?;
+        }
+        if fold == folded {
+            return Ok(());
+        }
+        if fold {
+            self.server.collapsed.insert(id);
+        } else {
+            self.server.collapsed.remove(&id);
+        }
+        self.refresh(ui)
+    }
+    /// Opens rule row `i` to edit, on a double click or Enter. Enter on a
+    /// source folds it shut or open.
+    pub fn open_rule(&mut self, i: usize, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(row) = self.entries.get(i).cloned() else {
+            return Ok(None);
+        };
+        if self.section != "Rules" {
+            self.pick(i, ui)?;
+            return Ok(None);
+        }
+        if rule_source(&row) {
+            if self.row_id != row.id {
+                self.pick(i, ui)?;
+            }
+            if row.count > 0 {
+                self.rule_group(i, "toggle", ui)?;
+            }
+            return Ok(None);
+        }
+        if self.row_id != row.id {
+            self.pick(i, ui)?;
+        }
+        if row.id.starts_with("@rules/") {
+            // Read-only rules have no Edit.
+            if !ui.get_tools().iter().any(|t| t == "Edit") {
+                return Ok(None);
+            }
+            return self.command("Edit", ui);
+        }
+        if self.selected_id == row.id && self.selected.is_object() && self.loading.wait("Edit").is_none() {
+            return self.command("Edit", ui);
+        }
+        // Edit opens when the rule's details arrive.
+        self.server.edit_when_shown = Some(row.id);
+        Ok(None)
+    }
+    /// A Bareed rule's details arrived: opens Edit if a double click or
+    /// Enter asked for it while they were read.
+    pub(super) fn edit_rule_when_shown(&mut self, ui: &Desktop) -> Result<()> {
+        if self.section == "Rules"
+            && !self.selected_id.is_empty()
+            && self.server.edit_when_shown.as_deref() == Some(self.selected_id.as_str())
+        {
+            self.server.edit_when_shown = None;
+            if let Some(req) = self.command("Edit", ui)? {
+                tracing::debug!(op = %req["op"], "Edit asked for work");
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn drag_server_rule(&self, i: usize, delta: isize) -> Result<Option<Value>> {
         if self.section != "Rules" || delta == 0 {
             return Ok(None);
@@ -844,6 +1089,10 @@ impl Workspace {
         let Some(row) = self.entries.get(i).filter(|e| e.tab == "rule") else {
             return Ok(None);
         };
+        // Rules move only where they are listed in the order they run.
+        if self.server.view.sort != "Run order" {
+            return Ok(None);
+        }
         self.move_rule(row, delta)
     }
     pub(crate) fn server_result(

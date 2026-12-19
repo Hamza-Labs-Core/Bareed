@@ -13,7 +13,18 @@ export struct Row {
     initials: string, avatar-hue: int, logo: image, has-logo: bool, verified: bool, verified-org: string,
     show-avatar: bool, avatar-photo: image, has-avatar-photo: bool,
     avatar-initials: string, avatar-name: string, avatar-bg: color, avatar-fg: color,
+    // Rules: a source row (Bareed rules or one account's server rules), the
+    // source row a rule belongs to, its on/off box (-1 none, 0 off, 1 on)
+    // and, on a source, how many rules it lists.
+    rule-source: bool, rule-group: int, rule-switch: int, rule-count: int, rule-collapsed: bool,
+    // Rules: the state a source's or rule's icon draws.
+    rule-state: string,
 }
+// One rule in the Rules pane's list: its row in `rows` (index), its place
+// in the order it runs, what it does, its state, and its on/off box (-1
+// none, 0 off, 1 on).
+// marked: picked together with others (Ctrl or Shift click, Ctrl+A).
+export struct RuleRow { index: int, order: int, title: string, summary: string, state: string, status: string, switch: int, marked: bool, kind: string }
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem {
     sender: string, info: string, preview: string, text: string, open: bool, unread: bool,
@@ -285,6 +296,76 @@ component Section inherits VerticalLayout {
     Label { text: root.title; font-size: 15px; font-weight: 600; height: 22px; }
     if root.note != "": Text { text: root.note; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; }
     @children
+}
+// A state drawn as a small icon in the colour of its kind. Pointing at it
+// shows the sentence it stands for, which is also its name to a screen
+// reader. A click on it is the row's.
+component StateIcon inherits Rectangle {
+    in property <string> kind;
+    in property <string> tip;
+    in property <length> size: 16px;
+    // A button too: clicking it changes the state (its tip says how).
+    in property <bool> actionable;
+    callback clicked;
+    width: root.size; height: root.size;
+    border-radius: 4px;
+    background: root.actionable && hit.has-hover ? Colors.hover : transparent;
+    accessible-role: image;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    property <color> tint: kind == "error" ? Colors.danger
+        : kind == "reconnect" || kind == "conflict" || kind == "app-password" ? Colors.warning
+        : kind == "on" ? Colors.success
+        : kind == "off" || kind == "unsupported" || kind == "locked" ? Colors.muted
+        : Colors.accent;
+    // Drawn on a 24-unit grid, as the toolbar's icons are.
+    if root.kind == "on": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12.5l2.5 2.5 5.5-6"; }
+    if root.kind == "off": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12h8"; }
+    if root.kind == "loading": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M6 3h12M6 21h12M7.5 3c0 5 9 5 9 9s-9 4-9 9M16.5 3c0 5-9 5-9 9s9 4 9 9"; }
+    if root.kind == "error": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M12 3L2 20h20ZM12 9v5M12 17v.5"; }
+    if root.kind == "reconnect": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M9 9l4-4a4.3 4.3 0 0 1 6 6l-4 4M11 19a4.3 4.3 0 0 1-6-6l2-2M4 4l16 16"; }
+    if root.kind == "conflict": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M4 8h14l-4-4M20 16H6l4 4"; }
+    if root.kind == "unsupported": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M5.6 5.6l12.8 12.8"; }
+    if root.kind == "app-password": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0M11 12h10M18 12v3M21 12v3"; }
+    if root.kind == "local": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 4h18v12H3ZM8 20h8M12 16v4"; }
+    if root.kind == "server": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M7 19a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 17.8 9 5 5 0 0 1 17 19Z"; }
+    if root.kind == "locked": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M5 11h14v10H5ZM8 11V7.5a4 4 0 0 1 8 0V11"; }
+    property <bool> hovered: hit.has-hover;
+    property <int> request: -1;
+    changed hovered => {
+        if (self.hovered && root.tip != "") { Tips.dismiss(); request = Tips.generation; }
+        else if (request == Tips.generation) { Tips.dismiss(); }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && root.hovered) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.tip;
+            }
+        }
+    }
+    hit := TouchArea { mouse-cursor: root.actionable ? pointer : default; clicked => { Tips.dismiss(); root.clicked(); } }
+}
+// A state icon that is also a button: clicking it changes the state, and
+// its tip says how.
+component StateButton inherits StateIcon {
+    actionable: true;
+    accessible-role: button;
 }
 component Tooltip inherits Rectangle {
     in property <length> bounds-width; in property <length> bounds-height;
@@ -1055,7 +1136,8 @@ export component Desktop inherits Window {
     };
     out property <length> resize-strip: 4px;
     // These overlays intercept input across the entire window, including the caption.
-    property <bool> ribbon-menu-visible: flyout.length > 0 && mode == "Mail" && form == "";
+    property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
+        && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
     out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
@@ -1089,6 +1171,11 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    // Rules: the state the reading pane's icon draws, and the rule's When
+    // and Do lists.
+    in property <string> rule-detail-state;
+    in property <[string]> rule-when;
+    in property <[string]> rule-do;
     in property <string> sender-initials;
     in property <int> sender-avatar-hue;
     in property <image> sender-logo;
@@ -1457,6 +1544,8 @@ export component Desktop inherits Window {
         menu-name = name;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
+        else if (name == "Rules filter") { flyout = ["Rules filter:All", "Rules filter:Enabled", "Rules filter:Disabled", "Rules filter:With problems"]; }
+        else if (name == "Rules sort") { flyout = ["Rules sort:Run order", "Rules sort:Name", "Rules sort:Enabled state"]; }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else { flyout = menu-items(name); }
@@ -1484,6 +1573,9 @@ export component Desktop inherits Window {
     }
     pure function menu-icon(item: string) -> image {
         if (menu-name == "Quick steps") { return @image-url("icons/quick.svg"); }
+        if (menu-name == "Rules filter" || menu-name == "Rules sort") {
+            return item == "Rules filter:" + root.rule-filter || item == "Rules sort:" + root.rule-sort ? @image-url("icons/accept.svg") : root.no-image;
+        }
         if ((menu-name == "Move" && item != "Copy to") || item == "Move to Other"
             || item == "Always move to Other" || item == "Move to Focused" || item == "Always move to Focused") { return @image-url("icons/move.svg"); }
         if (item == "View message source") { return @image-url("icons/source.svg"); }
@@ -1516,6 +1608,15 @@ export component Desktop inherits Window {
     public pure function caption(name: string) -> string {
         if (name == "Block pictures") { return @tr("Block pictures from this sender"); }
         if (name == "Compose") { return @tr("New mail"); }
+        if (name == "Rules filter") { return @tr("Show rules"); }
+        if (name == "Rules sort") { return @tr("Sort rules"); }
+        if (name == "Rules filter:All") { return @tr("All"); }
+        if (name == "Rules filter:Enabled") { return @tr("Enabled"); }
+        if (name == "Rules filter:Disabled") { return @tr("Disabled"); }
+        if (name == "Rules filter:With problems") { return @tr("With problems"); }
+        if (name == "Rules sort:Run order") { return @tr("Run order"); }
+        if (name == "Rules sort:Name") { return @tr("Name"); }
+        if (name == "Rules sort:Enabled state") { return @tr("Enabled first"); }
         if (name == "Trash") { return @tr("Delete"); }
         if (name == "Archive") { return @tr("action" => "Archive"); }
         if (name == "Copy to") { return @tr("Copy to..."); }
@@ -1725,6 +1826,33 @@ export component Desktop inherits Window {
     in-out property <string> form-focus-target;
     in-out property <int> form-focus-tick: 0;
     callback drag-rule(int,int);
+    // A rule row's on/off box, and opening a rule to edit (double click).
+    callback toggle-rule-row(int);
+    callback open-rule(int);
+    // Rules: the sources listed beside the pane, the rules of the source
+    // picked (Rust fills both), and the picked rule's place among them.
+    in property <[Row]> rule-sources;
+    in property <[RuleRow]> rule-rows;
+    in property <int> rule-picked: -1;
+    // The list's page (from 0) of how many, how many rules it shows in all,
+    // "Rules 101–200 of 1,000", its filter, sort and page size, and how
+    // many rules are picked together (0 for one or none).
+    in property <int> rule-page;
+    in property <int> rule-pages: 1;
+    in property <int> rule-shown;
+    in property <string> rule-page-text;
+    in property <string> rule-filter: "All";
+    in property <string> rule-sort: "Run order";
+    in property <int> rule-page-size: 100;
+    in property <int> rule-marked;
+    // A click on a rule, with Ctrl (or Cmd) and Shift.
+    callback rule-click(int, bool, bool);
+    // Folds a rule source shut or open: "collapse", "expand" or "toggle".
+    callback rule-group(int, string);
+    // Rules: the source of the row picked, and how many rules it lists.
+    out property <int> rule-pick-source: root.mode == "Rules" && root.picked >= 0 && root.picked < root.rows.length ? root.rows[root.picked].rule-group : -1;
+    out property <int> rule-pick-count: root.rule-pick-source >= 0 && root.rule-pick-source < root.rows.length ? root.rows[root.rule-pick-source].rule-count : 0;
+    out property <bool> rule-pick-collapsed: root.rule-pick-source >= 0 && root.rule-pick-source < root.rows.length && root.rows[root.rule-pick-source].rule-collapsed;
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string); callback language(string); callback toggle-hijri(bool);
     callback action-finished(string,string);
@@ -1853,6 +1981,44 @@ export component Desktop inherits Window {
     }
     // A confirmation is for the version it named.
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
+    // Rules: the icon of a toolbar action, and its tooltip and name: what it
+    // does and the key that does it too.
+    property <image> no-image;
+    public pure function rule-icon(action: string) -> image {
+        if (action == "Server rules") { return @image-url("icons/refresh.svg"); }
+        if (action == "Edit") { return @image-url("icons/edit.svg"); }
+        if (action == "Toggle") { return @image-url("icons/toggle.svg"); }
+        if (action == "Duplicate") { return @image-url("icons/copy.svg"); }
+        if (action == "Test rule") { return @image-url("icons/run.svg"); }
+        if (action == "Run on folder") { return @image-url("icons/inbox.svg"); }
+        if (action == "Move up") { return @image-url("icons/move-up.svg"); }
+        if (action == "Move down") { return @image-url("icons/move-down.svg"); }
+        if (action == "Delete") { return @image-url("icons/delete.svg"); }
+        if (action == "Reconnect") { return @image-url("icons/link.svg"); }
+        return root.no-image;
+    }
+    public pure function rule-tip(action: string) -> string {
+        if (action == "Edit") { return @tr("Edit") + " (Enter)"; }
+        if (action == "Move up") { return @tr("Move up") + (Toolbar.mac ? " (Option+Up)" : " (Alt+Up)"); }
+        if (action == "Move down") { return @tr("Move down") + (Toolbar.mac ? " (Option+Down)" : " (Alt+Down)"); }
+        if (action == "First rules page") { return @tr("First page"); }
+        if (action == "Previous rules page") { return @tr("Previous page"); }
+        if (action == "Next rules page") { return @tr("Next page"); }
+        if (action == "Last rules page") { return @tr("Last page"); }
+        if (action == "Clear rule selection") { return @tr("Clear selection") + " (Esc)"; }
+        return Toolbar.lookup(action).hint;
+    }
+    public pure function rule-filter-label(filter: string) -> string {
+        if (filter == "Enabled") { return @tr("Enabled"); }
+        if (filter == "Disabled") { return @tr("Disabled"); }
+        if (filter == "With problems") { return @tr("With problems"); }
+        return @tr("All");
+    }
+    public pure function rule-sort-label(sort: string) -> string {
+        if (sort == "Name") { return @tr("Name"); }
+        if (sort == "Enabled state") { return @tr("Enabled first"); }
+        return @tr("Run order");
+    }
     pure function tr-action(id: string) -> string {
         if (id == "Mail") { return @tr("Mail"); }
         if (id == "Calendar") { return @tr("Calendar"); }
@@ -2004,8 +2170,24 @@ export component Desktop inherits Window {
             }
             return accept;
         }
+        // Ctrl+A picks every rule listed (all pages); Ctrl+Page Up and Page
+        // Down turn the page; Esc lets go of the rules picked together.
+        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
+            if e.text == "a" || e.text == "A" { root.cmd("Select all rules"); return accept; }
+            if e.text == Key.PageUp { root.cmd("Previous rules page"); return accept; }
+            if e.text == Key.PageDown { root.cmd("Next rules page"); return accept; }
+        }
+        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.rule-marked > 1 && e.text == Key.Escape {
+            root.cmd("Clear rule selection"); return accept;
+        }
+        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.picked >= 0 && root.picked < root.rows.length
+            && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
+            if e.text == Key.Return { Modal.opener = ""; Modal.pending-restore = ""; root.open-rule(root.picked); return accept; }
+            if e.text == " " && root.rows[root.picked].rule-source { root.rule-group(root.picked, "toggle"); return accept; }
+            if e.text == Key.LeftArrow { root.rule-group(root.picked, Dir.rtl ? "expand" : "collapse"); return accept; }
+            if e.text == Key.RightArrow { root.rule-group(root.picked, Dir.rtl ? "collapse" : "expand"); return accept; }
+        }
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
-            if e.text == Key.Return { Modal.opener = ""; Modal.pending-restore = ""; root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
             if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
             if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
         }
@@ -2470,19 +2652,22 @@ export component Desktop inherits Window {
                             }
                         }
                         VerticalLayout { alignment:start;
-                            for r[i] in root.rows: mailrow := Rectangle { height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
-                                if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
+                            // Rules lists only its sources here (Bareed rules and each
+                            // account's server rules); their rules fill the pane beside.
+                            for r[j] in root.mode == "Rules" ? root.rule-sources : root.rows: mailrow := Rectangle {
+                                // The row's place in `rows`: a source's own row there in Rules.
+                                property <int> i: root.mode == "Rules" ? r.rule-group : j;
+                                property <bool> is-picked: root.mode == "Rules" ? mailrow.i == root.rule-pick-source : mailrow.i == root.picked;
+                                height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: mailrow.is-picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                if mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 rh := TouchArea {
                                     mouse-cursor: pointer;
                                     pointer-event(e) => {
                                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                                            root.show-row-menu(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                        }
-                                        if (root.mode == "Rules" && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                            root.drag-rule(i, round((self.mouse-y - self.pressed-y) / 60px));
+                                            root.show-row-menu(mailrow.i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                         }
                                     }
-                                    clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
+                                    clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
                                 }
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
@@ -2525,24 +2710,31 @@ export component Desktop inherits Window {
                                             }
                                             if root.mode == "Mail": VerifiedBadge {
                                                 shown: r.verified;
-                                                focused: shortcuts.has-focus && i == root.picked && root.kb-nav && !root.modal-open;
+                                                focused: shortcuts.has-focus && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
                                                 badge-kind: 1;
                                                 x: parent.width - self.width;
                                                 y: parent.height - self.height;
                                                 org: r.verified-org;
                                                 badge-size: r.child ? 12px : 14px;
-                                                ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
-                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
-                                                context(x, y) => { root.show-row-menu(i, x, y); }
+                                                ring-color: mailrow.i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
+                                                context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                             }
                                         }
                                     }
                                     VerticalLayout { spacing:2px; horizontal-stretch:1;
                                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
-                                            if r.count > 1: Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
+                                            if r.count > 1 && root.mode != "Rules": Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
+                                            if root.mode == "Rules" && r.rule-source && r.rule-count > 0: Action { width: 20px; height: 20px; chevron: true;
+                                                icon: r.rule-collapsed ? (Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg")) : @image-url("icons/chevron-down.svg");
+                                                hint: r.rule-collapsed ? @tr("Expand {}", r.title) : @tr("Collapse {}", r.title);
+                                                accessible-expandable: true; accessible-expanded: !r.rule-collapsed;
+                                                trigger => { root.kb-nav = false; shortcuts.focus(); root.rule-group(mailrow.i, "toggle"); } }
+                                            if root.mode == "Rules" && r.rule-source && r.rule-state != "": StateIcon { kind: r.rule-state; tip: r.subtitle;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); } }
                                             if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
                                             Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
-                                            if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
+                                            if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                             }
                                             if root.mode == "Mail" && root.account-names.length > 1: Rectangle {
@@ -2550,7 +2742,7 @@ export component Desktop inherits Window {
                                             }
                                             Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
                                         }
-                                        if !r.child: Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : Colors.body;font-size:12px;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
+                                        if !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : Colors.body;font-size:12px;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                         if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                             for c in r.chips: Rectangle {
@@ -2601,15 +2793,15 @@ export component Desktop inherits Window {
                                             }
                                             if root.mode == "Mail": VerifiedBadge {
                                                 shown: r.verified;
-                                                focused: shortcuts.has-focus && i == root.picked && root.kb-nav && !root.modal-open;
+                                                focused: shortcuts.has-focus && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
                                                 badge-kind: 1;
                                                 x: 0px;
                                                 y: parent.height - self.height;
                                                 org: r.verified-org;
                                                 badge-size: r.child ? 12px : 14px;
-                                                ring-color: i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
-                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
-                                                context(x, y) => { root.show-row-menu(i, x, y); }
+                                                ring-color: mailrow.i == root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
+                                                context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                             }
                                         }
                                     }
@@ -2631,7 +2823,7 @@ export component Desktop inherits Window {
                                     if (!root.modal-open) {
                                         root.kb-nav = false;
                                         shortcuts.focus();
-                                        root.select-row(i);
+                                        root.select-row(mailrow.i);
                                     }
                                 }
                             }
@@ -3186,7 +3378,10 @@ export component Desktop inherits Window {
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center;
                             padding-left:8px; padding-right:8px; padding-top:5px; padding-bottom:5px; spacing:6px;
                             for action in root.tools: Action {
-                                focus-id: action; text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint;
+                                property <bool> iconic: root.mode == "Rules" && action != "New" && root.rule-icon(action).width > 0;
+                                focus-id: action; text: self.iconic ? "" : root.tr-action(action); show-tip: true;
+                                icon: self.iconic ? root.rule-icon(action) : root.no-image;
+                                hint: root.mode == "Rules" ? root.rule-tip(action) : Toolbar.lookup(action).hint;
                                 primary: action == "New" || action == "Add account" || action == "Reconnect";
                                 trigger=>{root.cmd(action);} }
                         }
@@ -3207,6 +3402,168 @@ export component Desktop inherits Window {
                             }
                         }
                     }
+                    // Rules: every rule of the source picked beside, in the order
+                    // they run, each with its on/off box, what it does and its
+                    // state. The rule picked (or the source) shows in full below.
+                    if root.mode == "Rules" && root.rule-pick-source >= 0 && (root.rule-pick-count > 0 || root.search != ""): Rectangle {
+                        vertical-stretch: 0;
+                        // Caption; then the list's controls, a page of rules (or "no
+                        // matching rules") and the pager.
+                        height: root.rule-pick-collapsed ? 35px
+                            : 35px + 40px + (root.rule-rows.length == 0 ? 54px
+                                : min(root.rule-rows.length * 54px, max(160px, (root.height - 180px) * 0.55)))
+                            + (root.rule-shown > 0 ? 38px : 0px);
+                        background: Colors.list;
+                        VerticalLayout {
+                            Rectangle { height: 35px;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
+                                    padding-left: 14px; padding-right: 14px; spacing: 8px;
+                                    if root.rule-pick-count > 0: Action { width: 24px; height: 24px; chevron: true;
+                                        icon: root.rule-pick-collapsed ? (Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg")) : @image-url("icons/chevron-down.svg");
+                                        hint: root.rule-pick-collapsed ? @tr("Expand {}", root.rows[root.rule-pick-source].title) : @tr("Collapse {}", root.rows[root.rule-pick-source].title);
+                                        accessible-expandable: true; accessible-expanded: !root.rule-pick-collapsed;
+                                        trigger => { root.kb-nav = false; shortcuts.focus(); root.rule-group(root.rule-pick-source, "toggle"); } }
+                                    StateIcon { kind: root.rows[root.rule-pick-source].rule-state; tip: root.rows[root.rule-pick-source].subtitle; }
+                                    Label { text: root.rows[root.rule-pick-source].title; font-weight: 600; horizontal-stretch: 1; }
+                                    if root.rows[root.rule-pick-source].meta != "": Rectangle { width: rules-total.preferred-width + 16px; height: 20px; border-radius: 10px; background: Colors.chip;
+                                        rules-total := Text { text: root.rows[root.rule-pick-source].meta; font-size: 11px; font-weight: 600; color: Colors.chip-ink;
+                                            horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; background: Colors.edge; }
+                            }
+                            // What the list shows: which rules, in what order, how many a page.
+                            if !root.rule-pick-collapsed: Rectangle { height: 40px;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center;
+                                    padding-left: 14px; padding-right: 14px; spacing: 8px;
+                                    // A filter or order other than the usual shows as picked.
+                                    Action { focus-id: "Rules filter"; enabled: !Modal.open; height: 30px; width: 34px;
+                                        icon: @image-url("icons/filter.svg"); selected: root.rule-filter != "All";
+                                        hint: @tr("Show rules: {}", root.rule-filter-label(root.rule-filter));
+                                        trigger => {
+                                            root.open-menu("Rules filter", root.menu-start(self.absolute-position.x, self.width));
+                                            root.menu-top = self.absolute-position.y + self.height + 4px;
+                                        } }
+                                    Action { focus-id: "Rules sort"; enabled: !Modal.open; height: 30px; width: 34px;
+                                        icon: @image-url("icons/sort.svg"); selected: root.rule-sort != "Run order";
+                                        hint: @tr("Sort rules: {}", root.rule-sort-label(root.rule-sort));
+                                        trigger => {
+                                            root.open-menu("Rules sort", root.menu-start(self.absolute-position.x, self.width));
+                                            root.menu-top = self.absolute-position.y + self.height + 4px;
+                                        } }
+                                    Label { text: @tr("Per page"); color: Colors.muted; font-size: 12px; }
+                                    ComboBox {
+                                        enabled: !Modal.open; width: 80px; height: 30px;
+                                        model: ["50", "100", "250"];
+                                        property <string> shown-value: root.rule-page-size;
+                                        current-value: self.shown-value;
+                                        changed shown-value => { self.current-value = self.shown-value; }
+                                        accessible-label: @tr("Rules per page");
+                                        selected(v) => { root.cmd("Rules page size:" + v); }
+                                    }
+                                    if root.rule-marked > 1: Rectangle { width: marked-count.preferred-width + 16px; height: 22px; border-radius: 11px; background: Colors.chip;
+                                        marked-count := Text { text: @tr("{} selected", root.rule-marked); font-size: 11.5px; font-weight: 600; color: Colors.chip-ink;
+                                            horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    if root.rule-marked > 1: Action { icon: @image-url("icons/clear.svg"); width: 30px; height: 28px;
+                                        hint: root.rule-tip("Clear rule selection"); trigger => { root.cmd("Clear rule selection"); } }
+                                }
+                            }
+                            if root.rule-rows.length == 0 && !root.rule-pick-collapsed: Rectangle { height: 54px;
+                                Label { x: 14px; width: parent.width - 28px; text: @tr("No matching rules"); color: Colors.muted; }
+                            }
+                            // Only the rows in view are made, so a thousand rules scroll smoothly.
+                            if root.rule-rows.length > 0 && !root.rule-pick-collapsed: rules-list := ListView { vertical-stretch: 1;
+                                // Keeps the rule picked (moved to with the keyboard, or moved
+                                // up or down) in view.
+                                property <int> at: root.rule-picked;
+                                changed at => {
+                                    if (self.at >= 0) {
+                                        if (self.at * 54px < -self.content-y) {
+                                            self.content-y = -self.at * 54px;
+                                        } else if ((self.at + 1) * 54px > -self.content-y + self.visible-height) {
+                                            self.content-y = min(0px, -((self.at + 1) * 54px - self.visible-height));
+                                        }
+                                    }
+                                }
+                                for r in root.rule-rows: rule-row := Rectangle {
+                                    height: 54px;
+                                    background: r.index == root.picked ? Colors.paper : r.marked ? Colors.chip.transparentize(Colors.dark ? 0.35 : 0.2) : rule-hit.has-hover ? Colors.hover : Colors.list;
+                                    if r.marked && r.index != root.picked: Rectangle { width: 3px; x: Dir.rtl ? parent.width - self.width : 0px; background: Colors.accent.transparentize(0.5); }
+                                    if r.index == root.picked: Rectangle { width: 3px; x: Dir.rtl ? parent.width - self.width : 0px; background: Colors.accent; }
+                                    rule-hit := TouchArea {
+                                        mouse-cursor: pointer;
+                                        property <bool> ctrl;
+                                        property <bool> shift;
+                                        pointer-event(e) => {
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                self.ctrl = e.modifiers.control || e.modifiers.meta;
+                                                self.shift = e.modifiers.shift;
+                                            }
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                                root.show-row-menu(r.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                                root.drag-rule(r.index, round((self.mouse-y - self.pressed-y) / 54px));
+                                            }
+                                        }
+                                        clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, self.ctrl, self.shift); }
+                                        double-clicked => { root.kb-nav = false; shortcuts.focus(); Modal.opener = ""; Modal.pending-restore = ""; root.open-rule(r.index); }
+                                    }
+                                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
+                                        padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                        // Where the rule runs in the order.
+                                        Label { width: 34px; text: r.order; font-size: 12px; color: Colors.muted; horizontal-alignment: center; accessible-role: none; }
+                                        Rectangle { width: 20px; height: 20px;
+                                            // On or off, as an icon; clicking it turns the rule the other way.
+                                            if r.switch >= 0: StateButton { size: 20px;
+                                                kind: r.switch == 1 ? "on" : "off";
+                                                tip: r.switch == 1 ? @tr("Enabled — click to turn off") : @tr("Disabled — click to turn on");
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); if (!root.modal-open) { root.toggle-rule-row(r.index); } } }
+                                            // Always on (a Gmail filter), or a script that is or isn't the active one.
+                                            if r.switch < 0 && (r.kind == "on" || r.kind == "off"): StateIcon { size: 20px;
+                                                kind: r.kind; tip: r.status;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); } }
+                                        }
+                                        VerticalLayout { horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Label { text: r.title; font-weight: 600; color: r.switch == 0 ? Colors.muted : Colors.ink; accessible-role: none; }
+                                            if r.summary != "": Label { text: r.summary; font-size: 12px; color: Colors.muted; accessible-role: none; }
+                                        }
+                                        if r.kind != "on" && r.kind != "off": StateIcon {
+                                            kind: r.kind; tip: r.status;
+                                            clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; y: parent.height - 1px; background: Colors.edge; }
+                                    accessible-role: button;
+                                    accessible-label: r.title + ", " + r.status + (r.summary != "" ? ", " + r.summary : "") + (r.marked ? ", " + @tr("Selected") : "");
+                                    accessible-action-default => {
+                                        if (!root.modal-open) {
+                                            root.kb-nav = false;
+                                            shortcuts.focus();
+                                            root.select-row(r.index);
+                                        }
+                                    }
+                                }
+                            }
+                            // The pager: first, previous, where the page is, next, last.
+                            if !root.rule-pick-collapsed && root.rule-shown > 0: Rectangle { height: 38px;
+                                Rectangle { height: 1px; y: 0px; background: Colors.edge; }
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; spacing: 6px;
+                                    Action { icon: Dir.rtl ? @image-url("icons/last.svg") : @image-url("icons/first.svg"); hint: root.rule-tip("First rules page");
+                                        width: 30px; height: 28px; enabled: root.rule-page > 0 && !Modal.open; trigger => { root.cmd("First rules page"); } }
+                                    Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); hint: root.rule-tip("Previous rules page");
+                                        width: 30px; height: 28px; enabled: root.rule-page > 0 && !Modal.open; trigger => { root.cmd("Previous rules page"); } }
+                                    Label { text: root.rule-page-text; color: Colors.body; font-size: 12px; horizontal-alignment: center; min-width: 170px; }
+                                    Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); hint: root.rule-tip("Next rules page");
+                                        width: 30px; height: 28px; enabled: root.rule-page + 1 < root.rule-pages && !Modal.open; trigger => { root.cmd("Next rules page"); } }
+                                    Action { icon: Dir.rtl ? @image-url("icons/first.svg") : @image-url("icons/last.svg"); hint: root.rule-tip("Last rules page");
+                                        width: 30px; height: 28px; enabled: root.rule-page + 1 < root.rule-pages && !Modal.open; trigger => { root.cmd("Last rules page"); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.mode == "Rules" && root.rule-pick-source >= 0 && (root.rule-pick-count > 0 || root.search != ""): Rectangle { height: 1px; vertical-stretch: 0; background: Colors.edge; }
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
                         property <int> shift-tick: root.mail-shift-tick;
                         // The message was laid out again and what is read moved in it: the pane
@@ -3421,9 +3778,14 @@ export component Desktop inherits Window {
                                         reader-head := Rectangle {
                                             property <bool> has-menu: root.mode == "Mail" && root.tools.length > 0 && root.tools[0] != "Compose";
                                             height: self.has-menu ? 32px : 20px;
+                                            property <length> state-room: root.mode == "Rules" && root.rule-detail-state != "" ? 24px : 0px;
+                                            if reader-head.state-room > 0: StateIcon {
+                                                x: root.rtl ? parent.width - self.width : 0px; y: (parent.height - self.height) / 2;
+                                                kind: root.rule-detail-state; tip: root.sender; size: 18px;
+                                            }
                                             Label {
-                                                x: root.rtl && parent.has-menu ? 38px : 0px;
-                                                width: parent.width - (parent.has-menu ? 38px : 0px);
+                                                x: (root.rtl && parent.has-menu ? 38px : 0px) + (root.rtl ? 0px : reader-head.state-room);
+                                                width: parent.width - (parent.has-menu ? 38px : 0px) - reader-head.state-room;
                                                 horizontal-alignment: root.rtl ? right : left;
                                                 text: root.sender;
                                                 property <bool> description: root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts");
@@ -3809,6 +4171,30 @@ export component Desktop inherits Window {
                                     if block.doc == 0 && block.failed: Label {
                                         text:block.label == "" ? @tr("Image unavailable") : block.label;
                                         color:Colors.muted; font-size:11px; horizontal-alignment:center;
+                                    }
+                                }
+                            }
+                            // A rule: when it runs, and what it does.
+                            if root.mode == "Rules" && (root.rule-when.length > 0 || root.rule-do.length > 0): VerticalLayout { spacing: 6px;
+                                padding-top: 6px;
+                                if root.rule-when.length > 0: VerticalLayout { spacing: 4px; padding-bottom: 8px;
+                                    Label { text: @tr("When"); font-weight: 600; font-size: 13px; color: Colors.muted;
+                                        horizontal-alignment: root.rtl ? right : left; }
+                                    for item in root.rule-when: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: start; spacing: 8px;
+                                        Rectangle { width: 6px; height: 20px;
+                                            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Colors.accent; } }
+                                        Text { text: item; color: Colors.body; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1;
+                                            horizontal-alignment: root.rtl ? right : left; }
+                                    }
+                                }
+                                if root.rule-do.length > 0: VerticalLayout { spacing: 4px; padding-bottom: 8px;
+                                    Label { text: @tr("Do"); font-weight: 600; font-size: 13px; color: Colors.muted;
+                                        horizontal-alignment: root.rtl ? right : left; }
+                                    for item in root.rule-do: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: start; spacing: 8px;
+                                        Rectangle { width: 6px; height: 20px;
+                                            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Colors.accent; } }
+                                        Text { text: item; color: Colors.body; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1;
+                                            horizontal-alignment: root.rtl ? right : left; }
                                     }
                                 }
                             }
