@@ -964,6 +964,8 @@ pub struct Store {
     bimi_stamp_seq: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
+    /// The background parts using this store, named when an update waits for them.
+    pub holders: crate::holders::Holders,
     /// Holds this store's share of the process-wide RocksDB open-file budget
     /// (dropped last, after `db` closes all SST handles).
     _fd_lease: FdLease<'static>,
@@ -1576,6 +1578,7 @@ impl Store {
             bimi_sender_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
             bimi_stamp_seq: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
+            holders: Default::default(),
             _fd_lease: fd_lease,
         };
         // Retire only the built-in account. Keep any user-created drafts and
@@ -1653,6 +1656,7 @@ impl Store {
                 bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
+                holders,
                 _fd_lease,
             } = store;
             drop(db);
@@ -1721,6 +1725,7 @@ impl Store {
                 bimi_sender_stamps,
                 bimi_stamp_seq,
                 contact_index_ready,
+                holders,
                 _fd_lease,
             };
         }

@@ -10,6 +10,7 @@ mod categories;
 mod compose;
 mod focused;
 mod hijri;
+mod holders;
 mod i18n;
 #[cfg(test)]
 mod i18n_tests;
@@ -742,6 +743,7 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
             };
             let (account, _, attempts) = pending.remove(index).unwrap();
             let Some(store) = store.upgrade() else { break };
+            let _hold = store.holders.hold(holders::Holder::CategoryRename);
             let _pending = Pending::new();
             if updating() {
                 pending.push_back((account,Instant::now()+Duration::from_secs(1),attempts));
@@ -879,6 +881,11 @@ fn workers(
             let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
             let Ok(mut work) = work else { break };
             let Some(store) = store.upgrade() else { break };
+            let _hold = store.holders.hold(match work.request["op"].as_str() {
+                Some("sync") => holders::Holder::AccountSync,
+                Some("server-rules" | "rule-check") => holders::Holder::ServerRules,
+                _ => holders::Holder::BackgroundTask,
+            });
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
             let auto_read_id = (op == "mail" && work.request["automatic"] == true)
@@ -1996,8 +2003,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     for attempt in 1..=4 {
                         if cancelled() { return; }
                         let Some(db) = indexer.upgrade() else { return };
+                        let hold = db.holders.hold(holders::Holder::SearchIndex);
                         let result = db.complete_focused_tag_migration();
-                        drop(db);
+                        drop((db, hold));
                         match result {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
@@ -2016,8 +2024,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             return;
                         }
                         let Some(db) = indexer.upgrade() else { return };
+                        let hold = db.holders.hold(holders::Holder::SearchIndex);
                         let result = db.migrate_pending_purge_briefs(&cancelled);
-                        drop(db);
+                        drop((db, hold));
                         match result {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
@@ -2036,9 +2045,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             break;
                         }
                         let Some(db) = indexer.upgrade() else { return };
+                        let hold = db.holders.hold(holders::Holder::SearchIndex);
                         let result = db.index_conversations().and_then(|_| db.index_search(&cancelled));
                         let ready = db.search_v2_ready();
-                        drop(db);
+                        drop((db, hold));
                         match result {
                             Ok(_) if ready => break,
                             Ok(_) if attempt < 4 => {
@@ -2077,10 +2087,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             return;
                         }
                         let Some(db) = indexer.upgrade() else { return };
+                        let hold = db.holders.hold(holders::Holder::SearchIndex);
                         let result = db
                             .index_focused()
                             .and_then(|_| db.index_brief_policy(&cancelled));
-                        drop(db);
+                        drop((db, hold));
                         match result {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
@@ -2104,6 +2115,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     loop {
                         let next = theme_rx.recv_timeout(Duration::from_secs(3));
                         let Some(settings_store) = settings_store.upgrade() else { break };
+                        let _hold = settings_store.holders.hold(holders::Holder::Settings);
                         match next {
                             Ok((mode, _pending)) => {
                                 // Settings writes stay off the UI thread; prefixed keys name specific settings.
@@ -2193,7 +2205,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let courier = reminders::Courier::new(tray::notify);
                 #[cfg(unix)]
                 let courier = reminders::Courier::new(unix::notify);
+                let reminder_hold = store.holders.hold(holders::Holder::Reminders);
                 let clock = reminders::spawn(store.clone(), move |title, text| {
+                    let _ = &reminder_hold;
                     // Runs on the reminder thread. The window shows the reminder
                     // first, even over an open editor, whatever the system
                     // notification does; with no tray icon or notification
@@ -3522,10 +3536,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     }
     let ran = slint::run_event_loop();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
-    // Stop the reminder clock before the window and tray go away.
-    if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
-        clock.stop();
-    }
+    // Stop the reminder clock and the other background parts before the
+    // window and tray go away.
+    drop(stop_background());
     ran?;
     Ok(())
 }
@@ -3604,6 +3617,32 @@ thread_local! {
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
     static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
+}
+/// Stops every background part that keeps the mailbox open, and lets go of
+/// the window's own handles on it. An update calls this before it waits for
+/// the mailbox to close, and Bareed calls it when it quits. Returns the
+/// window's handle on the mailbox, if it had one.
+///
+/// What each part does once stopped: the reminder clock ends at once; the
+/// recipient suggestions worker ends after the lookup it is running; dropping
+/// the workspace stops the avatar loader, sender logos and the message reader,
+/// which end after their current lookup; account sync and other jobs already
+/// running give up at their next check of `updating()`, and no new background
+/// job is accepted.
+fn stop_background() -> Option<Arc<store::Store>> {
+    if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
+        clock.stop();
+    }
+    let autocomplete = AUTOCOMPLETE.with(|c| c.borrow_mut().take());
+    drop(autocomplete);
+    let workspace = STATE.with(|s| s.borrow_mut().take());
+    drop(workspace);
+    let queues = QUEUES.with(|q| q.borrow_mut().take());
+    drop(queues);
+    if let Some((timer, _)) = RULE_CHECKER.with(|c| c.borrow_mut().take()) {
+        timer.stop();
+    }
+    DB.with(|d| d.borrow_mut().take())
 }
 fn install_diagnostics() {
     std::panic::set_hook(Box::new(|_| {

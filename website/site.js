@@ -1,5 +1,65 @@
 // Bareed website behaviour, shared by every language. Text comes from the page.
 (function () {
+  // Icons with tooltips (owner rule). An icon-only control or state icon carries
+  // data-tip and an aria-label in the page's language; its role="tooltip" text is the
+  // same words (plus data-shortcut). The tooltip shows on hover and on keyboard focus,
+  // hides on leave, blur, scroll and Escape, and lives in one body-level layer.
+  const tipLayer = document.createElement('div');
+  tipLayer.className = 'tip-layer';
+  document.body.appendChild(tipLayer);
+  let tipCount = 0;
+  function refreshTip(el) {
+    let tip = el.tipEl;
+    if (!tip) {
+      tip = document.createElement('span');
+      tip.className = 'tip';
+      tip.setAttribute('role', 'tooltip');
+      tip.id = 'tip-' + ++tipCount;
+      tip.innerHTML = '<span class="tip-text"></span>';
+      if (el.dataset.shortcut) {
+        const kbd = document.createElement('kbd');
+        kbd.className = 'tip-kbd';
+        kbd.textContent = el.dataset.shortcut;
+        tip.appendChild(kbd);
+      }
+      const lang = el.closest('[lang]');
+      if (lang) tip.lang = lang.lang;
+      tipLayer.appendChild(tip);
+      el.tipEl = tip;
+      el.setAttribute('aria-describedby', tip.id);
+    }
+    tip.firstChild.textContent = el.getAttribute('aria-label') || '';
+  }
+  document.querySelectorAll('[data-tip]').forEach(refreshTip);
+  function hideTips() {
+    tipLayer.querySelectorAll('.tip.open').forEach(t => t.classList.remove('open'));
+  }
+  function showTip(el) {
+    const tip = el.tipEl;
+    if (!tip) return;
+    hideTips();
+    tip.classList.add('open');
+    const r = (el.querySelector('.tip-at') || el).getBoundingClientRect();
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    const left = Math.min(Math.max(4, r.left + r.width / 2 - w / 2), Math.max(4, innerWidth - w - 4));
+    const below = r.bottom + 6;
+    tip.style.left = left + 'px';
+    tip.style.top = (below + h > innerHeight - 4 ? Math.max(4, r.top - 6 - h) : below) + 'px';
+  }
+  const tipAnchor = node => (node instanceof Element ? node.closest('[data-tip]') : null);
+  addEventListener('pointerover', e => { const a = tipAnchor(e.target); if (a) showTip(a); });
+  addEventListener('pointerout', e => {
+    const from = tipAnchor(e.target);
+    if (from && from !== tipAnchor(e.relatedTarget)) hideTips();
+  });
+  addEventListener('focusin', e => {
+    const a = tipAnchor(e.target);
+    if (a && a.matches(':focus-visible')) showTip(a); else hideTips();
+  });
+  addEventListener('focusout', hideTips);
+  addEventListener('scroll', hideTips, {passive: true});
+  addEventListener('keydown', e => { if (e.key === 'Escape') hideTips(); });
+
   const pattern = document.getElementById('pattern');
   const example = document.getElementById('example');
   // Use bounded wildcard matching so entered patterns never become regular expressions.
@@ -44,7 +104,7 @@
       tabs.forEach(item => item.setAttribute('aria-pressed', String(tab === item)));
       const image = spotlight.querySelector('img');
       image.src = tab.dataset.shot;
-      image.alt = tab.dataset.alt || tab.textContent;
+      image.alt = tab.dataset.alt || tab.getAttribute('aria-label');
       spotlight.setAttribute('aria-label', (spotlight.dataset.enlarge || 'Enlarge {}').replace('{}', image.alt));
       if (spotlight.getBoundingClientRect().top < 0) spotlight.scrollIntoView({block: 'center'});
     };
@@ -61,7 +121,9 @@
       img.alt = light ? d.lightAlt : d.darkAlt;
       themeSwitch.setAttribute('aria-pressed', String(light));
       themeSwitch.setAttribute('aria-label', light ? d.toDarkLabel : d.toLightLabel);
-      themeSwitch.querySelector('span').textContent = light ? d.toDark : d.toLight;
+      themeSwitch.querySelector('.ts-sun').hidden = light;
+      themeSwitch.querySelector('.ts-moon').hidden = !light;
+      refreshTip(themeSwitch);
     };
   }
 

@@ -173,6 +173,7 @@ impl Reader {
             let (requests, current, store, ui) =
                 (latest.clone(), generations.clone(), store.clone(), ui.clone());
             threads.push(std::thread::spawn(move || {
+                let _hold = store.holders.hold(crate::holders::Holder::MailReader);
                 while rx.recv().is_ok() {
                     let job = requests.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let Some((generation, request)) = job else { continue };

@@ -898,3 +898,91 @@
 .footer-left{gap:8px 16px}
 .footer-left>span{flex-basis:100%}
 }
+
+  /* Icons with tooltips (owner rule) */
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 8px;
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .icon-btn svg,
+  .state-icon svg {
+    width: 17px;
+    height: 17px;
+    display: block;
+  }
+
+  .state-icon {
+    display: inline-grid;
+    place-items: center;
+    cursor: default;
+  }
+
+  .tip {
+    position: fixed;
+    left: 0;
+    top: 0;
+    z-index: 1000;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 300px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    background: var(--tip-bg, #23272f);
+    border: 1px solid var(--tip-border, rgba(255, 255, 255, 0.14));
+    color: var(--tip-ink, #f5f7fa);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    pointer-events: none;
+    visibility: hidden;
+    opacity: 0;
+    transition: opacity 120ms ease, visibility 0s linear 120ms;
+  }
+
+  .tip.open {
+    visibility: visible;
+    opacity: 1;
+    transition: opacity 120ms ease 250ms, visibility 0s linear 0s;
+  }
+
+  .tip-kbd {
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--tip-border, rgba(255, 255, 255, 0.14));
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  html[data-theme="light"] .tip {
+    --tip-bg: #ffffff;
+    --tip-border: rgba(17, 24, 39, 0.14);
+    --tip-ink: #111827;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tip, .tip.open { transition: none; }
+  }
+
+.icon-link {display:inline-grid;place-items:center;width:36px;padding:0}
+.icon-link svg {width:17px;height:17px}
+.release-state {color:var(--lavender-light)}
+.release-state svg {width:15px;height:15px}
+.status-pill-btn.state-icon {padding:6px 8px}
+.status-pill-btn.state-icon svg {width:15px;height:15px}
+.status-pill-btn.state-stable {color:var(--lavender-light)}
+.status-pill-btn.state-beta {color:var(--ink-body)}
+.tour button.icon-tab {padding:10px 12px;line-height:0}
+.tour button.icon-tab svg {width:20px;height:20px}
+.theme-switch .nav-pill.tip-at {padding:8px 10px;line-height:0}
+.theme-switch .nav-pill.tip-at svg {width:18px;height:18px}
+#viewer button svg {width:18px;height:18px;display:block;margin:auto}
