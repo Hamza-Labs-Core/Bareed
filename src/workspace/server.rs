@@ -461,6 +461,7 @@ impl Workspace {
         ui.set_subject_rtl(crate::i18n::is_rtl());
         ui.set_sender(row.subtitle.as_str().into());
         ui.set_body_rtl(crate::i18n::is_rtl());
+        super::rules_view::show_rule_parts(ui, &row.rule_state, vec![], vec![]);
         if row.folder.is_empty() {
             ui.set_body(
                 tr(
@@ -537,7 +538,15 @@ impl Workspace {
                     tools.extend(["Move up", "Move down"])
                 }
                 tools.push("Delete");
-                ui.set_body(editor::summary(&r, &account, &data["capabilities"], ui).into());
+                // When it runs and what it does, as two lists; a Sieve
+                // script as written.
+                match editor::when_do(&r, &account, &data["capabilities"], ui) {
+                    Some((when, then)) => {
+                        ui.set_body("".into());
+                        super::rules_view::show_rule_parts(ui, &self.entries[i].rule_state, when, then);
+                    }
+                    None => ui.set_body(editor::summary(&r, &account, &data["capabilities"], ui).into()),
+                }
             }
             sync_tools(ui, &tools);
             return Ok(());

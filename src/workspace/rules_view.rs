@@ -63,6 +63,34 @@ fn set_if_changed<T: Clone + PartialEq + 'static>(
     set(ModelRc::new(VecModel::from(rows)));
 }
 
+/// The reading pane's state icon (`kind`, as `Entry::rule_state`) and its
+/// When and Do lists; all empty for anything but a rule.
+pub(super) fn show_rule_parts(ui: &Desktop, kind: &str, when: Vec<String>, then: Vec<String>) {
+    let list = |items: Vec<String>| -> ModelRc<SharedString> {
+        ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>()))
+    };
+    ui.set_rule_detail_state(kind.into());
+    ui.set_rule_when(list(when));
+    ui.set_rule_do(list(then));
+}
+/// A Bareed rule as the reading pane lists it: when it runs, and what it does.
+pub(super) fn local_when_do(v: &Value) -> (Vec<String>, Vec<String>) {
+    let rows = |key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                ["field", "op", "type", "value"].iter().filter_map(|k| row[*k].as_str()).collect::<Vec<_>>().join(" ")
+            })
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    };
+    let mut when = rows("conditions");
+    when.extend(rows("exceptions").into_iter().map(|x| crate::i18n::tr1("Except {}", &x)));
+    (when, rows("actions"))
+}
+
 impl Workspace {
     fn rule_source_of(&self, i: usize) -> Option<usize> {
         self.entries

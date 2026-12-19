@@ -5513,3 +5513,21 @@ msgstr "بانتظار التذكيرات"
 
 msgid "Waiting for settings to save"
 msgstr "بانتظار حفظ الإعدادات"
+
+msgid "Enabled — click to turn off"
+msgstr "مفعّلة — انقر لتعطيلها"
+
+msgid "Disabled — click to turn on"
+msgstr "معطّلة — انقر لتفعيلها"
+
+msgid "When"
+msgstr "عندما"
+
+msgid "Do"
+msgstr "نفّذ"
+
+msgid "Stop processing more rules"
+msgstr "إيقاف معالجة القواعد التالية"
+
+msgid "Except {}"
+msgstr "باستثناء {}"

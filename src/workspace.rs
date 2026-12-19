@@ -5291,6 +5291,7 @@ impl Workspace {
     /// Empties the reading pane: no item, text, conversation, files or
     /// actions on them.
     fn clear_detail(&mut self, ui: &Desktop) {
+        rules_view::show_rule_parts(ui, "", vec![], vec![]);
         self.auto_read_keep = None;
         self.auto_read_pending = None;
         self.retained_detail_replay = None;
@@ -5771,13 +5772,17 @@ impl Workspace {
                     }
                     "Rules" => {
                         title = crate::store::display_rule_name(&v);
-                        body = format_rule(&v);
-                        info = if v["enabled"] == true {
-                            crate::i18n::tr("Enabled")
+                        // The state as an icon with its word; when it runs
+                        // and what it does as two lists.
+                        let on = v["enabled"] == true;
+                        sender = crate::i18n::tr(if on { "Enabled" } else { "Disabled" }).to_string();
+                        let (when, then) = rules_view::local_when_do(&v);
+                        if when.is_empty() && then.is_empty() {
+                            body = format_rule(&v);
+                            rules_view::show_rule_parts(ui, if on { "on" } else { "off" }, vec![], vec![]);
                         } else {
-                            crate::i18n::tr("Disabled")
+                            rules_view::show_rule_parts(ui, if on { "on" } else { "off" }, when, then);
                         }
-                        .into();
                     }
                     _ => {}
                 }
@@ -25823,7 +25828,8 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(rows.row_data(i).unwrap().subtitle.as_str(), crate::i18n::tr_str("Active"));
         v.w.pick(i, &v.ui).unwrap();
         assert!(!v.tools().iter().any(|t| t == "Toggle"), "Gmail filters can't be turned off: {:?}", v.tools());
-        assert!(v.ui.get_body().contains(&crate::i18n::tr_str("Skip the Inbox (Archive it)")));
+        // What the filter does is listed under Do.
+        assert!(v.ui.get_rule_do().iter().any(|d| d == crate::i18n::tr_str("Skip the Inbox (Archive it)")));
         v.command("Edit").unwrap();
         assert!(!v.w.fields.iter().any(|f| f.key == "Rule name"));
         v.w.fields.iter_mut().find(|f| f.value == "shop@x.test").unwrap().value = "store@x.test".into();
@@ -25878,9 +25884,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     fn gmail_filter_summary_names_its_label() {
         let f1 = json!({"id":"f1","criteria":{"from":"shop@x.test"},"action":{"addLabelIds":["Label_1"]}});
         let v = gmail_filter_view(&f1);
-        let body = v.ui.get_body().to_string();
+        let body: Vec<String> = v.ui.get_rule_do().iter().map(|d| d.to_string()).collect();
+        let body = body.join("\n");
         assert!(
-            body.contains(&format!("{}  Receipts", crate::i18n::tr_str("Apply the label"))),
+            body.contains(&format!("{} Receipts", crate::i18n::tr_str("Apply the label"))),
             "{body}"
         );
         assert!(!body.contains("Label_1"), "{body}");
@@ -29155,9 +29162,6 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 if tag != "after" {
                     continue;
                 }
-                // A page in the middle, and several rules picked together.
-                v.w.pick(v.w.entries.iter().position(|e| e.id == "@rules/a/r450").unwrap(), &v.ui).unwrap();
-                v.run(Lane::Detail);
                 let shoot = |v: &View, what: &str| {
                     v.ui.show().unwrap();
                     slint::platform::update_timers_and_animations();
@@ -29172,6 +29176,26 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                     .unwrap();
                     v.ui.hide().unwrap();
                 };
+                // The tooltip a rule's state icon shows when pointed at: put
+                // up where hovering puts it, without moving any pointer.
+                let tip = crate::i18n::tr("Enabled — click to turn off").to_string();
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let icon = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &tip)
+                    .find(|e| e.size().width > 0.0)
+                    .expect("a rule's state icon");
+                let (p, s) = (icon.absolute_position(), icon.size());
+                let tips = v.ui.global::<crate::Tips>();
+                tips.set_center(p.x + s.width / 2.0);
+                tips.set_top(p.y);
+                tips.set_bottom(p.y + s.height);
+                tips.set_message(tip.as_str().into());
+                v.ui.hide().unwrap();
+                shoot(&v, "row-tooltip");
+                v.ui.global::<crate::Tips>().invoke_dismiss();
+                // A page in the middle, and several rules picked together.
+                v.w.pick(v.w.entries.iter().position(|e| e.id == "@rules/a/r450").unwrap(), &v.ui).unwrap();
+                v.run(Lane::Detail);
                 shoot(&v, "middle-page");
                 for (id, shift) in [("@rules/a/r452", true), ("@rules/a/r457", false)] {
                     let i = v.w.entries.iter().position(|e| e.id == id).unwrap();
@@ -29224,7 +29248,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let row = v.ui.get_rows().row_data(fedex).unwrap();
         assert!(!row.rule_source);
         assert_eq!(row.rule_switch, 1);
-        assert_eq!(row.preview.as_str(), "Sender contains CaseReply@fedex.com → Move to folder Shipping, Stop processing rules");
+        assert_eq!(row.preview.as_str(), "Sender contains CaseReply@fedex.com → Move to folder Shipping, Stop processing more rules");
         // Each source says how many rules it lists.
         assert_eq!(v.ui.get_rows().row_data(server).unwrap().rule_count, 10);
         assert_eq!(v.ui.get_rows().row_data(bareed).unwrap().rule_count, 3);
@@ -29769,6 +29793,9 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             for t in ["First rules page", "Previous rules page", "Next rules page", "Last rules page", "Clear rule selection"] {
                 tips.push(v.ui.invoke_rule_tip(t.into()).to_string());
             }
+            // A rule's on/off is an icon button saying its state and what a click does.
+            tips.push(crate::i18n::tr("Enabled — click to turn off").to_string());
+            tips.push(crate::i18n::tr("Disabled — click to turn on").to_string());
             for tip in &tips {
                 assert!(!tip.trim().is_empty(), "{lang:?}: an empty tip");
                 let named = ElementHandle::find_by_accessible_label(&v.ui, tip)
@@ -29782,7 +29809,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             let labelled = |part: &str| all.iter().any(|e| e.accessible_label().is_some_and(|l| l.contains(part)));
             for e in &all {
                 let ty = e.type_name().map(|t| t.to_string()).unwrap_or_default();
-                if ty == "StateIcon" || ty == "Action" {
+                if ty == "StateIcon" || ty == "StateButton" || ty == "Action" {
                     if ty == "StateIcon" {
                         states += 1;
                     }
@@ -29808,6 +29835,47 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 assert!(labelled("عرض القواعد: "), "the filter button is named in Arabic");
             }
             v.ui.hide().unwrap();
+        }
+    }
+    /// The reading pane shows a rule's state as an icon with its word, and
+    /// lists when it runs and what it does, never a raw value.
+    #[test]
+    fn rules_detail_lists_when_and_do_with_its_state_icon() {
+        for (lang, on, off, stop) in [
+            (crate::i18n::Lang::En, "Enabled", "Disabled", "Stop processing more rules"),
+            (crate::i18n::Lang::Ar, "مفعّلة", "معطّلة", "إيقاف معالجة القواعد التالية"),
+        ] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = rules_layout_view();
+            let strings = |m: ModelRc<SharedString>| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            // A server rule.
+            v.w.pick(rule_index(&v, "@rules/a/r0"), &v.ui).unwrap();
+            assert_eq!(v.ui.get_rule_detail_state().as_str(), "on");
+            assert_eq!(v.ui.get_sender().as_str(), on);
+            let (when, then) = (strings(v.ui.get_rule_when()), strings(v.ui.get_rule_do()));
+            assert_eq!(when.len(), 1, "{when:?}");
+            assert!(when[0].contains("CaseReply@fedex.com"), "{when:?}");
+            assert_eq!(then.len(), 2, "{then:?}");
+            assert!(then.contains(&stop.to_string()), "{then:?}");
+            assert!(!when.iter().chain(&then).any(|t| t.to_lowercase().contains("true")), "{when:?} {then:?}");
+            assert!(v.ui.get_body().is_empty(), "the lists replace the text block");
+            // A disabled one.
+            v.w.pick(rule_index(&v, "@rules/a/r4"), &v.ui).unwrap();
+            assert_eq!(v.ui.get_rule_detail_state().as_str(), "off");
+            assert_eq!(v.ui.get_sender().as_str(), off);
+            // A Bareed rule, the same way.
+            let local = v.w.entries.iter().position(|e| e.title == "Flag mail from the school").unwrap();
+            v.w.pick(local, &v.ui).unwrap();
+            v.run(Lane::Detail);
+            assert_eq!(v.ui.get_rule_detail_state().as_str(), "off");
+            assert_eq!(v.ui.get_sender().as_str(), off);
+            let (when, then) = (strings(v.ui.get_rule_when()), strings(v.ui.get_rule_do()));
+            assert!(when.iter().any(|w| w.contains("office@school.example")), "{when:?}");
+            assert!(!then.is_empty());
+            // A source has no lists, and its own state.
+            v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+            assert_eq!(v.ui.get_rule_detail_state().as_str(), "server");
+            assert_eq!(v.ui.get_rule_when().row_count() + v.ui.get_rule_do().row_count(), 0);
         }
     }
 }

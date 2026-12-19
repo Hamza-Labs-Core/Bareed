@@ -304,10 +304,15 @@ component StateIcon inherits Rectangle {
     in property <string> kind;
     in property <string> tip;
     in property <length> size: 16px;
+    // A button too: clicking it changes the state (its tip says how).
+    in property <bool> actionable;
     callback clicked;
     width: root.size; height: root.size;
+    border-radius: 4px;
+    background: root.actionable && hit.has-hover ? Colors.hover : transparent;
     accessible-role: image;
     accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
     property <color> tint: kind == "error" ? Colors.danger
         : kind == "reconnect" || kind == "conflict" || kind == "app-password" ? Colors.warning
         : kind == "on" ? Colors.success
@@ -354,7 +359,13 @@ component StateIcon inherits Rectangle {
             }
         }
     }
-    hit := TouchArea { clicked => { Tips.dismiss(); root.clicked(); } }
+    hit := TouchArea { mouse-cursor: root.actionable ? pointer : default; clicked => { Tips.dismiss(); root.clicked(); } }
+}
+// A state icon that is also a button: clicking it changes the state, and
+// its tip says how.
+component StateButton inherits StateIcon {
+    actionable: true;
+    accessible-role: button;
 }
 component Tooltip inherits Rectangle {
     in property <length> bounds-width; in property <length> bounds-height;
@@ -1160,6 +1171,11 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    // Rules: the state the reading pane's icon draws, and the rule's When
+    // and Do lists.
+    in property <string> rule-detail-state;
+    in property <[string]> rule-when;
+    in property <[string]> rule-do;
     in property <string> sender-initials;
     in property <int> sender-avatar-hue;
     in property <image> sender-logo;
@@ -3499,26 +3515,21 @@ export component Desktop inherits Window {
                                         // Where the rule runs in the order.
                                         Label { width: 34px; text: r.order; font-size: 12px; color: Colors.muted; horizontal-alignment: center; accessible-role: none; }
                                         Rectangle { width: 20px; height: 20px;
-                                            if r.switch >= 0: Rectangle {
-                                                accessible-role: checkbox;
-                                                accessible-checkable: true;
-                                                accessible-checked: r.switch == 1;
-                                                accessible-label: r.title;
-                                                accessible-action-default => { if (!root.modal-open) { root.toggle-rule-row(r.index); } }
-                                                Rectangle { x: 2px; y: 2px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
-                                                    border-color: r.switch == 1 ? Colors.accent : rule-box.has-hover ? Colors.ink : Colors.muted;
-                                                    background: r.switch == 1 ? Colors.accent : transparent;
-                                                    if r.switch == 1: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700;
-                                                        horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
-                                                }
-                                                rule-box := TouchArea { mouse-cursor: pointer; clicked => { root.kb-nav = false; shortcuts.focus(); root.toggle-rule-row(r.index); } }
-                                            }
+                                            // On or off, as an icon; clicking it turns the rule the other way.
+                                            if r.switch >= 0: StateButton { size: 20px;
+                                                kind: r.switch == 1 ? "on" : "off";
+                                                tip: r.switch == 1 ? @tr("Enabled — click to turn off") : @tr("Disabled — click to turn on");
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); if (!root.modal-open) { root.toggle-rule-row(r.index); } } }
+                                            // Always on (a Gmail filter), or a script that is or isn't the active one.
+                                            if r.switch < 0 && (r.kind == "on" || r.kind == "off"): StateIcon { size: 20px;
+                                                kind: r.kind; tip: r.status;
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); } }
                                         }
                                         VerticalLayout { horizontal-stretch: 1; spacing: 2px; alignment: center;
                                             Label { text: r.title; font-weight: 600; color: r.switch == 0 ? Colors.muted : Colors.ink; accessible-role: none; }
                                             if r.summary != "": Label { text: r.summary; font-size: 12px; color: Colors.muted; accessible-role: none; }
                                         }
-                                        if r.switch < 0 || (r.kind != "on" && r.kind != "off"): StateIcon {
+                                        if r.kind != "on" && r.kind != "off": StateIcon {
                                             kind: r.kind; tip: r.status;
                                             clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); }
                                         }
@@ -3767,9 +3778,14 @@ export component Desktop inherits Window {
                                         reader-head := Rectangle {
                                             property <bool> has-menu: root.mode == "Mail" && root.tools.length > 0 && root.tools[0] != "Compose";
                                             height: self.has-menu ? 32px : 20px;
+                                            property <length> state-room: root.mode == "Rules" && root.rule-detail-state != "" ? 24px : 0px;
+                                            if reader-head.state-room > 0: StateIcon {
+                                                x: root.rtl ? parent.width - self.width : 0px; y: (parent.height - self.height) / 2;
+                                                kind: root.rule-detail-state; tip: root.sender; size: 18px;
+                                            }
                                             Label {
-                                                x: root.rtl && parent.has-menu ? 38px : 0px;
-                                                width: parent.width - (parent.has-menu ? 38px : 0px);
+                                                x: (root.rtl && parent.has-menu ? 38px : 0px) + (root.rtl ? 0px : reader-head.state-room);
+                                                width: parent.width - (parent.has-menu ? 38px : 0px) - reader-head.state-room;
                                                 horizontal-alignment: root.rtl ? right : left;
                                                 text: root.sender;
                                                 property <bool> description: root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts");
@@ -4155,6 +4171,30 @@ export component Desktop inherits Window {
                                     if block.doc == 0 && block.failed: Label {
                                         text:block.label == "" ? @tr("Image unavailable") : block.label;
                                         color:Colors.muted; font-size:11px; horizontal-alignment:center;
+                                    }
+                                }
+                            }
+                            // A rule: when it runs, and what it does.
+                            if root.mode == "Rules" && (root.rule-when.length > 0 || root.rule-do.length > 0): VerticalLayout { spacing: 6px;
+                                padding-top: 6px;
+                                if root.rule-when.length > 0: VerticalLayout { spacing: 4px; padding-bottom: 8px;
+                                    Label { text: @tr("When"); font-weight: 600; font-size: 13px; color: Colors.muted;
+                                        horizontal-alignment: root.rtl ? right : left; }
+                                    for item in root.rule-when: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: start; spacing: 8px;
+                                        Rectangle { width: 6px; height: 20px;
+                                            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Colors.accent; } }
+                                        Text { text: item; color: Colors.body; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1;
+                                            horizontal-alignment: root.rtl ? right : left; }
+                                    }
+                                }
+                                if root.rule-do.length > 0: VerticalLayout { spacing: 4px; padding-bottom: 8px;
+                                    Label { text: @tr("Do"); font-weight: 600; font-size: 13px; color: Colors.muted;
+                                        horizontal-alignment: root.rtl ? right : left; }
+                                    for item in root.rule-do: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: start; spacing: 8px;
+                                        Rectangle { width: 6px; height: 20px;
+                                            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Colors.accent; } }
+                                        Text { text: item; color: Colors.body; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1;
+                                            horizontal-alignment: root.rtl ? right : left; }
                                     }
                                 }
                             }
