@@ -5318,3 +5318,36 @@ msgstr "التصنيفات المزالة"
 
 msgid "Unsupported request."
 msgstr "طلب غير مدعوم."
+
+msgid "Waiting for account sync"
+msgstr "بانتظار مزامنة الحساب"
+
+msgid "Waiting for server rules"
+msgstr "بانتظار قواعد الخادم"
+
+msgid "Waiting for a category rename"
+msgstr "بانتظار إعادة تسمية فئة"
+
+msgid "Waiting for a background task"
+msgstr "بانتظار مهمة في الخلفية"
+
+msgid "Waiting for the avatar loader"
+msgstr "بانتظار تحميل صور جهات الاتصال"
+
+msgid "Waiting for recipient suggestions"
+msgstr "بانتظار اقتراحات المستلمين"
+
+msgid "Waiting for sender logos"
+msgstr "بانتظار شعارات المرسِلين"
+
+msgid "Waiting for the message reader"
+msgstr "بانتظار قارئ الرسائل"
+
+msgid "Waiting for search indexing"
+msgstr "بانتظار فهرسة البحث"
+
+msgid "Waiting for reminders"
+msgstr "بانتظار التذكيرات"
+
+msgid "Waiting for settings to save"
+msgstr "بانتظار حفظ الإعدادات"

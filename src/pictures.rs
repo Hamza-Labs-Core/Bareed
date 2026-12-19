@@ -5371,6 +5371,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
                 tightened,
                 held,
             } = job;
+            let _hold = store.holders.hold(crate::holders::Holder::MailReader);
             if epoch.load(Ordering::Acquire) != generation {
                 return;
             }
@@ -5684,6 +5685,7 @@ impl Worker {
         let (changes, permissions) = mpsc::channel::<PermissionOp>();
         let (wake, rx) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
+            let _hold = store.holders.hold(crate::holders::Holder::MailReader);
             let mut cache = Cache::default();
             // One-time grant applies ONLY to the currently viewed message while its
             // classification stays unchanged; navigation or reclassification drops it.
