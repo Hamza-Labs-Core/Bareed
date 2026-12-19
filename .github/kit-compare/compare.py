@@ -10,7 +10,7 @@ magenta over a pale grey copy of the screen without the kit, and then
 by the notes file, which explains the differences.
 
 A pixel counts as changed when any of its red, green, blue or alpha values
-differs at all: there is no tolerance.
+differs at all: there is no tolerance, and any changed pixel fails the run.
 """
 import json
 import sys
@@ -90,9 +90,13 @@ def main() -> int:
     (root / "report.md").write_text("\n".join(out), encoding="utf-8")
     (root / "summary.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     if missing:
-        print("missing or mismatched: " + ", ".join(missing), file=sys.stderr)
+        print("::error::missing or mismatched: " + ", ".join(missing))
         return 1
-    return 0
+    # The two builds must draw the same pixels: any difference fails the job.
+    differing = [name for name, r in results.items() if r["changed"]]
+    for name in differing:
+        print(f"::error::{name}: {results[name]['changed']} pixels changed")
+    return 1 if differing else 0
 
 
 if __name__ == "__main__":

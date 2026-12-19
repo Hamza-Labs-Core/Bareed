@@ -115,9 +115,11 @@ jobs:
           sudo apt-get install -y python3-pil
       - name: Count the pixels that differ
         run: |
-          python3 .github/kit-compare/compare.py kit-comparison docs/kit-comparison.md
+          python3 .github/kit-compare/compare.py kit-comparison docs/kit-comparison.md || status=$?
           cat kit-comparison/report.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          exit "${status:-0}"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kit-comparison
           path: kit-comparison

@@ -2,7 +2,7 @@ import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
-import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon as StateIcon, StatusButton as StateButton, TipBubble } from "@maktab_kit/kit.slint";
+import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
@@ -302,6 +302,9 @@ component Section inherits VerticalLayout {
 }
 // The window's one tooltip: the kit's bubble, under the name Bareed gave it.
 component Tooltip inherits TipBubble { }
+// The kit's state mark and state button, under the names Bareed gave them.
+component StateIcon inherits StatusIcon { }
+component StateButton inherits StatusButton { }
 // Measure with the visible button's typeface and spacing. Keeping the prefix
 // independent of the window width avoids layout feedback when labels collapse.
 component RibbonMeasure inherits Label {

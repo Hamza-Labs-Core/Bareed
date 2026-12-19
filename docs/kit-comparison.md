@@ -15,7 +15,7 @@ Bareed takes these from Maktab-Kit (`@maktab_kit/kit.slint`) and no longer has a
 | Tooltips: the store and the bubble | `Tips`, `TipBubble` (`ui/action.slint`) | `Tips`, `Tooltip` |
 | Text and modal helpers | `Label`, `Modal` (`ui/action.slint`) | `Label`, `Modal` |
 | Menus | `DropMenu`, `MenuRow` (`ui/menu.slint`) | `RibbonMenu`, `MenuRow` |
-| State icons and state buttons | `StatusIcon`, `StatusButton` (`ui/status.slint`) | `StateIcon`, `StateButton` |
+| State icons and state buttons | `StatusIcon`, `StatusButton` (`ui/status.slint`) | `StateIcon`, `StateButton` (components that inherit the kit's) |
 | The 87 icons | `Icons` (`ui/image-icons.slint`, `ui/icons/svg/`) | `Icons.<name>` |
 | The Alexandria typeface file | `ui/fonts/Alexandria-UI.ttf` | registered from the kit's folder |
 
@@ -37,6 +37,17 @@ The kit now has Bareed's parts, moved over unchanged, next to its older ones, an
 
 ## Differences
 
-The table above is the measured result of this run. Every pair that is not identical is accounted for here.
+The table at the top of this report is what this run measured. The comparison allows no changed pixel: the job fails unless all 18 pairs are identical, so a report from a passing run shows 18 of 18 at 0%.
 
-No pair is expected to differ: the parts are the same Slint source with only the names of the globals changed, and both builds use the same renderer, fonts, fixture and window size.
+Nothing in the kit or in Bareed's use of it had to be explained away. The parts are the same Slint source under other names, and both builds use the same renderer, fonts, fixture and window size.
+
+### What the earlier runs found
+
+- **Run 50537548941 drew nothing.** The fixture's store keeps its key in the system keyring and the runner had none. The render jobs now unlock one, as the Desktop workflow does.
+- **Run 50538885811: 16 of 18 pairs at 0%, two at 3.2636%** (64,120 of 1,964,700 pixels each): `mail-en-light` and `titlebar-tooltip-en-light`, which are two captures of the same window, the first one the harness makes. The difference was the typeface of every text in that window and nothing else. The cause was in the harness, not in the kit:
+  - The harness made its first window and only then registered Alexandria, the way the app does at start-up (`i18n::register_bundled_fonts`).
+  - Without the kit, that first window had already settled on the runner's fallback sans, so it was drawn in the fallback face.
+  - With the kit, `ui/bareed.slint` imports the font file, so Slint registers Alexandria when the window is made, and the same window was drawn in Alexandria.
+  - Every later window, on both sides, was made after the registration and matched.
+  - The app itself registers the font before it makes its window, so users never saw the fallback face. The harness now does the same: it registers the fonts before the first window (`kit_shots.rs`).
+- **Desktop run 50538885711** failed one test of 1,826, `rules_icon_controls_have_names_and_tips_in_english_and_arabic`, on all three systems. It counts elements whose type is named `StateIcon`; importing the kit's `StatusIcon` under that name left the type named `StatusIcon`. `StateIcon` and `StateButton` are now components of Bareed that inherit the kit's, as `Tooltip` already was, so the names the tests and accessibility tools see are the ones Bareed always had. That changes no pixel.

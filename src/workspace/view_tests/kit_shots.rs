@@ -95,14 +95,14 @@ fn kit_comparison_shots() {
     let Some(out) = std::env::var_os("BAREED_KIT_SHOTS") else { return };
     let out = std::path::PathBuf::from(out);
     std::fs::create_dir_all(&out).unwrap();
+    // The typefaces the app registers when it starts, before the first window
+    // is made: a window made earlier has already settled on a fallback face.
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    crate::i18n::register_bundled_fonts();
     for (theme, dark, rtl) in THEMES {
         let lang = if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En };
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-        // The typefaces the app registers when it starts.
-        let fonts = |v: &View| {
-            crate::i18n::register_bundled_fonts();
-            dressed(v, dark, rtl);
-        };
+        let fonts = |v: &View| dressed(v, dark, rtl);
 
         // The mail list with the first message in the reading pane.
         let v = view();
