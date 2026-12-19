@@ -1426,6 +1426,7 @@ impl AvatarLoader {
             let enabled_flag = enabled_flag.clone();
             let gen_flag = gen_flag.clone();
             std::thread::spawn(move || {
+                let _hold = store.holders.hold(crate::holders::Holder::AvatarLoader);
                 loop {
                     let (job, purge_ver, purge_atom, policy_atom) = {
                         let (lock, cv) = &*shared;
@@ -2064,6 +2065,7 @@ impl AutocompleteWorker {
         ));
         let w_shared = shared.clone();
         std::thread::spawn(move || {
+            let _hold = store.holders.hold(crate::holders::Holder::Autocomplete);
             loop {
                 let job = {
                     let (lock, cv) = &*w_shared;

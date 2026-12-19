@@ -3873,6 +3873,7 @@ impl Worker {
             let after_dequeue_hook = after_dequeue_hook.clone();
             let on_ready = on_ready.clone();
             threads.push(std::thread::spawn(move || {
+                let _hold = store.holders.hold(crate::holders::Holder::SenderLogos);
                 Self::worker_loop(
                     store,
                     dns,

@@ -395,39 +395,59 @@ fn blocked(ui: &Desktop, state: StatusState) {
     set_status_state(ui, state);
 }
 
+/// How long the stopped background parts get to let go of the mailbox.
+const RELEASE_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits, at most `wait`, until `store` is the last handle on the mailbox
+/// and takes it. Otherwise names the parts still using it.
+fn release(
+    mut store: std::sync::Arc<crate::store::Store>,
+    wait: Duration,
+) -> std::result::Result<crate::store::Store, String> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // Once this succeeds no background part can open the store again.
+        store = match std::sync::Arc::try_unwrap(store) {
+            Ok(store) => return Ok(store),
+            Err(store) => store,
+        };
+        if std::time::Instant::now() >= deadline {
+            let handles = std::sync::Arc::strong_count(&store) - 1;
+            return Err(crate::holders::waiting_reason(
+                &store.holders.live(),
+                handles,
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Closes the mailbox once the background parts let go of it, makes its
+/// writes durable and starts setup.
+fn close_and_launch(
+    store: std::sync::Arc<crate::store::Store>,
+    wait: Duration,
+    launch: impl FnOnce() -> Result<()>,
+) -> std::result::Result<(), String> {
+    let store = release(store, wait)?;
+    store.sync_for_update().map_err(|e| e.to_string())?;
+    drop(store);
+    launch().map_err(|e| e.to_string())
+}
+
 // Keep the event loop painting until the last reader releases RocksDB.
 // After teardown a failed launch reopens the installed app with the reason.
-fn finish(
-    ui: &Desktop,
-    ready: Ready,
-    store: std::sync::Arc<crate::store::Store>,
-    started: std::time::Instant,
-) {
+fn finish(ui: &Desktop, ready: Ready, store: std::sync::Arc<crate::store::Store>) {
     let weak = ui.as_weak();
     let lang = crate::i18n::current_lang().code();
     let theme = if ui.get_dark() { "Dark" } else { "Light" };
     std::thread::spawn(move || {
-        let result = (|| -> Result<()> {
-            while std::sync::Arc::strong_count(&store) != 1 {
-                if started.elapsed() > Duration::from_secs(30) {
-                    return Err(crate::i18n::tr1(
-                        "Waiting for {} background tasks",
-                        &(std::sync::Arc::strong_count(&store) - 1),
-                    )
-                    .into());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let store = std::sync::Arc::try_unwrap(store)
-                .map_err(|_| crate::i18n::tr("Mailbox still in use"))?;
-            store.sync_for_update()?;
-            drop(store);
+        let result = close_and_launch(store, RELEASE_WAIT, || {
             ready.spawn(|cmd| {
                 cmd.arg(lang).arg(theme);
             })?;
             Ok(())
-        })()
-        .map_err(|e| e.to_string());
+        });
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if let Err(reason) = result {
                 if let Ok(dir) = crate::install_paths::destination() {
@@ -480,16 +500,13 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
                 ui.set_update_busy(false);
                 return;
             };
-            let Some(store) = crate::DB.with(|d| d.borrow_mut().take()) else {
+            // Every background part stops and lets go of the mailbox, so
+            // it can close before setup replaces Bareed.
+            let Some(store) = crate::stop_background() else {
                 blocked(ui, StatusState::Blocked);
                 return;
             };
-            if let Some(clock) = crate::CLOCK.with(|c| c.borrow_mut().take()) {
-                clock.stop();
-            }
-            crate::STATE.with(|s| s.borrow_mut().take());
-            crate::QUEUES.with(|q| q.borrow_mut().take());
-            finish(ui, ready, store, started);
+            finish(ui, ready, store);
         }
         BeforeRestart::Block => {
             let count = crate::PENDING.load(std::sync::atomic::Ordering::Acquire);
@@ -839,6 +856,246 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// Starts the background parts the way Bareed does once a profile is
+    /// open: the reminder clock, the account workers, recipient suggestions
+    /// (warmed by one lookup), the message reader, sender logos and the
+    /// avatar loader. Returns the account workers' queue.
+    fn start_background(
+        store: &std::sync::Arc<crate::store::Store>,
+        ui: &Desktop,
+    ) -> std::sync::mpsc::SyncSender<crate::Work> {
+        use std::sync::Arc;
+        let weak = ui.as_weak();
+        let clock = crate::reminders::spawn(store.clone(), |_, _| true);
+        crate::CLOCK.with(|c| *c.borrow_mut() = Some(clock));
+        let (queue, jobs) = std::sync::mpsc::sync_channel(8);
+        let renames = crate::rename_worker(store.clone(), weak.clone());
+        crate::workers(renames, store.clone(), jobs, weak.clone(), 2);
+        crate::QUEUES.with(|q| {
+            *q.borrow_mut() = Some(crate::WorkQueues {
+                sign_in: queue.clone(),
+                local: queue.clone(),
+                provider: queue.clone(),
+                inspect: queue.clone(),
+                toggles: queue.clone(),
+            })
+        });
+        let suggestions = Arc::new(crate::avatar::AutocompleteWorker::new(
+            store.clone(),
+            Duration::ZERO,
+            |_, _, _, _, _| {},
+        ));
+        suggestions.submit("local".into(), 0, "a".into());
+        assert!(suggestions.wait_idle(Duration::from_secs(10)));
+        crate::AUTOCOMPLETE.with(|c| *c.borrow_mut() = Some(suggestions));
+        let reader = crate::reader::Reader::new(store.clone(), weak);
+        let mut w = crate::Workspace::new(reader, store.accounts().unwrap()).unwrap();
+        w.set_bimi(Arc::new(crate::bimi::Worker::new(
+            store.clone(),
+            Arc::new(|_, _| {}),
+        )));
+        let avatars = crate::avatar::AvatarLoader::with_brand_logo_stamped(
+            store.clone(),
+            true,
+            None,
+            |_, _, _, _, _, _, _, _| {},
+        );
+        w.set_avatars(Arc::new(avatars), true, ui);
+        crate::STATE.with(|s| *s.borrow_mut() = Some(w));
+        crate::DB.with(|d| *d.borrow_mut() = Some(store.clone()));
+        queue
+    }
+
+    /// Runs the test `name` in a process of its own, as these tests start
+    /// background parts that count in the process-wide pending writes and
+    /// set the process-wide update flag. True in that process.
+    fn in_own_process(name: &str) -> bool {
+        const CHILD: &str = "BAREED_UPDATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        false
+    }
+
+    /// Waits until `ready` holds, at most ten seconds.
+    fn settles(mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    fn the_old_teardown_left_recipient_suggestions_holding_the_mailbox() {
+        use crate::holders::Holder;
+        if !in_own_process(
+            "update::tests::the_old_teardown_left_recipient_suggestions_holding_the_mailbox",
+        ) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let _queue = start_background(&store, &ui);
+        assert!(settles(|| {
+            let live = store.holders.live();
+            live.contains(&Holder::AvatarLoader) && live.contains(&Holder::Autocomplete)
+        }));
+        drop(store);
+        // Exactly what 0.6.41's restart() let go of before it waited.
+        let store = crate::DB.with(|d| d.borrow_mut().take()).unwrap();
+        if let Some(clock) = crate::CLOCK.with(|c| c.borrow_mut().take()) {
+            clock.stop();
+        }
+        drop(crate::STATE.with(|s| s.borrow_mut().take()));
+        drop(crate::QUEUES.with(|q| q.borrow_mut().take()));
+        // Everything else lets go; recipient suggestions never does, and
+        // its one handle is the "1 background tasks" 0.6.41 waited for.
+        assert!(
+            settles(|| std::sync::Arc::strong_count(&store) == 2),
+            "{:?}",
+            store.holders.live()
+        );
+        assert_eq!(store.holders.live(), [Holder::Autocomplete]);
+        assert_eq!(
+            crate::holders::waiting_reason(&[], std::sync::Arc::strong_count(&store) - 1),
+            "Waiting for 1 background tasks"
+        );
+        assert_eq!(
+            release(store, Duration::from_millis(500)).err().as_deref(),
+            Some("Waiting for recipient suggestions")
+        );
+        drop(crate::AUTOCOMPLETE.with(|c| c.borrow_mut().take()));
+    }
+
+    #[test]
+    fn release_names_every_part_still_holding_the_mailbox() {
+        use crate::holders::Holder;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let sync = (store.clone(), store.holders.hold(Holder::AccountSync));
+        let avatars = (store.clone(), store.holders.hold(Holder::AvatarLoader));
+        assert_eq!(
+            release(store.clone(), Duration::ZERO).err().as_deref(),
+            Some("Waiting for account sync · Waiting for the avatar loader")
+        );
+        {
+            let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+            assert_eq!(
+                release(store.clone(), Duration::ZERO).err().as_deref(),
+                Some("بانتظار مزامنة الحساب · بانتظار تحميل صور جهات الاتصال")
+            );
+        }
+        drop((sync, avatars));
+        let unnamed = store.clone();
+        assert_eq!(
+            release(store, Duration::ZERO).err().as_deref(),
+            Some("Waiting for 1 background tasks")
+        );
+        assert!(release(unnamed, Duration::ZERO).is_ok());
+    }
+
+    /// An update started while accounts sync, avatars load and recipient
+    /// suggestions are warm stops them all and reaches setup. It owns the
+    /// process-wide update flag, so it runs in a process of its own.
+    #[test]
+    fn update_stops_background_parts_and_reaches_setup() {
+        if !in_own_process("update::tests::update_stops_background_parts_and_reaches_setup") {
+            return;
+        }
+        use crate::holders::Holder;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc, Mutex,
+        };
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        // Microsoft answers nothing until the test ends: the sync stays in flight.
+        let (reached, syncing) = mpsc::channel();
+        let reached = Mutex::new(Some(reached));
+        let hang = Arc::new(AtomicBool::new(true));
+        let hanging = hang.clone();
+        let (url, _) = crate::provider::fixtures::http(move |_| {
+            if let Some(reached) = reached.lock().unwrap().take() {
+                let _ = reached.send(());
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while hanging.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (503, "{}".into())
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let account = store
+            .connect_account(json!({
+                "provider":"outlook","email":"busy@outlook.com","homeId":"u.t",
+                "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+                "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
+                "testEnv":{"graph":format!("{url}/v1.0"),"authority":url,"ipcTimeoutMs":120_000}
+            }))
+            .unwrap();
+        let queue = start_background(&store, &ui);
+        queue
+            .send(crate::Work {
+                pending: None,
+                sign_in: None,
+                account,
+                view: u64::MAX,
+                form: u64::MAX,
+                request: json!({"op":"sync"}),
+                category_toggle: None,
+                _files: vec![],
+            })
+            .unwrap();
+        syncing
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the account starts syncing");
+        let live = store.holders.live();
+        for holder in [
+            Holder::AccountSync,
+            Holder::AvatarLoader,
+            Holder::Autocomplete,
+            Holder::MailReader,
+            Holder::SenderLogos,
+        ] {
+            assert!(live.contains(&holder), "{holder:?} not running: {live:?}");
+        }
+        drop(store);
+
+        // What the Install button and restart() do.
+        crate::UPDATING.store(true, Ordering::Release);
+        let store = crate::stop_background().expect("the window held the mailbox");
+        let started = std::time::Instant::now();
+        let mut launched = false;
+        let result = close_and_launch(store, RELEASE_WAIT, || {
+            launched = true;
+            Ok(())
+        });
+        hang.store(false, Ordering::SeqCst);
+        assert_eq!(result, Ok(()));
+        assert!(launched, "setup starts");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the background parts stop promptly: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
