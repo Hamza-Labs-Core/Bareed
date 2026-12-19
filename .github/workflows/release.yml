@@ -1,7 +1,8 @@
 name: Release
 # Push a tag like v0.5.3 whose version matches Cargo.toml. This builds and
 # tests every platform, publishes the GitHub release, signs the update feed,
-# points the website at the new downloads and deploys it.
+# pushes the website update (download links and feed) to release/<tag>-feed
+# for a PR into the protected main; merging that PR deploys the website.
 #
 # Re-running a failed run is safe: an already published release is reused
 # as is, so the signed feed always describes the files people download.
@@ -67,32 +68,29 @@ jobs:
           notes="packaging/notes/$TAG.md"
           if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
           gh release create "$TAG" --verify-tag --title "Bareed $VERSION" "$@" dist/release/*
-      - name: Commit the feed and links to main
+      - name: Push the feed and links to a branch for review
+        # main is protected: changes land only through a PR with green checks.
+        # The release pushes its website update to release/<tag>-feed; whoever
+        # tagged the release opens the PR (the Actions token may not open PRs
+        # here) and merges it once checks pass. The merge deploys the website.
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Someone may push to main meanwhile: rebuild the change on the latest main and retry.
-          for attempt in 1 2 3 4 5; do
-            git fetch -q origin main
-            git reset -q --hard origin/main
-            cp "$RUNNER_TEMP/release.json" website/release.json
-            cargo xtask site "$VERSION"
-            cargo xtask verify-feed
-            git add website/release.json website/index.html website/ar/index.html
-            if git diff --cached --quiet; then
-              echo "main already points at $VERSION"
-              exit 0
-            fi
-            git commit -q -m "Publish the $TAG setup downloads and signed update feed"
-            if git push -q origin HEAD:main; then exit 0; fi
-            sleep $((attempt * 5))
-          done
-          echo "Could not push the website update to main" >&2
-          exit 1
-
-  website:
-    needs: publish
-    uses: ./.github/workflows/website.yml
-    with:
-      ref: main
-    secrets: inherit
+          BRANCH="release/$TAG-feed"
+          git fetch -q origin main
+          git checkout -q -B "$BRANCH" origin/main
+          cp "$RUNNER_TEMP/release.json" website/release.json
+          cargo xtask site "$VERSION"
+          cargo xtask verify-feed
+          git add website/release.json website/index.html website/ar/index.html
+          if git diff --cached --quiet; then
+            echo "main already points at $VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git commit -q -m "Publish the $TAG setup downloads and signed update feed"
+          git push -q --force origin "HEAD:refs/heads/$BRANCH"
+          {
+            echo "### Website update for $TAG is ready for review"
+            echo "Open a PR from \`$BRANCH\` into \`main\` and merge it once checks pass:"
+            echo "https://github.com/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1"
+          } >> "$GITHUB_STEP_SUMMARY"
