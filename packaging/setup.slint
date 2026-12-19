@@ -17,7 +17,7 @@ export component Setup inherits Window {
     in property <bool> dark;
     in property <bool> compact;
     in property <bool> arabic;
-    title:"Bareed Setup";no-frame:true;width:root.compact ? 340px : 540px;height:root.compact ? 112px : 380px;
+    title:"Bareed Setup";no-frame:true;default-font-family:"Alexandria";width:root.compact ? 340px : 540px;height:root.compact ? 112px : 380px;
     if root.compact: Rectangle {
         border-width:1px;border-color:root.dark ? #3a3a44 : #d6d3df;
         VerticalLayout { alignment:center; spacing:10px;

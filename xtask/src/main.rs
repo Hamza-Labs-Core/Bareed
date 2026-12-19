@@ -187,6 +187,7 @@ fn package(target: &str) -> Result {
     };
     fs::write(assets.join(".bareed-version"), format!("{version}\n"))?;
     copy("assets/fonts/OFL.txt", assets.join("OFL-NotoSansArabic.txt"))?;
+    copy("assets/fonts/Alexandria-OFL.txt", assets.join("OFL-Alexandria.txt"))?;
     // Bareed's own licence and the licences of everything it ships.
     copy("LICENSE", assets.join("LICENSE.txt"))?;
     copy(notices::FILE, assets.join(notices::FILE))?;
@@ -225,6 +226,7 @@ fn setup(target: &str, test: bool) -> Result {
                     ".bareed-version",
                     "README.md",
                     "OFL-NotoSansArabic.txt",
+                    "OFL-Alexandria.txt",
                     "LICENSE.txt",
                     notices::FILE,
                 ] {
@@ -315,7 +317,7 @@ fn test_setup(target: &str) -> Result {
             h.join(".local/opt/Bareed/current"),
         ),
     };
-    let licences = ["OFL-NotoSansArabic.txt", "LICENSE.txt", notices::FILE].map(|f| assets.join(f));
+    let licences = ["OFL-NotoSansArabic.txt", "OFL-Alexandria.txt", "LICENSE.txt", notices::FILE].map(|f| assets.join(f));
     for file in [&app, &extra].into_iter().chain(&licences) {
         if fs::metadata(file).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err(format!("Setup did not install {}", file.display()).into());
@@ -859,6 +861,11 @@ fn bundled_extras() -> Result<Vec<(String, String, String)>> {
             "Noto Sans Arabic font (assets/fonts/NotoSansArabic-Variable.ttf)".into(),
             "OFL-1.1".into(),
             fs::read_to_string("assets/fonts/OFL.txt")?,
+        ),
+        (
+            "Alexandria font (assets/fonts/Alexandria-UI.ttf)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/Alexandria-OFL.txt")?,
         ),
         (
             "free-email-domains list (assets/free-email-domains.txt)".into(),

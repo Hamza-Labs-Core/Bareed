@@ -14030,7 +14030,7 @@ slint::slint! {
     #[edition = "1.19"]
     export component ChipLabelProbe inherits Window {
         in property <bool> rtl;
-        default-font-family: root.rtl ? "Noto Sans Arabic" : "";
+        default-font-family: "Alexandria";
         in property <string> sample;
         out property <length> intrinsic-width: lbl.preferred-width;
         lbl := Text {

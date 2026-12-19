@@ -254,14 +254,16 @@ pub fn resolve_lang(cli_arg: Option<&str>) -> Lang {
     resolve_lang_with_pref(cli_arg, "system")
 }
 
-/// Registers the vendored SIL OFL 1.1 Noto Sans Arabic variable font with
-/// Slint's shared `fontique` collection so Arabic, Persian, and Urdu render
-/// crisply on every OS (including minimal Linux environments).
+/// Registers the vendored SIL OFL 1.1 fonts with Slint's shared `fontique`
+/// collection: Alexandria, the interface typeface in every language, and
+/// Noto Sans Arabic as the Arabic-script fallback, so Arabic, Persian, and
+/// Urdu render crisply on every OS (including minimal Linux environments).
 ///
 /// Must be called after selecting a Slint backend and before rendering text.
 pub fn register_bundled_fonts() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        crate::window_theme::register_ui_font();
         crate::window_theme::register_arabic();
     });
 }

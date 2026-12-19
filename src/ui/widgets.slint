@@ -192,13 +192,13 @@ export component Action inherits Rectangle {
             Image { source: root.icon; width: 18px; height: 18px;
                 colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
         }
-        if root.text != "": Label { text: root.text; font-size: 14px; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
+        if root.text != "": Label { text: root.text; font-size: Dir.rtl ? 12px : 13px; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
             font-weight: root.primary ? 600 : 400; }
         if root.menu-indicator: Rectangle { width: 10px;
             Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
         }
     }
-    txt := Label { visible: false; font-size: root.ribbon ? 14px : 13px; text: root.text; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
+    txt := Label { visible: false; font-size: root.ribbon && Dir.rtl ? 12px : 13px; text: root.text; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
     if !root.ribbon: HorizontalLayout {
         padding-left: root.text == "" ? 0px : 8px;
         padding-right: root.text == "" ? 0px : 8px;
