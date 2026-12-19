@@ -37,11 +37,17 @@ The kit now has Bareed's parts, moved over unchanged, next to its older ones, an
 
 ## Differences
 
-The table at the top of this report is what this run measured. The comparison allows no changed pixel: the job fails unless all 18 pairs are identical, so a report from a passing run shows 18 of 18 at 0%.
+The table at the top of this report is what this run measured. The comparison allows no changed pixel: the job fails unless all 24 pairs (six screens, in English and Arabic, light and dark) are identical, so a report from a passing run shows 24 of 24 at 0%. The side without the kit is the commit the pull request is based on.
 
 Nothing in the kit or in Bareed's use of it had to be explained away. The parts are the same Slint source under other names, and both builds use the same renderer, fonts, fixture and window size.
 
+### What a screenshot proves
+
+The harness checks what it is about to draw, so a pair cannot match by both being empty: the reading pane has the expected subject and the list has messages; the More menu lists its commands and every row is made and has a size; and the tooltip is put up by the maximize button itself, after the pointer has rested on it for the button's real 500ms wait, with the expected words, and is on screen.
+
 ### What the earlier runs found
+
+Those runs compared 18 pairs; Arabic light was added after them.
 
 - **Run 50537548941 drew nothing.** The fixture's store keeps its key in the system keyring and the runner had none. The render jobs now unlock one, as the Desktop workflow does.
 - **Run 50538885811: 16 of 18 pairs at 0%, two at 3.2636%** (64,120 of 1,964,700 pixels each): `mail-en-light` and `titlebar-tooltip-en-light`, which are two captures of the same window, the first one the harness makes. The difference was the typeface of every text in that window and nothing else. The cause was in the harness, not in the kit:

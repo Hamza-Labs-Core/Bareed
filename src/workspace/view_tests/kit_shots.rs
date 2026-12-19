@@ -16,8 +16,9 @@ use slint::ComponentHandle;
 /// The size the user's window has in the screenshots this is checked against.
 const SIZE: (u32, u32) = (1770, 1110);
 
-/// English light, English dark and Arabic dark.
-const THEMES: [(&str, bool, bool); 3] = [("en-light", false, false), ("en-dark", true, false), ("ar-dark", true, true)];
+/// English and Arabic, each light and dark: name, dark, right to left.
+const THEMES: [(&str, bool, bool); 4] =
+    [("en-light", false, false), ("en-dark", true, false), ("ar-light", false, true), ("ar-dark", true, true)];
 
 fn letter(id: &str, subject: &str, name: &str, address: &str, at: &str, read: bool, body: &str) -> (String, Value) {
     (
@@ -68,26 +69,32 @@ fn save(v: &View, out: &std::path::Path, name: &str) {
     println!("kit shot: {name}.png");
 }
 
-/// The tip of the maximize button, with the pointer over the button.
+/// The tip of the maximize button, put up by the button itself: the pointer
+/// rests on it for longer than the 500ms the button waits. Nothing is
+/// written to the tip from here.
 fn tip_on_maximize(v: &View, rtl: bool) {
     let b = v.ui.get_maximize_bounds();
     assert!(b.width > 0. && b.height > 0., "the title bar reports no maximize button");
+    let tips = v.ui.global::<crate::Tips>();
+    assert!(tips.get_message().is_empty(), "a tip is up before the pointer comes");
     moved_to(v, slint::LogicalPosition::new(b.x + b.width / 2., b.y + b.height / 2.));
     settled(v);
-    let tips = v.ui.global::<crate::Tips>();
-    // The button puts its tip up after a wait on the wall clock. The test
-    // does not wait: it writes to the store the button's timer writes to,
-    // and the button then keeps the words and the place its own.
-    for _ in 0..3 {
-        if tips.get_message().is_empty() {
-            tips.set_message(if rtl { "تكبير أو استعادة" } else { "Maximize or restore" }.into());
-            tips.set_center(b.x + b.width / 2.);
-            tips.set_top(b.y);
-            tips.set_bottom(b.y + b.height);
-        }
+    assert!(tips.get_message().is_empty(), "the tip does not wait");
+    // The wait is on the wall clock. A slow runner gets more of it.
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
         settled(v);
+        if !tips.get_message().is_empty() {
+            break;
+        }
     }
-    assert!(!tips.get_message().is_empty(), "the tip is not shown");
+    let want = if rtl { "تكبير أو استعادة" } else { "Maximize or restore" };
+    assert_eq!(tips.get_message(), want, "the tip of the maximize button");
+    // It is drawn, and not only asked for.
+    let bubble = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "Tooltip")
+        .find(|e| e.size().width > 40.)
+        .expect("the tip is on screen");
+    assert!(bubble.size().height > 10.);
 }
 
 #[test]
@@ -107,6 +114,10 @@ fn kit_comparison_shots() {
         // The mail list with the first message in the reading pane.
         let v = view();
         fonts(&v);
+        // The reading pane has the first message, not an empty page.
+        assert_eq!(v.w.selected_id(), "m1");
+        assert_eq!(v.ui.get_subject(), "Quarterly plan review");
+        assert!(v.ui.get_rows().row_count() > 0, "the list has no messages");
         save(&v, &out, &format!("mail-{theme}"));
 
         // The same window with the tip of a title bar button up.
@@ -119,6 +130,12 @@ fn kit_comparison_shots() {
         fonts(&v);
         v.ui.invoke_open_menu("More".into(), 10.);
         save(&v, &out, &format!("menu-{theme}"));
+        // The menu is open and its rows are drawn, not only asked for.
+        let listed = v.ui.get_flyout().row_count();
+        let rows: Vec<_> = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "MenuRow").collect();
+        assert!(listed >= 5, "the More menu lists {listed} commands");
+        assert!(rows.len() >= listed, "{} of {listed} rows of the menu are made", rows.len());
+        assert!(rows.iter().all(|r| r.size().width > 100. && r.size().height > 20.), "a row of the menu has no size");
         drop(v);
 
         // A new message.

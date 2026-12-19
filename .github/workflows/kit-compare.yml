@@ -1,9 +1,10 @@
 name: Kit comparison
 # Draws the same screens of Bareed twice with Slint's software renderer:
-# from main, where Bareed draws its chrome itself ("without-kit"), and from
-# the pull request, where the chrome comes from Maktab-Kit ("with-kit").
-# Then counts the pixels that differ. Both builds run the same harness
-# (src/workspace/view_tests/kit_shots.rs, copied onto main), on the same
+# from the commit the pull request is based on, where Bareed draws its chrome
+# itself ("without-kit"), and from the pull request, where the chrome comes
+# from Maktab-Kit ("with-kit"). Then counts the pixels that differ and fails
+# if any does. Both builds run the same harness
+# (src/workspace/view_tests/kit_shots.rs, copied onto the base), on the same
 # runner image, with made-up mail. Everything is uploaded as the artifact
 # `kit-comparison`: both sets of screenshots, a difference image for each
 # pair, and report.md with the changed-pixel percentages.
@@ -37,7 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ matrix.side == 'without-kit' && 'main' || github.event.pull_request.head.sha || github.sha }}
+          # The commit the pull request is based on, not wherever main has moved to.
+          ref: ${{ matrix.side == 'without-kit' && (github.event.pull_request.base.sha || 'main') || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       # main has no harness: it gets the branch's, unchanged, and the one
       # line that makes it part of the view tests.
@@ -84,7 +86,7 @@ jobs:
             cargo test --release --locked --bin bareed-desktop kit_comparison_shots -- --nocapture --test-threads=1
           '
           cp commit.txt shots/commit.txt
-          test "$(ls shots/*.png | wc -l)" = 18
+          test "$(ls shots/*.png | wc -l)" = 24
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: shots-${{ matrix.side }}

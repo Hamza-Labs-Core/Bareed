@@ -19,7 +19,7 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 SCREENS = ["mail", "compose", "settings", "rules", "titlebar-tooltip", "menu"]
-THEMES = ["en-light", "en-dark", "ar-dark"]
+THEMES = ["en-light", "en-dark", "ar-light", "ar-dark"]
 TITLES = {
     "mail": "Mail list and reader",
     "compose": "Compose",
