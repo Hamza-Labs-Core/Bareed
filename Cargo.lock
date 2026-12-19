@@ -4327,7 +4327,7 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.5.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=db31dee9bb3f18398298896086cc58fae58ea9ba#db31dee9bb3f18398298896086cc58fae58ea9ba"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.5.0#579a64db0e09cc187afad6777a0120cce651f42d"
 dependencies = [
  "slint",
 ]
