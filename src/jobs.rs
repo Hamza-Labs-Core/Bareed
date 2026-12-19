@@ -3817,6 +3817,68 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             s.save_item(account, "Rules", b.clone())?;
         }
         "remove-rule" => s.remove(account, "Rules", &id)?,
+        // Several Bareed rules changed together: each on its own, so one
+        // that fails leaves the others changed, and is reported.
+        "rules-batch" => {
+            let on = req["enabled"] == true;
+            let action = val(&req, "/action");
+            let mut done = 0;
+            let mut failed = vec![];
+            for id in req["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let changed = (|| -> Result<()> {
+                    match action.as_str() {
+                        "toggle" => {
+                            let mut rule = s.record(account, "Rules", id)?;
+                            rule["enabled"] = json!(on);
+                            s.save_item(account, "Rules", rule)?;
+                        }
+                        "delete" => s.remove(account, "Rules", id)?,
+                        "duplicate" => {
+                            let mut rule = s.record(account, "Rules", id)?;
+                            if let Some(o) = rule.as_object_mut() {
+                                o.remove("id");
+                            }
+                            rule["name"] = json!(format!("{} ({})", val(&rule, "/name"), crate::i18n::tr("Copy")));
+                            s.save_item(account, "Rules", rule)?;
+                        }
+                        _ => return Err(crate::i18n::tr("Unknown rule change").into()),
+                    }
+                    Ok(())
+                })();
+                match changed {
+                    Ok(()) => done += 1,
+                    Err(e) => failed.push(json!({"label": crate::store::display_rule_name(&s.record(account, "Rules", id).unwrap_or_default()), "error": e.to_string()})),
+                }
+            }
+            return Ok(json!({"batch":{"done":done,"failed":failed}}));
+        }
+        // Several server rules changed together, one after another as each
+        // would be on its own (the server checks each against the rule as
+        // Bareed last listed it); then the rules as they are now.
+        "server-rules-batch" => {
+            let config = s.config(account)?;
+            let labels = req["labels"].as_array().cloned().unwrap_or_default();
+            let mut done = 0;
+            let mut failed = vec![];
+            for (k, change) in req["changes"].as_array().into_iter().flatten().enumerate() {
+                match call(s, &config, json!({"op":"server-rules","change":change})) {
+                    Ok(_) => done += 1,
+                    Err(e) => failed.push(json!({"label": labels.get(k).cloned().unwrap_or_default(), "error": e.to_string()})),
+                }
+            }
+            let mut result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
+                .unwrap_or_else(|e| json!({"listError": e.to_string()}));
+            result["batch"] = json!({"done":done,"failed":failed});
+            return Ok(result);
+        }
+        // A rule's row turns it on or off as Toggle does, whether or not
+        // the rule has been read into the reading pane yet.
+        "toggle-rule" => {
+            let mut rule = s.record(account, "Rules", &id)?;
+            rule["enabled"] = json!(rule["enabled"] != true);
+            rule["id"] = json!(id);
+            s.save_item(account, "Rules", rule)?;
+        }
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
         "rsvp" => return respond(s, account, b),
         "categories-sync" => {

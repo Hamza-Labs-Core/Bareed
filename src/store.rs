@@ -265,6 +265,29 @@ pub fn terminal_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
 /// Builds a localized display name for auto-generated Sweep and Ignore rules
 /// at render time so stored rules stay language-independent and update on
 /// live language switches.
+/// A Bareed rule on one line, for its row in the rules list: what it
+/// matches, then what it does.
+pub fn rule_line(v: &Value) -> String {
+    let side = |key: &str, parts: &[&str]| {
+        v[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| parts.iter().filter_map(|k| row[*k].as_str()).collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut when = side("conditions", &["field", "op", "value"]);
+    let except = side("exceptions", &["field", "op", "value"]);
+    if !except.is_empty() {
+        let except = format!("{} {except}", crate::i18n::tr("Exceptions"));
+        when = if when.is_empty() { except } else { format!("{when}; {except}") };
+    }
+    let then = side("actions", &["type", "value"]);
+    let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
+    [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
+}
 pub fn display_rule_name(v: &Value) -> String {
     if v["sweep"].is_object() {
         let sender = val(v, "/sweep/sender");
@@ -468,6 +491,21 @@ pub struct Entry {
     /// Where the next page starts when this row ends one (ungrouped lists
     /// and searches); None otherwise.
     pub cursor: Option<Cursor>,
+    /// A rule's row in Rules: whether the rule is on, when its row can turn
+    /// it on or off. None for every other row.
+    pub rule_on: Option<bool>,
+    /// A rule's row: whether the rule is on (or active).
+    pub rule_enabled: bool,
+    /// A rule's row: the server reported an error with the rule, or a
+    /// change to it is not confirmed.
+    pub rule_problem: bool,
+    /// A rule's row: the rule can only be changed elsewhere.
+    pub rule_locked: bool,
+    /// Rules: the state its icon draws, on a source ("local", "server",
+    /// "loading", "error", "reconnect", "unsupported", "app-password") or a
+    /// rule ("on", "off", "locked", "error", "conflict"); its row's subtitle
+    /// says it in full.
+    pub rule_state: String,
 }
 /// A row's place in a date-ordered mail index: its key's encoded (date, id)
 /// tail. A next page starts after it, so mail arriving or leaving while
@@ -8550,7 +8588,9 @@ impl Store {
                 "calendar" => (val(&v, "/subject"), val(&v, "/start/dateTime")),
                 _ => (val(&v, "/subject"), val(&v, "/to")),
             };
-            if !crate::search::normalize(&format!("{title} {subtitle}"))
+            // A rule is found by what it does too.
+            let line = if kind == "Rules" { rule_line(&v) } else { String::new() };
+            if !crate::search::normalize(&format!("{title} {subtitle} {line}"))
                 .contains(&query)
             {
                 continue;
@@ -8570,6 +8610,9 @@ impl Store {
                 subtitle,
                 address,
                 sender_name,
+                rule_on: (kind == "Rules").then(|| v["enabled"] == true),
+                rule_enabled: kind == "Rules" && v["enabled"] == true,
+                preview: line,
                 ..Default::default()
             });
             if out.len() > PAGE {

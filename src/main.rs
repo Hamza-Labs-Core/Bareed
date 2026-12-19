@@ -365,7 +365,7 @@ impl WorkQueues {
         let network = match work.request["op"].as_str() {
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
-                | "server-rules" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
+                | "server-rules" | "server-rules-batch" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             Some(
                 "categories-create" | "categories-recolor" | "categories-rename"
@@ -1119,6 +1119,10 @@ fn workers(
                     }
                     // Settle modal ownership before discarding stale view/form results.
                     if !finish_category_op(w, &ui, &account, &op, result.is_err()) {
+                        return;
+                    }
+                    if matches!(op.as_str(), "rules-batch" | "server-rules-batch") {
+                        w.finish_rule_batch(&account, result.map_err(|e| e.to_string()), &ui);
                         return;
                     }
                     if op == "server-rules" {
@@ -2845,6 +2849,62 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     if workspace_available(&ui) {
                         let result = w.drag_server_rule(index as usize,delta as isize);
                         dispatch(&send,w,&ui,result);
+                    }
+                });
+            }
+        }
+    });
+    ui.on_toggle_rule_row({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |index| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if workspace_available(&ui) {
+                        let result = w.toggle_rule_row(index.max(0) as usize, &ui);
+                        dispatch(&send, w, &ui, result);
+                    }
+                });
+            }
+        }
+    });
+    ui.on_rule_click({
+        let weak = ui.as_weak();
+        move |index, ctrl, shift| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if workspace_available(&ui) {
+                        if let Err(e) = w.rule_click(index.max(0) as usize, ctrl, shift, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    }
+                });
+            }
+        }
+    });
+    ui.on_rule_group({
+        let weak = ui.as_weak();
+        move |index, how| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if workspace_available(&ui) {
+                        if let Err(e) = w.rule_group(index.max(0) as usize, &how, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    }
+                });
+            }
+        }
+    });
+    ui.on_open_rule({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |index| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if workspace_available(&ui) {
+                        let result = w.open_rule(index.max(0) as usize, &ui);
+                        dispatch(&send, w, &ui, result);
                     }
                 });
             }

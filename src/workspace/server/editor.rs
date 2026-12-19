@@ -480,6 +480,84 @@ fn summarize_sieve_args(ast: &Script, n: &Node, ui: &Desktop) -> String {
 }
 /// A rule as readable lines. `caps` is the account's server rules
 /// capabilities: Gmail label names come from its `labels`.
+/// A copy of `before` to create: what Duplicate starts from, named as a copy.
+pub(super) fn duplicate_draft(before: &Value, a: &Account, ui: &Desktop) -> Value {
+    if before["criteria"].is_object() || before["action"].is_object() {
+        let mut copy = json!({});
+        for k in ["criteria", "action"] {
+            copy[k] = before[k].clone();
+        }
+        return copy;
+    }
+    let mut draft = before.clone();
+    let key = match a.provider.as_str() {
+        "outlook" => "displayName",
+        "proton-native" => "Name",
+        _ => "id",
+    };
+    draft[key] = json!(format!("{} ({})", label(before), tr(ui, "Copy")));
+    if a.provider == "outlook" {
+        if let Some(o) = draft.as_object_mut() {
+            o.retain(|k, _| matches!(k.as_str(), "displayName" | "actions" | "conditions" | "exceptions"));
+        }
+    }
+    draft
+}
+/// An Outlook rule's condition, exception or action value as shown.
+fn outlook_value(group: &str, k: &str, v: &Value, a: &Account, ui: &Desktop) -> String {
+    if graph_fields(group == "actions").contains(&k) {
+        let text = graph_text(k, v, a);
+        if !k.ends_with("Folder") && graph_options(k, a).contains(&text) {
+            rule_choice(ui, &text)
+        } else {
+            text
+        }
+    } else {
+        v.to_string()
+    }
+}
+/// A server rule on one line, for its row in the rules list: what it
+/// matches, then what it does.
+pub(super) fn one_line(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> String {
+    let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
+    if a.provider == "outlook" && !(r["criteria"].is_object() || r["action"].is_object()) {
+        let part = |group: &str| -> String {
+            r[group]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| !(v.is_null() || *v == false || v.as_array().is_some_and(Vec::is_empty)))
+                .map(|(k, v)| {
+                    let name = tr(ui, &friendly(k));
+                    if *v == true {
+                        name
+                    } else {
+                        format!("{name} {}", outlook_value(group, k, v, a, ui))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut when = part("conditions");
+        let except = part("exceptions");
+        if !except.is_empty() {
+            let except = format!("{} {except}", tr(ui, "Exceptions"));
+            when = if when.is_empty() { except } else { format!("{when}; {except}") };
+        }
+        let then = part("actions");
+        return [when, then]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(arrow);
+    }
+    summary(r, a, caps, ui)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
 pub(super) fn summary(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> String {
     let mut lines = vec![];
     if r["criteria"].is_object() || r["action"].is_object() {
@@ -491,16 +569,7 @@ pub(super) fn summary(r: &Value, a: &Account, caps: &Value, ui: &Desktop) -> Str
                 if v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) {
                     continue;
                 }
-                let value = if graph_fields(group == "actions").contains(&k.as_str()) {
-                    let text = graph_text(k, v, a);
-                    if !k.ends_with("Folder") && graph_options(k, a).contains(&text) {
-                        rule_choice(ui, &text)
-                    } else {
-                        text
-                    }
-                } else {
-                    v.to_string()
-                };
+                let value = outlook_value(group, k, v, a, ui);
                 lines.push(format!(
                     "{} · {}  {}",
                     tr(ui, &friendly(group)),

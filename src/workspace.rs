@@ -5,7 +5,7 @@ use crate::{
     store::{val, Account, Cursor, Entry, PAGE},
     Agenda, AgendaRow, Attachment, AutocompleteItem, CalAllDay, CalBar, CalBlock, CalCol, CalDay,
     CalSource, CategoryChip, CategoryOption, ColorPreset, ConflictLine, Desktop, Field, MiniDay,
-    Nav, RecipientChip, Result, Row, ThreadItem,
+    Nav, RecipientChip, Result, Row, RuleRow, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
@@ -480,6 +480,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
+mod rules_view;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
@@ -3115,7 +3116,7 @@ impl Workspace {
         self.row_child = false;
         self.row_model = None;
         ui.set_rows(model(vec![]));
-        ui.set_picked(-1);
+        ui.set_picked(-1); self.sync_rule_list(ui);
     }
     /// View: Focused Inbox on or off.
     pub fn toggle_focused(&mut self, on: bool, ui: &Desktop) -> Result<()> {
@@ -3151,7 +3152,13 @@ impl Workspace {
     }
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
         self.view_version += 1;
+        // Sources folded shut stay so, and the page size chosen stays, for
+        // the session.
+        let collapsed = std::mem::take(&mut self.server.collapsed);
+        let page_size = self.server.view.page_size;
         self.server = Default::default();
+        self.server.collapsed = collapsed;
+        self.server.view.page_size = page_size;
         self.section = section.into();
         self.clear_list_view(ui);
         ui.set_search("".into());
@@ -3455,6 +3462,8 @@ impl Workspace {
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
         self.page = 0;
+        // A search shows its rules from the first page.
+        self.server.view.page.set(0);
         self.cursors.clear();
         if self.section == "Calendar" {
             self.invalidate_calendar_range(ui);
@@ -4508,14 +4517,32 @@ impl Workspace {
         // Keep the ListView delegates (and their scroll position) across sync ticks.
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
             || ui.get_rows().row_count() != entries.len()
+            // A source folded or opened with no rule listed under it.
+            || (section == "Rules"
+                && entries.iter().enumerate().any(|(i, e)| {
+                    server::rule_source(e)
+                        && ui.get_rows().row_data(i).is_some_and(|r| r.rule_collapsed != self.server.collapsed.contains(&e.id))
+                }))
         {
             let acct_id = self.current().id.clone();
             let is_mail = section == "Mail";
             let show_logos = ui.get_show_sender_logos();
             self.bimi_row_digests.borrow_mut().clear();
+            // Rules: each rule's source row.
+            let mut groups = Vec::with_capacity(entries.len());
+            if section == "Rules" {
+                let mut group = -1i32;
+                for (i, e) in entries.iter().enumerate() {
+                    if server::rule_source(e) {
+                        group = i as i32;
+                    }
+                    groups.push(group);
+                }
+            }
             let built: Vec<Row> = entries
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(i, e)| {
                     let (show_avatar, av) = match self.entry_avatar_target(e) {
                         Some((name, addr)) => {
                             let pol = self.entry_avatar_policy(&acct_id, e);
@@ -4608,6 +4635,18 @@ impl Workspace {
                         avatar_name: self.entry_avatar_label_name(e).into(),
                         avatar_bg: av.slint_bg(),
                         avatar_fg: av.slint_fg(),
+                        rule_source: section == "Rules" && server::rule_source(e),
+                        rule_group: groups.get(i).copied().unwrap_or(-1),
+                        rule_switch: e.rule_on.map_or(-1, i32::from),
+                        // A source counts its rules (those found, in a search)
+                        // even while folded shut.
+                        rule_count: if section == "Rules" && server::rule_source(e) {
+                            e.count.min(i32::MAX as usize) as i32
+                        } else {
+                            0
+                        },
+                        rule_collapsed: section == "Rules" && server::rule_source(e) && self.server.collapsed.contains(&e.id),
+                        rule_state: e.rule_state.as_str().into(),
                     }
                 })
                 .collect();
@@ -4728,6 +4767,7 @@ impl Workspace {
             }
         }
         self.entries = entries;
+        self.sync_rule_list(ui);
         self.prune_bimi_shown();
         if self.section == "Mail" {
             self.enqueue_visible_bimi(ui);
@@ -4779,7 +4819,7 @@ impl Workspace {
                 // vanished row or jump to another message.
                 self.row_id.clear();
                 self.row_child = false;
-                ui.set_picked(-1);
+                ui.set_picked(-1); self.sync_rule_list(ui);
                 if let Some(consent) = self.retained_detail_replay.take() {
                     // Reissue a retained-detail reload (Next/Previous text, picture
                     // consent, thread pick) that was superseded by this list refresh.
@@ -4847,7 +4887,7 @@ impl Workspace {
             thread: self.thread_tag.clone(),
         });
         self.loading.detail_asked(token);
-        ui.set_picked(-1);
+        ui.set_picked(-1); self.sync_rule_list(ui);
     }
     fn reload_open_detail(&mut self, ui: &Desktop) -> Result<bool> {
         // While retention is active under Unread, prefer the retained path even
@@ -5062,7 +5102,7 @@ impl Workspace {
                 self.clear_detail(ui);
             }
             self.loading.detail_after_list();
-            ui.set_picked(i as i32);
+            ui.set_picked(i as i32); self.sync_rule_list(ui);
             return self.refresh(ui);
         }
         self.open_row(i, ui)
@@ -5115,7 +5155,7 @@ impl Workspace {
                     thread,
                 });
                 self.loading.detail_asked(token);
-                ui.set_picked(i as i32);
+                ui.set_picked(i as i32); self.sync_rule_list(ui);
                 if !same {
                     ui.set_flyout(ModelRc::default());
                     sync_tools(ui, &[]);
@@ -5201,6 +5241,7 @@ impl Workspace {
         self.pending_detail_consent = None;
         let intent = self.open_intent.take();
         self.show_detail(i, v, ui)?;
+        self.edit_rule_when_shown(ui)?;
         if let Some((id, deferred)) = intent {
             if self.section == "Mail"
                 && self.selected_id == id
@@ -5543,7 +5584,7 @@ impl Workspace {
             ui.set_text_previous(false);
             ui.set_text_next(false);
         }
-        ui.set_picked(if i < self.entries.len() { i as i32 } else { -1 });
+        ui.set_picked(if i < self.entries.len() { i as i32 } else { -1 }); self.sync_rule_list(ui);
         ui.set_attachments(model(vec![]));
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
@@ -6432,6 +6473,9 @@ impl Workspace {
         }
         if action == "Create rule from this message" && self.section == "Mail" {
             return self.rule_from_message(ui);
+        }
+        if let Some(done) = self.rules_view_command(action, ui) {
+            return done;
         }
         if self.section == "Rules" && self.row_id.starts_with("@rules/") && !(self.row_id == "@rules/" && action == "New") &&
             matches!(action, "New"|"Edit"|"Toggle"|"Delete"|"Server rules"|"Move up"|"Move down"|"Duplicate"|"Test rule"|"Run on folder") {
@@ -7375,6 +7419,9 @@ impl Workspace {
             ui.set_status("".into());
             self.refresh(ui)?;
             return Ok(None);
+        }
+        if ui.get_form() == "Change rules" {
+            return self.submit_rule_batch(action, ui);
         }
         if ui.get_form()=="Server rules" && action=="Reconnect" {
             let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
@@ -10185,11 +10232,17 @@ impl Workspace {
                 ui.set_search("".into());
                 self.search(ui)?;
             }
+            // Enter on a rule opens it to edit; on a source it folds it.
+            "Open item" if self.section == "Rules" && self.picked_row().is_some() => {
+                let i = self.picked_row().unwrap_or_default();
+                return self.open_rule(i, ui);
+            }
             "Open item" => match self.picked_row() {
                 Some(i) => self.pick(i, ui)?,
                 None if !self.entries.is_empty() => self.open_row(0, ui)?,
                 None => {}
             },
+            c if self.section == "Rules" && crate::shortcuts::step(Some(0), 1, c).is_some() && self.rule_step(c, ui)? => {}
             c if crate::shortcuts::step(Some(0), 1, c).is_some() => {
                 let picked = self.picked_row();
                 let Some(i) = crate::shortcuts::step(picked, self.entries.len(), c) else {
@@ -10217,11 +10270,22 @@ impl Workspace {
     /// from `Desktop` (single shared source of truth for both LTR and RTL).
     fn reveal(&self, i: usize, ui: &Desktop) {
         let mail = self.section == "Mail";
+        // Rules lists only its sources beside the rules: the row to show
+        // there is the picked rule's source.
+        let rules = self.section == "Rules";
+        let i = if rules {
+            self.entries.get(..=i).and_then(|s| s.iter().rposition(server::rule_source)).unwrap_or(0)
+        } else {
+            i
+        };
         let mail_h = ui.get_row_height_mail();
         let child_h = ui.get_row_height_child();
         let chips_h = ui.get_row_height_chips();
         let other_h = ui.get_row_height_other();
         let height = |e: &Entry| {
+            if rules && !server::rule_source(e) {
+                return 0.0;
+            }
             if !mail {
                 return other_h;
             }
@@ -18220,7 +18284,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.ui.show().unwrap();
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        let edit_btn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Edit")
+        // The Rules toolbar's Edit is an icon named with its key.
+        let edit_btn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Edit (Enter)")
             .find(|e| {
                 e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)
                     && e.size().width > 0.0
@@ -25089,7 +25154,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         // Click Rules Edit button to open the rule editor (sets Modal.opener = "Edit").
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        let edit_btn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Edit")
+        // The Rules toolbar's Edit is an icon named with its key.
+        let edit_btn = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, "Edit (Enter)")
             .find(|e| {
                 e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)
                     && e.size().width > 0.0
@@ -28981,5 +29047,767 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             .collect();
         assert!(!after_rm.contains(&added_name));
         assert!(!v.ui.get_folder_favorites().row_data(non_fav_idx).unwrap());
+    }
+
+    /// A realistic Rules screen: three Bareed rules and ten Outlook server
+    /// rules, the FedEx rule picked.
+    fn rules_layout_view() -> View {
+        rules_view(0)
+    }
+    /// The same, with `more` rules after the ten (1,000 in all with 990).
+    fn rules_view(more: usize) -> View {
+        let mut v = View::new(false, &[]);
+        let folders: Vec<Value> = [
+            ("Inbox", "inbox"), ("Trash", "trash"), ("Archive", "archive"), ("Shipping", ""), ("Shopping", ""),
+            ("Newsletters", ""), ("Receipts", ""), ("Family", ""), ("Travel", ""), ("Community", ""),
+        ]
+        .iter()
+        .map(|(n, r)| json!({"id":n,"name":n,"role":r}))
+        .collect();
+        v.store
+            .save_config("a", &json!({"id":"a","email":"alex@outlook.com","provider":"outlook","folders":folders}))
+            .unwrap();
+        v.w.accounts[0] = v.store.accounts().unwrap().remove(0);
+        for body in [
+            json!({"name":"Sweep","enabled":true,"sweep":{"sender":"hello@emails.nuts.com","scope":"All messages"},
+                "conditions":[{"field":"from","op":"contains","value":"hello@emails.nuts.com"}],"actions":[{"type":"move","value":"Trash"}]}),
+            json!({"name":"Sweep","enabled":true,"sweep":{"sender":"developer@email.apple.com","scope":"All messages"},
+                "conditions":[{"field":"from","op":"contains","value":"developer@email.apple.com"}],"actions":[{"type":"move","value":"Archive"}]}),
+            json!({"name":"Flag mail from the school","enabled":false,
+                "conditions":[{"field":"from","op":"contains","value":"office@school.example"}],"actions":[{"type":"flag"}]}),
+        ] {
+            crate::jobs::execute(&v.store, "a", json!({"op":"rule","body":body})).unwrap();
+        }
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let from = |a: &str| json!({"senderContains":[a]});
+        let rules = [
+            ("Messages from FedEx Case Reply", true, from("CaseReply@fedex.com"), json!({"moveToFolder":"Shipping","stopProcessingRules":true})),
+            ("Messages from SpeedCubeShop", true, from("orders@speedcubeshop.com"), json!({"moveToFolder":"Shopping"})),
+            ("Messages from Masjid 'Eesa ibn Maryam", true, from("info@masjid.example"), json!({"moveToFolder":"Community"})),
+            ("Messages from Motorola", true, from("news@motorola.com"), json!({"moveToFolder":"Newsletters","markAsRead":true})),
+            ("Messages from Kickstarter", false, from("no-reply@kickstarter.com"), json!({"moveToFolder":"Newsletters"})),
+            ("Messages from Mersal Foundation", true, from("hello@mersal.example"), json!({"moveToFolder":"Community"})),
+            ("Messages from IDEA Northwest", true, from("contact@ideanw.example"), json!({"moveToFolder":"Family"})),
+            ("Invoices and receipts", true, json!({"subjectContains":["invoice","receipt"]}), json!({"moveToFolder":"Receipts","markImportance":"high"})),
+            ("Travel bookings", true, json!({"bodyOrSubjectContains":["booking confirmation"]}), json!({"moveToFolder":"Travel","stopProcessingRules":true})),
+            ("Old newsletters", false, json!({"subjectContains":["newsletter"]}), json!({"markAsRead":true})),
+        ];
+        let mut rules: Vec<Value> = rules
+            .iter()
+            .enumerate()
+            .map(|(i, (name, on, when, then))| {
+                json!({"id":format!("r{i}"),"displayName":name,"isEnabled":on,"sequence":i + 1,
+                    "conditions":when,"actions":then})
+            })
+            .collect();
+        let folders = ["Shopping", "Newsletters", "Receipts", "Family", "Travel", "Community"];
+        for k in 0..more {
+            let i = rules.len();
+            // Every hundredth is about invoices, for searches to find.
+            let (name, when) = if k % 100 == 99 {
+                (format!("Invoices from supplier {k:03}"), json!({"subjectContains":[format!("invoice {k:03}")]}))
+            } else {
+                (format!("Messages from shop {k:03}"), json!({"senderContains":[format!("orders@shop{k:03}.example")]}))
+            };
+            rules.push(json!({"id":format!("r{i}"),"displayName":name,"isEnabled":k % 7 != 3,"sequence":i + 1,
+                "conditions":when,"actions":{"moveToFolder":folders[k % folders.len()]}}));
+        }
+        v.w.server_result("a", Ok(json!({"capabilities":{"reorder":true,"singleActive":false},"rules":rules})), &v.ui);
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v
+    }
+    /// Before and after pictures of the Rules screen, from the app's own
+    /// renderer: BAREED_RULES_LAYOUT_SHOTS names the folder, and
+    /// BAREED_RULES_LAYOUT_TAG the prefix ("before" or "after").
+    #[test]
+    fn rules_layout_screenshots() {
+        let Some(out) = std::env::var_os("BAREED_RULES_LAYOUT_SHOTS") else { return };
+        let tag = std::env::var("BAREED_RULES_LAYOUT_TAG").unwrap_or_else(|_| "after".into());
+        for (lang, dark, name) in [
+            (crate::i18n::Lang::En, true, "en-dark"),
+            (crate::i18n::Lang::En, false, "en-light"),
+            (crate::i18n::Lang::Ar, true, "ar-dark"),
+        ] {
+            for (width, height) in [(1770u32, 1110u32), (1280, 800)] {
+                let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+                let mut v = rules_view(990);
+                crate::i18n::apply_ui_lang(&v.ui);
+                v.ui.set_dark(dark);
+                let i = v.w.entries.iter().position(|e| e.id == "@rules/a/r0")
+                    .unwrap_or_else(|| panic!("{:?} {}", v.rows(), v.ui.get_status()));
+                v.w.pick(i, &v.ui).unwrap();
+                v.run(Lane::Detail);
+                v.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                v.ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let shot = v.ui.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    std::path::PathBuf::from(&out).join(format!("{tag}-{name}-{width}x{height}.png")),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                v.ui.hide().unwrap();
+                if tag != "after" {
+                    continue;
+                }
+                // A page in the middle, and several rules picked together.
+                v.w.pick(v.w.entries.iter().position(|e| e.id == "@rules/a/r450").unwrap(), &v.ui).unwrap();
+                v.run(Lane::Detail);
+                let shoot = |v: &View, what: &str| {
+                    v.ui.show().unwrap();
+                    slint::platform::update_timers_and_animations();
+                    let shot = v.ui.window().take_snapshot().unwrap();
+                    image::save_buffer(
+                        std::path::PathBuf::from(&out).join(format!("{tag}-{name}-{what}-{width}x{height}.png")),
+                        shot.as_bytes(),
+                        shot.width(),
+                        shot.height(),
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                    v.ui.hide().unwrap();
+                };
+                shoot(&v, "middle-page");
+                for (id, shift) in [("@rules/a/r452", true), ("@rules/a/r457", false)] {
+                    let i = v.w.entries.iter().position(|e| e.id == id).unwrap();
+                    v.w.rule_click(i, !shift, shift, &v.ui).unwrap();
+                }
+                v.run(Lane::Detail);
+                shoot(&v, "multi-select");
+            }
+        }
+    }
+    fn rule_index(v: &View, id: &str) -> usize {
+        v.w.entries.iter().position(|e| e.id == id).unwrap_or_else(|| panic!("no row {id}: {:?}", v.rows()))
+    }
+    /// The rules the pane lists beside the sources: those of the source picked.
+    fn listed_rules(v: &View) -> Vec<String> {
+        let source = v.ui.get_rule_pick_source();
+        v.ui.get_rows()
+            .iter()
+            .filter(|r| !r.rule_source && r.rule_group == source)
+            .map(|r| r.title.to_string())
+            .collect()
+    }
+    #[test]
+    fn rules_sources_sit_beside_and_picking_one_lists_its_rules() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        let rows = v.ui.get_rows();
+        let sources: Vec<String> = rows.iter().filter(|r| r.rule_source).map(|r| r.title.to_string()).collect();
+        assert_eq!(sources, ["Bareed rules", "Server rules – alex@outlook.com"], "only sources sit beside the pane");
+        // Bareed rules: its three rules, in order.
+        let bareed = rule_index(&v, "@rules/");
+        v.w.pick(bareed, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_pick_source(), bareed as i32);
+        assert_eq!(v.ui.get_rule_pick_count(), 3);
+        assert_eq!(listed_rules(&v).len(), 3);
+        assert!(listed_rules(&v).iter().all(|t| !t.starts_with("Messages from")), "{:?}", listed_rules(&v));
+        // The account's server rules: its ten rules in the order they run.
+        let server = rule_index(&v, "@rules/a");
+        v.w.pick(server, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_pick_source(), server as i32);
+        assert_eq!(v.ui.get_rule_pick_count(), 10);
+        let listed = listed_rules(&v);
+        assert_eq!(listed.first().map(String::as_str), Some("Messages from FedEx Case Reply"));
+        assert_eq!(listed.last().map(String::as_str), Some("Old newsletters"));
+        assert_eq!(listed.len(), 10);
+        // A rule picked keeps its source picked beside it.
+        let fedex = rule_index(&v, "@rules/a/r0");
+        v.w.pick(fedex, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_pick_source(), server as i32);
+        let row = v.ui.get_rows().row_data(fedex).unwrap();
+        assert!(!row.rule_source);
+        assert_eq!(row.rule_switch, 1);
+        assert_eq!(row.preview.as_str(), "Sender contains CaseReply@fedex.com → Move to folder Shipping, Stop processing rules");
+        // Each source says how many rules it lists.
+        assert_eq!(v.ui.get_rows().row_data(server).unwrap().rule_count, 10);
+        assert_eq!(v.ui.get_rows().row_data(bareed).unwrap().rule_count, 3);
+        // Down from the last Bareed rule goes on to the next source.
+        let last_local = server - 1;
+        v.w.pick(last_local, &v.ui).unwrap();
+        v.w.shortcut("Next item", &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a");
+        assert_eq!(v.ui.get_rule_pick_source(), server as i32);
+    }
+    #[test]
+    fn rules_row_box_turns_a_rule_on_and_off() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        // A server rule: the same request as Toggle, for the rule whose box it is.
+        let off = rule_index(&v, "@rules/a/r4");
+        assert_eq!(v.ui.get_rows().row_data(off).unwrap().rule_switch, 0);
+        let req = v.w.toggle_rule_row(off, &v.ui).unwrap().expect("turning on asks the server");
+        assert_eq!(v.w.row_id, "@rules/a/r4", "the box picks its rule");
+        assert_eq!(req["op"], "server-rules");
+        assert_eq!(req["change"]["kind"], "toggle");
+        assert_eq!(req["change"]["enabled"], true);
+        assert_eq!(req["change"]["before"]["id"], "r4");
+        // A Bareed rule, before its details are read.
+        let local = v.w.entries.iter().position(|e| e.title == "Flag mail from the school").unwrap();
+        let id = v.w.entries[local].id.clone();
+        assert_eq!(v.ui.get_rows().row_data(local).unwrap().rule_switch, 0);
+        let req = v.w.toggle_rule_row(local, &v.ui).unwrap().expect("the rule is turned on where it is kept");
+        assert_eq!(req, json!({"op":"toggle-rule","id":id}));
+        crate::jobs::execute(&v.store, "a", req).unwrap();
+        assert_eq!(v.store.record("a", "Rules", &id).unwrap()["enabled"], true);
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        let local = rule_index(&v, &id);
+        assert_eq!(v.ui.get_rows().row_data(local).unwrap().rule_switch, 1, "the box shows the rule on");
+        // And off again.
+        let req = v.w.toggle_rule_row(local, &v.ui).unwrap().unwrap();
+        crate::jobs::execute(&v.store, "a", req).unwrap();
+        assert_eq!(v.store.record("a", "Rules", &id).unwrap()["enabled"], false);
+        // Sources have no box.
+        let source = rule_index(&v, "@rules/a");
+        assert_eq!(v.ui.get_rows().row_data(source).unwrap().rule_switch, -1);
+        assert!(v.w.toggle_rule_row(source, &v.ui).unwrap().is_none());
+    }
+    #[test]
+    fn rules_read_only_rows_have_no_box_but_name_their_state() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        v.w.server_result(
+            "a",
+            Ok(json!({"capabilities":{"reorder":true},"rules":[
+                {"id":"ro","displayName":"Managed by IT","isEnabled":true,"isReadOnly":true,"sequence":1,
+                    "conditions":{"senderContains":["it@corp.example"]},"actions":{"moveToFolder":"Archive"}}]})),
+            &v.ui,
+        );
+        v.run(Lane::List);
+        let i = rule_index(&v, "@rules/a/ro");
+        let row = v.ui.get_rows().row_data(i).unwrap();
+        assert_eq!(row.rule_switch, -1, "a read-only rule can't be turned off here");
+        assert_eq!(row.meta.as_str(), "Edit in Outlook on the web");
+        assert!(v.w.toggle_rule_row(i, &v.ui).unwrap().is_none());
+    }
+    #[test]
+    fn rules_enter_and_double_click_open_edit() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        // A server rule.
+        let fedex = rule_index(&v, "@rules/a/r0");
+        v.w.pick(fedex, &v.ui).unwrap();
+        assert!(v.ui.get_form().is_empty());
+        v.w.shortcut("Open item", &v.ui).unwrap();
+        assert!(!v.ui.get_form().is_empty(), "Enter opens the server rule to edit");
+        assert!(v.w.fields.iter().any(|f| f.value == "CaseReply@fedex.com"), "the rule's own conditions are edited");
+        v.w.close_form(&v.ui);
+        // A Bareed rule whose details are still being read: Edit opens when they arrive.
+        let local = v.w.entries.iter().position(|e| e.title == "Flag mail from the school").unwrap();
+        v.w.pick(local, &v.ui).unwrap();
+        v.w.shortcut("Open item", &v.ui).unwrap();
+        assert!(v.ui.get_form().is_empty(), "nothing opens on a rule not yet read");
+        v.run(Lane::Detail);
+        assert!(!v.ui.get_form().is_empty(), "Edit opens once the rule is read");
+        assert!(v.w.fields.iter().any(|f| f.value == "office@school.example"), "{:?}", v.w.fields.iter().map(|f| f.value.clone()).collect::<Vec<_>>());
+        v.w.close_form(&v.ui);
+        // A double click on a rule already read opens it at once.
+        v.w.open_rule(local, &v.ui).unwrap();
+        assert!(!v.ui.get_form().is_empty(), "a double click opens the rule to edit");
+        v.w.close_form(&v.ui);
+        // Enter on a source only picks it.
+        let source = rule_index(&v, "@rules/");
+        v.w.pick(source, &v.ui).unwrap();
+        v.w.open_rule(source, &v.ui).unwrap();
+        assert!(v.ui.get_form().is_empty());
+        assert_eq!(v.w.row_id, "@rules/");
+    }
+    #[test]
+    fn rules_move_up_and_down_keep_the_rule_picked() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        let rules = |order: &[usize]| -> Value {
+            let names = ["FedEx", "SpeedCubeShop", "Masjid"];
+            json!({"capabilities":{"reorder":true},"rules":order.iter().enumerate().map(|(seq, &i)| json!({
+                "id":format!("r{i}"),"displayName":names[i],"isEnabled":true,"sequence":seq + 1,
+                "conditions":{"senderContains":[names[i]]},"actions":{"markAsRead":true}})).collect::<Vec<_>>()})
+        };
+        v.w.server_result("a", Ok(rules(&[0, 1, 2])), &v.ui);
+        v.run(Lane::List);
+        let speed = rule_index(&v, "@rules/a/r1");
+        v.w.pick(speed, &v.ui).unwrap();
+        let req = v.command("Move up").unwrap().expect("moving up asks the server");
+        assert_eq!(req["change"]["kind"], "reorder");
+        assert_eq!(req["change"]["sequence"], 1);
+        v.w.server_result("a", Ok(rules(&[1, 0, 2])), &v.ui);
+        v.run(Lane::List);
+        assert_eq!(v.w.row_id, "@rules/a/r1", "the moved rule stays picked");
+        let at = rule_index(&v, "@rules/a/r1");
+        assert_eq!(at, speed - 1);
+        assert_eq!(v.ui.get_picked(), at as i32);
+        assert_eq!(listed_rules(&v), ["SpeedCubeShop", "FedEx", "Masjid"]);
+        let req = v.command("Move down").unwrap().expect("moving down asks the server");
+        assert_eq!(req["change"]["sequence"], 2);
+        v.w.server_result("a", Ok(rules(&[0, 1, 2])), &v.ui);
+        v.run(Lane::List);
+        assert_eq!(v.w.row_id, "@rules/a/r1");
+        assert_eq!(v.ui.get_picked(), rule_index(&v, "@rules/a/r1") as i32);
+        assert_eq!(listed_rules(&v), ["FedEx", "SpeedCubeShop", "Masjid"]);
+    }
+    #[test]
+    fn rules_search_filters_the_list() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        // By name.
+        v.ui.set_search("fedex".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let titles: Vec<String> = v.w.entries.iter().map(|e| e.title.clone()).collect();
+        assert!(titles.iter().any(|t| t == "Messages from FedEx Case Reply"), "{titles:?}");
+        assert!(!titles.iter().any(|t| t == "Messages from SpeedCubeShop"), "{titles:?}");
+        assert!(!titles.iter().any(|t| t == "Flag mail from the school"), "{titles:?}");
+        // The sources stay, so every account's state is still in view.
+        assert!(v.w.entries.iter().any(|e| e.id == "@rules/") && v.w.entries.iter().any(|e| e.id == "@rules/a"));
+        let server = rule_index(&v, "@rules/a");
+        assert_eq!(v.ui.get_rows().row_data(server).unwrap().rule_count, 1);
+        // By what a rule does.
+        v.ui.set_search("receipts".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let titles: Vec<String> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["Invoices and receipts"]);
+        // A Bareed rule by what it matches.
+        v.ui.set_search("office@school".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let titles: Vec<String> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["Flag mail from the school"]);
+        // Nothing found: the sources stay, with no rules under them.
+        v.ui.set_search("no such rule".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        assert!(v.w.entries.iter().all(server::rule_source), "{:?}", v.rows());
+        let server = rule_index(&v, "@rules/a");
+        v.w.pick(server, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_pick_count(), 0, "the pane shows no matching rules");
+        // Arabic text is found too.
+        crate::jobs::execute(&v.store, "a", json!({"op":"rule","body":{"name":"رسائل مسجد عيسى ابن مريم","enabled":true,
+            "conditions":[{"field":"from","op":"contains","value":"info@masjid.example"}],"actions":[{"type":"move","value":"Community"}]}})).unwrap();
+        v.ui.set_search("مريم".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let titles: Vec<String> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["رسائل مسجد عيسى ابن مريم"]);
+        v.ui.set_search("SHIPPING".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let titles: Vec<String> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["Messages from FedEx Case Reply"], "case does not matter");
+        // Esc clears the search and lists them all again.
+        v.w.shortcut("Clear search", &v.ui).unwrap();
+        assert!(v.ui.get_search().is_empty());
+        v.run(Lane::List);
+        assert_eq!(v.w.entries.iter().filter(|e| !server::rule_source(e)).count(), 14);
+    }
+    #[test]
+    fn rules_sources_fold_shut_and_open_for_the_session() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        // Left (or Right, right to left) on a rule folds its source and picks it.
+        let fedex = rule_index(&v, "@rules/a/r0");
+        v.w.pick(fedex, &v.ui).unwrap();
+        v.w.rule_group(fedex, "collapse", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.w.row_id, "@rules/a");
+        assert!(!v.w.entries.iter().any(|e| e.id.starts_with("@rules/a/")), "{:?}", v.rows());
+        let server = rule_index(&v, "@rules/a");
+        let row = v.ui.get_rows().row_data(server).unwrap();
+        assert!(row.rule_collapsed);
+        assert_eq!(row.rule_count, 10, "a folded source still says how many rules it has");
+        assert!(v.ui.get_rule_pick_collapsed());
+        // Expanding on a rule does nothing; on the source it opens it.
+        v.w.rule_group(server, "expand", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert!(v.w.entries.iter().any(|e| e.id == "@rules/a/r0"));
+        assert!(!v.ui.get_rule_pick_collapsed());
+        // Enter on Bareed rules folds it; the keys then pass over its rules.
+        let bareed = rule_index(&v, "@rules/");
+        v.w.pick(bareed, &v.ui).unwrap();
+        v.w.shortcut("Open item", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert!(v.ui.get_rows().row_data(rule_index(&v, "@rules/")).unwrap().rule_collapsed);
+        assert!(v.w.entries.iter().all(|e| e.id.starts_with("@rules/")), "{:?}", v.rows());
+        v.w.shortcut("Next item", &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a", "Down goes from the folded source to the next one");
+        // Folded sources stay folded when Rules is opened again.
+        v.w.rule_group(rule_index(&v, "@rules/a"), "toggle", &v.ui).unwrap();
+        v.run(Lane::List);
+        v.command("Calendar").unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert!(v.ui.get_rows().row_data(rule_index(&v, "@rules/")).unwrap().rule_collapsed, "{:?} {:?}", v.rows(), v.w.server.collapsed);
+        assert!(v.ui.get_rows().row_data(rule_index(&v, "@rules/a")).unwrap().rule_collapsed);
+        // And open again.
+        v.w.rule_group(rule_index(&v, "@rules/"), "toggle", &v.ui).unwrap();
+        v.run(Lane::List);
+        v.w.rule_group(rule_index(&v, "@rules/a"), "expand", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert!(v.w.server.collapsed.is_empty(), "{:?}", v.w.server.collapsed);
+        assert!(!v.ui.get_rows().row_data(rule_index(&v, "@rules/a")).unwrap().rule_collapsed);
+        // Bareed's own rules list again; the server's load again from the server.
+        assert_eq!(v.w.entries.iter().filter(|e| !server::rule_source(e)).count(), 3);
+    }
+    #[test]
+    fn rules_a_thousand_fill_the_pane_and_never_the_side() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_view(990);
+        assert_eq!(v.w.entries.iter().filter(|e| e.id.starts_with("@rules/a/")).count(), 1000);
+        // Beside the pane: the two sources, never a rule.
+        let sources: Vec<String> = v.ui.get_rule_sources().iter().map(|r| r.title.to_string()).collect();
+        assert_eq!(sources, ["Bareed rules", "Server rules – alex@outlook.com"]);
+        let server = rule_index(&v, "@rules/a");
+        assert_eq!(v.ui.get_rows().row_data(server).unwrap().meta.as_str(), "1,000 rules");
+        assert_eq!(v.ui.get_rows().row_data(rule_index(&v, "@rules/")).unwrap().meta.as_str(), "3 rules");
+        // The pane: all thousand, in the order they run.
+        v.w.pick(server, &v.ui).unwrap();
+        let list = v.ui.get_rule_rows();
+        assert_eq!(list.row_count(), 100, "one page of a hundred");
+        assert_eq!(list.row_data(0).unwrap().title.as_str(), "Messages from FedEx Case Reply");
+        assert_eq!(list.row_data(99).unwrap().order, 100);
+        assert_eq!(v.ui.get_rule_pages(), 10);
+        assert_eq!(v.ui.get_rule_shown(), 1000);
+        assert_eq!(v.ui.get_rule_page_text().as_str(), "Rules 1–100 of 1,000");
+        assert_eq!(v.ui.get_rule_picked(), -1, "the source itself is picked");
+        // Picking a rule keeps the same list (and so its scroll), marking the rule.
+        let shown = v.ui.get_rule_rows();
+        let i = rule_index(&v, "@rules/a/r500");
+        v.w.pick(i, &v.ui).unwrap();
+        assert!(v.ui.get_rule_rows() == shown, "the list is not made again");
+        assert_eq!(v.ui.get_rule_page(), 5, "the page turns to the rule picked");
+        assert_eq!(v.ui.get_rule_picked(), 0);
+        assert_eq!(v.ui.get_rule_page_text().as_str(), "Rules 501–600 of 1,000");
+        // Bareed rules: only its own three.
+        v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_rows().row_count(), 3);
+        // Arabic counts its thousands its own way.
+        drop(_lang);
+        let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        assert_eq!(server::group_digits(1000), "1\u{066C}000");
+    }
+    #[test]
+    fn rules_a_thousand_narrow_to_what_is_searched() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_view(990);
+        let server = rule_index(&v, "@rules/a");
+        v.w.pick(server, &v.ui).unwrap();
+        v.ui.set_search("invoice".into());
+        let started = std::time::Instant::now();
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let took = started.elapsed();
+        let server = rule_index(&v, "@rules/a");
+        v.w.pick(server, &v.ui).unwrap();
+        let list: Vec<String> = v.ui.get_rule_rows().iter().map(|r| r.title.to_string()).collect();
+        // Nine suppliers, and the rule that moves invoices and receipts.
+        assert_eq!(list.len(), 10, "{list:?}");
+        assert!(list.iter().all(|t| t.starts_with("Invoices")), "{list:?}");
+        assert_eq!(v.ui.get_rows().row_data(server).unwrap().meta.as_str(), "10 of 1,000 rules");
+        // By what a rule matches, deep in the list.
+        v.ui.set_search("shop987".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        let server = rule_index(&v, "@rules/a");
+        v.w.pick(server, &v.ui).unwrap();
+        let list: Vec<String> = v.ui.get_rule_rows().iter().map(|r| r.title.to_string()).collect();
+        assert_eq!(list, ["Messages from shop 987"]);
+        // Searching a thousand rules is quick: well under a typing pause.
+        // The bound is loose so a busy machine does not fail it.
+        eprintln!("searching 1,000 rules took {took:?}");
+        if !cfg!(debug_assertions) {
+            assert!(took < std::time::Duration::from_millis(400), "searching 1,000 rules took {took:?}");
+        }
+    }
+    #[test]
+    fn rules_a_thousand_moving_one_near_the_end_keeps_it_picked_and_in_view() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_view(990);
+        let i = rule_index(&v, "@rules/a/r998");
+        v.w.pick(i, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_page(), 9);
+        assert_eq!(v.ui.get_rule_picked(), 98);
+        let shown = v.ui.get_rule_rows();
+        let req = v.command("Move down").unwrap().expect("moving down asks the server");
+        assert_eq!(req["change"]["sequence"], 1000);
+        // The server answers with the rules in their new order.
+        let mut rules: Vec<Value> = v.w.server.cache["a"].1["rules"].as_array().unwrap().clone();
+        rules.swap(998, 999);
+        for (k, r) in rules.iter_mut().enumerate() {
+            r["sequence"] = json!(k + 1);
+        }
+        v.w.server_result("a", Ok(json!({"capabilities":{"reorder":true},"rules":rules})), &v.ui);
+        v.run(Lane::List);
+        assert_eq!(v.w.row_id, "@rules/a/r998", "the moved rule stays picked");
+        assert_eq!(v.ui.get_rule_page(), 9, "the page holding it stays");
+        assert_eq!(v.ui.get_rule_picked(), 99, "the list shows it at its new place, the last");
+        assert_eq!(v.ui.get_rule_rows().row_data(99).unwrap().title.as_str(), v.w.entries[rule_index(&v, "@rules/a/r998")].title);
+        assert!(v.ui.get_rule_rows() == shown, "the list is changed in place, so it keeps its scroll");
+        // Shown in a real (headless) window, the list scrolls to it.
+        v.ui.window().set_size(slint::PhysicalSize::new(1280, 800));
+        v.ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let shot = v.ui.window().take_snapshot().unwrap();
+        assert_eq!(shot.width(), 1280);
+        v.ui.hide().unwrap();
+    }
+    fn rule_titles(v: &View) -> Vec<String> {
+        v.ui.get_rule_rows().iter().map(|r| r.title.to_string()).collect()
+    }
+    #[test]
+    fn rules_pages_turn_and_stop_at_their_ends() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_view(990);
+        v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_page(), 0);
+        v.command("Previous rules page").unwrap();
+        assert_eq!(v.ui.get_rule_page(), 0, "no page before the first");
+        v.command("Next rules page").unwrap();
+        assert_eq!(v.ui.get_rule_page_text().as_str(), "Rules 101–200 of 1,000");
+        assert_eq!(v.ui.get_rule_rows().row_data(0).unwrap().order, 101);
+        v.command("Last rules page").unwrap();
+        assert_eq!(v.ui.get_rule_page(), 9);
+        assert_eq!(v.ui.get_rule_page_text().as_str(), "Rules 901–1,000 of 1,000");
+        assert_eq!(v.ui.get_rule_rows().row_count(), 100);
+        v.command("Next rules page").unwrap();
+        assert_eq!(v.ui.get_rule_page(), 9, "no page after the last");
+        v.command("First rules page").unwrap();
+        assert_eq!(v.ui.get_rule_page(), 0);
+        // Pages of 250 and of 50.
+        v.command("Rules page size:250").unwrap();
+        assert_eq!((v.ui.get_rule_page_size(), v.ui.get_rule_pages()), (250, 4));
+        v.command("Last rules page").unwrap();
+        assert_eq!(v.ui.get_rule_page_text().as_str(), "Rules 751–1,000 of 1,000");
+        v.command("Rules page size:50").unwrap();
+        assert_eq!((v.ui.get_rule_pages(), v.ui.get_rule_rows().row_count()), (20, 50));
+        v.command("Rules page size:100").unwrap();
+        // Page Down stops at the page's last rule; Down goes on to the next page.
+        v.w.pick(rule_index(&v, "@rules/a/r95"), &v.ui).unwrap();
+        v.w.shortcut("Page down", &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a/r99");
+        assert_eq!(v.ui.get_rule_page(), 0);
+        v.w.shortcut("Page up", &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a/r91");
+        v.w.shortcut("Last item", &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a/r99", "End goes to the page's last rule");
+        v.w.shortcut("Next item", &v.ui).unwrap();
+        assert_eq!(v.w.row_id, "@rules/a/r100");
+        assert_eq!((v.ui.get_rule_page(), v.ui.get_rule_picked()), (1, 0));
+        // A search starts again on the first page.
+        v.command("Last rules page").unwrap();
+        v.ui.set_search("shop".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_page(), 0);
+    }
+    #[test]
+    fn rules_filter_and_search_narrow_together() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_view(990);
+        v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+        v.command("Last rules page").unwrap();
+        v.command("Rules filter:Disabled").unwrap();
+        assert_eq!(v.ui.get_rule_page(), 0, "a filter starts again on the first page");
+        assert_eq!(v.ui.get_rule_filter().as_str(), "Disabled");
+        assert_eq!(v.ui.get_rule_shown(), 143);
+        assert!(v.ui.get_rule_rows().iter().all(|r| r.switch == 0));
+        v.ui.set_search("invoice".into());
+        v.w.search(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+        assert_eq!(rule_titles(&v), ["Invoices from supplier 199", "Invoices from supplier 899"]);
+        v.command("Rules filter:Enabled").unwrap();
+        assert!(rule_titles(&v).contains(&"Invoices and receipts".to_string()), "{:?}", rule_titles(&v));
+        assert!(!rule_titles(&v).contains(&"Invoices from supplier 199".to_string()));
+        assert!(v.ui.get_rule_rows().iter().all(|r| r.switch == 1));
+        // None has a problem Bareed knows of.
+        v.command("Rules filter:With problems").unwrap();
+        assert_eq!(v.ui.get_rule_rows().row_count(), 0);
+        assert!(v.ui.get_rule_page_text().is_empty());
+        v.command("Rules filter:All").unwrap();
+        v.w.shortcut("Clear search", &v.ui).unwrap();
+        v.run(Lane::List);
+        v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_shown(), 1000);
+    }
+    #[test]
+    fn rules_sorted_other_than_run_order_do_not_move() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        v.w.pick(rule_index(&v, "@rules/a/r1"), &v.ui).unwrap();
+        assert!(v.tools().iter().any(|t| t == "Move up"));
+        v.command("Rules sort:Name").unwrap();
+        let titles = rule_titles(&v);
+        assert_eq!(titles.first().map(String::as_str), Some("Invoices and receipts"));
+        assert_eq!(titles.last().map(String::as_str), Some("Travel bookings"));
+        assert!(!v.tools().iter().any(|t| t.starts_with("Move")), "{:?}", v.tools());
+        let err = v.command("Move up").unwrap_err();
+        assert_eq!(err, "Sort by run order to move rules.");
+        assert!(v.w.drag_server_rule(rule_index(&v, "@rules/a/r1"), -1).unwrap().is_none(), "no dragging either");
+        v.command("Rules sort:Enabled state").unwrap();
+        let titles = rule_titles(&v);
+        assert_eq!(&titles[8..], ["Messages from Kickstarter", "Old newsletters"]);
+        v.command("Rules sort:Run order").unwrap();
+        assert!(v.tools().iter().any(|t| t == "Move up"));
+        let req = v.command("Move up").unwrap().expect("in run order a rule moves");
+        assert_eq!(req["change"]["kind"], "reorder");
+    }
+    #[test]
+    fn rules_several_bareed_rules_turn_on_together() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        let bareed = rule_index(&v, "@rules/");
+        v.w.rule_click(bareed + 1, false, false, &v.ui).unwrap();
+        v.w.rule_click(bareed + 3, false, true, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_marked(), 3, "Shift picks the rules between");
+        assert!(v.ui.get_rule_rows().iter().all(|r| r.marked));
+        // Ctrl takes one back out, and puts it back.
+        v.w.rule_click(bareed + 2, true, false, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_marked(), 2);
+        v.w.rule_click(bareed + 2, true, false, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_marked(), 3);
+        // One question for all three; the rule picked last is off, so all turn on.
+        v.w.pick(rule_index(&v, &v.w.entries.iter().find(|e| e.title == "Flag mail from the school").unwrap().id.clone()), &v.ui).unwrap();
+        assert!(v.command("Toggle").unwrap().is_none());
+        assert_eq!(v.ui.get_form().as_str(), "Change rules");
+        assert_eq!(v.ui.get_form_title().as_str(), "Turn on 3 rules?");
+        let req = v.w.submit("Turn on", &v.ui).unwrap().expect("one request for all three");
+        assert_eq!(req["op"], "rules-batch");
+        assert_eq!(req["action"], "toggle");
+        assert_eq!(req["enabled"], true);
+        assert_eq!(req["ids"].as_array().unwrap().len(), 3);
+        let done = crate::jobs::execute(&v.store, "a", req).unwrap();
+        v.w.finish_rule_batch("a", Ok(done), &v.ui);
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_status().as_str(), "Changed 3 rules.");
+        let rules = v.store.items("a", "Rules", "", 0, &|| false).unwrap();
+        assert!(rules.iter().all(|e| e.rule_enabled), "every rule is on");
+        assert_eq!(v.ui.get_rule_marked(), 0, "nothing stays picked together");
+    }
+    #[test]
+    fn rules_several_server_rules_deleted_report_the_one_that_failed() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        // Ctrl+A picks every rule listed.
+        v.w.pick(rule_index(&v, "@rules/a"), &v.ui).unwrap();
+        v.command("Select all rules").unwrap();
+        assert_eq!(v.ui.get_rule_marked(), 10);
+        v.command("Clear rule selection").unwrap();
+        assert_eq!(v.ui.get_rule_marked(), 0);
+        // Ctrl-click three.
+        v.w.rule_click(rule_index(&v, "@rules/a/r1"), false, false, &v.ui).unwrap();
+        v.w.rule_click(rule_index(&v, "@rules/a/r2"), true, false, &v.ui).unwrap();
+        v.w.rule_click(rule_index(&v, "@rules/a/r3"), true, false, &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_marked(), 3);
+        assert!(v.command("Delete").unwrap().is_none());
+        assert_eq!(v.ui.get_form_title().as_str(), "Delete 3 rules?");
+        let req = v.w.submit("Delete", &v.ui).unwrap().expect("one request for all three");
+        assert_eq!(req["op"], "server-rules-batch");
+        let changes = req["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        // Each is deleted as one alone would be: checked against the rule as listed.
+        assert!(changes.iter().all(|c| c["kind"] == "delete"));
+        let ids: Vec<&str> = changes.iter().map(|c| c["before"]["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["r1", "r2", "r3"]);
+        // The server deletes two; the third changed there meanwhile.
+        let mut rules: Vec<Value> = v.w.server.cache["a"].1["rules"].as_array().unwrap().clone();
+        rules.retain(|r| r["id"] != "r1" && r["id"] != "r3");
+        let answer = json!({"capabilities":{"reorder":true},"rules":rules,"batch":{"done":2,"failed":[
+            {"label":"Messages from Masjid 'Eesa ibn Maryam","error":"The rule was changed somewhere else."}]}});
+        v.w.finish_rule_batch("a", Ok(answer), &v.ui);
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_status().as_str(), "Changed 2 of 3 rules. 1 couldn't be changed.");
+        assert!(v.ui.get_status_details().contains("Messages from Masjid"), "{}", v.ui.get_status_details());
+        assert!(!v.rows().iter().any(|id| id == "@rules/a/r1" || id == "@rules/a/r3"));
+        assert!(v.rows().iter().any(|id| id == "@rules/a/r2"), "the rule that failed is still listed");
+        // Turning several on or off sends each rule's own toggle.
+        v.w.rule_click(rule_index(&v, "@rules/a/r4"), false, false, &v.ui).unwrap();
+        v.w.rule_click(rule_index(&v, "@rules/a/r5"), true, false, &v.ui).unwrap();
+        v.command("Toggle").unwrap();
+        assert_eq!(v.ui.get_form_title().as_str(), "Turn off 2 rules?");
+        let req = v.w.submit("Turn off", &v.ui).unwrap().unwrap();
+        assert!(req["changes"].as_array().unwrap().iter().all(|c| c["kind"] == "toggle" && c["enabled"] == false));
+        // A failed request leaves every rule as the server has it.
+        v.w.finish_rule_batch("a", Err("No connection".into()), &v.ui);
+        assert!(v.ui.get_status().contains("Couldn't change the rules."), "{}", v.ui.get_status());
+    }
+    /// Every icon-only control of the Rules screen, and every state icon,
+    /// has a name a screen reader says and the tooltip shows, in English and
+    /// Arabic; toolbar tips name the key that does the same.
+    #[test]
+    fn rules_icon_controls_have_names_and_tips_in_english_and_arabic() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+        let mut english: Vec<String> = vec![];
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = rules_view(250);
+            crate::i18n::apply_ui_lang(&v.ui);
+            // A rule on a middle page, with another picked with it, so the
+            // pager, the selection and every rule tool are all shown.
+            v.w.pick(rule_index(&v, "@rules/a/r150"), &v.ui).unwrap();
+            v.run(Lane::Detail);
+            v.w.rule_click(rule_index(&v, "@rules/a/r151"), true, false, &v.ui).unwrap();
+            v.ui.window().set_size(slint::PhysicalSize::new(1770, 1110));
+            v.ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let tools = v.tools();
+            for t in ["Server rules", "Edit", "Toggle", "Duplicate", "Test rule", "Move up", "Move down", "Delete"] {
+                assert!(tools.iter().any(|x| x == t), "{t} is offered: {tools:?}");
+            }
+            let mut tips = vec![];
+            for t in tools.iter().filter(|t| *t != "New") {
+                assert!(v.ui.invoke_rule_icon(t.into()).size().width > 0, "{t} is an icon");
+                tips.push(v.ui.invoke_rule_tip(t.into()).to_string());
+            }
+            for t in ["First rules page", "Previous rules page", "Next rules page", "Last rules page", "Clear rule selection"] {
+                tips.push(v.ui.invoke_rule_tip(t.into()).to_string());
+            }
+            for tip in &tips {
+                assert!(!tip.trim().is_empty(), "{lang:?}: an empty tip");
+                let named = ElementHandle::find_by_accessible_label(&v.ui, tip)
+                    .any(|e| e.accessible_role() == Some(AccessibleRole::Button));
+                assert!(named, "{lang:?}: no button is named {tip:?}");
+            }
+            // Every Action and state icon shown has a name, and so a tooltip.
+            let mut unnamed = vec![];
+            let mut states = 0;
+            let all = ElementQuery::from_root(&v.ui).match_descendants().find_all();
+            let labelled = |part: &str| all.iter().any(|e| e.accessible_label().is_some_and(|l| l.contains(part)));
+            for e in &all {
+                let ty = e.type_name().map(|t| t.to_string()).unwrap_or_default();
+                if ty == "StateIcon" || ty == "Action" {
+                    if ty == "StateIcon" {
+                        states += 1;
+                    }
+                    if e.accessible_label().is_none_or(|l| l.trim().is_empty()) {
+                        unnamed.push(format!("{ty} {:?}", e.id()));
+                    }
+                }
+            }
+            assert!(unnamed.is_empty(), "{lang:?}: unnamed controls {unnamed:?}");
+            assert!(states >= 3, "{lang:?}: the sources' states are icons ({states})");
+            if lang == crate::i18n::Lang::En {
+                assert!(tips.contains(&"Delete (Del)".to_string()), "{tips:?}");
+                assert!(tips.contains(&"Edit (Enter)".to_string()), "{tips:?}");
+                assert!(tips.contains(&"Move up (Alt+Up)".to_string()), "{tips:?}");
+                assert!(ElementHandle::find_by_accessible_label(&v.ui, "Show rules: All").next().is_some());
+                assert!(ElementHandle::find_by_accessible_label(&v.ui, "Sort rules: Run order").next().is_some());
+                assert!(labelled("even when Bareed is closed"), "the source's state icon says where its rules run");
+                english = tips;
+            } else {
+                for (ar, en) in tips.iter().zip(&english) {
+                    assert_ne!(ar, en, "the Arabic tip is translated");
+                }
+                assert!(labelled("عرض القواعد: "), "the filter button is named in Arabic");
+            }
+            v.ui.hide().unwrap();
+        }
     }
 }

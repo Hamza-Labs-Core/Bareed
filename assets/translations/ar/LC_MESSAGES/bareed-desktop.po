@@ -518,6 +518,33 @@ msgstr "لا توجد عناصر في {}"
 msgid "No matching items"
 msgstr "لا توجد عناصر مطابقة"
 
+msgid "No matching rules"
+msgstr "لا توجد قواعد مطابقة"
+
+msgid "{0} rule"
+msgid_plural "{0} rules"
+msgstr[0] "لا توجد قواعد"
+msgstr[1] "قاعدة واحدة"
+msgstr[2] "قاعدتان"
+msgstr[3] "{0} قواعد"
+msgstr[4] "{0} قاعدة"
+msgstr[5] "{0} قاعدة"
+
+msgid "{0} of {1} rule"
+msgid_plural "{0} of {1} rules"
+msgstr[0] "{0} من {1} قاعدة"
+msgstr[1] "{0} من قاعدة واحدة"
+msgstr[2] "{0} من قاعدتين"
+msgstr[3] "{0} من {1} قواعد"
+msgstr[4] "{0} من {1} قاعدة"
+msgstr[5] "{0} من {1} قاعدة"
+
+msgid "Collapse {}"
+msgstr "طي {}"
+
+msgid "Expand {}"
+msgstr "توسيع {}"
+
 msgid "Signed in as {}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched."
 msgstr "تم تسجيل الدخول باسم {}.\n\nيُحفظ البريد والمجلدات والقواعد والتغييرات المعلقة لصندوق البريد هذا مشفرةً على هذا الكمبيوتر. تؤدي إزالة الحساب إلى حذف هذه النسخة المحلية فقط، ولن يتأثر البريد على الخادم."
 
@@ -5318,3 +5345,138 @@ msgstr "التصنيفات المزالة"
 
 msgid "Unsupported request."
 msgstr "طلب غير مدعوم."
+
+msgid "All"
+msgstr "الكل"
+
+msgid "With problems"
+msgstr "بها مشكلات"
+
+msgid "Show rules"
+msgstr "عرض القواعد"
+
+msgid "Run order"
+msgstr "ترتيب التشغيل"
+
+msgid "Enabled first"
+msgstr "المفعّلة أولًا"
+
+msgid "Sort rules"
+msgstr "فرز القواعد"
+
+msgid "Per page"
+msgstr "في كل صفحة"
+
+msgid "Rules per page"
+msgstr "القواعد في كل صفحة"
+
+msgid "{} selected"
+msgstr "{} محددة"
+
+msgid "Clear selection"
+msgstr "مسح التحديد"
+
+msgid "Selected"
+msgstr "محددة"
+
+msgid "First"
+msgstr "الأولى"
+
+msgid "First page"
+msgstr "الصفحة الأولى"
+
+msgid "Last page"
+msgstr "الصفحة الأخيرة"
+
+msgid "Previous page"
+msgstr "الصفحة السابقة"
+
+msgid "Next page"
+msgstr "الصفحة التالية"
+
+msgid "Rules {0}–{1} of {2}"
+msgstr "القواعد {0}–{1} من {2}"
+
+msgid "Sort by run order to move rules."
+msgstr "رتّب حسب ترتيب التشغيل لنقل القواعد."
+
+msgid "Turn scripts on or off one at a time."
+msgstr "شغّل البرامج النصية أو أوقفها واحدًا تلو الآخر."
+
+msgid "None of the selected rules can be turned on or off here."
+msgstr "لا يمكن تشغيل أي من القواعد المحددة أو إيقافها هنا."
+
+msgid "Turn on"
+msgstr "تشغيل"
+
+msgid "This can't be undone."
+msgstr "لا يمكن التراجع عن هذا."
+
+msgid "Changing the rules…"
+msgstr "جارٍ تغيير القواعد…"
+
+msgid "Couldn't change the rules. {}"
+msgstr "تعذّر تغيير القواعد. {}"
+
+msgid "Unknown rule change"
+msgstr "تغيير غير معروف للقاعدة"
+
+msgid "Turn on {0} rule?"
+msgid_plural "Turn on {0} rules?"
+msgstr[0] "تشغيل القواعد؟"
+msgstr[1] "تشغيل قاعدة واحدة؟"
+msgstr[2] "تشغيل قاعدتين؟"
+msgstr[3] "تشغيل {0} قواعد؟"
+msgstr[4] "تشغيل {0} قاعدة؟"
+msgstr[5] "تشغيل {0} قاعدة؟"
+
+msgid "Turn off {0} rule?"
+msgid_plural "Turn off {0} rules?"
+msgstr[0] "إيقاف القواعد؟"
+msgstr[1] "إيقاف قاعدة واحدة؟"
+msgstr[2] "إيقاف قاعدتين؟"
+msgstr[3] "إيقاف {0} قواعد؟"
+msgstr[4] "إيقاف {0} قاعدة؟"
+msgstr[5] "إيقاف {0} قاعدة؟"
+
+msgid "Delete {0} rule?"
+msgid_plural "Delete {0} rules?"
+msgstr[0] "حذف القواعد؟"
+msgstr[1] "حذف قاعدة واحدة؟"
+msgstr[2] "حذف قاعدتين؟"
+msgstr[3] "حذف {0} قواعد؟"
+msgstr[4] "حذف {0} قاعدة؟"
+msgstr[5] "حذف {0} قاعدة؟"
+
+msgid "Duplicate {0} rule?"
+msgid_plural "Duplicate {0} rules?"
+msgstr[0] "تكرار القواعد؟"
+msgstr[1] "تكرار قاعدة واحدة؟"
+msgstr[2] "تكرار قاعدتين؟"
+msgstr[3] "تكرار {0} قواعد؟"
+msgstr[4] "تكرار {0} قاعدة؟"
+msgstr[5] "تكرار {0} قاعدة؟"
+
+msgid "Changed {0} rule."
+msgid_plural "Changed {0} rules."
+msgstr[0] "لم تتغير أي قاعدة."
+msgstr[1] "تغيّرت قاعدة واحدة."
+msgstr[2] "تغيّرت قاعدتان."
+msgstr[3] "تغيّرت {0} قواعد."
+msgstr[4] "تغيّرت {0} قاعدة."
+msgstr[5] "تغيّرت {0} قاعدة."
+
+msgid "Changed {0} of {1} rule. {2} couldn't be changed."
+msgid_plural "Changed {0} of {1} rules. {2} couldn't be changed."
+msgstr[0] "تغيّرت {0} من {1} قاعدة. تعذّر تغيير {2}."
+msgstr[1] "تغيّرت {0} من {1} قاعدة. تعذّر تغيير {2}."
+msgstr[2] "تغيّرت {0} من {1} قاعدة. تعذّر تغيير {2}."
+msgstr[3] "تغيّرت {0} من {1} قاعدة. تعذّر تغيير {2}."
+msgstr[4] "تغيّرت {0} من {1} قاعدة. تعذّر تغيير {2}."
+msgstr[5] "تغيّرت {0} من {1} قاعدة. تعذّر تغيير {2}."
+
+msgid "Show rules: {}"
+msgstr "عرض القواعد: {}"
+
+msgid "Sort rules: {}"
+msgstr "فرز القواعد: {}"
