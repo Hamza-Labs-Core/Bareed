@@ -13,6 +13,12 @@ Releases run in GitHub Actions. Nothing is built or signed on a maintainer's mac
 
 Every step is a `cargo xtask` command (`xtask/src/main.rs`); run `cargo xtask` to list them. They work the same locally, e.g. `cargo xtask setup windows-x64 --test` then `cargo xtask test-setup windows-x64`. On Windows build from a Visual Studio x64 developer prompt with libclang. The ignored native window test (`cargo test --release --locked -- --include-ignored`) needs an unlocked interactive desktop, so Windows CI skips it.
 
+## Windows code signing
+
+The Windows app (`Bareed.exe`) and the setup program are Authenticode-signed with the owner's Certum open-source code-signing certificate, timestamped by `http://time.certum.pl`. Its key lives in Certum SimplySign (cloud). `packaging/simplysign.ps1` installs a pinned SimplySign Desktop on the Windows runner, logs in with the organisation secrets `CERTUM_USERNAME` (the SimplySign account) and `CERTUM_TOTP_SECRET` (the seed of the SimplySign mobile app's one-time codes), and finds the certificate in the runner's certificate store. `cargo xtask setup windows-x64` then signs `Bareed.exe` before the setup embeds it, and signs the setup. A later step checks both signatures and timestamps. This happens before the checksums and the update feed are made, so they describe the signed files.
+
+Signing runs only for tag releases and manual dry runs, never for pull requests. If login or signing fails, the release fails: it never publishes unsigned Windows files. To test signing without releasing, run the Release workflow by hand on a branch with **publish** off (or the Desktop workflow with **sign** on); the signed setup and app are kept as workflow artifacts.
+
 ## Update signing
 
 Bareed 0.5.3 and later read `https://bareed.hamzalabs.dev/release.json`, verified with `packaging/release.pub`. Its private key exists only as the `BAREED_RELEASE_KEY` repository secret; `cargo xtask keygen FILE` made it.
