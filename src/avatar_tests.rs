@@ -15318,6 +15318,8 @@ fn r16_01_graph_incomplete_200_merges_and_no_at_id_token_fallback() {
 
 slint::slint! {
     #[edition = "1.19"]
+    // The copy of Maktab-Kit that build.rs keeps for this macro.
+    #[library_path(maktab_kit) = "target/maktab-kit-ui"]
     import { Action } from "src/ui/widgets.slint";
     export component DisabledActionProbe inherits Window {
         in-out property <bool> btn-enabled: true;

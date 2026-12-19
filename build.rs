@@ -25,10 +25,21 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ui/widgets.slint");
     println!("cargo:rerun-if-changed=assets/translations/ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=assets/fonts/NotoSansArabic-Variable.ttf");
-    println!("cargo:rerun-if-changed=assets/fonts/Alexandria-UI.ttf");
+
+    // Maktab-Kit's .slint folder, which its build script hands over. The UI
+    // imports it as "@maktab_kit"; the Alexandria font is read from it too.
+    let kit = PathBuf::from(env::var_os("DEP_MAKTAB_KIT_UI_DIR").expect("maktab-kit is a dependency"));
+    println!("cargo:rustc-env=MAKTAB_KIT_UI_DIR={}", kit.display());
+    // The `slint!` macro of the tests takes a library path only as a literal,
+    // and Cargo's checkout of the kit is somewhere else on every machine: the
+    // tests read this copy, at a path that is always the same.
+    let kit_copy = manifest_dir.join("target").join("maktab-kit-ui");
+    let _ = fs::remove_dir_all(&kit_copy);
+    copy_dir(&kit, &kit_copy);
 
     let config = slint_build::CompilerConfiguration::new()
         .with_edition((1, 19))
+        .with_library_paths(std::collections::HashMap::from([("maktab_kit".to_string(), kit)]))
         .with_bundled_translations(&translations_dir)
         .with_default_translation_context(slint_build::DefaultTranslationContext::None)
         .with_debug_info(true);
@@ -61,6 +72,19 @@ fn main() {
     embed_resource::compile(&script, embed_resource::NONE)
         .manifest_required()
         .expect("Unable to compile the Windows icon resource");
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap_or_else(|e| panic!("Unable to create {}: {e}", to.display()));
+    for entry in fs::read_dir(from).unwrap_or_else(|e| panic!("Unable to read {}: {e}", from.display())) {
+        let entry = entry.unwrap();
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if source.is_dir() {
+            copy_dir(&source, &target);
+        } else {
+            fs::copy(&source, &target).unwrap_or_else(|e| panic!("Unable to copy {}: {e}", source.display()));
+        }
+    }
 }
 
 #[derive(Default)]

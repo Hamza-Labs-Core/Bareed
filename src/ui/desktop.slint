@@ -1,5 +1,8 @@
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
+// The shared chrome of the Maktab suite: the title bar, the menus, the state
+// icons, the tooltip and the icon set are the kit's.
+import { Tokens, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon as StateIcon, StatusButton as StateButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
@@ -223,7 +226,7 @@ component VerifiedBadge inherits Rectangle {
         y: 1px;
         width: max(0px, parent.width - 2px);
         height: max(0px, parent.height - 2px);
-        source: @image-url("icons/verified.svg");
+        source: Icons.verified;
         image-fit: contain;
         accessible-role: none;
     }
@@ -297,95 +300,8 @@ component Section inherits VerticalLayout {
     if root.note != "": Text { text: root.note; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; }
     @children
 }
-// A state drawn as a small icon in the colour of its kind. Pointing at it
-// shows the sentence it stands for, which is also its name to a screen
-// reader. A click on it is the row's.
-component StateIcon inherits Rectangle {
-    in property <string> kind;
-    in property <string> tip;
-    in property <length> size: 16px;
-    // A button too: clicking it changes the state (its tip says how).
-    in property <bool> actionable;
-    callback clicked;
-    width: root.size; height: root.size;
-    border-radius: 4px;
-    background: root.actionable && hit.has-hover ? Colors.hover : transparent;
-    accessible-role: image;
-    accessible-label: root.tip;
-    accessible-action-default => { root.clicked(); }
-    property <color> tint: kind == "error" ? Colors.danger
-        : kind == "reconnect" || kind == "conflict" || kind == "app-password" ? Colors.warning
-        : kind == "on" ? Colors.success
-        : kind == "off" || kind == "unsupported" || kind == "locked" ? Colors.muted
-        : Colors.accent;
-    // Drawn on a 24-unit grid, as the toolbar's icons are.
-    if root.kind == "on": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12.5l2.5 2.5 5.5-6"; }
-    if root.kind == "off": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12h8"; }
-    if root.kind == "loading": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M6 3h12M6 21h12M7.5 3c0 5 9 5 9 9s-9 4-9 9M16.5 3c0 5-9 5-9 9s9 4 9 9"; }
-    if root.kind == "error": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M12 3L2 20h20ZM12 9v5M12 17v.5"; }
-    if root.kind == "reconnect": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M9 9l4-4a4.3 4.3 0 0 1 6 6l-4 4M11 19a4.3 4.3 0 0 1-6-6l2-2M4 4l16 16"; }
-    if root.kind == "conflict": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M4 8h14l-4-4M20 16H6l4 4"; }
-    if root.kind == "unsupported": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M5.6 5.6l12.8 12.8"; }
-    if root.kind == "app-password": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M3 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0M11 12h10M18 12v3M21 12v3"; }
-    if root.kind == "local": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M3 4h18v12H3ZM8 20h8M12 16v4"; }
-    if root.kind == "server": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M7 19a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 17.8 9 5 5 0 0 1 17 19Z"; }
-    if root.kind == "locked": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
-        commands: "M5 11h14v10H5ZM8 11V7.5a4 4 0 0 1 8 0V11"; }
-    property <bool> hovered: hit.has-hover;
-    property <int> request: -1;
-    changed hovered => {
-        if (self.hovered && root.tip != "") { Tips.dismiss(); request = Tips.generation; }
-        else if (request == Tips.generation) { Tips.dismiss(); }
-    }
-    Timer {
-        interval: 500ms;
-        running: root.request == Tips.generation && Tips.message == "";
-        triggered => {
-            if (root.request == Tips.generation && root.hovered) {
-                Tips.center = root.absolute-position.x + root.width / 2;
-                Tips.top = root.absolute-position.y;
-                Tips.bottom = Tips.top + root.height;
-                Tips.message = root.tip;
-            }
-        }
-    }
-    hit := TouchArea { mouse-cursor: root.actionable ? pointer : default; clicked => { Tips.dismiss(); root.clicked(); } }
-}
-// A state icon that is also a button: clicking it changes the state, and
-// its tip says how.
-component StateButton inherits StateIcon {
-    actionable: true;
-    accessible-role: button;
-}
-component Tooltip inherits Rectangle {
-    in property <length> bounds-width; in property <length> bounds-height;
-    visible: Tips.message != "";
-    // The lead takes the room it needs first, up to the whole tip: it is
-    // the host a link leads to, and its end says whose it is. Only the
-    // message is cut short.
-    property <length> lead-width: Tips.lead == "" ? 0px : min(lead-whole.preferred-width, 432px, max(0px, bounds-width - 36px)) + 8px;
-    width: min(bounds-width - 8px, 460px, self.lead-width + caption.preferred-width + 20px);
-    height: 30px;
-    x: clamp(Tips.center - self.width / 2, 4px, bounds-width - self.width - 4px);
-    y: clamp(Tips.bottom + self.height + 10px <= bounds-height ? Tips.bottom + 6px : Tips.top - self.height - 6px,
-             4px, bounds-height - self.height - 4px);
-    background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 5px;
-    drop-shadow-color: #0003; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
-    // The host at the width it asks for, never painted: what the lead is held to.
-    lead-whole := Text { x: 10px; text: Tips.lead; width: self.preferred-width; font-size: 12px; font-weight: 600; opacity: 0; accessible-role: none; }
-    lead := Label { x: 10px; text: Tips.lead; width: max(0px, root.lead-width - 8px); font-size: 12px; font-weight: 600; horizontal-alignment: left; }
-    caption := Label { x: 10px + root.lead-width; text: Tips.message; width: max(0px, parent.width - 20px - root.lead-width); font-size: 12px; horizontal-alignment: left; }
-}
+// The window's one tooltip: the kit's bubble, under the name Bareed gave it.
+component Tooltip inherits TipBubble { }
 // Measure with the visible button's typeface and spacing. Keeping the prefix
 // independent of the window width avoids layout feedback when labels collapse.
 component RibbonMeasure inherits Label {
@@ -394,114 +310,6 @@ component RibbonMeasure inherits Label {
     in property <string> command;
     out property <length> threshold: prefix + (command == "" ? 0px :
         max(0px, Toolbar.button-width(self.preferred-width, Toolbar.dropdown(command), false) - 43px));
-}
-// Slint 1.19 has no menu-item role. Expose an actionable list item with
-// its own name and default action, without announcing its decorative icon.
-component MenuRow inherits Rectangle {
-    in property <int> item-index;
-    in property <int> item-count;
-    accessible-item-selectable: true;
-    accessible-item-selected: root.active;
-    accessible-item-index: root.item-index;
-    accessible-item-count: root.item-count;
-    in property <string> text;
-    in property <image> icon;
-    in property <bool> rtl;
-    in property <bool> active;
-    in property <bool> divider;
-    in property <color> tint: Colors.ink;
-    in property <bool> checkable;
-    in property <bool> checked;
-    callback trigger;
-    height: 32px; border-radius: 4px;
-    callback hover;
-    background: active ? Colors.hover : transparent;
-    // The fill alone is faint. The outline is in the accent colour, which
-    // stands out from the menu and from the fill in both themes.
-    border-width: active ? 2px : 0px; border-color: Colors.accent;
-    accessible-role: list-item; accessible-label: text;
-    accessible-checkable: checkable; accessible-checked: checked;
-    accessible-action-default => { root.trigger(); }
-    if divider: Rectangle { height: 1px; y: 0px; background: Colors.edge; }
-    Image {
-        x: root.rtl ? parent.width - 24px : 8px; y: 8px;
-        width: 16px; height: 16px; source: root.icon; colorize: root.tint;
-        accessible-role: none;
-    }
-    Label {
-        x: root.rtl ? 8px : 34px; width: parent.width - 42px;
-        horizontal-alignment: root.rtl ? right : left; text: root.text; accessible-role: none;
-    }
-    TouchArea {
-        changed has-hover => { if (self.has-hover) { root.hover(); } }
-        clicked => { root.trigger(); }
-    }
-}
-
-component RibbonMenu inherits FocusScope {
-    in property <length> anchor;
-    in property <length> menu-width;
-    in property <int> count;
-    in property <string> title;
-    in property <string> menu-id;
-    in property <length> top: 80px;
-    in-out property <int> current: -1;
-    callback activate(int);
-    callback search(string, int) -> int;
-    callback printable(string) -> bool;
-    callback close();
-    init => { self.focus(); }
-    changed menu-id => { current = -1; scroll.content-y = 0px; self.focus(); }
-    changed current => {
-        if (current >= 0) {
-            scroll.content-y = clamp(scroll.content-y, min(0px, -current * 32px),
-                max(0px, scroll.visible-height - 32px) - current * 32px);
-        }
-    }
-    key-pressed(e) => {
-        if (e.text == Key.Escape || e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) {
-            if (e.text != Key.Escape && current > 0) { current -= 1; }
-            else { root.close(); }
-            return accept;
-        }
-        if (e.text == Key.Tab) {
-            if (current + 1 >= count) { root.close(); }
-            else { current += 1; }
-            return accept;
-        }
-        if (e.text == Key.Home || e.text == Key.End) {
-            current = e.text == Key.Home ? 0 : count - 1;
-            return accept;
-        }
-        if (e.text == Key.DownArrow || e.text == Key.UpArrow) {
-            if (e.text == Key.DownArrow) { current = current + 1 >= count ? 0 : current + 1; }
-            else { current = current <= 0 ? count - 1 : current - 1; }
-            return accept;
-        }
-        if (e.text == Key.Return || e.text == " ") {
-            if (current >= 0 && current < count) { root.activate(current); }
-            return accept;
-        }
-        if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta && root.printable(e.text)) {
-            current = root.search(e.text, current);
-            return accept;
-        }
-        return reject;
-    }
-    TouchArea { clicked => { root.close(); } }
-    Rectangle {
-        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: clamp(root.top, 6px, max(6px, parent.height - self.height - 6px));
-        width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
-        background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
-        drop-shadow-blur: 12px; drop-shadow-color: #0003;
-        accessible-role: list; accessible-label: root.title; accessible-item-count: root.count;
-        TouchArea {}
-        scroll := ScrollView {
-            x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
-            content-width: self.visible-width; content-height: root.count * 32px;
-            VerticalLayout { alignment: start; @children }
-        }
-    }
 }
 
 component AuthPill inherits Rectangle {
@@ -529,8 +337,8 @@ component AuthPill inherits Rectangle {
         padding-left: Dir.rtl ? 10px : 8px; padding-right: Dir.rtl ? 8px : 10px; spacing: 6px;
         Image {
             width: 14px; height: 14px; accessible-role: none;
-            source: root.verified ? @image-url("icons/accept.svg")
-                : root.failed ? @image-url("icons/cancel.svg") : @image-url("icons/info.svg");
+            source: root.verified ? Icons.accept
+                : root.failed ? Icons.cancel : Icons.info;
             colorize: root.verified || root.failed ? root.ink : Colors.muted;
         }
         methodtext := Label {
@@ -810,7 +618,7 @@ component HeaderPicker inherits VerticalLayout {
             enabled: !root.locked;
             width: 32px;
             height: 32px;
-            icon: @image-url("icons/drop.svg");
+            icon: Icons.drop;
             hint: @tr("Choose a header");
             trigger => { if (!root.locked) { root.toggle(); } }
         }
@@ -1131,8 +939,8 @@ export component Desktop inherits Window {
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
     out property <MaximizeBounds> maximize-bounds: {
-        x: maximize-button.absolute-position.x, y: maximize-button.absolute-position.y,
-        width: maximize-button.width, height: maximize-button.height,
+        x: title-bar.maximize-x, y: title-bar.maximize-y,
+        width: title-bar.maximize-width, height: title-bar.maximize-height,
     };
     out property <length> resize-strip: 4px;
     // These overlays intercept input across the entire window, including the caption.
@@ -1142,7 +950,7 @@ export component Desktop inherits Window {
     out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
-    default-font-family: "Alexandria";
+    default-font-family: Tokens.font;
     in-out property <bool> dark;
     in-out property <bool> rtl;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
@@ -1572,28 +1380,28 @@ export component Desktop inherits Window {
         return caption(item);
     }
     pure function menu-icon(item: string) -> image {
-        if (menu-name == "Quick steps") { return @image-url("icons/quick.svg"); }
+        if (menu-name == "Quick steps") { return Icons.quick; }
         if (menu-name == "Rules filter" || menu-name == "Rules sort") {
-            return item == "Rules filter:" + root.rule-filter || item == "Rules sort:" + root.rule-sort ? @image-url("icons/accept.svg") : root.no-image;
+            return item == "Rules filter:" + root.rule-filter || item == "Rules sort:" + root.rule-sort ? Icons.accept : root.no-image;
         }
         if ((menu-name == "Move" && item != "Copy to") || item == "Move to Other"
-            || item == "Always move to Other" || item == "Move to Focused" || item == "Always move to Focused") { return @image-url("icons/move.svg"); }
-        if (item == "View message source") { return @image-url("icons/source.svg"); }
-        if (item == "Message details") { return @image-url("icons/details.svg"); }
-        if (item == "Copy to") { return @image-url("icons/copy.svg"); }
-        if (item == "Tomorrow 08:00" || item == "Monday 08:00") { return @image-url("icons/clock.svg"); }
-        if (item == "Mark complete") { return @image-url("icons/accept.svg"); }
-        if (item == "Clear flag" || item == "Discard waiting changes") { return @image-url("icons/clear.svg"); }
-        if (menu-name == "Toggle star") { return @image-url("icons/flag.svg"); }
-        if (item == "Forward as attachment") { return @image-url("icons/attach.svg"); }
-        if (item == "Reply with meeting") { return @image-url("icons/calendar.svg"); }
-        if (item == "Never block sender") { return @image-url("icons/not-junk.svg"); }
-        if (item == "Ignore conversation") { return @image-url("icons/ignore.svg"); }
-        if (item == "Delete permanently" || item == "Empty folder") { return @image-url("icons/trash.svg"); }
-        if (item == "Retry placing") { return @image-url("icons/refresh.svg"); }
-        if (item == "New contact") { return @image-url("icons/people.svg"); }
-        if (item == "New task") { return @image-url("icons/tasks.svg"); }
-        if (item == "Create rule from this message") { return @image-url("icons/rules.svg"); }
+            || item == "Always move to Other" || item == "Move to Focused" || item == "Always move to Focused") { return Icons.move; }
+        if (item == "View message source") { return Icons.source; }
+        if (item == "Message details") { return Icons.details; }
+        if (item == "Copy to") { return Icons.copy; }
+        if (item == "Tomorrow 08:00" || item == "Monday 08:00") { return Icons.clock; }
+        if (item == "Mark complete") { return Icons.accept; }
+        if (item == "Clear flag" || item == "Discard waiting changes") { return Icons.clear; }
+        if (menu-name == "Toggle star") { return Icons.flag; }
+        if (item == "Forward as attachment") { return Icons.attach; }
+        if (item == "Reply with meeting") { return Icons.calendar; }
+        if (item == "Never block sender") { return Icons.not-junk; }
+        if (item == "Ignore conversation") { return Icons.ignore; }
+        if (item == "Delete permanently" || item == "Empty folder") { return Icons.trash; }
+        if (item == "Retry placing") { return Icons.refresh; }
+        if (item == "New contact") { return Icons.people; }
+        if (item == "New task") { return Icons.tasks; }
+        if (item == "Create rule from this message") { return Icons.rules; }
         return Toolbar.lookup(item).icon;
     }
     pure function menu-divider(item: string, i: int) -> bool {
@@ -1985,16 +1793,16 @@ export component Desktop inherits Window {
     // does and the key that does it too.
     property <image> no-image;
     public pure function rule-icon(action: string) -> image {
-        if (action == "Server rules") { return @image-url("icons/refresh.svg"); }
-        if (action == "Edit") { return @image-url("icons/edit.svg"); }
-        if (action == "Toggle") { return @image-url("icons/toggle.svg"); }
-        if (action == "Duplicate") { return @image-url("icons/copy.svg"); }
-        if (action == "Test rule") { return @image-url("icons/run.svg"); }
-        if (action == "Run on folder") { return @image-url("icons/inbox.svg"); }
-        if (action == "Move up") { return @image-url("icons/move-up.svg"); }
-        if (action == "Move down") { return @image-url("icons/move-down.svg"); }
-        if (action == "Delete") { return @image-url("icons/delete.svg"); }
-        if (action == "Reconnect") { return @image-url("icons/link.svg"); }
+        if (action == "Server rules") { return Icons.refresh; }
+        if (action == "Edit") { return Icons.edit; }
+        if (action == "Toggle") { return Icons.toggle; }
+        if (action == "Duplicate") { return Icons.copy; }
+        if (action == "Test rule") { return Icons.run; }
+        if (action == "Run on folder") { return Icons.inbox; }
+        if (action == "Move up") { return Icons.move-up; }
+        if (action == "Move down") { return Icons.move-down; }
+        if (action == "Delete") { return Icons.delete; }
+        if (action == "Reconnect") { return Icons.link; }
         return root.no-image;
     }
     public pure function rule-tip(action: string) -> string {
@@ -2134,8 +1942,8 @@ export component Desktop inherits Window {
         if (id == "Refresh") { return @tr("Refresh"); }
         return id;
     }
-    property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
-    property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
+    property <[image]> folder-icons: [Icons.inbox, Icons.starred, Icons.sent, Icons.drafts, Icons.archive, Icons.trash];
+    property <[image]> icons: [Icons.mail,Icons.calendar,Icons.people,Icons.tasks,Icons.rules,Icons.accounts];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
@@ -2259,41 +2067,32 @@ export component Desktop inherits Window {
     }
     VerticalLayout {
         x: 0px; width: parent.width; height: parent.height;
-        Rectangle { height: 38px; background: Colors.paper;
-            title-drag := TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
-            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 0px : 16px; padding-right: Dir.rtl ? 16px : 0px; spacing: 10px;
-                Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
-                Label { text: @tr("Bareed"); width: max(54px, self.preferred-width); font-weight: 700; font-size: 16px; }
-                if root.has-account: Action { text: @tr("Sync"); show-tip: true; height: 28px;
-                    hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
-                    trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
-                Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-                if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
-                    ribbon: true; width: self.ribbon-width; height: 28px;
-                    icon: @image-url("icons/refresh.svg"); selected: true;
-                    text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
-                        : root.update-blocked ? @tr("Finish saving") : @tr("Update ready");
-                    hint: root.update-blocked || root.restarting ? root.update-status : @tr("Restart to update Bareed");
-                    enabled: !root.update-busy;
-                    trigger => { root.update(root.available != ""); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                search-input := LineEdit { enabled: root.profile-loaded && root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
-                    horizontal-alignment: Dir.start;
-                    placeholder-text: @tr("Search {}", root.heading.to-lowercase()); accessible-label: @tr("Search current view");
-                    edited(s) => { root.search-now(s); } }
-                Rectangle { horizontal-stretch: 1; }
-                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start;
-                    Action { icon: @image-url("icons/minimize.svg"); hint: @tr("Minimize"); trigger => {root.chrome("minimize");} }
-                    maximize-button := Action {
-                        icon: @image-url("icons/maximize.svg"); hint: @tr("Maximize or restore");
-                        native-hovered: root.maximize-hovered;
-                        native-pressed: root.maximize-pressed;
-                        trigger => { root.chrome("maximize"); }
-                    }
-                    Action { icon: @image-url("icons/close.svg"); hint: @tr("Close"); trigger => {root.chrome("close");} }
-                }
+        // The kit's title bar: the logo, the name and the window buttons are
+        // its own; the controls between them are Bareed's.
+        title-bar := PlainTitleBar {
+            icon: @image-url("../../website/logo-small.svg"); title: @tr("Bareed");
+            minimize-text: @tr("Minimize"); maximize-text: @tr("Maximize or restore"); close-text: @tr("Close");
+            maximize-hovered: root.maximize-hovered; maximize-pressed: root.maximize-pressed;
+            chrome(action) => { root.chrome(action); }
+            if root.has-account: Action { text: @tr("Sync"); show-tip: true; height: 28px;
+                hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
+                trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
+            Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
+            if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
+                ribbon: true; width: self.ribbon-width; height: 28px;
+                icon: Icons.refresh; selected: true;
+                text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
+                    : root.update-blocked ? @tr("Finish saving") : @tr("Update ready");
+                hint: root.update-blocked || root.restarting ? root.update-status : @tr("Restart to update Bareed");
+                enabled: !root.update-busy;
+                trigger => { root.update(root.available != ""); }
             }
+            Rectangle { horizontal-stretch: 1; }
+            search-input := LineEdit { enabled: root.profile-loaded && root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
+                horizontal-alignment: Dir.start;
+                placeholder-text: @tr("Search {}", root.heading.to-lowercase()); accessible-label: @tr("Search current view");
+                edited(s) => { root.search-now(s); } }
+            Rectangle { horizontal-stretch: 1; }
         }
         Rectangle { height: 1px;background: Colors.edge; }
         if root.mode == "Mail" && root.has-account: Rectangle {
@@ -2347,7 +2146,7 @@ export component Desktop inherits Window {
                                 arrow := Action {
                                     visible: main.joined; joined: true; chevron: true;
                                     width: main.joined ? 15px : 0px; height: 32px; primary: main.primary;
-                                    icon: @image-url("icons/drop.svg"); hint: @tr("{} options", root.caption(name));
+                                    icon: Icons.drop; hint: @tr("{} options", root.caption(name));
                                     trigger => { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                 }
                             }
@@ -2367,7 +2166,7 @@ export component Desktop inherits Window {
         if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { min-height: 32px; background: Colors.chip;
             VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 1px; padding-bottom: 1px;
                 InfoBar {
-                    icon: @image-url("icons/autoreply.svg");
+                    icon: Icons.autoreply;
                     message: root.auto-reply-note;
                     emphasized: true;
                     border-width: 0px;
@@ -2397,10 +2196,10 @@ export component Desktop inherits Window {
         if root.profile-loaded: HorizontalLayout {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
-                    Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
+                    Action { icon: Icons.compose; round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
                     for name[i] in root.pages: Action { icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
                     Rectangle { }
-                    Action { icon:@image-url("icons/settings.svg"); round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
+                    Action { icon:Icons.settings; round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
                 }
             }
             if root.show-folders: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
@@ -2430,14 +2229,14 @@ export component Desktop inherits Window {
                                     property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
                                     background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover) ? Colors.hover : transparent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
-                                        Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
+                                        Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                         Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
                                         if f.unread > 0: Rectangle { height:18px; width:favu.preferred-width + 10px; border-radius:9px; background:Colors.chip;
                                             favu := Text { text: f.unread > 999 ? "999+" : f.unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
                                         }
                                         Rectangle { width:22px; border-radius:4px;
                                             opacity: (favh.has-hover || favrm.has-hover) ? 1.0 : 0.0;
-                                            Image { width:13px; height:13px; source:@image-url("icons/starred.svg"); colorize:Colors.accent; }
+                                            Image { width:13px; height:13px; source:Icons.starred; colorize:Colors.accent; }
                                             accessible-role:button; accessible-label:@tr("Remove from Favorites");
                                             accessible-action-default => { root.kb-nav = false; root.remove-favorite-folder(i); }
                                             favrm := TouchArea { mouse-cursor:pointer; clicked => { root.kb-nav = false; root.remove-favorite-folder(i); } }
@@ -2456,14 +2255,14 @@ export component Desktop inherits Window {
                                 property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
                                 background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover) ? Colors.hover : transparent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
-                                    Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
+                                    Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                     Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
                                     if f.unread > 0: Rectangle { height:18px; width:fu2.preferred-width + 10px; border-radius:9px; background:Colors.chip;
                                         fu2 := Text { text: f.unread > 999 ? "999+" : f.unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
                                     }
                                     Rectangle { width:22px; border-radius:4px;
                                         opacity: (fh.has-hover || fstar.has-hover || frow.is-fav) ? (frow.is-fav ? 0.9 : 0.6) : 0.0;
-                                        Image { width:13px; height:13px; source:@image-url("icons/starred.svg"); colorize: frow.is-fav ? Colors.accent : Colors.muted; }
+                                        Image { width:13px; height:13px; source:Icons.starred; colorize: frow.is-fav ? Colors.accent : Colors.muted; }
                                         accessible-role:button; accessible-label: frow.is-fav ? @tr("Remove from Favorites") : @tr("Add to Favorites");
                                         accessible-action-default => { root.kb-nav = false; root.toggle-favorite-folder(i); }
                                         fstar := TouchArea { mouse-cursor:pointer; clicked => { root.kb-nav = false; root.toggle-favorite-folder(i); } }
@@ -2726,7 +2525,7 @@ export component Desktop inherits Window {
                                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
                                             if r.count > 1 && root.mode != "Rules": Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
                                             if root.mode == "Rules" && r.rule-source && r.rule-count > 0: Action { width: 20px; height: 20px; chevron: true;
-                                                icon: r.rule-collapsed ? (Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg")) : @image-url("icons/chevron-down.svg");
+                                                icon: r.rule-collapsed ? (Dir.rtl ? Icons.previous : Icons.next) : Icons.chevron-down;
                                                 hint: r.rule-collapsed ? @tr("Expand {}", r.title) : @tr("Collapse {}", r.title);
                                                 accessible-expandable: true; accessible-expanded: !r.rule-collapsed;
                                                 trigger => { root.kb-nav = false; shortcuts.focus(); root.rule-group(mailrow.i, "toggle"); } }
@@ -2853,8 +2652,8 @@ export component Desktop inherits Window {
                                     Text { text: root.mini-picker-open ? "▴" : "▾"; font-size:10px; color:Colors.muted; vertical-alignment:center; }
                                 }
                             }
-                            if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:26px; height:26px; hint:@tr("Previous mini-calendar month"); trigger=>{root.mini-shift-month(-1);} }
-                            if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:26px; height:26px; hint:@tr("Next mini-calendar month"); trigger=>{root.mini-shift-month(1);} }
+                            if !root.mini-picker-open: Action { icon: Dir.rtl ? Icons.next : Icons.previous; width:26px; height:26px; hint:@tr("Previous mini-calendar month"); trigger=>{root.mini-shift-month(-1);} }
+                            if !root.mini-picker-open: Action { icon: Dir.rtl ? Icons.previous : Icons.next; width:26px; height:26px; hint:@tr("Next mini-calendar month"); trigger=>{root.mini-shift-month(1);} }
                         }
                         // Mini-month 6x7 day grid
                         if !root.mini-picker-open: VerticalLayout { spacing:2px;
@@ -2894,7 +2693,7 @@ export component Desktop inherits Window {
                         // Year & 12-month picker (fast jumps across years)
                         if root.mini-picker-open: VerticalLayout { spacing:6px;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:28px; spacing:3px;
-                                Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:24px; height:28px; hint:@tr("Previous year"); trigger=>{root.mini-shift-year(-1);} }
+                                Action { icon: Dir.rtl ? Icons.next : Icons.previous; width:24px; height:28px; hint:@tr("Previous year"); trigger=>{root.mini-shift-year(-1);} }
                                 mini-year-input := LineEdit {
                                     enabled: root.form == "" && !root.cat-manage-open;
                                     horizontal-stretch:1; height:28px;
@@ -2906,7 +2705,7 @@ export component Desktop inherits Window {
                                     changed has-focus => { root.mini-year-focused = self.has-focus; }
                                 }
                                 Action { text:@tr("Go"); min-btn-width:36px; height:28px; hint:@tr("Jump to entered year"); trigger=>{root.mini-jump-year(root.mini-picker-year);} }
-                                Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:24px; height:28px; hint:@tr("Next year"); trigger=>{root.mini-shift-year(1);} }
+                                Action { icon: Dir.rtl ? Icons.previous : Icons.next; width:24px; height:28px; hint:@tr("Next year"); trigger=>{root.mini-shift-year(1);} }
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:24px; spacing:2px;
                                 for jump in [
@@ -3419,7 +3218,7 @@ export component Desktop inherits Window {
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
                                     padding-left: 14px; padding-right: 14px; spacing: 8px;
                                     if root.rule-pick-count > 0: Action { width: 24px; height: 24px; chevron: true;
-                                        icon: root.rule-pick-collapsed ? (Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg")) : @image-url("icons/chevron-down.svg");
+                                        icon: root.rule-pick-collapsed ? (Dir.rtl ? Icons.previous : Icons.next) : Icons.chevron-down;
                                         hint: root.rule-pick-collapsed ? @tr("Expand {}", root.rows[root.rule-pick-source].title) : @tr("Collapse {}", root.rows[root.rule-pick-source].title);
                                         accessible-expandable: true; accessible-expanded: !root.rule-pick-collapsed;
                                         trigger => { root.kb-nav = false; shortcuts.focus(); root.rule-group(root.rule-pick-source, "toggle"); } }
@@ -3438,14 +3237,14 @@ export component Desktop inherits Window {
                                     padding-left: 14px; padding-right: 14px; spacing: 8px;
                                     // A filter or order other than the usual shows as picked.
                                     Action { focus-id: "Rules filter"; enabled: !Modal.open; height: 30px; width: 34px;
-                                        icon: @image-url("icons/filter.svg"); selected: root.rule-filter != "All";
+                                        icon: Icons.filter; selected: root.rule-filter != "All";
                                         hint: @tr("Show rules: {}", root.rule-filter-label(root.rule-filter));
                                         trigger => {
                                             root.open-menu("Rules filter", root.menu-start(self.absolute-position.x, self.width));
                                             root.menu-top = self.absolute-position.y + self.height + 4px;
                                         } }
                                     Action { focus-id: "Rules sort"; enabled: !Modal.open; height: 30px; width: 34px;
-                                        icon: @image-url("icons/sort.svg"); selected: root.rule-sort != "Run order";
+                                        icon: Icons.sort; selected: root.rule-sort != "Run order";
                                         hint: @tr("Sort rules: {}", root.rule-sort-label(root.rule-sort));
                                         trigger => {
                                             root.open-menu("Rules sort", root.menu-start(self.absolute-position.x, self.width));
@@ -3465,7 +3264,7 @@ export component Desktop inherits Window {
                                         marked-count := Text { text: @tr("{} selected", root.rule-marked); font-size: 11.5px; font-weight: 600; color: Colors.chip-ink;
                                             horizontal-alignment: center; vertical-alignment: center; }
                                     }
-                                    if root.rule-marked > 1: Action { icon: @image-url("icons/clear.svg"); width: 30px; height: 28px;
+                                    if root.rule-marked > 1: Action { icon: Icons.clear; width: 30px; height: 28px;
                                         hint: root.rule-tip("Clear rule selection"); trigger => { root.cmd("Clear rule selection"); } }
                                 }
                             }
@@ -3550,14 +3349,14 @@ export component Desktop inherits Window {
                             if !root.rule-pick-collapsed && root.rule-shown > 0: Rectangle { height: 38px;
                                 Rectangle { height: 1px; y: 0px; background: Colors.edge; }
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; spacing: 6px;
-                                    Action { icon: Dir.rtl ? @image-url("icons/last.svg") : @image-url("icons/first.svg"); hint: root.rule-tip("First rules page");
+                                    Action { icon: Dir.rtl ? Icons.last : Icons.first; hint: root.rule-tip("First rules page");
                                         width: 30px; height: 28px; enabled: root.rule-page > 0 && !Modal.open; trigger => { root.cmd("First rules page"); } }
-                                    Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); hint: root.rule-tip("Previous rules page");
+                                    Action { icon: Dir.rtl ? Icons.next : Icons.previous; hint: root.rule-tip("Previous rules page");
                                         width: 30px; height: 28px; enabled: root.rule-page > 0 && !Modal.open; trigger => { root.cmd("Previous rules page"); } }
                                     Label { text: root.rule-page-text; color: Colors.body; font-size: 12px; horizontal-alignment: center; min-width: 170px; }
-                                    Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); hint: root.rule-tip("Next rules page");
+                                    Action { icon: Dir.rtl ? Icons.previous : Icons.next; hint: root.rule-tip("Next rules page");
                                         width: 30px; height: 28px; enabled: root.rule-page + 1 < root.rule-pages && !Modal.open; trigger => { root.cmd("Next rules page"); } }
-                                    Action { icon: Dir.rtl ? @image-url("icons/first.svg") : @image-url("icons/last.svg"); hint: root.rule-tip("Last rules page");
+                                    Action { icon: Dir.rtl ? Icons.first : Icons.last; hint: root.rule-tip("Last rules page");
                                         width: 30px; height: 28px; enabled: root.rule-page + 1 < root.rule-pages && !Modal.open; trigger => { root.cmd("Last rules page"); } }
                                 }
                             }
@@ -3883,7 +3682,7 @@ export component Desktop inherits Window {
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:Colors.list;
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px;padding-right: Dir.rtl ? 10px : 6px;spacing:8px;
-                                        Rectangle {width:18px; Image {width:16px;height:16px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
+                                        Rectangle {width:18px; Image {width:16px;height:16px;source:Icons.attach;colorize:Colors.muted;} }
                                         VerticalLayout {alignment:center;spacing:0px;horizontal-stretch:1;
                                             Label {text:a.name;font-weight:600;height:18px;}
                                             Label {text:a.risky ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
@@ -3893,7 +3692,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                                 if root.attachment-download: InfoBar {
-                                    icon: @image-url("icons/attach.svg");
+                                    icon: Icons.attach;
                                     message: @tr("This message has attachments on the server");
                                     rtl: root.rtl;
                                     action1-text: @tr("Download attachments");
@@ -3915,7 +3714,7 @@ export component Desktop inherits Window {
                                         spacing: 7px;
                                         if !root.rtl: Rectangle {
                                             width: 14px;
-                                            Image { width: 14px; height: 14px; y: 1px; source: @image-url("icons/attach.svg"); colorize: Colors.accent; }
+                                            Image { width: 14px; height: 14px; y: 1px; source: Icons.attach; colorize: Colors.accent; }
                                         }
                                         Text {
                                             horizontal-stretch: 1;
@@ -3927,13 +3726,13 @@ export component Desktop inherits Window {
                                         }
                                         if root.rtl: Rectangle {
                                             width: 14px;
-                                            Image { width: 14px; height: 14px; y: 1px; source: @image-url("icons/attach.svg"); colorize: Colors.accent; }
+                                            Image { width: 14px; height: 14px; y: 1px; source: Icons.attach; colorize: Colors.accent; }
                                         }
                                     }
                                 }
                             }
                             if root.focus-open && (root.junk-message || (root.blocked-pictures && root.picture-block-reason == "junk")): InfoBar {
-                                icon: @image-url("icons/junk.svg");
+                                icon: Icons.junk;
                                 emphasized: true;
                                 message: @tr("This message was identified as junk. Pictures and links are disabled.");
                                 stack: true;
@@ -3947,7 +3746,7 @@ export component Desktop inherits Window {
                                 action1 => { root.cmd("Not junk"); }
                             }
                             if root.focus-open && !root.junk-message && root.blocked-pictures && root.picture-block-reason == "blocked-sender": InfoBar {
-                                icon: @image-url("icons/junk.svg");
+                                icon: Icons.junk;
                                 emphasized: true;
                                 message: @tr("This sender is blocked. Pictures were blocked to help protect your privacy.");
                                 stack: true;
@@ -4042,7 +3841,7 @@ export component Desktop inherits Window {
                             }
                             // Junk is adapted like any other message, and has the bar too.
                             if root.focus-open && root.dark && root.adapt-mail && root.mail-adaptable: InfoBar {
-                                icon: @image-url("icons/contrast.svg");
+                                icon: Icons.contrast;
                                 stack: true;
                                 message: root.mail-original ? @tr("This message is shown in its original colors.") : @tr("Colors were adapted to the dark theme.");
                                 // The bar is as high, and its button as wide, as the longer
@@ -4224,7 +4023,7 @@ export component Desktop inherits Window {
                             for name[i] in root.account-names: VerticalLayout { spacing: 4px;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px; spacing:10px;
                                     Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
-                                        Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
+                                        Image { width:15px; height:15px; source:Icons.accounts; colorize:Colors.chip-ink; } }
                                     Label { text:name; horizontal-stretch:1; }
                                     Action { text:@tr("Aliases"); hint:@tr("Aliases for {}", name); height:30px; trigger=>{root.account-setting("Aliases", i);} }
                                     Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
@@ -4585,9 +4384,9 @@ export component Desktop inherits Window {
             text: root.row-menu-index >= 0 ? root.row-caption(item) : root.mail-caption(item);
             divider: root.row-menu-index >= 0 && (at == 3 || at == 6);
             icon: root.row-menu-index >= 0 ? Toolbar.lookup(item == "Flag" || item == "Unflag" ? "Toggle star" : item).icon
-                : item == "Select all message text" ? @image-url("icons/accept.svg")
-                : (item == "Copy image" || item == "Save image as...") ? @image-url("icons/picture.svg")
-                : @image-url("icons/copy.svg");
+                : item == "Select all message text" ? Icons.accept
+                : (item == "Copy image" || item == "Save image as...") ? Icons.picture
+                : Icons.copy;
             trigger => { root.mail-menu-take(at); }
         }
     }
@@ -4608,21 +4407,21 @@ export component Desktop inherits Window {
             item-index: i; item-count: cats.count;
             hover => { cats.current = i; }
             rtl: root.rtl; text: opt.name; checkable: true; checked: opt.checked;
-            icon: opt.checked ? @image-url("icons/accept.svg") : @image-url("icons/categorize.svg");
+            icon: opt.checked ? Icons.accept : Icons.categorize;
             tint: opt.has-color ? opt.swatch : Colors.ink; active: cats.current == i;
             trigger => { root.toggle-category(opt.name, !opt.checked); }
         }
         MenuRow {
             item-index: root.cat-options.length; item-count: cats.count;
             hover => { cats.current = root.cat-options.length; }
-            rtl: root.rtl; text: @tr("New category…"); icon: @image-url("icons/new.svg");
+            rtl: root.rtl; text: @tr("New category…"); icon: Icons.new;
             divider: root.cat-options.length > 0; active: cats.current == root.cat-options.length;
             trigger => { Modal.opener = ""; root.open-category-dialog(true); }
         }
         MenuRow {
             item-index: root.cat-options.length + 1; item-count: cats.count;
             hover => { cats.current = root.cat-options.length + 1; }
-            rtl: root.rtl; text: @tr("Manage categories…"); icon: @image-url("icons/settings.svg");
+            rtl: root.rtl; text: @tr("Manage categories…"); icon: Icons.settings;
             active: cats.current == root.cat-options.length + 1;
             trigger => { Modal.opener = ""; root.open-category-dialog(false); }
         }
@@ -4959,11 +4758,11 @@ export component Desktop inherits Window {
                                 border-radius: 4px;
                                 height: 22px;
                                 HorizontalLayout {
-                                    if field.removable && root.rtl: Action {modal:true;enabled:!form-modal.conflict-locked;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                    if field.removable && root.rtl: Action {modal:true;enabled:!form-modal.conflict-locked;height:22px;icon:Icons.delete;hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
                                     if field.draggable && !root.rtl: RuleGrip { active:!form-modal.conflict-locked; shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
                                     Label{text:field.label;color:is-err ? (Colors.dark ? #ff9288 : #b42318) : (field.advanced || field.heading ? Colors.accent : Colors.body);font-weight:is-err ? 600 : 400;height:22px;horizontal-stretch:1;horizontal-alignment: root.rtl ? right : left;}
                                     if field.draggable && root.rtl: RuleGrip { active:!form-modal.conflict-locked; shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
-                                    if field.removable && !root.rtl: Action {modal:true;enabled:!form-modal.conflict-locked;height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                    if field.removable && !root.rtl: Action {modal:true;enabled:!form-modal.conflict-locked;height:22px;icon:Icons.delete;hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
                                 }
                             }
                             if root.form == "New message" && i == 0 && root.to-chips.length > 0: RecipientChipBar {
@@ -5215,7 +5014,7 @@ export component Desktop inherits Window {
                                     x:2px;y:2px;width:parent.width - 4px;height:parent.height - 4px;
                                     background:Colors.paper;
                                     opacity: form-modal.conflict-locked ? 0.55 : 1;
-                                    Image {x:root.rtl ? 8px : parent.width - 22px;width:14px;height:14px;source:@image-url("icons/drop.svg");colorize:Colors.muted;}
+                                    Image {x:root.rtl ? 8px : parent.width - 22px;width:14px;height:14px;source:Icons.drop;colorize:Colors.muted;}
                                     Label {x:root.rtl ? 28px : 9px;width:parent.width - 37px;text:picker.current-value;color:form-modal.conflict-locked ? Colors.muted : Colors.ink;horizontal-alignment:root.rtl ? right : left;overflow:elide;}
                                 }
                             }
@@ -5411,7 +5210,7 @@ export component Desktop inherits Window {
                         if root.has-body && !root.form-attach: TextEdit{preferred-height:170px;horizontal-alignment:Dir.start;text<=>root.editor-body;wrap:word-wrap;accessible-label:@tr("Message body");}
                         if root.form-attach: VerticalLayout{spacing:4px;
                             for f[i] in root.form-files: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:30px;spacing:8px;
-                                Rectangle {width:18px; Image {width:15px;height:15px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
+                                Rectangle {width:18px; Image {width:15px;height:15px;source:Icons.attach;colorize:Colors.muted;} }
                                 Label{text:f.name;horizontal-stretch:1;}
                                 Label{text:f.size;color:Colors.muted;font-size:11px;horizontal-alignment:Dir.end;width:72px;}
                                 Action{modal:true;text:@tr("Remove");hint:@tr("Remove {}", f.name);trigger=>{if (!root.busy){root.remove-file(i);}}}
@@ -5524,10 +5323,10 @@ export component Desktop inherits Window {
                                 height: 16px;
                                 accessible-role: none;
                                 source: root.rule-reconcile-kind == "error"
-                                    ? @image-url("icons/cancel.svg")
+                                    ? Icons.cancel
                                     : root.rule-reconcile-kind == "warning"
-                                        ? @image-url("icons/info.svg")
-                                        : @image-url("icons/refresh.svg");
+                                        ? Icons.info
+                                        : Icons.refresh;
                                 colorize: root.rule-reconcile-kind == "error"
                                     ? (Colors.dark ? #ff9288 : #b42318)
                                     : root.rule-reconcile-kind == "warning"
@@ -5587,10 +5386,10 @@ export component Desktop inherits Window {
                                 height: 16px;
                                 accessible-role: none;
                                 source: root.rule-reconcile-kind == "error"
-                                    ? @image-url("icons/cancel.svg")
+                                    ? Icons.cancel
                                     : root.rule-reconcile-kind == "warning"
-                                        ? @image-url("icons/info.svg")
-                                        : @image-url("icons/refresh.svg");
+                                        ? Icons.info
+                                        : Icons.refresh;
                                 colorize: root.rule-reconcile-kind == "error"
                                     ? (Colors.dark ? #ff9288 : #b42318)
                                     : root.rule-reconcile-kind == "warning"

@@ -1,5 +1,9 @@
 # Alexandria-UI.ttf
 
+The file itself now lives in Maktab-Kit (`ui/fonts/Alexandria-UI.ttf`), which Bareed depends on;
+Bareed registers it from there (`src/window_theme.rs`). This note and `Alexandria-OFL.txt` stay here
+for the third-party notices.
+
 `Alexandria-UI.ttf` is Alexandria (variable, wght 100–900, SIL OFL 1.1, no Reserved Font Name;
 https://github.com/Gue3bara/Alexandria) with only its vertical metrics changed:
 

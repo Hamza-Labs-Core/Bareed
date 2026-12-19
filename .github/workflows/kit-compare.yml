@@ -1,0 +1,121 @@
+name: Kit comparison
+# Draws the same screens of Bareed twice with Slint's software renderer:
+# from main, where Bareed draws its chrome itself ("without-kit"), and from
+# the pull request, where the chrome comes from Maktab-Kit ("with-kit").
+# Then counts the pixels that differ. Both builds run the same harness
+# (src/workspace/view_tests/kit_shots.rs, copied onto main), on the same
+# runner image, with made-up mail. Everything is uploaded as the artifact
+# `kit-comparison`: both sets of screenshots, a difference image for each
+# pair, and report.md with the changed-pixel percentages.
+#
+# No secrets, and a read-only token.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['src/**', 'Cargo.*', 'build.rs', 'docs/kit-comparison.md', '.github/kit-compare/**', '.github/workflows/kit-compare.yml']
+permissions:
+  contents: read
+concurrency:
+  group: kit-compare-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  render:
+    # Same-repository branches only: this builds and runs the branch's code.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [without-kit, with-kit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CXXFLAGS: -g0 -O1
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HARNESS: src/workspace/view_tests/kit_shots.rs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ matrix.side == 'without-kit' && 'main' || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # main has no harness: it gets the branch's, unchanged, and the one
+      # line that makes it part of the view tests.
+      - if: matrix.side == 'without-kit'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: branch
+          sparse-checkout: src/workspace/view_tests
+          persist-credentials: false
+      - if: matrix.side == 'without-kit'
+        run: |
+          set -euo pipefail
+          if [ ! -f "$HARNESS" ]; then
+            mkdir -p "$(dirname "$HARNESS")"
+            cp "branch/$HARNESS" "$HARNESS"
+            test "$(grep -c '^mod view_tests {' src/workspace.rs)" = 1
+            sed -i 's/^mod view_tests {\r\?$/mod view_tests { mod kit_shots;/' src/workspace.rs
+          fi
+          rm -rf branch
+          grep -q 'mod kit_shots;' src/workspace.rs
+          if grep -q 'maktab' Cargo.toml; then
+            echo "::error::main already depends on Maktab-Kit, so there is nothing to compare against"
+            exit 1
+          fi
+      - if: matrix.side == 'with-kit'
+        run: grep -q 'maktab-kit' Cargo.toml
+      - run: git rev-parse HEAD > commit.txt
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: kit-compare-${{ matrix.side }}
+          cache-on-failure: true
+      - name: Draw the screens
+        run: |
+          set -euo pipefail
+          export BAREED_KIT_SHOTS="$PWD/shots"
+          cargo test --release --locked --bin bareed-desktop kit_comparison_shots -- --nocapture --test-threads=1
+          cp commit.txt shots/commit.txt
+          test "$(ls shots/*.png | wc -l)" = 18
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shots-${{ matrix.side }}
+          path: shots
+          if-no-files-found: error
+          retention-days: 3
+
+  compare:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: shots-without-kit
+          path: kit-comparison/without-kit
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: shots-with-kit
+          path: kit-comparison/with-kit
+      # Ubuntu's own Pillow package: nothing is taken from PyPI.
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-pil
+      - name: Count the pixels that differ
+        run: |
+          python3 .github/kit-compare/compare.py kit-comparison docs/kit-comparison.md
+          cat kit-comparison/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kit-comparison
+          path: kit-comparison
+          if-no-files-found: error
+          retention-days: 30

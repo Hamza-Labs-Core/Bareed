@@ -901,7 +901,7 @@ fn bundled_extras() -> Result<Vec<(String, String, String)>> {
             fs::read_to_string("assets/fonts/OFL.txt")?,
         ),
         (
-            "Alexandria font (assets/fonts/Alexandria-UI.ttf)".into(),
+            "Alexandria font (Maktab-Kit, ui/fonts/Alexandria-UI.ttf)".into(),
             "OFL-1.1".into(),
             fs::read_to_string("assets/fonts/Alexandria-OFL.txt")?,
         ),
