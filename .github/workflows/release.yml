@@ -6,9 +6,21 @@ name: Release
 #
 # Re-running a failed run is safe: an already published release is reused
 # as is, so the signed feed always describes the files people download.
+#
+# The Windows app and setup are Authenticode-signed with the Certum
+# certificate during the build, before the checksums and the feed are made;
+# if signing fails, the release fails. Running this workflow by hand
+# (publish: false) is a dry run: it builds and signs the chosen branch and
+# keeps the signed files as workflow artifacts, without releasing anything.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release (only from a v* tag); leave off for a signing dry run
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -17,12 +29,17 @@ concurrency:
 jobs:
   build:
     uses: ./.github/workflows/desktop.yml
+    with:
+      sign: true
     secrets:
       BAREED_GOOGLE_CLIENT_ID: ${{ secrets.BAREED_GOOGLE_CLIENT_ID }}
       BAREED_GOOGLE_CLIENT_SECRET: ${{ secrets.BAREED_GOOGLE_CLIENT_SECRET }}
+      CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+      CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
 
   publish:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

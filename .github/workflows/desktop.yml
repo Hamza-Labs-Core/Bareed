@@ -1,11 +1,24 @@
 name: Desktop
 on:
   workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the Windows app and setup with the Certum certificate (dry run; uploads the signed exes)
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      sign:
+        type: boolean
+        default: false
     secrets:
       BAREED_GOOGLE_CLIENT_ID:
         required: false
       BAREED_GOOGLE_CLIENT_SECRET:
+        required: false
+      CERTUM_USERNAME:
+        required: false
+      CERTUM_TOTP_SECRET:
         required: false
   pull_request:
   push:
@@ -36,6 +49,10 @@ jobs:
       # request builds leave it out, so they show the app password route.
       BAREED_GOOGLE_CLIENT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_ID || '' }}
       BAREED_GOOGLE_CLIENT_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_SECRET || '' }}
+      # Authenticode signing of the Windows app and setup: tag releases (the
+      # Release workflow passes sign: true) and manual dry runs only, never
+      # pull requests or pushes to main.
+      SIGN: ${{ matrix.platform == 'windows-x64' && inputs.sign == true && github.event_name != 'pull_request' }}
     defaults:
       run:
         shell: bash
@@ -85,7 +102,39 @@ jobs:
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
           cargo xtask smoke
       - run: cargo xtask package ${{ matrix.platform }}
+      - name: Install SimplySign Desktop for Authenticode signing
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: ./packaging/simplysign.ps1 install
+      - name: Log in to SimplySign and find the Certum certificate
+        if: env.SIGN == 'true'
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
+        run: ./packaging/simplysign.ps1 connect
+      # With BAREED_SIGN_THUMBPRINT set (Windows signing runs only), this signs
+      # Bareed.exe before embedding it in the setup, then the setup itself.
       - run: cargo xtask setup ${{ matrix.platform }} --test
+        timeout-minutes: 45
+      - name: Verify the Authenticode signatures and timestamps
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem dist -Filter 'BareedSetup-*-windows-x64.exe')
+          if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
+          # The app as the setup embeds it, not just the copy next to it.
+          $embedded = Join-Path $env:RUNNER_TEMP 'payload'
+          New-Item -ItemType Directory -Force $embedded | Out-Null
+          tar -xzf dist/windows-x64.tgz -C $embedded app/Bareed.exe
+          if ($LASTEXITCODE) { throw 'Could not read the setup payload' }
+          ./packaging/simplysign.ps1 verify (Join-Path $embedded 'app\Bareed.exe') $setup[0].FullName
+      - name: Close SimplySign
+        if: always() && env.SIGN == 'true'
+        shell: pwsh
+        run: ./packaging/simplysign.ps1 disconnect
       - name: Fetch pinned Bareed 0.6.33 and 0.6.34 installers
         shell: pwsh
         env:
@@ -195,4 +244,12 @@ jobs:
         with:
           name: ${{ matrix.platform }}
           path: dist/BareedSetup-*
+          if-no-files-found: error
+      # A signing dry run also keeps the signed app for inspection. Tag
+      # releases skip this, so the release publishes only the setup files.
+      - if: env.SIGN == 'true' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-app-windows-x64
+          path: dist/Bareed-*-windows-x64/Bareed.exe
           if-no-files-found: error

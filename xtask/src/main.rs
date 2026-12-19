@@ -34,7 +34,8 @@ const LEGACY_FEED: &str = "website/update.json";
 const USAGE: &str = "usage: cargo xtask <task>
 
   package <target>        bundle the built app into dist/ (macOS .app, Linux folder)
-  setup <target> [--test] build dist/BareedSetup-<version>-<target>
+  setup <target> [--test] build dist/BareedSetup-<version>-<target>; on Windows, Authenticode-sign
+                          the app and the setup when BAREED_SIGN_THUMBPRINT names a certificate
   test-setup <target>     install the setup program into a throwaway home, twice
   smoke                   start target/release/bareed-desktop on an empty profile
   sums <dir>              write <dir>/SHA256SUMS.txt
@@ -141,6 +142,38 @@ fn codesign(path: &Path) -> Result {
     exec("codesign", &[&"--verify", &path])
 }
 
+/// The RFC 3161 timestamp server of the Certum certificate.
+const TIMESTAMP_URL: &str = "http://time.certum.pl";
+
+/// Authenticode-sign a Windows file when the release build provides the
+/// certificate (packaging/simplysign.ps1 exports BAREED_SIGN_THUMBPRINT after
+/// logging in). Without it, branch and pull request builds stay unsigned.
+fn authenticode(path: &Path) -> Result {
+    let Some(thumbprint) = env::var("BAREED_SIGN_THUMBPRINT").ok().filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let signtool = env::var_os("BAREED_SIGNTOOL").unwrap_or_else(|| "signtool".into());
+    let sign = || {
+        let mut c = Command::new(&signtool);
+        c.args(["sign", "/sha1", &thumbprint, "/fd", "sha256", "/tr", TIMESTAMP_URL, "/td", "sha256", "/d", "Bareed", "/du", "https://bareed.hamzalabs.dev"])
+            .arg(path);
+        status(c)
+    };
+    // The timestamp server and the cloud key are remote: retry a few times.
+    let mut attempt = 1;
+    while let Err(e) = sign() {
+        if attempt == 4 {
+            return Err(e);
+        }
+        eprintln!("signing {} failed ({e}); retrying", path.display());
+        thread::sleep(Duration::from_secs(10 * attempt));
+        attempt += 1;
+    }
+    let mut verify = Command::new(&signtool);
+    verify.args(["verify", "/pa", "/tw"]).arg(path);
+    status(verify)
+}
+
 /// Run a system tool with a mix of text and path arguments.
 fn exec(program: &str, args: &[&dyn AsRef<OsStr>]) -> Result {
     let mut c = Command::new(program);
@@ -214,6 +247,8 @@ fn setup(target: &str, test: bool) -> Result {
     let folder = dist.join(format!("Bareed-{version}-{target}"));
     if target == "windows-x64" {
         package(target)?;
+        // Sign the app before the setup embeds it, so the installed copy is signed too.
+        authenticode(&folder.join("Bareed.exe"))?;
     }
     let payload = dist.join(format!("{target}.tgz"));
     {
@@ -249,6 +284,9 @@ fn setup(target: &str, test: bool) -> Result {
     copy(format!("target/release/bareed-setup{ext}"), &out)?;
     if target == "macos-arm64" {
         codesign(&out)?;
+    }
+    if target == "windows-x64" {
+        authenticode(&out)?;
     }
     if target != "windows-x64" {
         let bundle = dist.join(format!("BareedSetup-{version}-{target}.tar.gz"));
