@@ -2,7 +2,7 @@ import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
-import { Tokens, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon as StateIcon, StatusButton as StateButton, TipBubble } from "@maktab_kit/kit.slint";
+import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon as StateIcon, StatusButton as StateButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
 
 export struct AuthChip { outcome: string, green: bool }
@@ -950,7 +950,7 @@ export component Desktop inherits Window {
     out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
-    default-font-family: Tokens.font;
+    default-font-family: BareedTheme.font;
     in-out property <bool> dark;
     in-out property <bool> rtl;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }

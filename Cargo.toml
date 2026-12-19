@@ -42,7 +42,7 @@ i-slint-common = { version = "=1.19.1", features = ["markdown"] }
 # ribbon actions, tips, menus and icons. Only its `.slint` half and font are
 # used, so the native window half (feature `winit`) is left off: src/snap.rs
 # keeps Snap Layouts. Pinned by revision until the kit tags 0.5.0.
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "1b169b807e82592420b959f0ff1ea3e45d560f7b", default-features = false }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "db31dee9bb3f18398298896086cc58fae58ea9ba", default-features = false }
 raw-window-handle = "0.6"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4"] }
 uuid = { version = "1", features = ["v4"] }

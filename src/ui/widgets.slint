@@ -1,11 +1,11 @@
 // Bareed's own widgets. The tokens, the button, the tooltip state and the
-// icons come from Maktab-Kit: `Colors` and `Dir` are the kit's `Tokens` under
+// icons come from Maktab-Kit: `Colors` and `Dir` are the kit's `BareedTheme` under
 // the names Bareed has always used for its colours and its reading direction.
 //
 // The kit is imported as "@maktab_kit" (build.rs gives the path): the
 // `slint!` macro of the tests reads a library name as one Rust token, so the
 // name cannot have a hyphen.
-import { Tokens as Colors, Tokens as Dir, Modal, Label, Tips, ActionMetrics, Action, Icons } from "@maktab_kit/kit.slint";
+import { BareedTheme as Colors, BareedTheme as Dir, Modal, Label, Tips, ActionMetrics, Action, Icons } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Modal, Label, Tips, Action }
 
 export struct Tool { icon: image, hint: string }
