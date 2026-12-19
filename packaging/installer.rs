@@ -245,6 +245,7 @@ fn start() -> Result<()> {
         window_theme::system_dark()
     };
     window_theme::select(dark)?;
+    window_theme::register_ui_font();
     window_theme::register_arabic();
     let ui = Setup::new()?;
     ui.set_dark(dark);
@@ -498,6 +499,12 @@ fn worker_rejects_replaced_setup_before_spawn() {
 fn setup_registers_arabic_glyphs() {
     i_slint_backend_testing::init_no_event_loop();
     assert!(window_theme::register_arabic());
+}
+
+#[test]
+fn setup_registers_alexandria() {
+    i_slint_backend_testing::init_no_event_loop();
+    assert!(window_theme::register_ui_font());
 }
 
 #[cfg(windows)]

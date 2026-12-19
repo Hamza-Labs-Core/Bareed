@@ -308,7 +308,7 @@ component Tooltip inherits Rectangle {
 // Measure with the visible button's typeface and spacing. Keeping the prefix
 // independent of the window width avoids layout feedback when labels collapse.
 component RibbonMeasure inherits Label {
-    visible: false; font-size: 14px; font-weight: 400;
+    visible: false; font-size: Dir.rtl ? 12px : 13px; font-weight: 400;
     in property <length> prefix;
     in property <string> command;
     out property <length> threshold: prefix + (command == "" ? 0px :
@@ -1060,7 +1060,7 @@ export component Desktop inherits Window {
     out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
-    default-font-family: root.rtl ? "Noto Sans Arabic" : "";
+    default-font-family: "Alexandria";
     in-out property <bool> dark;
     in-out property <bool> rtl;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
@@ -1395,7 +1395,7 @@ export component Desktop inherits Window {
     // legible while compacting the other commands, then spill the suffix.
     // Match the primary label metrics. Reserve its icon, gaps, padding and
     // arrow (58), other split arrows (48), group rules (35), More and margins (50).
-    compose-label := Label { visible: false; text: root.caption("Compose"); font-size: 14px; font-weight: 600; }
+    compose-label := Label { visible: false; text: root.caption("Compose"); font-size: Dir.rtl ? 12px : 13px; font-weight: 600; }
     property <length> ribbon-overhead: max(256px, compose-label.preferred-width + 191px);
     // The commands before Print fit without its 7px extra separator.
     // Never spend that saving on Print itself or on the following Undo action.
@@ -2081,7 +2081,7 @@ export component Desktop inherits Window {
             title-drag := TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 0px : 16px; padding-right: Dir.rtl ? 16px : 0px; spacing: 10px;
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
-                Label { text: @tr("Bareed"); width: 54px; font-weight: 700; font-size: 16px; }
+                Label { text: @tr("Bareed"); width: max(54px, self.preferred-width); font-weight: 700; font-size: 16px; }
                 if root.has-account: Action { text: @tr("Sync"); show-tip: true; height: 28px;
                     hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }

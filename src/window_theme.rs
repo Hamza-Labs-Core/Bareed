@@ -140,6 +140,16 @@ pub fn apply(window: &slint::Window, dark: bool) {
     window.with_winit_window(|w| w.set_theme(Some(theme(dark))));
 }
 
+/// Registers Alexandria, the typeface of Bareed's own interface in every
+/// language, so it never depends on the fonts installed on the machine.
+pub fn register_ui_font() -> bool {
+    use std::sync::Arc;
+    use slint::fontique_012::fontique;
+    static ALEXANDRIA: &[u8] = include_bytes!("../assets/fonts/Alexandria-UI.ttf");
+    let mut collection = slint::fontique_012::shared_collection();
+    !collection.register_fonts(fontique::Blob::new(Arc::new(ALEXANDRIA)), None).is_empty()
+}
+
 pub fn register_arabic() -> bool {
     use std::sync::Arc;
     use slint::fontique_012::fontique;

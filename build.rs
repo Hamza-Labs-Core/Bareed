@@ -25,6 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ui/widgets.slint");
     println!("cargo:rerun-if-changed=assets/translations/ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=assets/fonts/NotoSansArabic-Variable.ttf");
+    println!("cargo:rerun-if-changed=assets/fonts/Alexandria-UI.ttf");
 
     let config = slint_build::CompilerConfiguration::new()
         .with_edition((1, 19))

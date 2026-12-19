@@ -6460,6 +6460,9 @@ mod tests {
             return;
         }
 
+        // Register the bundled fonts before building the UI, as the app does,
+        // so the first layout is measured with the interface typeface.
+        crate::i18n::register_bundled_fonts();
         let ui = Desktop::new().unwrap();
         let (w, h) = (1180u32, 740u32);
         let win = LAST_WIN
@@ -6586,7 +6589,6 @@ mod tests {
 
         let rendered = render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap();
         let png = encode_rendered_png(&rendered).unwrap();
-        crate::i18n::register_bundled_fonts();
 
         // Exercise ALL FOUR combinations: EN (LTR) + AR (RTL) × Light + Dark,
         // with real Arabic fixture text in AR modes, asserting absolute avatar
