@@ -20,6 +20,9 @@ const LIMIT: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const RETRY_LIMIT: Duration = Duration::from_millis(80);
 const BATCH: usize = 256;
+/// A copy made for the clipboard: a folder of this name holding one file
+/// under its own name.
+const COPY: &str = "bareed-copy-";
 type Slot = Arc<Mutex<Option<Session>>>;
 #[derive(Default)]
 struct Registry {
@@ -410,8 +413,86 @@ impl Session {
         Ok(path)
     }
 
+    /// A copy for the clipboard, under the file's own name: the name is
+    /// made safe first, and the copy lies alone in a private folder of its
+    /// own so the name can be kept. Read-only and marked as downloaded,
+    /// like a copy handed to another app.
+    fn write_named(&self, account: &str, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let name = attachments::safe_name(name);
+        if !attachments::openable(&name) {
+            return Err("Invalid handoff extension".into());
+        }
+        super::verify_private(&self.path, true)?;
+        let id = format!("{COPY}{}", Uuid::new_v4().simple());
+        let dir = self.path.join(&id);
+        let record = self.path.join(format!("{id}.sha256"));
+        directory(&dir)?;
+        let path = dir.join(&name);
+        let result = (|| -> Result<()> {
+            let mut meta = exclusive(&record)?;
+            meta.write_all(&Sha256::digest(account))?;
+            meta.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            meta.write_all(&Sha256::digest(bytes))?;
+            meta.sync_all()?;
+            let mut file = exclusive(&path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            attachments::mark_downloaded(&path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o400))?;
+            }
+            #[cfg(windows)]
+            super::windows::attributes(
+                &file,
+                windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY,
+                0,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(record);
+            let _ = fs::remove_dir(dir);
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    /// The clipboard copies in this session, oldest name first.
+    fn copies(&self) -> Result<Vec<PathBuf>> {
+        super::verify_private(&self.path, true)?;
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|n| random(n, COPY)) {
+                found.push(entry.path());
+            }
+            if found.len() >= BATCH {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Removes the clipboard copies `policy` lets go of.
+    fn drop_copies(&self, policy: Policy, sweep: &mut Sweep) {
+        for dir in self.copies().unwrap_or_default() {
+            if sweep.expired() {
+                return;
+            }
+            let _ = remove_named(&dir, policy, sweep);
+        }
+    }
+
     fn clean(&self, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
         super::verify_private(&self.path, true)?;
+        // A clipboard copy outlives the sweeps by age and at exit: it goes
+        // when the next copy is made, or with its account.
+        if matches!(policy, Policy::Account(_)) {
+            self.drop_copies(policy, sweep);
+        }
         let entries = sweep.batch(&self.path)?;
         if sweep.expired() {
             return Ok(false);
@@ -482,6 +563,8 @@ enum Policy<'a> {
     Exit,
     Abandoned,
     Account(&'a str),
+    /// A new clipboard copy takes the place of the ones before it.
+    Copies,
 }
 #[cfg(windows)]
 fn sharing_violation(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -492,11 +575,47 @@ fn sharing_violation(error: &(dyn std::error::Error + 'static)) -> bool {
         == Some(ERROR_SHARING_VIOLATION as i32)
 }
 
+/// Removes one clipboard copy: its file, if it is still the file Bareed
+/// wrote, then its folder and its record.
+fn remove_named(dir: &Path, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
+    if !matches!(policy, Policy::Account(_) | Policy::Copies) {
+        return Ok(false);
+    }
+    super::verify_private(dir, true)?;
+    let record = dir.with_extension("sha256");
+    let mut items = fs::read_dir(dir)?;
+    let Some(item) = items.next() else {
+        // Never finished, or its file is already gone.
+        let _ = fs::remove_file(&record);
+        fs::remove_dir(dir)?;
+        return Ok(true);
+    };
+    let path = item?.path();
+    if items.next().is_some() {
+        sweep.changed(dir);
+        return Ok(false);
+    }
+    if !remove_copy_at(&path, &record, true, policy, sweep)? {
+        return Ok(false);
+    }
+    fs::remove_dir(dir)?;
+    Ok(true)
+}
+
 fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
-    let record = path.with_extension("sha256");
+    remove_copy_at(path, &path.with_extension("sha256"), attachment, policy, sweep)
+}
+
+fn remove_copy_at(
+    path: &Path,
+    record: &Path,
+    attachment: bool,
+    policy: Policy,
+    sweep: &mut Sweep,
+) -> Result<bool> {
     let mut bytes = [0; 72];
     if let Err(_error) =
-        read_private(&record, false).and_then(|mut f| Ok(f.read_exact(&mut bytes)?))
+        read_private(record, false).and_then(|mut f| Ok(f.read_exact(&mut bytes)?))
     {
         #[cfg(windows)]
         if sharing_violation(_error.as_ref()) {
@@ -758,6 +877,50 @@ pub fn write(root: &Path, account: &str, ext: &str, bytes: &[u8]) -> Result<Path
         *session = Some(Session::new(&bases(root, true)?[0], root)?);
     }
     session.as_ref().unwrap().write(account, ext, bytes)
+}
+
+/// Writes a copy of a file for the clipboard under its own name (made safe:
+/// no folders, no reserved names, no characters that hide its ending), alone
+/// in a private folder. Only kinds of file Bareed hands to other apps. The
+/// copies made before it are removed first, here and in sessions Bareed left
+/// behind: one copy is on the clipboard at a time. It is kept past Bareed's
+/// exit so that it can still be pasted.
+pub fn write_named(root: &Path, account: &str, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let slot = {
+        let mut registry = REGISTRY.lock().map_err(|_| "Handoff unavailable")?;
+        if registry.closed {
+            return Err("Closing session".into());
+        }
+        registry
+            .sessions
+            .entry(root.to_owned())
+            .or_default()
+            .clone()
+    };
+    let mut session = slot.lock().map_err(|_| "Handoff unavailable")?;
+    if REGISTRY.lock().map_err(|_| "Handoff unavailable")?.closed {
+        return Err("Closing session".into());
+    }
+    if session.is_none() {
+        *session = Some(Session::new(&bases(root, true)?[0], root)?);
+    }
+    let current = session.as_ref().unwrap();
+    let mut sweep = Sweep::new();
+    current.drop_copies(Policy::Copies, &mut sweep);
+    for base in bases(root, false).unwrap_or_default() {
+        let Ok(entries) = sweep.batch(&base) else {
+            continue;
+        };
+        for entry in entries {
+            if sweep.expired() {
+                break;
+            }
+            if let Ok(old) = Session::abandoned(entry.path(), root) {
+                old.drop_copies(Policy::Copies, &mut sweep);
+            }
+        }
+    }
+    current.write_named(account, name, bytes)
 }
 
 #[cfg(test)]
@@ -1022,6 +1185,58 @@ mod tests {
             assert!(!sweep.kept);
             assert!(!print.try_exists().unwrap());
         }
+    }
+
+    #[test]
+    fn a_clipboard_copy_keeps_its_name_and_goes_with_the_next_copy() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("profile");
+        let session = Session::new(base.path(), &root).unwrap();
+        // The name is the file's own, made safe: no folders, no hidden ending.
+        let copy = session.write_named("acct", "..\\..\\Quarterly report.pdf", b"mail").unwrap();
+        assert_eq!(copy.file_name().unwrap(), "Quarterly report.pdf");
+        let folder = copy.parent().unwrap().to_owned();
+        assert_eq!(folder.parent().unwrap(), session.path);
+        assert!(random(folder.file_name().unwrap().to_str().unwrap(), COPY));
+        assert_eq!(fs::read(&copy).unwrap(), b"mail");
+        assert!(fs::metadata(&copy).unwrap().permissions().readonly());
+        let disguised = session.write_named("acct", "invoice\u{202e}fdp.exe.pdf", b"x").unwrap();
+        assert!(!disguised.file_name().unwrap().to_str().unwrap().contains('\u{202e}'));
+        let reserved = session.write_named("acct", "CON.pdf", b"x").unwrap();
+        assert_eq!(reserved.file_name().unwrap(), "_CON.pdf");
+        // A program is never copied, whatever it is called on the way in.
+        assert!(session.write_named("acct", "run.exe", b"MZ").is_err());
+        assert!(session.write_named("acct", "run.pdf.exe", b"MZ").is_err());
+
+        // Age and exit sweeps leave it: it may still be on the clipboard.
+        assert!(!session.clean(Policy::Live(Duration::ZERO), &mut policy_sweep()).unwrap());
+        assert!(!session.clean(Policy::Exit, &mut policy_sweep()).unwrap());
+        assert!(!session.clean(Policy::Abandoned, &mut policy_sweep()).unwrap());
+        assert!(copy.try_exists().unwrap());
+
+        // Another account's removal leaves it; the next copy takes its place.
+        session.drop_copies(Policy::Account("other"), &mut policy_sweep());
+        assert!(copy.try_exists().unwrap());
+        session.drop_copies(Policy::Copies, &mut policy_sweep());
+        assert!(!copy.try_exists().unwrap());
+        assert!(!folder.try_exists().unwrap());
+        assert!(!disguised.try_exists().unwrap());
+
+        // A copy somebody changed is kept and reported, not deleted.
+        let edited = session.write_named("acct", "notes.pdf", b"mail").unwrap();
+        let mut perms = fs::metadata(&edited).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&edited, perms).unwrap();
+        fs::write(&edited, b"changed by the reader").unwrap();
+        session.drop_copies(Policy::Copies, &mut policy_sweep());
+        assert!(edited.try_exists().unwrap());
+
+        // Removing the account removes its untouched copies.
+        let last = session.write_named("acct", "last.pdf", b"mail").unwrap();
+        assert!(!session.clean(Policy::Account("acct"), &mut policy_sweep()).unwrap());
+        assert!(!last.try_exists().unwrap());
+        assert!(edited.try_exists().unwrap());
     }
 
     #[test]

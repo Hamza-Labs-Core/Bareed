@@ -42,6 +42,9 @@ mod tray;
 mod unix;
 mod update;
 mod vault;
+mod spool;
+mod viewer_pane;
+mod viewers;
 mod window_theme;
 mod workspace;
 mod zones;
@@ -252,6 +255,8 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
             // Every command, pick, sign-in and refresh passes here: send the
             // server rules lists the Rules view queued to load by themselves.
             submit_server_rule_loads(w);
+            // A file previewed in the reading pane goes with its message.
+            viewer_pane::follow_selection(|file| w.shows_message(&file.account, &file.kind, &file.id));
         }
     })
 }
@@ -1052,6 +1057,8 @@ fn workers(
                         }
                         if op == "remove-account" && !v["error"].is_string() {
                             w.purge_account_avatars(&account);
+                            // Its mail is gone: so are the previews of its files.
+                            viewer_pane::close_account(&account);
                         }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
@@ -2781,6 +2788,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             });
         }
     });
+    viewer_pane::install(&ui, send.clone());
     ui.on_attachment({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -2790,6 +2798,24 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 return;
             }
             let i = i.max(0) as usize;
+            // What Bareed does with the file itself: show it, print it, copy it, save them all.
+            if matches!(action.as_str(), "Preview" | "Quick print" | "Print" | "Copy" | "Save all") {
+                let mut file = None;
+                let mut files = Vec::new();
+                with_state(|w| {
+                    file = w.attachment_source(i);
+                    files = w.attachment_sources();
+                });
+                match (action.as_str(), file) {
+                    ("Save all", _) => viewer_pane::save_all(files),
+                    ("Preview", Some(file)) => viewer_pane::open(file),
+                    ("Quick print", Some(file)) => viewer_pane::quick_print(file),
+                    ("Print", Some(file)) => viewer_pane::print(file),
+                    ("Copy", Some(file)) => viewer_pane::copy(file),
+                    _ => {}
+                }
+                return;
+            }
             with_state(|w| {
                 if action == "Open" {
                     let job = w.attachment_job(i, None).ok_or(i18n::tr("Select an attachment."));
@@ -3556,6 +3582,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
             }
+            // File windows belong to this one: they do not outlive it.
+            viewer_pane::close_all();
             slint::CloseRequestResponse::HideWindow
         }
     });
@@ -3594,6 +3622,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         unix::sync_theme(&ui);
     }
     let ran = slint::run_event_loop();
+    viewer_pane::close_all();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.
