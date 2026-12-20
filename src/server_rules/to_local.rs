@@ -621,12 +621,19 @@ pub fn copy_all(
                 skipped.push(json!({"label": c.name, "gaps": c.gaps}));
                 continue;
             }
-            let state = known(&c, existing, &current);
-            if state == Known::Changed && stale.is_empty() && kept_copies > 0 {
-                kept_copies -= 1;
-                already += 1;
-                fits = false;
-                continue;
+            let mut state = known(&c, existing, &current);
+            // A part of the rule with no copy of its own: a copy kept as it
+            // is stands for it, one part each; past those it is a part to
+            // copy.
+            let unmatched = stored(&c, existing).is_none();
+            if unmatched && state != Known::New && stale.is_empty() {
+                if kept_copies > 0 {
+                    kept_copies -= 1;
+                    already += 1;
+                    fits = false;
+                    continue;
+                }
+                state = Known::New;
             }
             if state == Known::Same {
                 already += 1;
