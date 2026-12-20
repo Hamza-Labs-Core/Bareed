@@ -557,7 +557,9 @@ pub struct Outcome {
 }
 /// Copies `rules` in the order given (see `plan` for `all`): each copy not
 /// already among `existing` is handed to `save`, which stores it and
-/// answers its ID.
+/// answers its ID. A copy made before of a rule that changed since is
+/// brought up to date in place: `save` is handed the rule under the ID it
+/// has, and stores it there.
 pub fn copy_all(
     rules: &[Value],
     names: &[String],
@@ -567,9 +569,10 @@ pub fn copy_all(
     save: &mut dyn FnMut(&Value) -> crate::Result<String>,
 ) -> Outcome {
     let (mut copied, mut partial, mut already) = (0u64, 0u64, 0u64);
+    let (mut updated, mut updated_off) = (0u64, 0u64);
     let mut skipped = vec![];
     let mut failed = vec![];
-    let mut outdated: Vec<Value> = vec![];
+    let outdated: Vec<Value> = vec![];
     let mut whole = vec![];
     let mut behind = vec![];
     let mut edited = vec![];
@@ -578,7 +581,21 @@ pub fn copy_all(
         let current = fingerprints(&copies);
         let mut fits = !copies.is_empty();
         let mut made = vec![];
-        for mut c in copies {
+        // The copies made before of this rule as it was then, in their
+        // order: each is brought up to date as a part of the rule that has
+        // no copy yet.
+        let id = rule_id(r);
+        let mut stale: Vec<usize> = (0..existing.len())
+            .filter(|&i| {
+                let e = &existing[i];
+                !id.is_empty()
+                    && e["source"]["serverId"] == id
+                    && !current
+                        .iter()
+                        .any(|f| e["source"]["fingerprint"] == f.as_str())
+            })
+            .collect();
+        for c in copies {
             made.push(c.clone());
             if c.fit == Fit::None {
                 fits = false;
@@ -600,22 +617,25 @@ pub fn copy_all(
                 }
                 continue;
             }
-            if state == Known::Changed {
-                // The earlier copy is still there: this one waits, turned
-                // off, so the two never both run unseen. An earlier copy
-                // that is on still does what the rule did before.
-                for e in existing.iter() {
-                    let old = e["source"]["serverId"] == c.server_id.as_str()
-                        && !current
-                            .iter()
-                            .any(|f| e["source"]["fingerprint"] == f.as_str());
-                    let label = json!({"label": val(e, "/name")});
-                    if old && e["enabled"] == true && !outdated.contains(&label) {
-                        outdated.push(label);
+            if state == Known::Changed && !stale.is_empty() {
+                // The copy made before is changed in place, and keeps what
+                // it was as a version: the two never both run. It is never
+                // turned on by this, and does not stand in for the server
+                // rule in the same step.
+                let at = stale.remove(0);
+                let rule = super::linked::updated(&existing[at], &c);
+                fits = false;
+                match save(&rule) {
+                    Ok(_) => {
+                        updated += 1;
+                        if c.fit == Fit::Partial {
+                            updated_off += 1;
+                        }
+                        existing[at] = rule;
                     }
+                    Err(e) => failed.push(json!({"label": c.name, "problem": e.to_string()})),
                 }
-                c.add_gap(gap("earlier", "", "", ""));
-                c.rule["name"] = json!(crate::i18n::tr1("{} (updated)", &c.name));
+                continue;
             }
             if c.fit == Fit::Partial || !c.exact {
                 fits = false;
@@ -651,7 +671,7 @@ pub fn copy_all(
         }
     }
     Outcome {
-        report: json!({"copied": copied, "partial": partial, "already": already, "skipped": skipped, "failed": failed, "outdated": outdated}),
+        report: json!({"copied": copied, "partial": partial, "already": already, "updated": updated, "updatedOff": updated_off, "skipped": skipped, "failed": failed, "outdated": outdated}),
         whole: turn_off_set(rules, all, &whole),
         fit: whole,
         shadowed: behind,
@@ -1798,4 +1818,4 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

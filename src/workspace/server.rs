@@ -48,6 +48,11 @@ pub(super) struct State {
     pub(super) copy: Option<super::rules_import::PendingCopy>,
     /// The account server rules were last copied in.
     pub(super) copied: Option<String>,
+    /// The rule whose versions are listed, while their form is open.
+    pub(super) versions: Option<Value>,
+    /// The copy to keep, of two copies of a server rule, while its
+    /// confirmation is open.
+    pub(super) keep_copy: Option<String>,
     /// Rule sources (Bareed rules, or an account's server rules) folded
     /// shut, by their row's ID. Kept while Bareed runs.
     pub(super) collapsed: std::collections::HashSet<String>,
@@ -608,6 +613,17 @@ impl Workspace {
                     }
                     None => ui.set_body(editor::summary(&r, &account, &data["capabilities"], ui).into()),
                 }
+            }
+            // A rule copied to Bareed rules says so, and opens its copy.
+            if let Some(note) = self.copied_note(&account_id, rid(&r)) {
+                tools.push(super::rules_link::OPEN_COPY);
+                let said = ui.get_body().to_string();
+                let body = if said.is_empty() {
+                    note
+                } else {
+                    [said, note].join("\n\n")
+                };
+                ui.set_body(body.into());
             }
             sync_tools(ui, &tools);
             return Ok(());

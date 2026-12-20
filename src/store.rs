@@ -288,6 +288,16 @@ pub fn rule_line(v: &Value) -> String {
     let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
     [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
 }
+/// What the last listing of the server's rules said of a linked copy, as
+/// its row says it. None for a rule with nothing to tell.
+pub fn rule_drift_label(v: &Value) -> Option<&'static str> {
+    match v["source"]["drift"].as_str()? {
+        "changed" => Some(crate::i18n::tr("Server rule changed")),
+        "deleted" => Some(crate::i18n::tr("Server rule deleted")),
+        "duplicate" => Some(crate::i18n::tr("Two copies of this server rule")),
+        _ => None,
+    }
+}
 pub fn display_rule_name(v: &Value) -> String {
     if v["sweep"].is_object() {
         let sender = val(v, "/sweep/sender");
@@ -8581,17 +8591,22 @@ impl Store {
             }
             let (title, subtitle) = match kind {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
+                // A copy whose server rule changed, is gone or has another
+                // copy says that first: it waits for the reader's choice.
                 "Rules" => (
                     display_rule_name(&v),
-                    format!(
-                        "{} · {}",
-                        if v["enabled"] == true {
-                            crate::i18n::tr("Enabled")
-                        } else {
-                            crate::i18n::tr("Disabled")
-                        },
-                        val(&v, "/conditions/0/value")
-                    ),
+                    match rule_drift_label(&v) {
+                        Some(drift) => drift.to_owned(),
+                        None => format!(
+                            "{} · {}",
+                            if v["enabled"] == true {
+                                crate::i18n::tr("Enabled")
+                            } else {
+                                crate::i18n::tr("Disabled")
+                            },
+                            val(&v, "/conditions/0/value")
+                        ),
+                    },
                 ),
                 "people" => (
                     val(&v, "/displayName"),
@@ -8626,10 +8641,18 @@ impl Store {
                 rule_on: (kind == "Rules").then(|| v["enabled"] == true),
                 rule_enabled: kind == "Rules" && v["enabled"] == true,
                 // A copy of a server rule that left part of it out, until
-                // it has been looked at and turned on.
+                // it has been looked at and turned on; and a linked copy
+                // whose server rule changed, is gone or has another copy,
+                // until the reader chooses what becomes of it.
                 rule_problem: kind == "Rules"
-                    && v["enabled"] != true
-                    && v["source"]["gaps"].as_array().is_some_and(|g| !g.is_empty()),
+                    && ((v["enabled"] != true
+                        && v["source"]["gaps"].as_array().is_some_and(|g| !g.is_empty()))
+                        || rule_drift_label(&v).is_some()),
+                meta: if kind == "Rules" {
+                    rule_drift_label(&v).unwrap_or_default().to_owned()
+                } else {
+                    String::new()
+                },
                 rule_source: if kind == "Rules" && v["source"].is_object() {
                     v["source"].to_string()
                 } else {

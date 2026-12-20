@@ -1,7 +1,7 @@
 use super::*;
 use crate::i18n::{test_support::ScopedLang, Lang};
 
-fn folders() -> Vec<Folder> {
+pub(crate) fn folders() -> Vec<Folder> {
     [
         ("inbox-id", "Inbox", "inbox"),
         ("trash-id", "Trash", "trash"),
@@ -18,7 +18,7 @@ fn folders() -> Vec<Folder> {
     })
     .collect()
 }
-fn labels() -> Value {
+pub(crate) fn labels() -> Value {
     json!({"Label_1": "Shipping", "Label_2": "Nowhere", "Label_3": "Work"})
 }
 /// The one Bareed rule `rule` is copied as.
@@ -44,13 +44,13 @@ fn told(copy: &Copy) -> Vec<String> {
         .map(|g| gap_text(g, &|key| key.to_owned()))
         .collect()
 }
-fn graph(conditions: Value, actions: Value) -> Value {
+pub(crate) fn graph(conditions: Value, actions: Value) -> Value {
     json!({"id": "g1", "displayName": "Named", "isEnabled": true, "conditions": conditions, "actions": actions})
 }
 fn gmail(criteria: Value, action: Value) -> Value {
     json!({"id": "f1", "criteria": criteria, "action": action})
 }
-fn sieve(script: &str) -> Value {
+pub(crate) fn sieve(script: &str) -> Value {
     json!({"id": "s1", "script": script, "enabled": true})
 }
 
@@ -404,7 +404,7 @@ fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
     );
 }
 
-const TWO_BLOCKS: &str = "require [\"fileinto\", \"imap4flags\"];\nif header :contains \"Subject\" \"invoice\" {\n    fileinto \"Shipping\";\n    stop;\n}\nelsif address :is \"From\" \"boss@x.test\" {\n    addflag \"\\\\Flagged\";\n}\n";
+pub(crate) const TWO_BLOCKS: &str = "require [\"fileinto\", \"imap4flags\"];\nif header :contains \"Subject\" \"invoice\" {\n    fileinto \"Shipping\";\n    stop;\n}\nelsif address :is \"From\" \"boss@x.test\" {\n    addflag \"\\\\Flagged\";\n}\n";
 
 #[test]
 fn a_sieve_script_is_one_rule_for_each_block() {
@@ -507,7 +507,7 @@ fn what_sieve_does_on_the_server_is_left_out() {
     assert_eq!(c.fit, Fit::None);
 }
 
-fn microsoft_set() -> (Vec<Value>, Vec<String>) {
+pub(crate) fn microsoft_set() -> (Vec<Value>, Vec<String>) {
     let mut off = graph(
         json!({"subjectContains": ["newsletter"]}),
         json!({"markAsRead": true}),
@@ -539,7 +539,7 @@ fn microsoft_set() -> (Vec<Value>, Vec<String>) {
     (rules, names)
 }
 /// Copies `rules`, storing each copy in `stored` under a new ID.
-fn copy_into(rules: &[Value], names: &[String], stored: &mut Vec<Value>) -> Outcome {
+pub(crate) fn copy_into(rules: &[Value], names: &[String], stored: &mut Vec<Value>) -> Outcome {
     let (folders, labels) = (folders(), labels());
     let cx = Context {
         account: "a",
@@ -575,7 +575,7 @@ fn copies_keep_the_servers_order_and_only_whole_ones_are_turned_off() {
 }
 
 #[test]
-fn a_rule_copied_before_is_skipped_and_a_changed_one_is_copied_anew() {
+fn a_rule_copied_before_is_skipped_and_a_changed_one_updates_its_copy_in_place() {
     let _lang = ScopedLang::new(Lang::En);
     let (mut rules, names) = microsoft_set();
     let mut stored = vec![];
@@ -585,37 +585,112 @@ fn a_rule_copied_before_is_skipped_and_a_changed_one_is_copied_anew() {
     assert_eq!(again.report["copied"], 0);
     assert_eq!(again.report["partial"], 0);
     assert_eq!(again.report["already"], 3);
+    assert_eq!(again.report["updated"], 0);
     assert_eq!(stored.len(), 3, "nothing is copied twice");
-    // The rule changed on the server: a new copy, and the old one is kept.
+    // The rule changed on the server: its copy is brought up to date in
+    // place, under the ID it had. No second copy is made beside it.
+    let before = stored[0].clone();
     rules[0]["actions"]["markAsRead"] = json!(true);
     let changed = copy_into(&rules, &names, &mut stored);
-    // The earlier copy is still on, so the new one waits turned off: the
-    // two never both run unseen, and the server rule is left on.
     assert_eq!(changed.report["copied"], 0);
-    assert_eq!(changed.report["partial"], 1);
+    assert_eq!(changed.report["partial"], 0);
     assert_eq!(changed.report["already"], 2);
-    assert!(changed.whole.is_empty());
-    assert_eq!(stored.len(), 4);
-    assert_eq!(stored[0]["enabled"], true);
-    assert_eq!(stored[3]["enabled"], false);
-    assert_eq!(
-        gap_text(&stored[3]["source"]["gaps"][0], &|key| key.to_owned()),
-        "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules"
-    );
+    assert_eq!(changed.report["updated"], 1);
+    assert_eq!(changed.report["updatedOff"], 0);
+    assert_eq!(changed.report["outdated"], json!([]));
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[0]["id"], before["id"]);
     assert_eq!(stored[0]["name"], "FedEx");
-    assert_eq!(
-        stored[0]["actions"],
-        json!([{"type": "move", "value": "f-ship"}])
+    assert_eq!(stored[0]["enabled"], true, "it was on, and still copies in full");
+    assert_eq!(stored[0]["source"]["serverId"], "g1");
+    assert_ne!(
+        stored[0]["source"]["fingerprint"],
+        before["source"]["fingerprint"]
     );
-    assert_eq!(stored[3]["name"], "FedEx (updated)");
-    assert_eq!(stored[3]["source"]["serverId"], "g1");
+    assert!(stored[0]["source"].get("gaps").is_none());
+    let actions = stored[0]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert_eq!(actions[1], json!({"type": "move", "value": "f-ship"}));
+    // A copy just updated does not stand in for its server rule in the
+    // same step: the rule is left on.
+    assert!(changed.whole.is_empty());
     // A server that lists a rule's fields in another order has not changed it.
     let reordered: Value = serde_json::from_str(
         r#"{"actions":{"markAsRead":true,"moveToFolder":"f-ship"},"conditions":{"senderContains":["fedex.com"]},"isEnabled":true,"displayName":"Named","id":"g1"}"#,
     )
     .unwrap();
     rules[0] = reordered;
-    assert_eq!(copy_into(&rules, &names, &mut stored).report["already"], 3);
+    let same = copy_into(&rules, &names, &mut stored);
+    assert_eq!(same.report["already"], 3);
+    assert_eq!(same.report["updated"], 0);
+}
+
+#[test]
+fn an_updated_copy_is_never_turned_on_and_is_off_when_it_leaves_something_out() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (mut rules, names) = microsoft_set();
+    let mut stored = vec![];
+    copy_into(&rules, &names, &mut stored);
+    // The reader turned the copy off; the rule then changed on the server,
+    // where it is on. The update leaves the copy off.
+    stored[0]["enabled"] = json!(false);
+    rules[0]["actions"] = json!({"moveToFolder": "f-work"});
+    let changed = copy_into(&rules, &names, &mut stored);
+    assert_eq!(changed.report["updated"], 1);
+    assert_eq!(stored[0]["enabled"], false);
+    assert_eq!(
+        stored[0]["actions"],
+        json!([{"type": "move", "value": "f-work"}])
+    );
+    // A copy that was on, of a rule that no longer copies in full, is
+    // turned off and says what was left out, as a new copy would.
+    stored[0]["enabled"] = json!(true);
+    rules[0]["actions"]["markImportance"] = json!("high");
+    let partly = copy_into(&rules, &names, &mut stored);
+    assert_eq!(partly.report["updated"], 1);
+    assert_eq!(partly.report["updatedOff"], 1);
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[0]["enabled"], false);
+    assert_eq!(
+        stored[0]["source"]["gaps"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(partly.whole.is_empty());
+}
+
+#[test]
+fn an_updated_copy_passes_over_the_mail_of_a_rule_that_began_to_stop_the_others() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let mut a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"markAsRead": true}),
+    );
+    let b = stopping(
+        "g-b",
+        json!({"senderContains": ["shop"]}),
+        json!({"moveToFolder": "f-ship"}),
+    );
+    let mut stored = vec![];
+    copy_into(&[a.clone(), b.clone()], &names, &mut stored);
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1]["exceptions"], json!([]));
+    // A now stops the rules after it: B's copy is another copy, and the
+    // update gives it A's mail as an exception, so it never runs on more
+    // mail than B does on the server.
+    a["actions"]["stopProcessingRules"] = json!(true);
+    let changed = copy_into(&[a, b], &names, &mut stored);
+    assert_eq!(changed.report["updated"], 2);
+    assert_eq!(changed.report["copied"], 0);
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0]["stop"], true);
+    assert_eq!(
+        stored[1]["exceptions"],
+        json!([{"field": "subject", "op": "contains", "value": "boss"}])
+    );
+    assert_eq!(stored[1]["enabled"], true);
+    assert!(changed.whole.is_empty());
 }
 
 #[test]
@@ -715,7 +790,7 @@ fn gap_template_known(template: &str) -> bool {
 
 // What a review of the first version found.
 
-fn context<'a>(folders: &'a [Folder], labels: &'a Value) -> Context<'a> {
+pub(crate) fn context<'a>(folders: &'a [Folder], labels: &'a Value) -> Context<'a> {
     Context {
         account: "a",
         imap: false,
@@ -723,11 +798,11 @@ fn context<'a>(folders: &'a [Folder], labels: &'a Value) -> Context<'a> {
         labels,
     }
 }
-fn mail(name: &str, address: &str, subject: &str) -> Value {
+pub(crate) fn mail(name: &str, address: &str, subject: &str) -> Value {
     json!({"from": {"emailAddress": {"name": name, "address": address}}, "subject": subject})
 }
 /// What the copies do to `message`, run as Bareed runs its rules.
-fn done(copies: &[Copy], message: &Value) -> Vec<Value> {
+pub(crate) fn done(copies: &[Copy], message: &Value) -> Vec<Value> {
     let rules: Vec<Value> = copies
         .iter()
         .filter(|c| c.rule.is_object())
@@ -865,7 +940,7 @@ fn only_a_server_that_turns_one_rule_off_is_asked_to() {
     assert!(!can_turn_off(&json!({"singleActive": true})));
 }
 
-fn stopping(id: &str, conditions: Value, actions: Value) -> Value {
+pub(crate) fn stopping(id: &str, conditions: Value, actions: Value) -> Value {
     let mut rule = graph(conditions, actions);
     rule["id"] = json!(id);
     rule
