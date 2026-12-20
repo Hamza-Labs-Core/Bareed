@@ -6482,7 +6482,7 @@ impl Workspace {
             "Confirm rule sends",
             vec![],
             None,
-            &["Cancel", "Run rules"],
+            &["Cancel", "Run without sending", "Run rules"],
         );
         ui.set_form_title(crate::i18n::tr("Confirm automatic sends").into());
         ui.set_form_message(
@@ -6502,6 +6502,94 @@ impl Workspace {
         out.extend(acct.aliases.iter().cloned());
         out.extend(acct.provider_aliases.iter().cloned());
         out
+    }
+    fn update_rule_editor_notice(&self, ui: &Desktop, reset_check: bool) {
+        if self.fields.len() < 6 {
+            return;
+        }
+        let action = canonical_field_value(&self.fields[4]);
+        let mut notes: Vec<String> = vec![];
+        match action.as_str() {
+            "forward" => {
+                notes.push(
+                    crate::i18n::tr(
+                        "Separate multiple addresses with commas. Only new mail arriving after saving is forwarded; junk, suspicious, blocked, and automated mail is skipped.",
+                    )
+                    .to_string(),
+                );
+            }
+            "redirect" => {
+                let acct = self.current();
+                let mode = crate::rules::redirect_mode_for_account(&acct.provider, acct.gmail);
+                let note = match mode {
+                    crate::rules::RedirectMode::ForwardAsAttachment => crate::i18n::tr(
+                        "This mail provider doesn't allow resending with original headers. Bareed will forward the original message as an attachment instead.",
+                    ),
+                    crate::rules::RedirectMode::Resent => crate::i18n::tr(
+                        "Resends the original message with Resent-* headers, keeping DKIM and ARC untouched (DMARC passes only when original DKIM stays intact). Falls back to forwarding as an attachment if the server refuses.",
+                    ),
+                };
+                notes.push(note.to_string());
+            }
+            "reply" => {
+                notes.push(
+                    crate::i18n::tr(
+                        "Sends once per conversation and once per sender every 4 days. Never replies to automated mail, mailing lists, junk, suspicious mail, or blocked senders.",
+                    )
+                    .to_string(),
+                );
+            }
+            _ => {}
+        }
+        if matches!(action.as_str(), "forward" | "redirect") {
+            let own = self.own_account_addresses();
+            let acct = self.current();
+            let org_domains = acct
+                .own_tenant
+                .as_ref()
+                .map(|t| t.domains.as_slice())
+                .unwrap_or(&[]);
+            let targets =
+                crate::rules::parse_target_addresses(&canonical_field_value(&self.fields[5]), &own)
+                    .unwrap_or_default();
+            let external = crate::rules::external_target_addresses(&targets, &own, org_domains);
+            if !external.is_empty() {
+                let ext_list: Vec<String> = external
+                    .iter()
+                    .map(|a| crate::bidi::safe_address(a))
+                    .collect();
+                notes.push(crate::i18n::tr1(
+                    "Warning: mail matching this rule will be sent outside your account's domain ({}).",
+                    &ext_list.join(", "),
+                ));
+                if acct.provider == "outlook"
+                    && acct.own_tenant.as_ref().is_some_and(|t| !t.consumer)
+                {
+                    notes.push(
+                        crate::i18n::tr(
+                            "Your organisation's policy may forbid automatic forwarding to external addresses.",
+                        )
+                        .to_string(),
+                    );
+                }
+                ui.set_form_check_text(
+                    crate::i18n::tr("I want to automatically send mail to external addresses")
+                        .into(),
+                );
+                if reset_check {
+                    ui.set_form_check(false);
+                }
+                ui.set_form_height(540.0);
+            } else {
+                ui.set_form_check_text("".into());
+                ui.set_form_check(false);
+                ui.set_form_height(480.0);
+            }
+        } else {
+            ui.set_form_check_text("".into());
+            ui.set_form_check(false);
+        }
+        ui.set_form_message(notes.join("\n").into());
     }
     fn apply_rule_action_fields(&mut self, action: &str, current_value: &str, ui: &Desktop) {
         if self.fields.len() < 6 {
@@ -6523,32 +6611,14 @@ impl Workspace {
                     self.fields[5] =
                         field("Destination folder or category", current_value.to_owned());
                 }
-                ui.set_form_message("".into());
                 ui.set_form_height(460.0);
             }
             "forward" => {
                 self.fields[5] = field("Forward to addresses", current_value.to_owned());
-                ui.set_form_message(
-                    crate::i18n::tr(
-                        "Separate multiple addresses with commas. Only new mail arriving after saving is forwarded; junk, suspicious, blocked, and automated mail is skipped.",
-                    )
-                    .into(),
-                );
                 ui.set_form_height(480.0);
             }
             "redirect" => {
                 self.fields[5] = field("Redirect to addresses", current_value.to_owned());
-                let acct = self.current();
-                let mode = crate::rules::redirect_mode_for_account(&acct.provider, acct.gmail);
-                let note = match mode {
-                    crate::rules::RedirectMode::ForwardAsAttachment => crate::i18n::tr(
-                        "This mail provider doesn't allow resending with original headers. Bareed will forward the original message as an attachment instead.",
-                    ),
-                    crate::rules::RedirectMode::Resent => crate::i18n::tr(
-                        "Resends the original message with Resent-* headers, keeping DKIM and ARC untouched. Falls back to forwarding as an attachment if the server refuses.",
-                    ),
-                };
-                ui.set_form_message(note.into());
                 ui.set_form_height(480.0);
             }
             "reply" => {
@@ -6569,12 +6639,6 @@ impl Workspace {
                 } else {
                     ui.set_form_height(480.0);
                 }
-                ui.set_form_message(
-                    crate::i18n::tr(
-                        "Sends once per conversation. Never replies to automated mail, mailing lists, junk, suspicious mail, or blocked senders.",
-                    )
-                    .into(),
-                );
             }
             _ => {
                 let keep = if action == "categorize" {
@@ -6583,10 +6647,10 @@ impl Workspace {
                     String::new()
                 };
                 self.fields[5] = field("Destination folder or category", keep);
-                ui.set_form_message("".into());
                 ui.set_form_height(460.0);
             }
         }
+        self.update_rule_editor_notice(ui, true);
         ui.set_fields(model(self.fields.clone()));
     }
     /// Handles a field edit from the UI, updating dependent fields such as
@@ -6613,6 +6677,13 @@ impl Workspace {
                     String::new()
                 };
                 self.apply_rule_action_fields(&action, &prev, ui);
+            } else if i == 5
+                && matches!(
+                    canonical_field_value(&self.fields[4]).as_str(),
+                    "forward" | "redirect"
+                )
+            {
+                self.update_rule_editor_notice(ui, true);
             } else if i == 5 && canonical_field_value(&self.fields[4]) == "reply" {
                 let picked = canonical_field_value(&self.fields[5]);
                 if picked == "__new__" && self.fields.len() == 6 {
@@ -7736,16 +7807,21 @@ impl Workspace {
                 ));
             }
             "Confirm rule sends" => {
-                if action != "Run rules" {
-                    return Ok(None);
-                }
                 let target = val(&self.draft_base, "/folder");
                 if target.is_empty() {
                     return Err(crate::i18n::tr("Folder is no longer available.").into());
                 }
-                return Ok(Some(
-                    json!({"op":"run","body":{"folder":target,"apply":true,"confirmSends":true}}),
-                ));
+                if action == "Run rules" {
+                    return Ok(Some(
+                        json!({"op":"run","body":{"folder":target,"apply":true,"confirmSends":true}}),
+                    ));
+                }
+                if action == "Run without sending" {
+                    return Ok(Some(
+                        json!({"op":"run","body":{"folder":target,"apply":true,"skipSends":true}}),
+                    ));
+                }
+                return Ok(None);
             }
             "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0)}}))),
             "Delete selected item?" => {
@@ -8066,6 +8142,23 @@ impl Workspace {
                 } else if matches!(kind.as_str(), "forward" | "redirect") {
                     let own = self.own_account_addresses();
                     let targets = crate::rules::parse_target_addresses(&f(5), &own)?;
+                    let org_domains = self
+                        .current()
+                        .own_tenant
+                        .as_ref()
+                        .map(|t| t.domains.as_slice())
+                        .unwrap_or(&[]);
+                    let external =
+                        crate::rules::external_target_addresses(&targets, &own, org_domains);
+                    if !external.is_empty() {
+                        self.update_rule_editor_notice(ui, false);
+                        if !ui.get_form_check() {
+                            return Err(crate::i18n::tr(
+                                "Confirm that you want to automatically send mail outside your domain.",
+                            )
+                            .into());
+                        }
+                    }
                     change["value"] = json!(targets.join(", "));
                 } else if kind == "reply" {
                     let picked = f(5);
@@ -30165,14 +30258,58 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert!(v.w.submit("Save", &v.ui).is_err());
             v.w.edit_field(5, "alex@outlook.com".into(), &v.ui);
             assert!(v.w.submit("Save", &v.ui).is_err());
-            // Valid redirect saves cleanly.
+            // Same-domain target does not require external-domain confirmation.
+            v.w.edit_field(5, "colleague@outlook.com".into(), &v.ui);
+            assert!(
+                v.ui.get_form_check_text().is_empty(),
+                "same-domain address must not trigger external warning"
+            );
+            // External-domain target shows warning + requires explicit confirmation checkbox.
             v.w.edit_field(5, "legal@work.test, counsel@work.test".into(), &v.ui);
+            assert!(
+                !v.ui.get_form_check_text().is_empty(),
+                "external domain must show confirmation checkbox"
+            );
+            assert!(
+                v.ui.get_form_message().contains("legal@work.test"),
+                "external domain warning must name external addresses: {}",
+                v.ui.get_form_message()
+            );
+            assert!(
+                v.w.submit("Save", &v.ui).is_err(),
+                "saving external forward/redirect without ticking confirmation must fail"
+            );
+            v.ui.set_form_check(true);
             let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
             assert_eq!(
                 req["body"]["actions"][0],
                 json!({"type": "redirect", "value": "legal@work.test, counsel@work.test"})
             );
             crate::jobs::execute(&v.store, "a", req).unwrap();
+
+            // On a Microsoft work account, external targets also warn about organisation policy.
+            v.w.accounts
+                .iter_mut()
+                .find(|a| a.id == "a")
+                .unwrap()
+                .own_tenant = Some(crate::pictures::OwnTenant {
+                ids: vec!["11111111-1111-1111-1111-111111111111".into()],
+                domains: vec!["contoso.test".into()],
+                consumer: false,
+            });
+            v.w.edit_field(4, "forward".into(), &v.ui);
+            v.w.edit_field(5, "ext@outside.test".into(), &v.ui);
+            let work_msg = v.ui.get_form_message().to_string();
+            assert!(
+                work_msg.contains("ext@outside.test") && !v.ui.get_form_check_text().is_empty(),
+                "work account external warning must appear: {work_msg}"
+            );
+            if lang == crate::i18n::Lang::En {
+                assert!(
+                    work_msg.contains("organisation's policy"),
+                    "Microsoft work account must mention org policy: {work_msg}"
+                );
+            }
 
             // Reply with inline new template validates and creates the template.
             v.w.edit_field(4, "reply".into(), &v.ui);
@@ -30268,6 +30405,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             "confirmation must show send count: {}",
             v.ui.get_form_message()
         );
+        // "Run without sending" emits op="run" with skipSends=true.
+        let no_send = v.w.submit("Run without sending", &v.ui).unwrap().unwrap();
+        assert_eq!(no_send["op"], "run");
+        assert_eq!(no_send["body"]["skipSends"], true);
         // Confirming emits op="run" with confirmSends=true.
         let req = v.w.submit("Run rules", &v.ui).unwrap().unwrap();
         assert_eq!(req["op"], "run");

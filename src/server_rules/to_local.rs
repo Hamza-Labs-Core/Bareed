@@ -227,13 +227,25 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
         ("earlier", _) => {
             "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules"
         }
+        ("server_forwards", _) => "The server already forwards this mail",
+        ("redirect_attachment", _) => {
+            "Bareed forwards redirected messages as an attachment on this provider instead of resending them unchanged"
+        }
+        ("redirect_no_keep", _) => {
+            "On the server, redirect without :copy removes the message from the inbox, while Bareed keeps a copy"
+        }
         (_, true) => "{} isn't available in Bareed rules",
         (_, false) => "Part of it isn't available in Bareed rules",
     }
 }
+/// Gap entry explaining that a copied send rule was saved turned off because
+/// the server rule is still active.
+pub fn server_forwards_gap() -> Value {
+    gap("server_forwards", "", "", "")
+}
 /// Every sentence `gap_template` can give.
 #[cfg(test)]
-pub const GAP_TEMPLATES: [&str; 13] = [
+pub const GAP_TEMPLATES: [&str; 16] = [
     "The folder {} wasn't found on this account",
     "The folder it moves mail to wasn't found on this account",
     "{} can't be combined with the other conditions in Bareed rules",
@@ -245,6 +257,9 @@ pub const GAP_TEMPLATES: [&str; 13] = [
     "An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is",
     "On the server it leaves spam alone, and Bareed rules run on spam too",
     "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules",
+    "The server already forwards this mail",
+    "Bareed forwards redirected messages as an attachment on this provider instead of resending them unchanged",
+    "On the server, redirect without :copy removes the message from the inbox, while Bareed keeps a copy",
     "{} isn't available in Bareed rules",
     "Part of it isn't available in Bareed rules",
 ];
@@ -556,6 +571,8 @@ pub struct Outcome {
     /// Bareed rule before the copy stops the rules after it, so the copy may
     /// not get to run.
     pub shadowed: Vec<usize>,
+    /// Newly saved local copies as `(server_rule_index, local_rule_id, was_full_fit)`.
+    pub saved: Vec<(usize, String, bool)>,
 }
 /// Copies `rules` in the order given (see `plan` for `all`): each copy not
 /// already among `existing` is handed to `save`, which stores it and
@@ -575,6 +592,7 @@ pub fn copy_all(
     let mut whole = vec![];
     let mut behind = vec![];
     let mut edited = vec![];
+    let mut saved = vec![];
     let (planned, before) = plan_all(rules, names, all, cx);
     for (k, (r, copies)) in rules.iter().zip(planned).enumerate() {
         let current = fingerprints(&copies);
@@ -627,6 +645,7 @@ pub fn copy_all(
                 Ok(id) => {
                     rule["id"] = json!(id);
                     existing.push(rule);
+                    saved.push((k, id, c.fit == Fit::Full));
                     if c.fit == Fit::Full {
                         copied += 1;
                     } else {
@@ -658,6 +677,7 @@ pub fn copy_all(
         fit: whole,
         shadowed: behind,
         edited,
+        saved,
     }
 }
 /// A server rule's ID.
@@ -986,6 +1006,11 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
                     Some(addrs) if !addrs.is_empty() => {
                         let kind = if k == "forwardTo" { "forward" } else { "redirect" };
                         d.actions.push(json!({"type": kind, "value": addrs.join(", ")}));
+                        if k == "redirectTo" {
+                            // Microsoft Graph cannot preserve foreign From/Resent-* headers,
+                            // so Bareed runs redirect as forward-as-attachment (partial fit).
+                            d.gaps.push(gap("redirect_attachment", "", "", ""));
+                        }
                     }
                     _ => d.gaps.push(gap("unavailable", k, "", &shown(v))),
                 }
@@ -1582,8 +1607,16 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                     && o.lists.len() == 1
                     && o.lists[0].len() == 1 =>
             {
+                let has_copy = o.tags.iter().any(|t| t == ":copy");
                 match crate::junk::normalize_address(&o.lists[0][0]) {
-                    Some(addr) => d.actions.push(json!({"type": "redirect", "value": addr})),
+                    Some(addr) => {
+                        d.actions.push(json!({"type": "redirect", "value": addr}));
+                        if !has_copy {
+                            // Plain Sieve `redirect` (without `:copy`) cancels implicit keep;
+                            // Bareed keeps the message in the inbox, so record a gap.
+                            d.gaps.push(gap("redirect_no_keep", "", "", ""));
+                        }
+                    }
                     None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
                 }
             }

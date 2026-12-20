@@ -285,6 +285,9 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     if let Some(r) = m.header_raw("Resent-From").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         record["resentFrom"] = json!(r);
     }
+    if let Some(rp) = m.header_raw("Return-Path").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        record["returnPath"] = json!(rp);
+    }
     let header_pairs: Vec<(&str, &str)> = m
         .headers()
         .iter()

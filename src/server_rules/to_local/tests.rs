@@ -200,11 +200,13 @@ fn microsoft_forward_and_redirect_map_to_bareed_actions() {
         json!({"subjectContains": ["contract"]}),
         json!({"redirectTo": [{"emailAddress": {"address": "legal@x.test"}}]}),
     ));
-    assert_eq!(r.fit, Fit::Full, "{:?}", r.gaps);
+    assert_eq!(r.fit, Fit::Partial, "{:?}", r.gaps);
+    assert_eq!(r.rule["enabled"], false);
     assert_eq!(
         r.rule["actions"],
         json!([{"type": "redirect", "value": "legal@x.test"}])
     );
+    assert_eq!(r.gaps[0]["t"], "redirect_attachment");
 }
 
 #[test]
@@ -508,19 +510,30 @@ fn a_sieve_script_with_one_block_keeps_its_name() {
 #[test]
 fn what_sieve_does_on_the_server_is_left_out() {
     let _lang = ScopedLang::new(Lang::En);
-    // Plain redirect and redirect :copy map directly to Bareed's redirect action.
-    for cmd in ["redirect \"me@other.test\";", "redirect :copy \"me@other.test\";"] {
-        let script = format!("if header :contains \"Subject\" \"x\" {{\n    fileinto \"Work\";\n    {cmd}\n}}\n");
-        let c = one(sieve(&script));
-        assert_eq!(c.fit, Fit::Full, "{cmd}: {:?}", told(&c));
-        assert_eq!(
-            c.rule["actions"],
-            json!([
-                {"type": "redirect", "value": "me@other.test"},
-                {"type": "move", "value": "f-work"}
-            ])
-        );
-    }
+    // redirect :copy maps cleanly to Bareed's redirect action; plain redirect (no :copy)
+    // cancels implicit keep on the server, so Bareed records a partial-fit gap.
+    let copy_script = "if header :contains \"Subject\" \"x\" {\n    fileinto \"Work\";\n    redirect :copy \"me@other.test\";\n}\n";
+    let c_copy = one(sieve(copy_script));
+    assert_eq!(c_copy.fit, Fit::Full, "{:?}", told(&c_copy));
+    assert_eq!(
+        c_copy.rule["actions"],
+        json!([
+            {"type": "redirect", "value": "me@other.test"},
+            {"type": "move", "value": "f-work"}
+        ])
+    );
+    let plain_script = "if header :contains \"Subject\" \"x\" {\n    fileinto \"Work\";\n    redirect \"me@other.test\";\n}\n";
+    let c_plain = one(sieve(plain_script));
+    assert_eq!(c_plain.fit, Fit::Partial, "{:?}", told(&c_plain));
+    assert_eq!(c_plain.rule["enabled"], false);
+    assert_eq!(
+        c_plain.rule["actions"],
+        json!([
+            {"type": "redirect", "value": "me@other.test"},
+            {"type": "move", "value": "f-work"}
+        ])
+    );
+    assert_eq!(c_plain.gaps[0]["t"], "redirect_no_keep");
     for server_only in [
         "vacation \"Away\";",
         "reject \"No\";",

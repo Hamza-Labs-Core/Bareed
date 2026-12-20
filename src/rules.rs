@@ -10,11 +10,15 @@ pub const RULE_HOURLY_LIMIT: usize = 20;
 pub const GLOBAL_HOURLY_LIMIT: usize = 60;
 /// Rolling window (in seconds) for per-rule and per-account rate limits.
 pub const RATE_WINDOW_SECS: i64 = 3600;
+/// Minimum cooldown (in seconds) between automatic template replies from the
+/// same rule to the same sender across distinct conversations (~4 days).
+pub const REPLY_SENDER_COOLDOWN_SECS: i64 = 4 * 24 * 3600;
 /// Marker header placed on mail automatically sent by Bareed rules so it is
 /// never forwarded, redirected, or replied to in a loop.
 pub const BAREED_AUTO_HEADER: &str = "X-Bareed-Auto";
 
-/// One enabled, unpaused rule that matched a message, with its actions.
+/// One enabled rule that matched a message, with its eligible actions (send
+/// actions are omitted when the rule is paused).
 #[derive(Clone, Debug)]
 pub struct MatchedRule<'a> {
     pub rule: &'a Value,
@@ -24,12 +28,15 @@ pub struct MatchedRule<'a> {
 /// How Bareed carries out a `redirect` rule action for an account's provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedirectMode {
-    /// Prepends RFC 5322 `Resent-*` headers above the original raw message and
-    /// submits it through SMTP, leaving original headers and DKIM/ARC intact.
+    /// Prepends RFC 5322 `Resent-*` headers above the original raw wire message
+    /// and submits it through SMTP, leaving original headers and DKIM/ARC
+    /// intact. Note: DMARC only passes when the original message carries an
+    /// intact DKIM signature (so only verbatim wire bytes are eligible).
     Resent,
     /// Provider rejects foreign `From:` or `Resent-*` headers (Microsoft Graph,
-    /// Gmail without `sendAs`, native Proton); attaches the original message as
-    /// `Original message.eml` (`message/rfc822`) instead.
+    /// Gmail without `sendAs`, Proton Bridge, native Proton) or raw wire bytes
+    /// are unavailable; attaches the original message as `Original message.eml`
+    /// (`message/rfc822`) instead.
     ForwardAsAttachment,
 }
 
@@ -154,14 +161,14 @@ pub fn rule_has_send_action(rule: &Value) -> bool {
         .is_some_and(|list| list.iter().any(is_send_action))
 }
 
-/// Returns every enabled, unpaused rule that matches `message`, stopping at the
-/// first matching rule with `stop: true`.
+/// Returns every enabled rule that matches `message`, stopping at the first
+/// matching rule with `stop: true`. A paused rule still matches and honours
+/// `stop: true` (and runs non-send actions), with only its send actions dropped.
 pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule<'a>> {
     let mut out = vec![];
     for r in rules {
         // Sweep needs the whole folder after sync to determine the newest message.
-        // Paused rules (rate-limited) do not run until resumed by the user.
-        if r["enabled"] != true || r["paused"] == true || r["sweep"].is_object() {
+        if r["enabled"] != true || r["sweep"].is_object() {
             continue;
         }
         let Some(c) = r["conditions"].as_array() else {
@@ -182,10 +189,12 @@ pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule
                 .flatten()
                 .any(|v| matches(v, message))
         {
+            let paused = r["paused"] == true;
             let actions = r["actions"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|a| !paused || !is_send_action(a))
                 .cloned()
                 .collect();
             out.push(MatchedRule { rule: r, actions });
@@ -224,11 +233,14 @@ pub fn is_gmail_config(config: &Value) -> bool {
 
 /// Whether the provider allows RFC 5322 `Resent-*` redirection with original
 /// `From:` headers intact, or must fall back to forwarding as an `.eml` attachment.
+///
+/// Only non-Gmail IMAP/SMTP accounts use `Resent-*` (and only when verbatim wire
+/// bytes are available so DMARC can pass via intact DKIM). Microsoft Graph, Gmail
+/// (without `sendAs`), Proton Bridge, native Proton, and sample accounts use the
+/// `.eml` attachment fallback.
 pub fn redirect_mode_for_account(provider: &str, is_gmail: bool) -> RedirectMode {
     match provider {
-        "outlook" | "proton-native" => RedirectMode::ForwardAsAttachment,
-        "imap" if is_gmail => RedirectMode::ForwardAsAttachment,
-        "imap" | "proton" | "sample" => RedirectMode::Resent,
+        "imap" if !is_gmail => RedirectMode::Resent,
         _ => RedirectMode::ForwardAsAttachment,
     }
 }
@@ -273,6 +285,37 @@ pub fn parse_target_addresses(raw: &str, own_addresses: &[String]) -> crate::Res
         }
     }
     Ok(out)
+}
+
+/// Returns any target addresses whose domain differs from all domains of the
+/// account's own addresses/aliases (and verified organization domains, if any).
+pub fn external_target_addresses(
+    targets: &[String],
+    own_addresses: &[String],
+    org_domains: &[String],
+) -> Vec<String> {
+    let mut own_domains: HashSet<String> = own_addresses
+        .iter()
+        .filter_map(|a| crate::junk::normalize_address(a))
+        .filter_map(|a| a.split_once('@').map(|(_, d)| d.to_ascii_lowercase()))
+        .collect();
+    for d in org_domains {
+        let trimmed = d.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            own_domains.insert(trimmed);
+        }
+    }
+    targets
+        .iter()
+        .filter(|addr| {
+            let domain = addr
+                .split_once('@')
+                .map(|(_, d)| d.to_ascii_lowercase())
+                .unwrap_or_default();
+            domain.is_empty() || !own_domains.contains(&domain)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Collects every value of header `name` (case-insensitive) stored on `msg`
@@ -345,6 +388,11 @@ pub fn header_values(msg: &Value, name: &str) -> Vec<String> {
                 push(v);
             }
         }
+        "return-path" => {
+            if let Some(v) = msg["returnPath"].as_str() {
+                push(v);
+            }
+        }
         _ => {}
     }
     out
@@ -356,11 +404,32 @@ pub fn is_auto_sent_by_bareed(msg: &Value) -> bool {
 }
 
 /// True if `msg` carries an RFC 3834 `Auto-Submitted` header whose value is
-/// anything other than `"no"`.
+/// anything other than `"no"`. Used for automatic replies.
 pub fn is_auto_submitted(msg: &Value) -> bool {
     header_values(msg, "Auto-Submitted").iter().any(|val| {
         let token = val.split(';').next().unwrap_or("").trim();
         !token.is_empty() && !token.eq_ignore_ascii_case("no")
+    })
+}
+
+/// True if `msg` carries `Auto-Submitted: auto-replied` or `auto-forwarded`.
+/// Used for forward/redirect actions so ordinary `auto-generated` receipts and
+/// invoices can still be forwarded while auto-reply / auto-forward loops stop.
+pub fn is_auto_forwarded_or_replied(msg: &Value) -> bool {
+    header_values(msg, "Auto-Submitted").iter().any(|val| {
+        let token = val.split(';').next().unwrap_or("").trim();
+        token.eq_ignore_ascii_case("auto-replied")
+            || token.eq_ignore_ascii_case("auto-forwarded")
+    })
+}
+
+/// True if `msg` carries an RFC 5321 null reverse-path (`Return-Path: <>`),
+/// indicating a bounce / DSN / automated notification that must never be
+/// auto-replied to.
+pub fn is_null_return_path(msg: &Value) -> bool {
+    header_values(msg, "Return-Path").iter().any(|v| {
+        let compact: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "<>"
     })
 }
 
@@ -392,17 +461,29 @@ pub fn is_bulk_or_list_for_reply(msg: &Value) -> bool {
     false
 }
 
-/// True if `address` is empty, invalid, or a standard bounce/daemon sender that
-/// should never receive an automatic reply.
+/// True if `address` is empty, invalid, or a standard bounce/daemon/noreply/list
+/// sender that should never receive an automatic reply.
 pub fn is_system_or_empty_sender(address: &str) -> bool {
     let Some(norm) = crate::junk::normalize_address(address) else {
         return true;
     };
     let local = norm.split('@').next().unwrap_or("");
+    let base = local.split('+').next().unwrap_or(local);
     matches!(
-        local,
-        "mailer-daemon" | "postmaster" | "auto-reply" | "autoreply"
-    )
+        base,
+        "mailer-daemon"
+            | "postmaster"
+            | "auto-reply"
+            | "autoreply"
+            | "noreply"
+            | "no-reply"
+            | "donotreply"
+            | "do-not-reply"
+            | "listserv"
+            | "majordomo"
+    ) || local.starts_with("bounce")
+        || local.starts_with("owner-")
+        || local.ends_with("-request")
 }
 
 /// Message arrival timestamp in Unix seconds, from `receivedDateTime` (or
@@ -452,6 +533,20 @@ pub fn conversation_key(msg: &Value) -> String {
     let sender = crate::junk::sender(msg);
     let subj = strip_subject_prefixes(&crate::store::val(msg, "/subject")).to_lowercase();
     format!("subj:{sender}\0{subj}")
+}
+
+/// Stable per-message deduplication key for automatic rule sends across IMAP
+/// UIDVALIDITY resets, cache rebuilds, or re-synced copies. Prefers RFC 5322
+/// `Message-ID` (`internetMessageId`).
+pub fn message_dedupe_key(msg: &Value) -> String {
+    let ids = crate::store::message_ids(msg["internetMessageId"].as_str().unwrap_or(""));
+    if let Some(id) = ids.first() {
+        return format!("msgid:{id}");
+    }
+    let sender = crate::junk::sender(msg);
+    let ts = message_timestamp(msg).unwrap_or(0);
+    let subj = crate::store::val(msg, "/subject").trim().to_lowercase();
+    format!("fallback:{sender}\0{ts}\0{subj}")
 }
 
 fn strip_subject_prefixes(subject: &str) -> &str {
@@ -548,9 +643,6 @@ pub fn check_send_safety(
     if is_auto_sent_by_bareed(msg) {
         return Err(SkipReason::AutoSentByBareed);
     }
-    if is_auto_submitted(msg) {
-        return Err(SkipReason::AutoSubmitted);
-    }
 
     let own: HashSet<String> = own_addresses
         .iter()
@@ -559,6 +651,9 @@ pub fn check_send_safety(
 
     match action["type"].as_str() {
         Some("forward" | "redirect") => {
+            if is_auto_forwarded_or_replied(msg) {
+                return Err(SkipReason::AutoSubmitted);
+            }
             let targets = match parse_target_addresses(
                 action["value"].as_str().unwrap_or(""),
                 own_addresses,
@@ -583,8 +678,14 @@ pub fn check_send_safety(
             Ok(())
         }
         Some("reply") => {
+            if is_auto_submitted(msg) {
+                return Err(SkipReason::AutoSubmitted);
+            }
             if is_bulk_or_list_for_reply(msg) {
                 return Err(SkipReason::MailingListOrBulk);
+            }
+            if is_null_return_path(msg) {
+                return Err(SkipReason::SystemOrEmptySender);
             }
             let Some(target) = reply_recipient(msg) else {
                 return Err(SkipReason::SystemOrEmptySender);
@@ -697,6 +798,7 @@ pub fn build_forward_draft(
         "ruleId": rule_id,
         "ruleName": rule_name,
         "ruleAction": "forward",
+        "ruleSource": original["id"],
     })
 }
 
@@ -758,6 +860,7 @@ pub fn build_redirect_resent_draft(
         "ruleId": rule_id,
         "ruleName": rule_name,
         "ruleAction": "redirect",
+        "ruleSource": original["id"],
     })
 }
 
@@ -793,6 +896,7 @@ pub fn build_redirect_attachment_draft(
         "ruleId": rule_id,
         "ruleName": rule_name,
         "ruleAction": "redirect",
+        "ruleSource": original["id"],
     })
 }
 
@@ -831,6 +935,7 @@ pub fn build_reply_draft(
         "ruleId": rule_id,
         "ruleName": rule_name,
         "ruleAction": "reply",
+        "ruleSource": original["id"],
     }))
 }
 
@@ -1040,20 +1145,49 @@ mod tests {
             Err(SkipReason::AutoSentByBareed)
         );
 
-        // Auto-Submitted != no blocks both forward and reply; Auto-Submitted: no allows.
+        // Auto-Submitted: auto-generated (e.g. receipts/invoices) is allowed for
+        // forward/redirect, but blocked for replies. auto-replied and
+        // auto-forwarded are blocked for all send actions; Auto-Submitted: no allows.
+        let redir = json!({"type": "redirect", "value": "dest@work.test"});
         let mut auto_sub = clean_msg(&ts);
         auto_sub["autoSubmitted"] = json!("auto-generated");
         assert_eq!(
             check_send_safety(fwd, &rule, &auto_sub, &cfg, &senders, &own, false),
-            Err(SkipReason::AutoSubmitted)
+            Ok(())
+        );
+        assert_eq!(
+            check_send_safety(&redir, &rule, &auto_sub, &cfg, &senders, &own, false),
+            Ok(())
         );
         assert_eq!(
             check_send_safety(&reply, &rule, &auto_sub, &cfg, &senders, &own, false),
             Err(SkipReason::AutoSubmitted)
         );
+        for blocked_val in ["auto-replied", "auto-forwarded"] {
+            auto_sub["autoSubmitted"] = json!(blocked_val);
+            assert_eq!(
+                check_send_safety(fwd, &rule, &auto_sub, &cfg, &senders, &own, false),
+                Err(SkipReason::AutoSubmitted),
+                "forward must block {blocked_val}"
+            );
+            assert_eq!(
+                check_send_safety(&redir, &rule, &auto_sub, &cfg, &senders, &own, false),
+                Err(SkipReason::AutoSubmitted),
+                "redirect must block {blocked_val}"
+            );
+            assert_eq!(
+                check_send_safety(&reply, &rule, &auto_sub, &cfg, &senders, &own, false),
+                Err(SkipReason::AutoSubmitted),
+                "reply must block {blocked_val}"
+            );
+        }
         auto_sub["autoSubmitted"] = json!("no");
         assert_eq!(
             check_send_safety(fwd, &rule, &auto_sub, &cfg, &senders, &own, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_send_safety(&reply, &rule, &auto_sub, &cfg, &senders, &own, false),
             Ok(())
         );
 
@@ -1181,8 +1315,14 @@ Signed body bytes.\r\n";
     #[test]
     fn redirect_mode_matches_provider_capabilities() {
         assert_eq!(redirect_mode(&account_cfg("imap")), RedirectMode::Resent);
-        assert_eq!(redirect_mode(&account_cfg("proton")), RedirectMode::Resent);
-        assert_eq!(redirect_mode(&account_cfg("sample")), RedirectMode::Resent);
+        assert_eq!(
+            redirect_mode(&account_cfg("proton")),
+            RedirectMode::ForwardAsAttachment
+        );
+        assert_eq!(
+            redirect_mode(&account_cfg("sample")),
+            RedirectMode::ForwardAsAttachment
+        );
         assert_eq!(
             redirect_mode(&account_cfg("outlook")),
             RedirectMode::ForwardAsAttachment
@@ -1201,11 +1341,95 @@ Signed body bytes.\r\n";
     }
 
     #[test]
-    fn paused_rules_do_not_match_until_resumed() {
-        let mut rule = fwd_rule(1_700_000_000, "dest@work.test");
-        rule["paused"] = json!(true);
+    fn paused_rule_still_matches_runs_non_send_actions_and_honours_stop() {
+        let mut first = fwd_rule(1_700_000_000, "dest@work.test");
+        first["paused"] = json!(true);
+        first["stop"] = json!(true);
+        first["actions"] = json!([
+            {"type": "mark read"},
+            {"type": "forward", "value": "dest@work.test"}
+        ]);
+        let mut second = fwd_rule(1_700_000_000, "other@work.test");
+        second["id"] = json!("r2");
+        second["actions"] = json!([
+            {"type": "flag"},
+            {"type": "forward", "value": "other@work.test"}
+        ]);
         let msg = clean_msg("2026-12-20T08:00:00Z");
-        assert!(actions(&[rule], &msg).is_empty());
+        let matched = matched_rules(&[first.clone(), second.clone()], &msg);
+        assert_eq!(matched.len(), 1, "paused rule with stop:true must stop later rules");
+        assert_eq!(matched[0].actions, vec![json!({"type": "mark read"})]);
+
+        // Even a send-only paused rule with stop:true drops its send action and stops later rules.
+        let mut send_only = fwd_rule(1_700_000_000, "dest@work.test");
+        send_only["paused"] = json!(true);
+        send_only["stop"] = json!(true);
+        let matched2 = matched_rules(&[send_only, second], &msg);
+        assert_eq!(matched2.len(), 1);
+        assert!(matched2[0].actions.is_empty());
+    }
+
+    #[test]
+    fn system_senders_and_null_return_path_are_blocked_for_replies() {
+        for addr in [
+            "",
+            "mailer-daemon@mx.test",
+            "postmaster@mx.test",
+            "noreply@shop.test",
+            "no-reply@shop.test",
+            "donotreply@bank.test",
+            "do-not-reply@bank.test",
+            "noreply+receipts@shop.test",
+            "bounce@mail.test",
+            "bounces-123@mail.test",
+            "owner-announce@lists.test",
+            "team-request@lists.test",
+            "listserv@uni.test",
+            "majordomo@org.test",
+        ] {
+            assert!(is_system_or_empty_sender(addr), "expected system sender: {addr}");
+        }
+        assert!(!is_system_or_empty_sender("alice@client.test"));
+        assert!(!is_system_or_empty_sender("request@client.test"));
+
+        let cfg = account_cfg("imap");
+        let own = vec!["me@example.test".to_owned()];
+        let senders = crate::junk::Senders::default();
+        let since = 1_700_000_000;
+        let ts = DateTime::from_timestamp(since + 60, 0).unwrap().to_rfc3339();
+        let rule = fwd_rule(since, "dest@work.test");
+        let reply = json!({"type": "reply", "value": "t1"});
+
+        let mut null_rp = clean_msg(&ts);
+        null_rp["returnPath"] = json!("<>");
+        assert!(is_null_return_path(&null_rp));
+        assert_eq!(
+            check_send_safety(&reply, &rule, &null_rp, &cfg, &senders, &own, false),
+            Err(SkipReason::SystemOrEmptySender)
+        );
+        // Header form in ruleHeaders is caught as well.
+        let mut null_rp_hdr = clean_msg(&ts);
+        null_rp_hdr["ruleHeaders"] = json!([["Return-Path", "<>"]]);
+        assert_eq!(
+            check_send_safety(&reply, &rule, &null_rp_hdr, &cfg, &senders, &own, false),
+            Err(SkipReason::SystemOrEmptySender)
+        );
+    }
+
+    #[test]
+    fn external_target_addresses_detects_domains_outside_account_and_aliases() {
+        let own = vec!["me@company.test".to_owned(), "sales@alias.test".to_owned()];
+        let org = vec!["corp.test".to_owned()];
+        let targets = vec![
+            "bob@company.test".to_owned(),
+            "carol@alias.test".to_owned(),
+            "dan@corp.test".to_owned(),
+            "ext@outside.test".to_owned(),
+        ];
+        assert_eq!(
+            external_target_addresses(&targets, &own, &org),
+            vec!["ext@outside.test".to_owned()]
+        );
     }
 
     #[test]

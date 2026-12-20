@@ -208,6 +208,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "remote",
     "rule-rate",
     "rule-replied",
+    "rule-sent",
     "search",
     "search2",
     "sequence",
@@ -10423,6 +10424,7 @@ impl Store {
                     "bareedAuto",
                     "autoResponseSuppress",
                     "resentFrom",
+                    "returnPath",
                 ])
             {
                 if let Some(value) = patch.get(field) {
@@ -11006,17 +11008,90 @@ impl Store {
             .get(key(&["rule-replied", account, rule_id, &tag]))?
             .is_some())
     }
-    /// Atomically claims once-per-conversation reply rights for `(rule_id, conv_key)`.
-    /// Returns `Ok(true)` the first time, `Ok(false)` if already replied.
+    /// True if `rule_id` already sent an automatic template reply to `sender`
+    /// within the per-sender cooldown window (~4 days).
+    pub fn rule_has_replied_sender(
+        &self,
+        account: &str,
+        rule_id: &str,
+        sender: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let Some(norm) = crate::junk::normalize_address(sender) else {
+            return Ok(false);
+        };
+        let tag = format!("sender:{}", self.keyed_tag(b"rule-replied-sender", &norm));
+        let Some(raw) = self.db.get(key(&["rule-replied", account, rule_id, &tag]))? else {
+            return Ok(false);
+        };
+        if raw.len() == 8 {
+            let last = i64::from_be_bytes(raw[..8].try_into().unwrap());
+            return Ok(now.saturating_sub(last) < crate::rules::REPLY_SENDER_COOLDOWN_SECS);
+        }
+        Ok(true)
+    }
+    /// Atomically claims once-per-conversation and per-sender (~4-day cooldown)
+    /// reply rights for `(rule_id, conv_key, sender)`.
+    /// Returns `Ok(true)` the first time, `Ok(false)` if either limit blocks.
     pub fn try_claim_rule_reply(
         &self,
         account: &str,
         rule_id: &str,
         conv_key: &str,
+        sender: &str,
         now: i64,
     ) -> Result<bool> {
-        let tag = self.keyed_tag(b"rule-replied", conv_key);
-        let k = key(&["rule-replied", account, rule_id, &tag]);
+        let conv_tag = self.keyed_tag(b"rule-replied", conv_key);
+        let conv_k = key(&["rule-replied", account, rule_id, &conv_tag]);
+        let sender_k = crate::junk::normalize_address(sender).map(|norm| {
+            let tag = format!("sender:{}", self.keyed_tag(b"rule-replied-sender", &norm));
+            key(&["rule-replied", account, rule_id, &tag])
+        });
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(&conv_k, true)?.is_some() {
+                return Ok(false);
+            }
+            if let Some(ref sk) = sender_k {
+                if let Some(raw) = tx.get_for_update(sk, true)? {
+                    if raw.len() == 8 {
+                        let last = i64::from_be_bytes(raw[..8].try_into().unwrap());
+                        if now.saturating_sub(last) < crate::rules::REPLY_SENDER_COOLDOWN_SECS {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+            }
+            tx.put(&conv_k, now.to_be_bytes())?;
+            if let Some(ref sk) = sender_k {
+                tx.put(sk, now.to_be_bytes())?;
+            }
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    /// True if `rule_id` already automatically sent for `msg_key` (survives IMAP
+    /// UIDVALIDITY resets, cache rebuilds, and re-added messages).
+    pub fn rule_has_sent(&self, account: &str, rule_id: &str, msg_key: &str) -> Result<bool> {
+        let tag = self.keyed_tag(b"rule-sent", msg_key);
+        Ok(self
+            .db
+            .get(key(&["rule-sent", account, rule_id, &tag]))?
+            .is_some())
+    }
+    /// Atomically claims automatic send rights for `(rule_id, msg_key)` so a
+    /// message is never re-sent after UIDVALIDITY resets or cache rebuilds.
+    pub fn try_claim_rule_send(
+        &self,
+        account: &str,
+        rule_id: &str,
+        msg_key: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let tag = self.keyed_tag(b"rule-sent", msg_key);
+        let k = key(&["rule-sent", account, rule_id, &tag]);
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(&k, true)?.is_some() {
@@ -11141,7 +11216,9 @@ impl Store {
         let senders = self.junk_senders(account)?;
         let own = self.own_addresses(account)?;
         let templates = self.templates(account)?;
+        let now = chrono::Utc::now().timestamp();
         let mut replied_preview: std::collections::HashSet<(String, String)> = Default::default();
+        let mut sender_preview: std::collections::HashSet<(String, String)> = Default::default();
         let mut count = 0usize;
         for id in self.folder_message_ids(account, folder)? {
             let Some(msg) = self.record_if_present(account, "Mail", &id)? else {
@@ -11176,8 +11253,11 @@ impl Store {
                             continue;
                         }
                         let conv = crate::rules::conversation_key(&msg);
+                        let sender = crate::rules::reply_recipient(&msg).unwrap_or_default();
                         if self.rule_has_replied(account, &rule_id, &conv)?
+                            || self.rule_has_replied_sender(account, &rule_id, &sender, now)?
                             || !replied_preview.insert((rule_id.clone(), conv))
+                            || (!sender.is_empty() && !sender_preview.insert((rule_id.clone(), sender)))
                         {
                             continue;
                         }

@@ -1215,12 +1215,33 @@ impl Graph {
             msg["singleValueExtendedProperties"] =
                 json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
         }
+        // Microsoft Graph rejects standard headers such as `Auto-Submitted` in
+        // `internetMessageHeaders` (only custom `X-*` headers are accepted).
+        // Stamp both Bareed's loop marker and Exchange's `X-Auto-Response-Suppress: All`,
+        // appending to any headers already present on `draft` or `msg` instead of replacing.
+        let mut extra_headers: Vec<Value> = draft["internetMessageHeaders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(existing) = msg["internetMessageHeaders"].as_array() {
+            for h in existing {
+                extra_headers.push(h.clone());
+            }
+        }
         let bareed_auto = val(draft, "/bareedAuto");
         if !bareed_auto.trim().is_empty() && !bareed_auto.contains(['\r', '\n']) {
-            msg["internetMessageHeaders"] = json!([{
-                "name": crate::rules::BAREED_AUTO_HEADER,
-                "value": bareed_auto.trim()
-            }]);
+            let push_unique = |list: &mut Vec<Value>, name: &str, value: &str| {
+                if !list.iter().any(|h| {
+                    h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                }) {
+                    list.push(json!({"name": name, "value": value}));
+                }
+            };
+            push_unique(&mut extra_headers, crate::rules::BAREED_AUTO_HEADER, bareed_auto.trim());
+            push_unique(&mut extra_headers, "X-Auto-Response-Suppress", "All");
+        }
+        if !extra_headers.is_empty() {
+            msg["internetMessageHeaders"] = json!(extra_headers);
         }
         Ok(msg)
     }
@@ -2074,6 +2095,7 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
             "x-bareed-auto" => target["bareedAuto"] = json!(trimmed),
             "x-auto-response-suppress" => target["autoResponseSuppress"] = json!(trimmed),
             "resent-from" => target["resentFrom"] = json!(trimmed),
+            "return-path" => target["returnPath"] = json!(trimmed),
             _ => {}
         }
     }
@@ -2101,6 +2123,25 @@ mod html_body_tests {
             html_body(&mut odd);
             assert!(odd.get("body").is_none() && odd.get("html").is_none(), "{odd}");
         }
+    }
+
+    #[test]
+    fn graph_message_appends_bareed_auto_and_auto_response_suppress_without_replacing() {
+        let draft = json!({
+            "to": "dest@work.test",
+            "subject": "Fwd: Invoice",
+            "body": "Body",
+            "bareedAuto": "rule-forward",
+            "internetMessageHeaders": [
+                {"name": "X-Custom-Tag", "value": "keep-me"}
+            ]
+        });
+        let msg = super::Graph::message(&draft).unwrap();
+        let headers = msg["internetMessageHeaders"].as_array().unwrap();
+        assert_eq!(headers.len(), 3);
+        assert!(headers.iter().any(|h| h["name"] == "X-Custom-Tag" && h["value"] == "keep-me"));
+        assert!(headers.iter().any(|h| h["name"] == "X-Bareed-Auto" && h["value"] == "rule-forward"));
+        assert!(headers.iter().any(|h| h["name"] == "X-Auto-Response-Suppress" && h["value"] == "All"));
     }
 }
 impl Graph {

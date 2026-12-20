@@ -5869,8 +5869,8 @@ msgstr "تحويل إلى العناوين"
 msgid "This mail provider doesn't allow resending with original headers. Bareed will forward the original message as an attachment instead."
 msgstr "لا يسمح مزوّد البريد هذا بإعادة الإرسال بالترويسات الأصلية. سيعيد بريد توجيه الرسالة الأصلية كمرفق بدلًا من ذلك."
 
-msgid "Resends the original message with Resent-* headers, keeping DKIM and ARC untouched. Falls back to forwarding as an attachment if the server refuses."
-msgstr "يعيد إرسال الرسالة الأصلية مع ترويسات Resent-* دون المساس بـ DKIM وARC، ويعيد توجيهها كمرفق إذا رفض الخادم."
+msgid "Resends the original message with Resent-* headers, keeping DKIM and ARC untouched (DMARC passes only when original DKIM stays intact). Falls back to forwarding as an attachment if the server refuses."
+msgstr "يعيد إرسال الرسالة الأصلية مع ترويسات Resent-* دون المساس بـ DKIM وARC (ينجح DMARC فقط عند بقاء توقيع DKIM الأصلي سليمًا)، ويعيد توجيهها كمرفق إذا رفض الخادم."
 
 msgid "Reply template"
 msgstr "قالب الرد"
@@ -5884,8 +5884,8 @@ msgstr "موضوع الرد (اختياري)"
 msgid "Template body"
 msgstr "نص القالب"
 
-msgid "Sends once per conversation. Never replies to automated mail, mailing lists, junk, suspicious mail, or blocked senders."
-msgstr "يُرسل مرة واحدة لكل محادثة. لا يرد أبدًا على البريد التلقائي أو القوائم البريدية أو البريد العشوائي أو المشبوه أو المرسلين المحظورين."
+msgid "Sends once per conversation and once per sender every 4 days. Never replies to automated mail, mailing lists, junk, suspicious mail, or blocked senders."
+msgstr "يُرسل مرة واحدة لكل محادثة ومرة لكل مرسِل كل 4 أيام. لا يرد أبدًا على البريد التلقائي أو القوائم البريدية أو البريد العشوائي أو المشبوه أو المرسلين المحظورين."
 
 msgid "forward"
 msgstr "إعادة التوجيه إلى"
@@ -5907,3 +5907,27 @@ msgstr[2] "سيرسل تشغيل القواعد على {0} رسالتين (إع�
 msgstr[3] "سيرسل تشغيل القواعد على {0} عدد {1} رسائل (إعادة توجيه أو تحويل أو رد)."
 msgstr[4] "سيرسل تشغيل القواعد على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
 msgstr[5] "سيرسل تشغيل القواعد على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
+
+msgid "Run without sending"
+msgstr "تشغيل دون إرسال"
+
+msgid "The server already forwards this mail"
+msgstr "يعيد الخادم بالفعل توجيه هذا البريد"
+
+msgid "Bareed forwards redirected messages as an attachment on this provider instead of resending them unchanged"
+msgstr "يعيد بريد توجيه الرسائل المحوَّلة كمرفق على هذا المزوّد بدلًا من إعادة إرسالها دون تغيير"
+
+msgid "On the server, redirect without :copy removes the message from the inbox, while Bareed keeps a copy"
+msgstr "على الخادم، يزيل التحويل بدون :copy الرسالة من البريد الوارد، بينما يحتفظ بريد بنسخة منها"
+
+msgid "Warning: mail matching this rule will be sent outside your account's domain ({})."
+msgstr "تحذير: سيُرسل البريد المطابق لهذه القاعدة إلى خارج نطاق حسابك ({})."
+
+msgid "Your organisation's policy may forbid automatic forwarding to external addresses."
+msgstr "قد تمنع سياسة مؤسستك إعادة التوجيه التلقائي إلى عناوين خارجية."
+
+msgid "I want to automatically send mail to external addresses"
+msgstr "أريد إرسال البريد تلقائيًا إلى عناوين خارجية"
+
+msgid "Confirm that you want to automatically send mail outside your domain."
+msgstr "أكّد أنك تريد إرسال البريد تلقائيًا إلى خارج نطاقك."
