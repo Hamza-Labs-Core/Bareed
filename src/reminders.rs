@@ -131,7 +131,12 @@ impl Backend for crate::store::Store {
         Ok(accounts)
     }
     fn reminders(&self, account: &str) -> Result<Vec<Due>> {
-        Ok(account_reminders(&Local, account, &self.events(account)?, &self.hidden_calendars(account)?))
+        let events: Vec<Value> = self
+            .events(account)?
+            .into_iter()
+            .filter(|e| !self.is_held_unknown_invite(account, e))
+            .collect();
+        Ok(account_reminders(&Local, account, &events, &self.hidden_calendars(account)?))
     }
     fn reminded(&self, account: &str) -> Result<HashSet<String>> {
         crate::store::Store::reminded(self, account)

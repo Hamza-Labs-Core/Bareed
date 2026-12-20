@@ -401,6 +401,7 @@ component AuthPill inherits Rectangle {
 
 export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
+export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 
 component Avatar inherits Rectangle {
     in property <length> size: 36px;
@@ -1539,8 +1540,21 @@ export component Desktop inherits Window {
         : root.authorship-note.kind == "tenant" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}. It arrived through the Microsoft 365 organization {}.", root.authorship-note.domain, root.authorship-note.relay)
         : "";
     in property <bool> junk-message;
+    in property <bool> tracking-picture;
+    in property <string> qr-note-kind;
+    in property <string> qr-note-host;
+    out property <string> qr-note-message:
+        root.qr-note-kind == "url" ? @tr("A picture in this message contains a QR code linking to {}.", root.qr-note-host)
+        : root.qr-note-kind == "plain" ? @tr("A picture in this message contains a QR code.")
+        : "";
     in property <bool> ask-before-pictures;
     callback toggle-ask-pictures(bool);
+    in property <bool> ask-unknown-pictures;
+    callback toggle-ask-unknown-pictures(bool);
+    in-out property <string> picture-proxy;
+    in property <string> picture-proxy-status;
+    in property <string> picture-proxy-error;
+    callback save-picture-proxy(string);
     in property <bool> show-sender-logos: true;
     callback toggle-sender-logos(bool);
     in property <bool> bimi-use-doh: false;
@@ -1934,6 +1948,10 @@ export component Desktop inherits Window {
     in property <[CalSource]> cal-sources; in property <string> cal-detail; in property <bool> cal-invite;
     in property <bool> cal-can-categorize;
     in property <string> cal-sync-note;
+    in property <[HeldInviteItem]> cal-held-invites;
+    in property <string> cal-held-banner;
+    in-out property <bool> cal-held-open;
+    callback respond-held-invite(string, string);
     in property <string> cal-empty-agenda: @tr("No events scheduled.");
     callback toggle-calendar(string);
     callback set-calendar-view(string);
@@ -2090,7 +2108,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
+    property <bool> modal-open: root.help-open || root.notices-open || root.cal-held-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
@@ -3189,6 +3207,20 @@ export component Desktop inherits Window {
                             }
                             Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                         }
+                        if root.cal-held-banner != "": Rectangle { background: Colors.paper;
+                            VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
+                                InfoBar {
+                                    icon: Icons.info;
+                                    wrap: true;
+                                    message: root.cal-held-banner;
+                                    rtl: root.rtl;
+                                    action1-text: @tr("Review");
+                                    action1-hint: @tr("Review invitations from people you don't know");
+                                    action1 => { root.cal-held-open = true; }
+                                }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; background: Colors.edge; }
+                        }
                         if root.cal-sync-note != "": Rectangle { background: Colors.list;
                             VerticalLayout { padding-left:14px; padding-right:14px; padding-top:5px; padding-bottom:5px;
                                 Text { text: root.cal-sync-note; color: Colors.body; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
@@ -4227,6 +4259,18 @@ export component Desktop inherits Window {
                                 message: @tr("Something in this message covers part of a link. The link shows {} but opens {}.", root.covered-shown, root.covered-target);
                                 rtl: root.rtl;
                             }
+                            if root.focus-open && !root.junk-message && root.tracking-picture: InfoBar {
+                                icon: Icons.info;
+                                wrap: true;
+                                message: @tr("This message contains a tracking picture.");
+                                rtl: root.rtl;
+                            }
+                            if root.focus-open && !root.junk-message && root.qr-note-message != "": InfoBar {
+                                icon: Icons.info;
+                                wrap: true;
+                                message: root.qr-note-message;
+                                rtl: root.rtl;
+                            }
                             // Junk is adapted like any other message, and has the bar too.
                             if root.focus-open && root.dark && root.adapt-mail && root.mail-adaptable: InfoBar {
                                 icon: Icons.contrast;
@@ -4455,7 +4499,7 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title: @tr("Privacy"); note: @tr("Normal inbox mail shows pictures automatically. Junk, blocked senders, and suspicious messages are always blocked. Turn this on to ask before downloading pictures from senders you have not trusted.");
+                        Section { title: @tr("Privacy"); note: @tr("Normal inbox mail shows pictures automatically. Downloading pictures lets the sender and image host see your IP address. Junk, blocked senders, and suspicious messages are always blocked. Turn this on to ask before downloading pictures from senders you have not trusted.");
                             Rectangle {
                                 height: 32px;
                                 border-radius: 6px;
@@ -4512,6 +4556,98 @@ export component Desktop inherits Window {
                             Rectangle {
                                 height: 32px;
                                 border-radius: 6px;
+                                border-width: ask-unk-keys.has-focus ? 2px : 0px;
+                                border-color: Colors.accent;
+                                background: ask-unk-hit.has-hover ? Colors.hover : transparent;
+                                accessible-role: checkbox;
+                                accessible-checkable: true;
+                                accessible-checked: root.ask-unknown-pictures;
+                                accessible-label: @tr("Ask before loading pictures from senders I have never written to");
+                                accessible-action-default => { root.toggle-ask-unknown-pictures(!root.ask-unknown-pictures); }
+                                forward-focus: ask-unk-keys;
+                                ask-unk-keys := FocusScope {
+                                    enabled: !Modal.open;
+                                    key-pressed(e) => {
+                                        if (e.text == Key.Return || e.text == " ") {
+                                            root.toggle-ask-unknown-pictures(!root.ask-unknown-pictures);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                Rectangle {
+                                    x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                    y: 8px;
+                                    width: 16px;
+                                    height: 16px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: root.ask-unknown-pictures ? Colors.accent : Colors.muted;
+                                    background: root.ask-unknown-pictures ? Colors.accent : transparent;
+                                    if root.ask-unknown-pictures: Text {
+                                        text: "✓";
+                                        color: Colors.dark ? #1d1633 : white;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Label {
+                                    x: root.rtl ? 10px : 30px;
+                                    width: max(0px, parent.width - 40px);
+                                    height: parent.height;
+                                    text: @tr("Ask before loading pictures from senders I have never written to");
+                                    font-weight: 500;
+                                    horizontal-alignment: root.rtl ? right : left;
+                                }
+                                ask-unk-hit := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { ask-unk-keys.focus(); root.toggle-ask-unknown-pictures(!root.ask-unknown-pictures); }
+                                }
+                            }
+                            Label {
+                                text: @tr("Load pictures through a proxy");
+                                font-size: 12px;
+                                font-weight: 600;
+                                height: 20px;
+                            }
+                            Text {
+                                text: @tr("Optional (off by default). Enter an HTTP or SOCKS5 proxy URL (for example socks5h://127.0.0.1:9050 or http://proxy.example:8080) to route picture downloads only.");
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                proxy-input := LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.picture-proxy;
+                                    placeholder-text: @tr("Proxy URL (empty to turn off)");
+                                    horizontal-alignment: left;
+                                    accessible-label: @tr("Load pictures through a proxy");
+                                    accepted => { root.save-picture-proxy(root.picture-proxy); }
+                                }
+                                Action { text: @tr("Save proxy"); trigger => { root.save-picture-proxy(root.picture-proxy); } }
+                                Action { text: @tr("Clear proxy"); enabled: root.picture-proxy != ""; trigger => { root.picture-proxy = ""; root.save-picture-proxy(""); } }
+                            }
+                            if root.picture-proxy-error != "": Text {
+                                text: root.picture-proxy-error;
+                                color: Colors.danger;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            if root.picture-proxy-status != "": Text {
+                                text: root.picture-proxy-status;
+                                color: Colors.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 6px;
                                 border-width: bimi-keys.has-focus ? 2px : 0px;
                                 border-color: Colors.accent;
                                 background: bimi-hit.has-hover ? Colors.hover : transparent;
@@ -4563,7 +4699,7 @@ export component Desktop inherits Window {
                                 }
                             }
                             Text {
-                                text: @tr("By default, verifies authenticated sender domains using your system DNS resolver and displays logos embedded in verified Mark Certificates, caching results locally. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown.");
+                                text: @tr("Sender logos are looked up over the internet only for contacts, people you have written to, allowed senders, and messages you open. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown.");
                                 color: Colors.muted;
                                 font-size: 11.5px;
                                 wrap: word-wrap;
@@ -5928,6 +6064,49 @@ export component Desktop inherits Window {
             }
         }
     } }
+
+    // Held calendar invitations from people the user doesn't know (SEC-21).
+    if root.cal-held-open: Rectangle { y: 38px; height: parent.height - 38px; background: #0006;
+        TouchArea { clicked => { root.cal-held-open = false; shortcuts.focus(); } }
+        FloatingCard { width: min(560px, parent.width - 60px); height: min(520px, parent.height - 60px); background: Colors.paper; border-radius: 8px; border-color: Colors.edge; border-width: 1px;
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
+            held-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { root.cal-held-open = false; shortcuts.focus(); return accept; }
+                    return e.text == Key.Tab || e.text == Key.Backtab ? reject : accept;
+                }
+            }
+            VerticalLayout { padding: 20px; spacing: 10px;
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height: 34px; spacing: 8px;
+                    Label { text: @tr("Invitations from people you don't know"); font-size: 18px; font-weight: 600; horizontal-stretch: 1; }
+                    Action { modal: true; text: @tr("Close"); hint: @tr("Close invitations list"); trigger => { root.cal-held-open = false; shortcuts.focus(); } }
+                }
+                Text {
+                    text: @tr("These invitations are kept out of your calendar and reminders until you accept them. Nothing is changed on the server until you choose an answer.");
+                    color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start;
+                }
+                ScrollView { content-width: self.width; vertical-stretch: 1;
+                    VerticalLayout { alignment: start; spacing: 8px;
+                        for inv in root.cal-held-invites: Rectangle { border-radius: 6px; background: Colors.list; border-width: 1px; border-color: Colors.edge;
+                            VerticalLayout { padding: 10px; spacing: 6px;
+                                Label { text: inv.subject; font-weight: 600; font-size: 13px; }
+                                if inv.when != "": Label { text: inv.when; font-size: 11.5px; color: Colors.body; }
+                                if inv.organizer != "": Label { text: inv.organizer; font-size: 11.5px; color: Colors.muted; }
+                                if inv.location != "": Label { text: inv.location; font-size: 11.5px; color: Colors.muted; }
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; spacing: 6px;
+                                    Action { modal: true; text: @tr("Accept"); primary: true; trigger => { root.respond-held-invite(inv.id, "accept"); } }
+                                    Action { modal: true; text: @tr("Tentative"); trigger => { root.respond-held-invite(inv.id, "tentativelyAccept"); } }
+                                    Action { modal: true; text: @tr("Decline"); trigger => { root.respond-held-invite(inv.id, "decline"); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // The keyboard shortcuts list (Settings, F1 or ?). Escape or a click outside closes it.
     if root.help-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;

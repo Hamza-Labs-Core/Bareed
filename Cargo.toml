@@ -25,7 +25,8 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 url = "2.5"
 psl = "2"
 ed25519-dalek = "3.0"
-ureq = {version="3.1", default-features=false, features=["rustls"]}
+ureq = {version="3.1", default-features=false, features=["rustls", "socks-proxy"]}
+rqrr = "0.10"
 semver = "1"
 tar = {version="0.4", optional=true}
 flate2 = "1"

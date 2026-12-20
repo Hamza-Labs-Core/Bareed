@@ -3257,6 +3257,9 @@ impl Workspace {
         ui.set_cal_chips(model(vec![]));
         ui.set_cal_invite(false);
         ui.set_cal_can_categorize(false);
+        ui.set_cal_held_invites(model(vec![]));
+        ui.set_cal_held_banner("".into());
+        ui.set_cal_held_open(false);
         ui.set_cal_sync_note("".into());
         ui.set_cal_empty_agenda(crate::i18n::tr("No events scheduled.").into());
     }
@@ -3940,6 +3943,43 @@ impl Workspace {
         ui.set_cal_agenda_days(self.agenda_days as i32);
         self.update_calendar_banners(ui);
 
+        // Held invitations from unknown organizers (SEC-21): keep out of calendar
+        // views and reminders, surface compact review bar so nothing vanishes silently.
+        let held_count = range.held_invites.len();
+        let held_banner = if held_count > 0 {
+            crate::i18n::tr_n(
+                "{} invitation from someone you don't know",
+                "{} invitations from people you don't know",
+                held_count as i64,
+            )
+        } else {
+            String::new()
+        };
+        ui.set_cal_held_banner(held_banner.into());
+        ui.set_cal_held_invites(model(
+            range
+                .held_invites
+                .iter()
+                .map(|h| {
+                    let organizer = crate::bidi::format_person(
+                        &h.organizer_name,
+                        &h.organizer_address,
+                        crate::i18n::is_rtl(),
+                    );
+                    crate::HeldInviteItem {
+                        id: h.id.clone().into(),
+                        subject: h.subject.clone().into(),
+                        when: h.when.clone().into(),
+                        organizer: organizer.into(),
+                        location: h.location.clone().into(),
+                    }
+                })
+                .collect(),
+        ));
+        if held_count == 0 {
+            ui.set_cal_held_open(false);
+        }
+
         // Calendars visibility list in the left sidebar.
         let names = calendar::labels(&range.calendars);
         ui.set_cal_sources(model(
@@ -4233,6 +4273,28 @@ impl Workspace {
         } else {
             &["New event"]
         });
+    }
+    /// Builds an RSVP job request for a held unknown-organizer calendar invitation
+    /// (works even when no invitation email exists, SEC-21).
+    pub fn held_invite_rsvp_request(&self, event_id: &str, response: &str) -> Option<(String, Value)> {
+        if event_id.is_empty()
+            || !matches!(response, "accept" | "tentativelyAccept" | "decline")
+            || self.current().provider != "outlook"
+        {
+            return None;
+        }
+        Some((
+            self.current().id.clone(),
+            json!({
+                "op": "rsvp",
+                "body": {
+                    "event": event_id,
+                    "response": response,
+                    "comment": "",
+                    "sendResponse": true,
+                }
+            }),
+        ))
     }
     /// Toggles optional Umm al-Qura Hijri dates on calendar day cells and
     /// immediately redraws the active calendar view.
@@ -5404,6 +5466,9 @@ impl Workspace {
         ui.set_picture_block_reason("".into());
         ui.set_picture_warning(Default::default());
         ui.set_authorship_note(Default::default());
+        ui.set_tracking_picture(false);
+        ui.set_qr_note_kind("".into());
+        ui.set_qr_note_host("".into());
         ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
@@ -5637,6 +5702,9 @@ impl Workspace {
                 ui.set_picture_block_reason("".into());
                 ui.set_picture_warning(Default::default());
                 ui.set_authorship_note(Default::default());
+                ui.set_tracking_picture(false);
+                ui.set_qr_note_kind("".into());
+                ui.set_qr_note_host("".into());
                 ui.set_junk_message(false);
             }
             self.bidi_blocks.clear();
@@ -9798,6 +9866,7 @@ impl Workspace {
                         folder_role: row_role,
                         provider,
                         sender_address: entry.address.clone(),
+                        network_allowed: !self.selected_id.is_empty() && entry.id == self.selected_id,
                     });
                 }
             }
@@ -9941,6 +10010,7 @@ impl Workspace {
             folder_role,
             provider,
             sender_address: sender_address.to_owned(),
+            network_allowed: true,
         })
     }
     fn enqueue_detail_bimi_probe(
@@ -9990,6 +10060,7 @@ impl Workspace {
                 folder_role,
                 provider: self.receiving_provider(),
                 sender_address: entry.address.clone(),
+                network_allowed: !self.selected_id.is_empty() && entry.id == self.selected_id,
             }]);
             return;
         }
@@ -10037,6 +10108,7 @@ impl Workspace {
                     folder_role,
                     provider,
                     sender_address: e.address.clone(),
+                    network_allowed: !self.selected_id.is_empty() && e.id == self.selected_id,
                 }
             })
             .collect();
@@ -10085,9 +10157,7 @@ impl Workspace {
         };
         let sel_folder = val(&self.selected, "/folder");
         self.sync_detail_bimi_from_cache(acct, &sel_folder, &addr, true, ui);
-        if self.bimi_detail_shown.borrow().is_none()
-            && self.is_offlist_conversation_detail(acct, &self.entries)
-        {
+        if self.bimi_detail_shown.borrow().is_none() {
             self.enqueue_detail_bimi_probe(acct, &self.selected_id, &sel_folder, &addr, ui);
         }
         self.prune_bimi_shown();
@@ -10645,6 +10715,7 @@ impl Workspace {
                         folder_role: row_role,
                         provider,
                         sender_address: entry.address.clone(),
+                        network_allowed: !self.selected_id.is_empty() && entry.id == self.selected_id,
                     });
                 }
             }
@@ -10697,6 +10768,7 @@ impl Workspace {
                         folder_role,
                         provider,
                         sender_address: sel_addr,
+                        network_allowed: true,
                     });
                 }
             }

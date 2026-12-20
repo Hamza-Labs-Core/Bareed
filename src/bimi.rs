@@ -3688,6 +3688,10 @@ pub struct RowProbe {
     pub folder_role: String,
     pub provider: ReceivingProvider,
     pub sender_address: String,
+    /// True when the user opened this message (`build_detail_bimi_probe`);
+    /// unopened list rows set this to `false` so unknown senders never trigger
+    /// remote DNS or HTTPS fetches (SEC-04).
+    pub network_allowed: bool,
 }
 
 /// SHA-256 digest of rendered logo PNG bytes, used by the UI list row to
@@ -4781,6 +4785,61 @@ impl Worker {
                 continue;
             }
 
+            // SEC-04: Never perform remote DNS or HTTPS lookups for an unknown
+            // sender from an unopened list row. Allow network lookups only for
+            // contacts, correspondents, allowed/safe senders, or messages the
+            // user opened (`probe.network_allowed`), and still respect the
+            // global "Ask before downloading pictures" kill switch.
+            let sender_trusted = store
+                .is_contact(&probe.account, &authenticated_sender)
+                .unwrap_or(false)
+                || store
+                    .is_correspondent(&probe.account, &authenticated_sender)
+                    .unwrap_or(false)
+                || store
+                    .pictures_allowed(&probe.account, &authenticated_sender, false)
+                    .unwrap_or(false)
+                || store
+                    .junk_senders(&probe.account)
+                    .is_ok_and(|s| s.is_safe(&authenticated_sender));
+            let allow_network = (probe.network_allowed || sender_trusted)
+                && !store.ask_before_pictures().unwrap_or(false);
+            if !allow_network {
+                if let Some(cached) = load_cached(&store, &target.cache_key, now) {
+                    let cached_corrupt = cached.rgba_png.as_deref().map(png_digest).is_some_and(|d| {
+                        undecodable_digests
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut ud| ud.get(&d).is_some())
+                    });
+                    if !cached_corrupt {
+                        if let Some(d) = cached.rgba_png.as_deref().map(png_digest) {
+                            Self::record_digest_cache_key(&digest_cache_keys, d, &target.cache_key);
+                        }
+                        if let Ok(mut dc) = domain_cache.lock() {
+                            dc.insert(target.cache_key.clone(), cached.clone());
+                        }
+                        if !is_probe_cancelled()
+                            && matches!(cached.status, BimiStatus::Ok | BimiStatus::None)
+                        {
+                            Self::deliver_batch(
+                                &store,
+                                &message_cache,
+                                &undecodable_digests,
+                                start_gen,
+                                start_policy_epoch,
+                                &is_cancelled,
+                                &on_ready,
+                                vec![(probe, start_msg_stamp, authenticated_sender)],
+                                &cached,
+                                false,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
             // Deduplicate concurrent network lookups per `cache_key`.
             let should_fetch = {
                 let (lock, _) = &*queue;
@@ -4803,7 +4862,6 @@ impl Worker {
                 continue;
             }
 
-            let allow_network = !store.ask_before_pictures().unwrap_or(false);
             let is_network_cancelled = || {
                 is_probe_cancelled() || store.ask_before_pictures().unwrap_or(false)
             };
@@ -6048,6 +6106,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "hi@acme.example".into(),
+            network_allowed: true,
         };
         worker.enqueue(vec![probe.clone()]);
         std::thread::sleep(Duration::from_millis(100));
@@ -6466,6 +6525,7 @@ mod tests {
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "billing@acme.example".into(),
+                network_allowed: true,
             })
             .collect();
         probes.push(RowProbe {
@@ -6476,6 +6536,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "billing@acme.example".into(),
+            network_allowed: true,
         });
 
         worker.enqueue(probes.clone());
@@ -7035,6 +7096,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
@@ -7667,6 +7729,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Microsoft,
             sender_address: "hi@acme.example".into(),
+            network_allowed: true,
         };
         worker.enqueue(vec![probe.clone()]);
         std::thread::sleep(Duration::from_millis(120));
@@ -7911,6 +7974,7 @@ mod tests {
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "x@y.example".into(),
+                network_allowed: true,
             })
             .collect();
         worker.enqueue(huge_burst);
@@ -8001,6 +8065,7 @@ mod tests {
                         folder_role: "inbox".into(),
                         provider: ReceivingProvider::Gmail,
                         sender_address: "a@acme.example".into(),
+                        network_allowed: true,
                     })
                     .collect();
                 for i in 0..1200 {
@@ -8036,6 +8101,7 @@ mod tests {
                         folder_role: "inbox".into(),
                         provider: ReceivingProvider::Gmail,
                         sender_address: "a@acme.example".into(),
+                        network_allowed: true,
                     },
                     0u64,
                     "a@acme.example".to_owned(),
@@ -9621,6 +9687,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "billing@acme.example".into(),
+            network_allowed: true,
         };
         worker.enqueue(vec![probe.clone()]);
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -10640,6 +10707,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Microsoft,
             sender_address: "hi@acme.example".into(),
+            network_allowed: true,
         };
         worker.enqueue(vec![probe.clone()]);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -10868,6 +10936,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         };
         worker.enqueue(vec![mk_probe("leader-1")]);
         let wait_enter = std::time::Instant::now() + Duration::from_secs(3);
@@ -11352,6 +11421,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "hi@news.example.com".into(),
+            network_allowed: true,
         };
         worker.enqueue(vec![probe.clone()]);
         let wait_in = std::time::Instant::now() + Duration::from_secs(3);
@@ -12030,6 +12100,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "hi@acme.example".into(),
+            network_allowed: true,
         }]);
         let dl = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < dl && worker.domain_cache.lock().unwrap().get(&key).is_none() {
@@ -12134,6 +12205,7 @@ mod tests {
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "hi@acme.example".into(),
+                network_allowed: true,
             },
             RowProbe {
                 account: acct.into(),
@@ -12143,6 +12215,7 @@ mod tests {
                 folder_role: "inbox".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "hi@acme.example".into(),
+                network_allowed: true,
             },
         ]);
         let dl = std::time::Instant::now() + Duration::from_secs(3);
@@ -12915,6 +12988,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@alpha.example".into(),
+            network_allowed: true,
         }]);
         assert!(
             worker.wait_processed_at_least(1, Duration::from_secs(3)),
@@ -13173,6 +13247,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         };
 
         // Start a write that marks `m-race` as spam (`spamFlag=YES`), PAUSED right before commit!
@@ -14952,6 +15027,7 @@ mod tests {
             folder_role: "junk".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
         worker.enqueue(vec![RowProbe {
             account: acct.into(),
@@ -14961,6 +15037,7 @@ mod tests {
             folder_role: "custom".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
 
         // Direction 2: Normal -> Junk while queued.
@@ -14972,6 +15049,7 @@ mod tests {
             folder_role: "custom".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
         worker.enqueue(vec![RowProbe {
             account: acct.into(),
@@ -14981,6 +15059,7 @@ mod tests {
             folder_role: "junk".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
 
         // Release worker threads and wait for both replaced probes to complete.
@@ -15583,6 +15662,7 @@ mod tests {
             folder_role: "junk".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
 
         let (check_tx, check_rx) = std::sync::mpsc::channel::<bool>();
@@ -15599,6 +15679,7 @@ mod tests {
                 folder_role: "custom".into(),
                 provider: ReceivingProvider::Gmail,
                 sender_address: "a@acme.example".into(),
+                network_allowed: true,
             }]);
             let queued_normal = {
                 let (lock, _) = &*wh.queue;
@@ -15800,6 +15881,7 @@ mod tests {
             folder_role: role.into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         };
 
         // 1. Start leader-1 and wait until it is blocked in DNS lookup.
@@ -17671,6 +17753,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
         assert!(worker.wait_processed_at_least(1, Duration::from_secs(3)));
         assert!(
@@ -17712,6 +17795,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@beta.example".into(),
+            network_allowed: true,
         }]);
         assert!(worker.wait_processed_at_least(2, Duration::from_secs(3)));
         // Evict everything from in-memory `domain_cache` BEFORE `evict_corrupt` runs.
@@ -18165,6 +18249,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Microsoft,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
 
         // 2. Move the message to the opaque Graph Junk folder BEFORE dequeue
@@ -18890,6 +18975,7 @@ mod tests {
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Gmail,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
         assert!(worker.wait_processed_at_least(1, Duration::from_secs(3)));
 
@@ -19623,6 +19709,7 @@ mod tests {
                 folder_role: "starred".into(),
                 provider: ReceivingProvider::Microsoft,
                 sender_address: "a@acme.example".into(),
+                network_allowed: true,
             },
             RowProbe {
                 account: acct.into(),
@@ -19632,6 +19719,7 @@ mod tests {
                 folder_role: "flagged".into(),
                 provider: ReceivingProvider::Microsoft,
                 sender_address: "a@acme.example".into(),
+                network_allowed: true,
             },
         ]);
         let moved = store
@@ -19678,6 +19766,7 @@ mod tests {
             folder_role: "starred".into(),
             provider: ReceivingProvider::Microsoft,
             sender_address: "a@acme.example".into(),
+            network_allowed: true,
         }]);
         assert!(worker.wait_processed_at_least(3, Duration::from_secs(3)));
         assert!(
@@ -22081,5 +22170,201 @@ mod tests {
         );
 
         ui.hide().unwrap();
+    }
+
+    /// SEC-04: List-row BIMI probes (`network_allowed: false`) for unknown senders
+    /// must make zero DNS lookups and zero HTTPS fetches (`fetch_count == 0`).
+    /// Adding the sender as a contact, correspondent, or allowed sender, or opening
+    /// the message (`network_allowed: true`), allows the lookup (`fetch_count == 1`).
+    #[test]
+    fn sec04_unknown_sender_list_row_never_fetches_until_known_or_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let ca = TestCaFixture::new("Sec04MVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-sec04";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+
+        let ingest_msg = |id: &str, sender: &str, domain: &str| {
+            store
+                .ingest(
+                    acct,
+                    id,
+                    serde_json::json!({
+                        "id": id,
+                        "folder": "INBOX",
+                        "subject": "Hello",
+                        "from": { "emailAddress": { "name": "News", "address": sender } },
+                        "receivedDateTime": "2026-12-20T10:00:00Z",
+                        "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                        "authHeaders": [{
+                            "kind": "auth",
+                            "value": format!("mx.google.com; spf=pass; dkim=pass header.d={domain}; dmarc=pass header.from={domain}"),
+                            "aboveBoundary": true
+                        }]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        };
+
+        ingest_msg("m-evil", "news@evil.example", "evil.example");
+        ingest_msg("m-open", "news@opened.example", "opened.example");
+        ingest_msg("m-corr", "news@corr.example", "corr.example");
+        ingest_msg("m-allow", "news@allowed.example", "allowed.example");
+
+        let vmc_evil = ca.issue_leaf(
+            &["evil.example"],
+            Some(VALID_SVG),
+            None,
+            None,
+            Some("Evil Inc"),
+            LeafMarkKind::Vmc,
+        );
+        let vmc_open = ca.issue_leaf(
+            &["opened.example"],
+            Some(VALID_SVG),
+            None,
+            None,
+            Some("Opened Inc"),
+            LeafMarkKind::Vmc,
+        );
+        let vmc_corr = ca.issue_leaf(
+            &["corr.example"],
+            Some(VALID_SVG),
+            None,
+            None,
+            Some("Corr Inc"),
+            LeafMarkKind::Vmc,
+        );
+        let vmc_allow = ca.issue_leaf(
+            &["allowed.example"],
+            Some(VALID_SVG),
+            None,
+            None,
+            Some("Allowed Inc"),
+            LeafMarkKind::Vmc,
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert("/evil.pem".into(), vmc_evil.into_bytes());
+        routes.insert("/open.pem".into(), vmc_open.into_bytes());
+        routes.insert("/corr.pem".into(), vmc_corr.into_bytes());
+        routes.insert("/allow.pem".into(), vmc_allow.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+
+        let mut dns = MockDns::new();
+        for (dom, path) in [
+            ("evil.example", "/evil.pem"),
+            ("opened.example", "/open.pem"),
+            ("corr.example", "/corr.pem"),
+            ("allowed.example", "/allow.pem"),
+        ] {
+            dns.insert(&format!("_dmarc.{dom}"), "v=DMARC1; p=reject; pct=100", 86400);
+            dns.insert(
+                &format!("default._bimi.{dom}"),
+                &format!("v=BIMI1; l=https://{dom}/logo.svg; a={}", server.url(path)),
+                86400,
+            );
+        }
+        let dns = Arc::new(dns);
+
+        let worker = Worker::new_with_deps(
+            store.clone(),
+            dns.clone(),
+            server.clone(),
+            anchors,
+            true,
+            Arc::new(|_, _| {}),
+        );
+
+        // 1. Unknown sender on unopened list row -> 0 DNS lookups, 0 HTTPS fetches!
+        let probe_evil = RowProbe {
+            account: acct.into(),
+            message_id: "m-evil".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "news@evil.example".into(),
+            network_allowed: false,
+        };
+        worker.enqueue(vec![probe_evil.clone()]);
+        assert!(worker.wait_processed_at_least(1, Duration::from_secs(3)));
+        assert_eq!(server.fetch_count(), 0, "unknown list-row sender must make 0 HTTPS fetches");
+        assert_eq!(dns.count(), 0, "unknown list-row sender must make 0 DNS lookups");
+
+        // 2. Add news@evil.example as a contact -> list-row probe now fetches (fetch_count == 1).
+        store
+            .store_item(
+                acct,
+                "people",
+                serde_json::json!({
+                    "displayName": "Evil News",
+                    "emailAddresses": [{ "address": "news@evil.example" }]
+                }),
+                false,
+            )
+            .unwrap();
+        worker.enqueue(vec![probe_evil]);
+        assert!(worker.wait_processed_at_least(2, Duration::from_secs(3)));
+        assert_eq!(server.fetch_count(), 1, "contact sender must allow BIMI fetch");
+
+        // 3. Unknown sender when the user opens the message (`network_allowed: true`) -> fetches.
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-open".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "news@opened.example".into(),
+            network_allowed: true,
+        }]);
+        assert!(worker.wait_processed_at_least(3, Duration::from_secs(3)));
+        assert_eq!(server.fetch_count(), 2, "opened message must allow BIMI fetch");
+
+        // 4. Correspondent -> list-row probe fetches.
+        store
+            .note_correspondents(acct, &["news@corr.example".into()])
+            .unwrap();
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-corr".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "news@corr.example".into(),
+            network_allowed: false,
+        }]);
+        assert!(worker.wait_processed_at_least(4, Duration::from_secs(3)));
+        assert_eq!(server.fetch_count(), 3, "correspondent sender must allow BIMI fetch");
+
+        // 5. Allowed sender -> list-row probe fetches.
+        store
+            .set_pictures_allowed(acct, "news@allowed.example", true)
+            .unwrap();
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-allow".into(),
+            folder: "INBOX".into(),
+            folder_name: "Inbox".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "news@allowed.example".into(),
+            network_allowed: false,
+        }]);
+        assert!(worker.wait_processed_at_least(5, Duration::from_secs(3)));
+        assert_eq!(server.fetch_count(), 4, "allowed sender must allow BIMI fetch");
     }
 }

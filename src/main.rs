@@ -19,6 +19,7 @@ mod jobs;
 mod junk;
 mod pictures;
 mod print;
+mod privacy;
 mod proton_prompt;
 mod provider;
 mod reader;
@@ -1980,6 +1981,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
+            let ask_unknown_pictures = store.ask_pictures_unknown_senders()?;
+            let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
             let auto_read = store.auto_read()?;
             let show_logos = store.show_sender_logos()?;
@@ -2006,6 +2009,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     language,
                     hijri,
                     ask_pictures,
+                    ask_unknown_pictures,
+                    picture_proxy,
                     adapt_mail,
                     auto_read,
                     show_logos,
@@ -2038,6 +2043,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     language,
                     hijri,
                     ask_pictures,
+                    ask_unknown_pictures,
+                    picture_proxy,
                     adapt_mail,
                     auto_read,
                     show_logos,
@@ -2057,6 +2064,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_adapt_mail(adapt_mail);
                 ui.set_auto_read(auto_read);
                 ui.set_ask_before_pictures(ask_pictures);
+                ui.set_ask_unknown_pictures(ask_unknown_pictures);
+                ui.set_picture_proxy(picture_proxy.into());
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
                 ui.set_search_indexing(!store.search_v2_ready());
@@ -2222,6 +2231,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_ask_before_pictures(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("ask-unknown-pictures:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_ask_pictures_unknown_senders(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("picture-proxy:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    let val = parts.next().unwrap_or("");
+                                    settings_store.persist_picture_proxy(val, rev)
                                 } else if let Some(rest) = mode.strip_prefix("sender-logos:") {
                                     let mut parts = rest.splitn(2, ':');
                                     let on = parts.next() == Some("1");
@@ -2486,6 +2505,70 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 }
                 with_state(|w| w.on_ask_before_pictures_changed(on, &ui));
                 let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_ask_unknown_pictures({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_ask_unknown_pictures(on);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_ask_pictures_unknown_senders(on)).unwrap_or(0));
+                if on {
+                    with_state(|w| w.cancel_pending_pictures());
+                }
+                let _ = theme_tx.send(format!("ask-unknown-pictures:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_save_picture_proxy({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |raw| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                let published = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_picture_proxy(raw.as_str()))
+                });
+                match published {
+                    Some(Ok((norm, rev))) => {
+                        ui.set_picture_proxy(norm.clone().into());
+                        ui.set_picture_proxy_error("".into());
+                        let note = if norm.is_empty() {
+                            i18n::tr("Picture proxy turned off.")
+                        } else {
+                            i18n::tr("Picture proxy saved.")
+                        };
+                        ui.set_picture_proxy_status(note.into());
+                        let _ = theme_tx.send(format!("picture-proxy:{rev}:{norm}"));
+                    }
+                    Some(Err(e)) => {
+                        ui.set_picture_proxy_status("".into());
+                        ui.set_picture_proxy_error(e.to_string().into());
+                    }
+                    None => {}
+                }
+            }
+        }
+    });
+    ui.on_respond_held_invite({
+        let weak = ui.as_weak();
+        move |event_id, response| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                let id = event_id.to_string();
+                let resp = response.to_string();
+                let req = with_state(|w| w.held_invite_rsvp_request(&id, &resp));
+                if let Some((account, request)) = req {
+                    if !background(&account, request) {
+                        ui.set_status(i18n::tr("Busy. Try again in a moment.").into());
+                    }
+                }
             }
         }
     });

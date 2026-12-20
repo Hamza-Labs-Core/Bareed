@@ -1,0 +1,669 @@
+//! Privacy options for pictures: user-configured picture proxy routing (SEC-16),
+//! tracking-picture detection (SEC-16), and bounded QR-code scanning (SEC-23).
+
+use crate::i18n::tr;
+use crate::pictures::is_public_routable_ip;
+use std::net::IpAddr;
+
+/// Where picture HTTPS fetches are routed.
+///
+/// Structured as an enum so a future Maktab-hosted proxy can be added as a
+/// variant without changing callers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PictureFetchRoute {
+    /// Direct HTTPS fetch with `PublicOnly` DNS SSRF guard (default).
+    #[default]
+    Direct,
+    /// User-configured HTTP or SOCKS5 proxy URL (`http://`, `https://`, `socks5h://`).
+    UserProxy(String),
+}
+
+/// Validates and normalizes the user's optional picture-proxy setting.
+///
+/// Empty input returns `Ok(PictureFetchRoute::Direct)` (proxy off).
+/// `socks5://` is normalized to `socks5h://` so DNS queries resolve through the
+/// proxy instead of leaking locally.
+pub fn parse_picture_proxy(raw: &str) -> Result<PictureFetchRoute, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(PictureFetchRoute::Direct);
+    }
+    if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(tr("Enter an HTTP or SOCKS5 proxy URL, such as socks5h://127.0.0.1:9050 or http://proxy.example:8080.").to_owned());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        tr("Enter an HTTP or SOCKS5 proxy URL, such as socks5h://127.0.0.1:9050 or http://proxy.example:8080.").to_owned()
+    })?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(
+            tr("Picture proxy must use http://, https://, socks5://, or socks5h://.").to_owned(),
+        );
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(tr("Enter a proxy address with a host name or IP.").to_owned());
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err(tr("Enter a proxy address without a path.").to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(tr("Enter a proxy address without query parameters.").to_owned());
+    }
+    let normalized = if scheme == "socks5" {
+        format!("socks5h://{}", &trimmed[9..])
+    } else {
+        trimmed.to_owned()
+    };
+    Ok(PictureFetchRoute::UserProxy(normalized))
+}
+
+/// Checks that a picture target URL is a public HTTPS destination before
+/// handing it to a user proxy (prevents using the proxy to reach loopback,
+/// link-local, RFC 1918, or local-only hosts without leaking DNS locally).
+pub fn target_url_allowed_for_proxy(url: &url::Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(ip) => is_public_routable_ip(IpAddr::V4(ip)),
+        url::Host::Ipv6(ip) => is_public_routable_ip(IpAddr::V6(ip)),
+        url::Host::Domain(domain) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            if d.is_empty() || !d.contains('.') {
+                return false;
+            }
+            if d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".local")
+                || d.ends_with(".internal")
+                || d.ends_with(".arpa")
+                || d.ends_with(".home.arpa")
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Well-known email open-tracking pixel host suffixes (SEC-16).
+const TRACKER_HOST_SUFFIXES: &[&str] = &[
+    "mailtrack.io",
+    "track.hubspot.com",
+    "hubspotlinks.com",
+    "sidekickopen01.com",
+    "sidekickopen02.com",
+    "sidekickopen03.com",
+    "sidekickopen04.com",
+    "sidekickopen05.com",
+    "sidekickopen06.com",
+    "sidekickopen07.com",
+    "sidekickopen08.com",
+    "sidekickopen09.com",
+    "sidekickopen10.com",
+    "sidekickopen11.com",
+    "sidekickopen12.com",
+    "sidekickopen68.com",
+    "sidekickopen69.com",
+    "sidekickopen70.com",
+    "sidekickopen72.com",
+    "sidekickopen80.com",
+    "sidekickopen81.com",
+    "sidekickopen82.com",
+    "sidekickopen83.com",
+    "sidekickopen84.com",
+    "sidekickopen85.com",
+    "sidekickopen86.com",
+    "sidekickopen87.com",
+    "sidekickopen88.com",
+    "sidekickopen89.com",
+    "sidekickopen90.com",
+    "open.convertkit-mail.com",
+    "open.convertkit-mail2.com",
+    "open.convertkit-mail4.com",
+    "clicks.aweber.com",
+    "open.aweber.com",
+    "trk.klclick.com",
+    "trk.klclick1.com",
+    "trk.klclick2.com",
+    "trk.klclick3.com",
+    "pixel.inbox.exacttarget.com",
+    "yesware.com",
+    "mailfoogae.appspot.com",
+    "streak.com",
+    "boomeranggmail.com",
+    "mixmax.com",
+    "bananatag.com",
+    "getnotify.com",
+    "readnotify.com",
+    "pixel.monitor1.returnpath.net",
+    "pixel.app.returnpath.net",
+    "list-manage.com",
+    "sendgrid.net",
+    "mandrillapp.com",
+    "mailgun.org",
+    "postmarkapp.com",
+    "sparkpostmail.com",
+    "customeriomail.com",
+    "intercom-mail.com",
+    "r.superhuman.com",
+    "t.dripemail2.com",
+    "t.yesware.com",
+];
+
+/// Host + path patterns for general ESP domains where only the open-tracking
+/// endpoint should be flagged (not ordinary marketing images).
+const TRACKER_PATH_HOSTS: &[(&str, &str)] = &[
+    ("list-manage.com", "/track/open"),
+    ("sendgrid.net", "/wf/open"),
+    ("mandrillapp.com", "/track/open"),
+    ("mailgun.org", "/o/"),
+    ("postmarkapp.com", "/t/o/"),
+    ("sparkpostmail.com", "/q/"),
+    ("customeriomail.com", "/e/o/"),
+    ("intercom-mail.com", "/o/"),
+];
+
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || host
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// True when `src` points to a known email open-tracking pixel URL (SEC-16).
+pub fn is_tracker_url(src: &str) -> bool {
+    let Ok(url) = url::Url::parse(src.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let path = url.path().to_ascii_lowercase();
+    for &(path_host, path_prefix) in TRACKER_PATH_HOSTS {
+        if host_matches_suffix(&host, path_host) {
+            return path.contains(path_prefix);
+        }
+    }
+    if host.contains("sidekickopen") && host.ends_with(".com") {
+        return true;
+    }
+    TRACKER_HOST_SUFFIXES
+        .iter()
+        .any(|&suffix| host_matches_suffix(&host, suffix))
+}
+
+/// True when a decoded remote picture has 1x1 / 2x2 tracking-pixel dimensions.
+pub fn is_tracking_pixel_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= 2 && height <= 2
+}
+
+/// Inspects HTML `<img>` tags for known tracking-pixel URLs or explicit 1x1
+/// remote tracking pixels (SEC-16, note-only; never blocks pictures).
+pub fn html_has_tracking_picture(html: &str) -> bool {
+    let mut rest = html;
+    let mut seen = 0usize;
+    while let Some(pos) = find_ascii_ci(rest, "<img") {
+        if seen >= 256 {
+            break;
+        }
+        seen += 1;
+        rest = &rest[pos + 4..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(src) = extract_attr(tag, "src") else {
+            continue;
+        };
+        if !src
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            && !src
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            continue;
+        }
+        if is_tracker_url(&src) {
+            return true;
+        }
+        let w1 = extract_attr(tag, "width")
+            .and_then(|v| parse_px(&v))
+            .is_some_and(|n| n <= 2);
+        let h1 = extract_attr(tag, "height")
+            .and_then(|v| parse_px(&v))
+            .is_some_and(|n| n <= 2);
+        if w1 && h1 {
+            return true;
+        }
+        if let Some(style) = extract_attr(tag, "style") {
+            let mut sw = false;
+            let mut sh = false;
+            for decl in style.split(';') {
+                if let Some((k, v)) = decl.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    if key == "width" && parse_px(v).is_some_and(|n| n <= 2) {
+                        sw = true;
+                    } else if key == "height" && parse_px(v).is_some_and(|n| n <= 2) {
+                        sh = true;
+                    }
+                }
+            }
+            if sw && sh {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_px(raw: &str) -> Option<u32> {
+    let t = raw.trim().to_ascii_lowercase();
+    let num = t.strip_suffix("px").unwrap_or(&t).trim();
+    if num.is_empty() {
+        return None;
+    }
+    num.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() || haystack.len() < n.len() {
+        return None;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(pos) = find_ascii_ci(rest, name) {
+        let before_ok = pos == 0
+            || rest.as_bytes()[pos - 1].is_ascii_whitespace()
+            || matches!(rest.as_bytes()[pos - 1], b'/' | b'"' | b'\'');
+        rest = &rest[pos + name.len()..];
+        if !before_ok {
+            continue;
+        }
+        let trimmed = rest.trim_start();
+        let Some(after_eq) = trimmed.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let val = if let Some(q) = after_eq.strip_prefix('"') {
+            q.split('"').next()?
+        } else if let Some(q) = after_eq.strip_prefix('\'') {
+            q.split('\'').next()?
+        } else {
+            after_eq.split_whitespace().next()?
+        };
+        return Some(val.replace("&amp;", "&"));
+    }
+    None
+}
+
+/// Information-only QR code finding from a decoded message picture (SEC-23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QrFinding {
+    /// QR code encodes an HTTP/HTTPS URL whose destination host is given.
+    UrlHost(String),
+    /// QR code encodes non-URL text or another scheme.
+    NonUrl,
+}
+
+/// Maximum scan edge for bounded QR detection (caps work on 12 MP images).
+const MAX_QR_SCAN_DIM: u32 = 1024;
+
+/// Bounded QR code scan on an RGBA8 pixel buffer (SEC-23).
+///
+/// Downsamples large images (e.g. 12-megapixel photos) to at most `1024x1024`
+/// grayscale before scanning, keeping scan time tightly bounded. Returns `None`
+/// for plain photos without a QR code.
+pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
+    if width < 21 || height < 21 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let max_dim = width.max(height);
+    let (dst_w, dst_h) = if max_dim > MAX_QR_SCAN_DIM {
+        let scale = f64::from(MAX_QR_SCAN_DIM) / f64::from(max_dim);
+        (
+            ((f64::from(width) * scale).round() as u32).max(21),
+            ((f64::from(height) * scale).round() as u32).max(21),
+        )
+    } else {
+        (width, height)
+    };
+    let mut luma = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
+    let w_usize = width as usize;
+    for y in 0..dst_h {
+        let sy = ((u64::from(y) * u64::from(height)) / u64::from(dst_h)) as usize;
+        let row_off = sy * w_usize;
+        for x in 0..dst_w {
+            let sx = ((u64::from(x) * u64::from(width)) / u64::from(dst_w)) as usize;
+            let idx = (row_off + sx) * 4;
+            let r = u32::from(rgba[idx]);
+            let g = u32::from(rgba[idx + 1]);
+            let b = u32::from(rgba[idx + 2]);
+            let a = u32::from(rgba[idx + 3]);
+            // Composite over white so transparent QR PNGs keep contrast.
+            let cr = (r * a + 255 * (255 - a)) / 255;
+            let cg = (g * a + 255 * (255 - a)) / 255;
+            let cb = (b * a + 255 * (255 - a)) / 255;
+            let y_val = ((cr * 77 + cg * 150 + cb * 29) >> 8) as u8;
+            luma.push(y_val);
+        }
+    }
+    let mut prepared =
+        rqrr::PreparedImage::prepare_from_greyscale(dst_w as usize, dst_h as usize, |x, y| {
+            luma[y * (dst_w as usize) + x]
+        });
+    let grids = prepared.detect_grids();
+    for grid in grids.into_iter().take(4) {
+        if let Ok((_meta, content)) = grid.decode() {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = url::Url::parse(trimmed) {
+                if matches!(parsed.scheme(), "http" | "https") {
+                    if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
+                        return Some(QrFinding::UrlHost(host.to_ascii_lowercase()));
+                    }
+                }
+            }
+            return Some(QrFinding::NonUrl);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_proxy_validation_and_normalization() {
+        assert_eq!(parse_picture_proxy("").unwrap(), PictureFetchRoute::Direct);
+        assert_eq!(
+            parse_picture_proxy("   ").unwrap(),
+            PictureFetchRoute::Direct
+        );
+        assert_eq!(
+            parse_picture_proxy("socks5://127.0.0.1:9050").unwrap(),
+            PictureFetchRoute::UserProxy("socks5h://127.0.0.1:9050".into())
+        );
+        assert_eq!(
+            parse_picture_proxy("socks5h://127.0.0.1:9050").unwrap(),
+            PictureFetchRoute::UserProxy("socks5h://127.0.0.1:9050".into())
+        );
+        assert_eq!(
+            parse_picture_proxy("http://proxy.example:8080").unwrap(),
+            PictureFetchRoute::UserProxy("http://proxy.example:8080".into())
+        );
+        assert!(parse_picture_proxy("ftp://proxy.example:21").is_err());
+        assert!(parse_picture_proxy("not a url").is_err());
+        assert!(parse_picture_proxy("http://proxy.example:8080/path").is_err());
+    }
+
+    #[test]
+    fn target_url_ssrf_guard_for_proxy() {
+        assert!(target_url_allowed_for_proxy(
+            &url::Url::parse("https://t.test/pic.png").unwrap()
+        ));
+        assert!(target_url_allowed_for_proxy(
+            &url::Url::parse("https://cdn.example.com/a.jpg").unwrap()
+        ));
+        assert!(!target_url_allowed_for_proxy(
+            &url::Url::parse("http://cdn.example.com/a.jpg").unwrap()
+        ));
+        assert!(!target_url_allowed_for_proxy(
+            &url::Url::parse("https://127.0.0.1/a.jpg").unwrap()
+        ));
+        assert!(!target_url_allowed_for_proxy(
+            &url::Url::parse("https://169.254.169.254/latest").unwrap()
+        ));
+        assert!(!target_url_allowed_for_proxy(
+            &url::Url::parse("https://localhost/a.jpg").unwrap()
+        ));
+        assert!(!target_url_allowed_for_proxy(
+            &url::Url::parse("https://printer.local/a.jpg").unwrap()
+        ));
+    }
+
+    #[test]
+    fn tracker_url_and_pixel_detection() {
+        assert!(is_tracker_url("https://t.mailtrack.io/trace/mail/abc.png"));
+        assert!(is_tracker_url(
+            "https://foo.list-manage.com/track/open.php?u=1&id=2"
+        ));
+        assert!(!is_tracker_url("https://cdn.example.com/hero.png"));
+        assert!(html_has_tracking_picture(
+            r#"<p>Hi</p><img src="https://t.mailtrack.io/trace/1.png">"#
+        ));
+        assert!(html_has_tracking_picture(
+            r#"<img src="https://cdn.example.com/o.gif" width="1" height="1">"#
+        ));
+        assert!(!html_has_tracking_picture(
+            r#"<img src="https://cdn.example.com/photo.jpg" width="600" height="400">"#
+        ));
+    }
+
+    /// Minimal Version-2-L QR encoder (25x25, up to 32 bytes, mask 0) used solely
+    /// to synthesize an authentic QR RGBA image for `https://evil.test/login` in tests.
+    fn make_qr_v2_l_rgba(data: &[u8], scale: usize) -> (u32, u32, Vec<u8>) {
+        assert!(data.len() <= 32);
+        let mut bits = Vec::new();
+        let push_bits = |bits: &mut Vec<u8>, val: u32, len: usize| {
+            for i in (0..len).rev() {
+                bits.push(((val >> i) & 1) as u8);
+            }
+        };
+        // Byte mode (0100), 8-bit length, payload, terminator.
+        push_bits(&mut bits, 0b0100, 4);
+        push_bits(&mut bits, data.len() as u32, 8);
+        for &b in data {
+            push_bits(&mut bits, u32::from(b), 8);
+        }
+        push_bits(&mut bits, 0, 4.min(34 * 8 - bits.len()));
+        while bits.len() % 8 != 0 {
+            bits.push(0);
+        }
+        let mut codewords = Vec::with_capacity(44);
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for &b in chunk {
+                byte = (byte << 1) | b;
+            }
+            codewords.push(byte);
+        }
+        let mut pad = [0xECu8, 0x11u8].into_iter().cycle();
+        while codewords.len() < 34 {
+            codewords.push(pad.next().unwrap());
+        }
+        // Reed-Solomon 10 EC bytes over GF(256), primitive poly 0x11D.
+        let gf_mul = |mut a: u8, mut b: u8| -> u8 {
+            let mut p = 0u8;
+            for _ in 0..8 {
+                if (b & 1) != 0 {
+                    p ^= a;
+                }
+                let hi = a & 0x80;
+                a <<= 1;
+                if hi != 0 {
+                    a ^= 0x1D;
+                }
+                b >>= 1;
+            }
+            p
+        };
+        let mut gen = vec![1u8];
+        let mut root = 1u8;
+        for _ in 0..10 {
+            let mut next = vec![0u8; gen.len() + 1];
+            for (i, &g) in gen.iter().enumerate() {
+                next[i] ^= g;
+                next[i + 1] ^= gf_mul(g, root);
+            }
+            gen = next;
+            root = gf_mul(root, 2);
+        }
+        let mut ec = vec![0u8; 10];
+        for &cw in &codewords {
+            let factor = cw ^ ec[0];
+            ec.rotate_left(1);
+            ec[9] = 0;
+            for i in 0..10 {
+                ec[i] ^= gf_mul(gen[i + 1], factor);
+            }
+        }
+        codewords.extend_from_slice(&ec);
+
+        const N: usize = 25;
+        let mut mat = [[false; N]; N];
+        let mut func = [[false; N]; N];
+        let mut set_func = |r: usize, c: usize, dark: bool| {
+            mat[r][c] = dark;
+            func[r][c] = true;
+        };
+        // Finder patterns + separators.
+        for &(tr, tc) in &[(0usize, 0usize), (0, N - 7), (N - 7, 0)] {
+            for dr in -1i32..=7 {
+                for dc in -1i32..=7 {
+                    let r = tr as i32 + dr;
+                    let c = tc as i32 + dc;
+                    if (0..N as i32).contains(&r) && (0..N as i32).contains(&c) {
+                        let dark = (0..=6).contains(&dr)
+                            && (0..=6).contains(&dc)
+                            && (dr == 0
+                                || dr == 6
+                                || dc == 0
+                                || dc == 6
+                                || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                        set_func(r as usize, c as usize, dark);
+                    }
+                }
+            }
+        }
+        // Alignment pattern at (18, 18).
+        for dr in -2i32..=2 {
+            for dc in -2i32..=2 {
+                let dark = dr.abs().max(dc.abs()) != 1;
+                set_func((18 + dr) as usize, (18 + dc) as usize, dark);
+            }
+        }
+        // Timing patterns & dark module.
+        for i in 8..N - 8 {
+            set_func(6, i, i % 2 == 0);
+            set_func(i, 6, i % 2 == 0);
+        }
+        set_func(N - 8, 8, true);
+        // Reserve format info bits (level L, mask 0 => 0x77C4).
+        let fmt: u16 = 0x77C4;
+        for i in 0..=5 {
+            set_func(8, i, ((fmt >> (14 - i)) & 1) != 0);
+        }
+        set_func(8, 7, ((fmt >> 8) & 1) != 0);
+        set_func(8, 8, ((fmt >> 7) & 1) != 0);
+        set_func(7, 8, ((fmt >> 6) & 1) != 0);
+        for i in 0..6 {
+            set_func(5 - i, 8, ((fmt >> (5 - i)) & 1) != 0);
+        }
+        for i in 0..7 {
+            set_func(N - 1 - i, 8, ((fmt >> (14 - i)) & 1) != 0);
+        }
+        for i in 0..8 {
+            set_func(8, N - 8 + i, ((fmt >> (7 - i)) & 1) != 0);
+        }
+
+        // Place data + EC bits in zigzag order with mask 0 ((r + c) % 2 == 0).
+        let mut bit_idx = 0usize;
+        let mut col: i32 = (N - 1) as i32;
+        let mut upward = true;
+        while col > 0 {
+            if col == 6 {
+                col -= 1;
+            }
+            for step in 0..N {
+                let r = if upward { N - 1 - step } else { step };
+                for dc in 0..2 {
+                    let c = (col - dc) as usize;
+                    if !func[r][c] {
+                        let bit = if bit_idx < codewords.len() * 8 {
+                            ((codewords[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) != 0
+                        } else {
+                            false
+                        };
+                        bit_idx += 1;
+                        mat[r][c] = bit ^ ((r + c) % 2 == 0);
+                    }
+                }
+            }
+            col -= 2;
+            upward = !upward;
+        }
+
+        let quiet = 4usize;
+        let dim = (N + 2 * quiet) * scale;
+        let mut rgba = vec![255u8; dim * dim * 4];
+        for r in 0..N {
+            for c in 0..N {
+                if mat[r][c] {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let py = (r + quiet) * scale + sy;
+                            let px = (c + quiet) * scale + sx;
+                            let idx = (py * dim + px) * 4;
+                            rgba[idx] = 0;
+                            rgba[idx + 1] = 0;
+                            rgba[idx + 2] = 0;
+                            rgba[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        (dim as u32, dim as u32, rgba)
+    }
+
+    #[test]
+    fn qr_scanner_detects_url_host_and_handles_plain_and_large_images() {
+        let (w, h, rgba) = make_qr_v2_l_rgba(b"https://evil.test/login", 6);
+        assert_eq!(
+            scan_qr_rgba(w, h, &rgba),
+            Some(QrFinding::UrlHost("evil.test".into()))
+        );
+
+        // Plain 12-megapixel (4000x3000) uniform photo: no QR, scans well under 2s.
+        let started = std::time::Instant::now();
+        let big = vec![200u8; 4000 * 3000 * 4];
+        assert_eq!(scan_qr_rgba(4000, 3000, &big), None);
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "12MP scan took {:?}",
+            started.elapsed()
+        );
+    }
+}

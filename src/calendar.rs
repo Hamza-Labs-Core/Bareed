@@ -262,6 +262,40 @@ pub struct Day {
     /// Events overlapping this local day, ordered by start.
     pub events: Vec<Event>,
 }
+/// An unanswered calendar invitation from an unknown organizer held out of
+/// calendar views, Today views, counts and reminders until accepted (SEC-21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldInvite {
+    pub id: String,
+    pub subject: String,
+    pub when: String,
+    pub organizer_name: String,
+    pub organizer_address: String,
+    pub location: String,
+}
+
+impl HeldInvite {
+    pub fn from_event(v: &Value) -> Self {
+        let subject = val(v, "/subject");
+        let start_raw = val(v, "/start/dateTime");
+        let when = chrono::DateTime::parse_from_rfc3339(&start_raw)
+            .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
+            .unwrap_or_else(|_| start_raw.chars().take(16).collect());
+        Self {
+            id: val(v, "/id"),
+            subject: if subject.trim().is_empty() {
+                crate::i18n::tr("(No title)").to_owned()
+            } else {
+                crate::bidi::strip_bidi_controls(&subject)
+            },
+            when,
+            organizer_name: crate::bidi::strip_bidi_controls(&val(v, "/organizer/emailAddress/name")),
+            organizer_address: val(v, "/organizer/emailAddress/address").trim().to_owned(),
+            location: crate::bidi::strip_bidi_controls(&val(v, "/location/displayName")),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Month {
     /// Any date in the displayed month.
@@ -270,6 +304,8 @@ pub struct Month {
     pub days: Vec<Day>,
     /// The account's calendars; empty when it keeps only local events.
     pub calendars: Vec<Source>,
+    /// Unanswered invitations from unknown organizers held out of the calendar (SEC-21).
+    pub held_invites: Vec<HeldInvite>,
 }
 impl Month {
     pub fn day(&self, date: NaiveDate) -> Option<&Day> {
@@ -403,7 +439,7 @@ pub fn month(
     let end = first + Duration::days(42);
     let local = crate::zones::local();
     let r = range_in_viewer(&JiffTz(&local), first, end, anchor, query, events)?;
-    Ok(Month { anchor, days: r.days, calendars: r.calendars })
+    Ok(Month { anchor, days: r.days, calendars: r.calendars, held_invites: r.held_invites })
 }
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn month_in<Tz: TimeZone>(
@@ -415,7 +451,7 @@ pub fn month_in<Tz: TimeZone>(
     let first = grid_start(anchor);
     let end = first + Duration::days(42);
     let r = range_in(tz, first, end, anchor, query, events)?;
-    Ok(Month { anchor, days: r.days, calendars: r.calendars })
+    Ok(Month { anchor, days: r.days, calendars: r.calendars, held_invites: r.held_invites })
 }
 /// "09:00 – 10:30", or how a multi-day event looks on one of its days.
 pub fn time_label(e: &Event, day: NaiveDate) -> String {
@@ -832,6 +868,8 @@ pub struct CalendarRange {
     pub calendars: Vec<Source>,
     pub mini_anchor: NaiveDate,
     pub mini_event_days: BTreeSet<NaiveDate>,
+    /// Unanswered invitations from unknown organizers held out of the calendar (SEC-21).
+    pub held_invites: Vec<HeldInvite>,
 }
 
 impl CalendarRange {
@@ -843,6 +881,7 @@ impl CalendarRange {
             anchor,
             days: self.days.clone(),
             calendars: self.calendars.clone(),
+            held_invites: self.held_invites.clone(),
         }
     }
     pub fn find_event(&self, id: &str) -> Option<(NaiveDate, &Event)> {
@@ -1517,6 +1556,7 @@ fn range_in_viewer<V: ViewerTz>(
         calendars: vec![],
         mini_anchor,
         mini_event_days,
+        held_invites: vec![],
     })
 }
 
