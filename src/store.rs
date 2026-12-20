@@ -10932,6 +10932,26 @@ impl Store {
             .map(|fam| self.rows(key(&[fam, account])).count())
             .sum()
     }
+    /// The versions rule `id` keeps, the oldest first. They are stored
+    /// beside the rule, not in it: the rules are read whole each time they
+    /// run, and their versions are only read to be shown or added to.
+    pub fn rule_versions(&self, account: &str, id: &str) -> Result<Vec<Value>> {
+        Ok(self
+            .record_if_present(account, "RuleVersions", id)?
+            .and_then(|kept| kept["versions"].as_array().cloned())
+            .unwrap_or_default())
+    }
+    /// Stores the versions rule `id` keeps; none removes what was stored.
+    pub fn set_rule_versions(&self, account: &str, id: &str, versions: &[Value]) -> Result<()> {
+        if versions.is_empty() {
+            if self.record_if_present(account, "RuleVersions", id)?.is_some() {
+                self.remove(account, "RuleVersions", id)?;
+            }
+            return Ok(());
+        }
+        self.save_item(account, "RuleVersions", json!({"id": id, "versions": versions}))?;
+        Ok(())
+    }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))
             .map(|r| self.unpack(&r?.1))

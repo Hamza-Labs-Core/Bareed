@@ -134,17 +134,29 @@ pub fn known(copy: &Copy, existing: &[Value], current: &[String]) -> Known {
     if stored(copy, existing).is_some() {
         return Known::Same;
     }
-    let gone = existing.iter().any(|e| {
-        e["source"]["serverId"] == copy.server_id.as_str()
-            && !current
-                .iter()
-                .any(|f| e["source"]["fingerprint"] == f.as_str())
-    });
-    if gone {
+    // A copy the reader kept as it is against the rule as it is now is
+    // not one to bring up to date: it stands for its part of the rule.
+    let (kept, gone): (Vec<&Value>, Vec<&Value>) = existing
+        .iter()
+        .filter(|e| {
+            e["source"]["serverId"] == copy.server_id.as_str()
+                && !current
+                    .iter()
+                    .any(|f| e["source"]["fingerprint"] == f.as_str())
+        })
+        .partition(|e| kept_as_is(e, current));
+    if !gone.is_empty() {
         Known::Changed
+    } else if !kept.is_empty() {
+        Known::Same
     } else {
         Known::New
     }
+}
+/// Whether the reader chose to keep copy `e` as it is though its server
+/// rule changed to what it is now (`current`, its fingerprints).
+fn kept_as_is(e: &Value, current: &[String]) -> bool {
+    e["source"]["kept"] == super::linked::signature(current).as_str()
 }
 /// The copy of the same server rule, unchanged, already among `existing`.
 fn stored<'a>(copy: &Copy, existing: &'a [Value]) -> Option<&'a Value> {
@@ -595,6 +607,13 @@ pub fn copy_all(
                         .any(|f| e["source"]["fingerprint"] == f.as_str())
             })
             .collect();
+        // Those the reader kept as they are stay so: each stands for a
+        // part of the rule, and no copy is made beside it.
+        let mut kept_copies = stale
+            .iter()
+            .filter(|&&i| kept_as_is(&existing[i], &current))
+            .count();
+        stale.retain(|&i| !kept_as_is(&existing[i], &current));
         for c in copies {
             made.push(c.clone());
             if c.fit == Fit::None {
@@ -603,6 +622,12 @@ pub fn copy_all(
                 continue;
             }
             let state = known(&c, existing, &current);
+            if state == Known::Changed && stale.is_empty() && kept_copies > 0 {
+                kept_copies -= 1;
+                already += 1;
+                fits = false;
+                continue;
+            }
             if state == Known::Same {
                 already += 1;
                 // A copy turned off, one that left something out or one

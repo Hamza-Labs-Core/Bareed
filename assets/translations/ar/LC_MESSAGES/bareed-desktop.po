@@ -5793,11 +5793,11 @@ msgstr "لا يمكن نسخ قاعدة الخادم بوضعها الحالي �
 msgid "Unlinked. The rule stays in Bareed rules."
 msgstr "أُلغي الربط. القاعدة باقية في قواعد بريد."
 
-msgid "Kept this version of the copy."
-msgstr "أُبقي على هذا الإصدار من النسخة."
+msgid "Kept your copy as it is."
+msgstr "أُبقيت نسختك كما هي."
 
-msgid "Kept this copy and deleted the other."
-msgstr "أُبقي على هذه النسخة وحُذفت الأخرى."
+msgid "Kept this copy and deleted its duplicate."
+msgstr "أُبقي على هذه النسخة وحُذفت النسخة المكرّرة منها."
 
 msgid "That version is no longer kept."
 msgstr "هذا الإصدار لم يعد محفوظًا."
@@ -5835,14 +5835,14 @@ msgstr "مرتبطة بقاعدة الخادم {0} على {1}."
 msgid "Linked to a server rule on {}."
 msgstr "مرتبطة بقاعدة خادم على {}."
 
-msgid "The server rule changed after this copy was made, and the copy still does what the rule did before. Choose Update copy to bring it up to date, or Keep this version to leave it as it is."
-msgstr "تغيّرت قاعدة الخادم بعد إنشاء هذه النسخة، وما زالت النسخة تفعل ما كانت القاعدة تفعله من قبل. اختر «تحديث النسخة» لتحديثها، أو «الإبقاء على هذا الإصدار» لتركها كما هي."
+msgid "The server rule changed after this copy was made, and the copy still does what the rule did before. Choose Update copy to bring it up to date, or Keep my copy as it is to leave it."
+msgstr "تغيّرت قاعدة الخادم بعد إنشاء هذه النسخة، وما زالت النسخة تفعل ما كانت القاعدة تفعله من قبل. اختر «تحديث النسخة» لتحديثها، أو «إبقاء نسختي كما هي» لتركها."
 
 msgid "The server rule is no longer on the server, and the copy keeps running in Bareed. Choose Keep as unlinked to keep it as a rule of its own, or delete it."
 msgstr "قاعدة الخادم لم تعد موجودة على الخادم، والنسخة ما زالت تعمل في بريد. اختر «الإبقاء دون ربط» لإبقائها قاعدة مستقلة، أو احذفها."
 
-msgid "Another Bareed rule is a copy of the same server rule. Choose Keep this copy to delete the other one."
-msgstr "توجد قاعدة أخرى في بريد منسوخة من قاعدة الخادم نفسها. اختر «الإبقاء على هذه النسخة» لحذف الأخرى."
+msgid "Another Bareed rule is a copy of the same server rule. Choose Keep this copy to delete the other one, or Unlink to keep both as separate rules."
+msgstr "توجد قاعدة أخرى في بريد منسوخة من قاعدة الخادم نفسها. اختر «الإبقاء على هذه النسخة» لحذف الأخرى، أو «إلغاء الربط» للإبقاء على الاثنتين قاعدتين مستقلتين."
 
 msgid "Copied to Bareed rules as {}. Choose Open copy to see it."
 msgstr "نُسخت إلى قواعد بريد باسم {}. اختر «فتح النسخة» لعرضها."
@@ -5883,8 +5883,8 @@ msgstr "إلغاء الربط"
 msgid "Update copy"
 msgstr "تحديث النسخة"
 
-msgid "Keep this version"
-msgstr "الإبقاء على هذا الإصدار"
+msgid "Keep my copy as it is"
+msgstr "إبقاء نسختي كما هي"
 
 msgid "Keep as unlinked"
 msgstr "الإبقاء دون ربط"
@@ -5936,3 +5936,12 @@ msgstr[2] "حُدّثت نسختان."
 msgstr[3] "حُدّثت {0} نسخ."
 msgstr[4] "حُدّثت {0} نسخة."
 msgstr[5] "حُدّثت {0} نسخة."
+
+msgid "Delete copy"
+msgstr "حذف النسخة"
+
+msgid "The other copy, {}, will be deleted. This can't be undone."
+msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراجع عن ذلك."
+
+msgid "This rule is no longer one of two copies."
+msgstr "لم تعد هذه القاعدة إحدى نسختين."

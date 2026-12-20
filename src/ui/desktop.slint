@@ -1816,7 +1816,7 @@ export component Desktop inherits Window {
         if (action == "Run on folder") { return Icons.inbox; }
         if (action == "Move up") { return Icons.move-up; }
         if (action == "Move down") { return Icons.move-down; }
-        if (action == "Delete") { return Icons.delete; }
+        if (action == "Delete" || action == "Delete copy") { return Icons.delete; }
         if (action == "Reconnect") { return Icons.link; }
         return root.no-image;
     }
@@ -1955,7 +1955,8 @@ export component Desktop inherits Window {
         if (id == "Open copy") { return @tr("Open copy"); }
         if (id == "Unlink") { return @tr("Unlink"); }
         if (id == "Update copy") { return @tr("Update copy"); }
-        if (id == "Keep this version") { return @tr("Keep this version"); }
+        if (id == "Keep my copy as it is") { return @tr("Keep my copy as it is"); }
+        if (id == "Delete copy") { return @tr("Delete copy"); }
         if (id == "Keep as unlinked") { return @tr("Keep as unlinked"); }
         if (id == "Keep this copy") { return @tr("Keep this copy"); }
         if (id == "Versions") { return @tr("Versions"); }

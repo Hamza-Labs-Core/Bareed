@@ -9,7 +9,7 @@ pub(crate) const OPEN_SERVER: &str = "Open server rule";
 pub(crate) const UNLINK: &str = "Unlink";
 /// For a copy whose server rule changed.
 pub(crate) const UPDATE: &str = "Update copy";
-pub(crate) const KEEP: &str = "Keep this version";
+pub(crate) const KEEP: &str = "Keep my copy as it is";
 /// For a copy whose server rule is gone.
 pub(crate) const KEEP_UNLINKED: &str = "Keep as unlinked";
 /// For one of two copies of a server rule.
@@ -18,6 +18,8 @@ pub(crate) const KEEP_COPY: &str = "Keep this copy";
 pub(crate) const VERSIONS: &str = "Versions";
 /// A server rule's command: shows its copy among the Bareed rules.
 pub(crate) const OPEN_COPY: &str = "Open copy";
+/// Delete, as a linked copy's toolbar names it.
+pub(crate) const DELETE_COPY: &str = "Delete copy";
 /// The form that asks before the other copy is deleted, and its button.
 pub(crate) const KEEP_FORM: &str = "Keep this copy?";
 pub(crate) const DELETE_OTHER: &str = "Delete other copy";
@@ -25,7 +27,12 @@ pub(crate) const DELETE_OTHER: &str = "Delete other copy";
 /// What the toolbar offers for a Bareed rule: the usual commands, then
 /// those of its link and its versions.
 pub(super) fn tools(rule: &Value) -> Vec<&'static str> {
-    let mut tools = vec!["New", "Edit", "Toggle", "Run on folder", "Delete"];
+    let mut tools = vec!["New", "Edit", "Toggle", "Run on folder"];
+    tools.push(if linked::linked(rule) {
+        DELETE_COPY
+    } else {
+        "Delete"
+    });
     if linked::linked(rule) {
         match val(rule, "/source/drift").as_str() {
             "changed" => tools.extend([UPDATE, KEEP, OPEN_SERVER, UNLINK]),
@@ -129,7 +136,7 @@ impl Workspace {
             let told = match val(rule, "/source/drift").as_str() {
                 "changed" => Some((
                     crate::i18n::tr("Server rule changed"),
-                    crate::i18n::tr("The server rule changed after this copy was made, and the copy still does what the rule did before. Choose Update copy to bring it up to date, or Keep this version to leave it as it is."),
+                    crate::i18n::tr("The server rule changed after this copy was made, and the copy still does what the rule did before. Choose Update copy to bring it up to date, or Keep my copy as it is to leave it."),
                 )),
                 "deleted" => Some((
                     crate::i18n::tr("Server rule deleted"),
@@ -137,7 +144,7 @@ impl Workspace {
                 )),
                 "duplicate" => Some((
                     crate::i18n::tr("Two copies of this server rule"),
-                    crate::i18n::tr("Another Bareed rule is a copy of the same server rule. Choose Keep this copy to delete the other one."),
+                    crate::i18n::tr("Another Bareed rule is a copy of the same server rule. Choose Keep this copy to delete the other one, or Unlink to keep both as separate rules."),
                 )),
                 _ => None,
             };
@@ -362,6 +369,10 @@ impl Workspace {
         if action == OPEN_COPY {
             return Some(self.open_rule_copy(ui).map(|()| None));
         }
+        // Delete under the name a linked copy's toolbar gives it.
+        if action == DELETE_COPY {
+            return Some(self.command("Delete", ui));
+        }
         if !matches!(
             action,
             OPEN_SERVER | UNLINK | UPDATE | KEEP | KEEP_UNLINKED | KEEP_COPY | VERSIONS
@@ -391,10 +402,24 @@ impl Workspace {
             KEEP_COPY => {
                 self.dialog(ui, KEEP_FORM, vec![], None, &["Cancel", DELETE_OTHER]);
                 ui.set_form_title(crate::i18n::tr("Keep this copy?").into());
-                ui.set_form_message(
-                    crate::i18n::tr("The other copy of the same server rule will be deleted. This can't be undone.")
-                        .into(),
-                );
+                // The one rule that goes, by name where the list has it.
+                let twin = val(&rule, "/source/twin");
+                let named = self
+                    .entries
+                    .iter()
+                    .find(|e| !twin.is_empty() && e.id == twin)
+                    .map(|e| crate::bidi::safe_identity(&e.title));
+                let asked = match named {
+                    Some(name) => crate::i18n::tr1(
+                        "The other copy, {}, will be deleted. This can't be undone.",
+                        &name,
+                    ),
+                    None => crate::i18n::tr(
+                        "The other copy of the same server rule will be deleted. This can't be undone.",
+                    )
+                    .to_owned(),
+                };
+                ui.set_form_message(asked.into());
                 self.server.keep_copy = Some(id);
                 Ok(None)
             }
@@ -429,6 +454,14 @@ impl Workspace {
             }
         };
         let note = val(&v, "/note");
+        // The copies there are now: a server rule no longer names one that
+        // was unlinked or deleted, even from a list kept while it is read
+        // again.
+        if v["copies"].is_array() {
+            if let Some((_, listed)) = self.server.cache.get_mut(account) {
+                listed["copies"] = v["copies"].take();
+            }
+        }
         let list = v["list"].take();
         if list["rules"].is_array() {
             self.server_result(account, Ok(list), ui);
