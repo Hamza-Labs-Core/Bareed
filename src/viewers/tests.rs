@@ -226,7 +226,18 @@ fn only_web_and_mail_addresses_are_offered() {
     assert_eq!(safe_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
     assert_eq!(safe_link("https://b\u{00FC}cher.example/a").as_deref(), Some("https://xn--bcher-kva.example/a"));
     assert_eq!(safe_link("  https://example.test/a \n").as_deref(), Some("https://example.test/a"));
-    let long = format!("https://example.test/{}", "a".repeat(3000));
+    // Marks that files hold as they are, and what opens a link takes encoded.
+    for (url, clean) in [
+        ("https://example.test/a|b?c=d|e#f|g", "https://example.test/a%7Cb?c=d%7Ce#f%7Cg"),
+        ("https://example.test/?q={x}^`", "https://example.test/?q=%7Bx%7D%5E%60"),
+        ("mailto:a@example.test?subject=Ticket%20#12&body=a|b", "mailto:a@example.test?subject=Ticket%20%2312&body=a%7Cb"),
+    ] {
+        assert_eq!(safe_link(url).as_deref(), Some(clean));
+        assert_eq!(crate::provider::net::link_allowed(clean).as_deref(), Ok(clean), "and it opens");
+    }
+    // A long one is asked about as any other: what opens it says if it can't.
+    assert!(safe_link(&format!("https://example.test/{}", "a".repeat(3000))).is_some());
+    let long = format!("https://example.test/{}", "a".repeat(40_000));
     for url in [
         "",
         "javascript:alert(1)",

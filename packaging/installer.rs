@@ -2,6 +2,9 @@
 mod install;
 #[path = "../src/install_paths.rs"]
 mod paths;
+#[cfg(windows)]
+#[path = "../src/system_libraries.rs"]
+mod system_libraries;
 #[path = "../src/window_theme.rs"]
 mod window_theme;
 #[cfg(not(windows))]
@@ -468,10 +471,48 @@ fn running(dir: &std::path::Path) -> bool {
         && paths::lock(dir).is_ok_and(|f| f.try_lock().is_err())
 }
 fn main() {
+    // Before anything else can load a library. Setup runs from where it was
+    // downloaded to, so its own folder is no safer than any other. What
+    // Windows loads before this is held to the same by a link option (build.rs).
+    #[cfg(windows)]
+    system_libraries::only_from_windows(false);
     if let Err(e) = start() {
         eprintln!("Bareed Setup failed. {e}");
         std::process::exit(1);
     }
+}
+
+/// Changes the whole process, so it runs in one of its own.
+#[cfg(windows)]
+#[test]
+fn a_library_next_to_the_setup_is_not_loaded() {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    const NAME: &str = "bareed-decoy.dll";
+    if env::var_os("BAREED_DLL_TEST").is_some() {
+        let load = |name: &str| {
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
+        };
+        system_libraries::only_from_windows(false);
+        assert!(!load(NAME), "loaded from the setup's folder, the working folder or the PATH");
+        assert!(load("version.dll"), "Windows' own libraries still load");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let windows = std::path::PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+    std::fs::copy(windows.join("version.dll"), temp.path().join(NAME)).unwrap();
+    // This test, not the setup, in a folder with the decoy.
+    let copy = temp.path().join("tests.exe");
+    std::fs::copy(env::current_exe().unwrap(), &copy).unwrap();
+    let output = Command::new(&copy)
+        .args(["--exact", "a_library_next_to_the_setup_is_not_loaded"])
+        .env("BAREED_DLL_TEST", "1")
+        .env("PATH", env::join_paths([temp.path().to_owned(), windows]).unwrap())
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && shown.contains("1 passed"), "{shown}");
 }
 
 #[cfg(windows)]

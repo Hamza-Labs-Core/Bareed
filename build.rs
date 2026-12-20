@@ -61,6 +61,11 @@ fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    // Libraries the setup names in its own file are loaded before its first
+    // line runs. 0x800 is LOAD_LIBRARY_SEARCH_SYSTEM32: not from Downloads.
+    if env::var_os("CARGO_FEATURE_INSTALLER").is_some() && env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        println!("cargo:rustc-link-arg-bin=bareed-setup=/DEPENDENTLOADFLAG:0x800");
+    }
     // Resource 101 is the app icon: the executable, the window and the tray use it.
     println!("cargo:rerun-if-changed=website/bareed.ico");
     let icon = manifest_dir.join("website/bareed.ico");

@@ -80,6 +80,13 @@ pub fn safe_name(name: &str) -> String {
     let (stem, ext) = split(&clean);
     let stem = if reserved(stem) { format!("_{stem}") } else { stem.to_owned() };
     let ext: String = ext.chars().take(20).collect();
+    // Cut here, an extension can end in spaces that Windows drops again:
+    // "a.lnk" and spaces and more would be written as "a.lnk".
+    let trimmed = ext.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() && !ext.is_empty() {
+        return safe_name(stem);
+    }
+    let ext = trimmed;
     let room = if ext.is_empty() { 120 } else { 120usize.saturating_sub(ext.chars().count() + 1) };
     let byte_room = if ext.is_empty() { NAME_BYTES } else { NAME_BYTES.saturating_sub(ext.len() + 1) };
     let mut stem: String = stem.chars().take(room).collect();
@@ -779,7 +786,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for name in ["evil.library-ms", "EVIL.URL", "a.scf", "a.lnk", "a.search-ms .", "a.searchconnector-ms",
             "a.settingcontent-ms", "a.appref-ms", "a.desktop", "a.theme", "\u{2067}report.lnk", "report.pdf.lnk",
-            "a\u{202E}fdp.url", "..\\a.url", "Desktop.ini", "AUTORUN.INF"]
+            "a\u{202E}fdp.url", "..\\a.url", "Desktop.ini", "AUTORUN.INF",
+            // The end of a long extension is cut off, and spaces before the cut with it.
+            &format!("a.lnk{}x", " ".repeat(17)), &format!("a.lnk{}x", " ".repeat(60)), &format!("a.lnk.{}x", "\u{a0}".repeat(30))]
         {
             assert!(leaky(name), "{name:?}");
             assert!(risky(name) || name == "Desktop.ini", "{name:?}");
@@ -806,6 +815,9 @@ mod tests {
         assert_eq!(safe_name(".bashrc"), "bashrc");
         assert_eq!(safe_name("...hidden.pdf"), "hidden.pdf");
         assert_eq!(safe_name("report.pdf.  ..."), "report.pdf");
+        assert_eq!(safe_name(&format!("a.lnk{}x", " ".repeat(17))), "a.lnk");
+        assert_eq!(safe_name(&format!("con.{}x", " ".repeat(30))), "_con");
+        assert_eq!(safe_name("a.12345678901234567890xyz"), "a.12345678901234567890");
         assert_eq!(safe_name("CON"), "_CON");
         assert_eq!(safe_name("con.txt"), "_con.txt");
         assert_eq!(safe_name("Nul.tar.gz"), "_Nul.tar.gz");
