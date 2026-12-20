@@ -421,6 +421,48 @@ fn received_micros(msg: &Value) -> i64 {
         .map(|d| d.timestamp_micros())
         .unwrap_or(0)
 }
+/// Whether `msg`, stored in Sent as `local`, is what draft `d` may have
+/// sent (see `Store::settle_uncertain`).
+fn sent_copy_of(d: &Value, local: &str, msg: &Value, outlook: bool, received: i64) -> bool {
+    let own = message_ids(&val(d, "/messageId"));
+    if own.first().is_some_and(|m| message_ids(&val(msg, "/internetMessageId")).first() == Some(m)) {
+        return true;
+    }
+    for field in ["/sentAs", "/protonDraft"] {
+        let remote = val(d, field);
+        if !remote.is_empty() && [local.to_owned(), val(msg, "/remote"), val(msg, "/id")].contains(&remote) {
+            return true;
+        }
+    }
+    // Outlook's direct sends get a Message-ID of Microsoft's own.
+    if !outlook || d["sentAs"].is_string() || received < (d["uncertainAt"].as_i64().unwrap_or(0) - 2 * 3600) * 1_000_000 {
+        return false;
+    }
+    let drafted: BTreeSet<String> = ["to", "cc"].iter().flat_map(|f| draft_addresses(&d[*f])).collect();
+    let stored: BTreeSet<String> = ["toRecipients", "ccRecipients"].iter()
+        .flat_map(|f| msg[*f].as_array().cloned().unwrap_or_default())
+        .map(|r| val(&r, "/emailAddress/address").trim().to_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+    !drafted.is_empty() && drafted == stored && val(d, "/subject").trim() == val(msg, "/subject").trim()
+}
+/// The addresses in a draft's recipient field: text such as
+/// `Name <a@b>, c@d`, or a list of such.
+fn draft_addresses(field: &Value) -> Vec<String> {
+    let text = match field {
+        Value::Array(list) => list.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| val(v, "/emailAddress/address")))
+            .collect::<Vec<_>>().join(","),
+        v => v.as_str().unwrap_or("").to_owned(),
+    };
+    text.split([',', ';'])
+        .map(|part| {
+            let part = part.trim();
+            let inner = part.rsplit_once('<').and_then(|(_, r)| r.split_once('>')).map_or(part, |(a, _)| a);
+            inner.trim().trim_matches('"').to_lowercase()
+        })
+        .filter(|a| a.contains('@'))
+        .collect()
+}
 /// Message-IDs named in a header, without angle brackets, lowercased.
 pub fn message_ids(text: &str) -> Vec<String> {
     let mut out: Vec<String> = text
@@ -13901,6 +13943,10 @@ impl Store {
             if event["handover"] == true {
                 // The draft it goes from may be the sent message: hands off.
                 d["handover"] = json!(true);
+                // Outlook keeps that draft's ID in Sent: how it is found there.
+                if !made.is_empty() {
+                    d["sentAs"] = json!(made);
+                }
             } else if !made.is_empty() {
                 left.push(made);
             }
@@ -13991,6 +14037,115 @@ impl Store {
     /// How many messages are in an account's Outbox.
     pub fn outbox_count(&self, account: &str) -> usize {
         self.rows(key(&["record", account, "outboxed"])).filter(|r| r.is_ok()).count()
+    }
+    /// Messages marked "may have been sent" that have since shown up in Sent
+    /// went after all: they leave Drafts and the Outbox. Matched by
+    /// Message-ID, by the server's own ID for the message (Outlook, Proton),
+    /// or, for Outlook's direct sends, which get an ID of the server's, by
+    /// subject and recipients. Returns how many were settled.
+    pub fn settle_uncertain(&self, account: &str) -> Result<usize> {
+        let prefix = key(&["record", account, "uncertain"]);
+        // The rest of each key is the draft's ID, length first (see `key`).
+        let ids: Vec<String> = self.rows(prefix.clone()).filter_map(|r| r.ok())
+            .filter_map(|(k, _)| String::from_utf8(k.get(prefix.len() + 4..)?.to_vec()).ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let config = self.config(account)?;
+        let outlook = config["provider"] == "outlook";
+        let sent: Vec<String> = config["folders"].as_array().into_iter().flatten()
+            .filter(|f| matches!(val(f, "/role").to_ascii_lowercase().as_str(), "sent" | "sentitems"))
+            .map(|f| val(f, "/id")).filter(|f| !f.is_empty()).collect();
+        let mut waiting = vec![];
+        for id in ids {
+            let Some(d) = self.record_if_present(account, "drafts", &id)? else {
+                self.db.delete(Self::record_key(account, "uncertain", &id))?;
+                continue;
+            };
+            if !d["uncertainAt"].is_i64() || !d["deliveryNote"].is_string() || d["delivery"].is_string() || d["deliveryNeverSent"] == true {
+                self.db.delete(Self::record_key(account, "uncertain", &id))?;
+                continue;
+            }
+            waiting.push((id, d));
+        }
+        let earliest = waiting.iter().filter_map(|(_, d)| d["uncertainAt"].as_i64()).min().unwrap_or(0);
+        // A message can't be dated much before Bareed lost track of it.
+        let since = (earliest - 2 * 3600) * 1_000_000;
+        let mut settled = 0;
+        for folder in sent {
+            for (n, row) in self.rows(key(&["list", account, &folder])).enumerate() {
+                if n >= 500 || waiting.is_empty() {
+                    break;
+                }
+                let Some(brief) = self.db.get(row?.1)? else { continue };
+                let mid = val(&self.unpack(&brief)?, "/id");
+                let Some(msg) = self.mail_record(account, &mid)? else { continue };
+                let received = received_micros(&msg);
+                if received != 0 && received < since {
+                    break;
+                }
+                let found = waiting.iter().position(|(_, d)| sent_copy_of(d, &mid, &msg, outlook, received));
+                if let Some(i) = found {
+                    let (id, _) = waiting.remove(i);
+                    settled += usize::from(self.drop_uncertain(account, &id)?);
+                }
+            }
+        }
+        Ok(settled)
+    }
+    /// Bareed saved this Sent copy itself (`imap::append_sent`); the server
+    /// may still add its own, and then Bareed's goes (`sent_copies`).
+    pub fn remember_sent_copy(&self, account: &str, copy: &Value, now: i64) -> Result<()> {
+        let mut copy = copy.clone();
+        copy["at"] = json!(now);
+        self.db.put(Self::sent_copy_key(account, &copy), self.pack(&copy))?;
+        Ok(())
+    }
+    /// Bareed's own Sent copies still to compare with the server's. Those
+    /// older than two days are let go: by then the server would have saved one.
+    pub fn sent_copies(&self, account: &str, now: i64) -> Result<Vec<Value>> {
+        let mut copies = vec![];
+        for row in self.rows(key(&["record", account, "sentcopy"])) {
+            let (k, v) = row?;
+            let copy = self.unpack(&v)?;
+            if copy["at"].as_i64().is_none_or(|at| now - at > 2 * 86400) {
+                self.db.delete(k)?;
+            } else {
+                copies.push(copy);
+            }
+        }
+        Ok(copies)
+    }
+    pub fn forget_sent_copy(&self, account: &str, copy: &Value) -> Result<()> {
+        self.db.delete(Self::sent_copy_key(account, copy))?;
+        Ok(())
+    }
+    fn sent_copy_key(account: &str, copy: &Value) -> Vec<u8> {
+        let id = format!("{}:{}:{}", copy["validity"], copy["uid"], val(copy, "/folder"));
+        Self::record_key(account, "sentcopy", &id)
+    }
+    fn drop_uncertain(&self, account: &str, id: &str) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "drafts", id);
+            tx.delete(Self::record_key(account, "uncertain", id))?;
+            let Some(bytes) = tx.get_for_update(&k, true)? else {
+                self.commit(tx)?;
+                return Ok(false);
+            };
+            let d = self.unpack(&bytes)?;
+            if !d["uncertainAt"].is_i64() || d["delivery"].is_string() {
+                self.commit(tx)?;
+                return Ok(false);
+            }
+            tx.delete(k)?;
+            tx.delete(Self::record_key(account, "outbox", id))?;
+            Self::mark_outbox(&tx, account, id, None)?;
+            self.commit(tx)?;
+            self.changed("drafts");
+            Ok(true)
+        })
     }
     /// How many messages are being sent right now.
     pub fn sending_count(&self, account: &str) -> usize {
@@ -14131,6 +14286,9 @@ impl Store {
             "uncertain" => {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
                 draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                // Sync looks for it in Sent from now on (`settle_uncertain`).
+                draft["uncertainAt"] = json!(sent["now"].as_i64().unwrap_or_else(|| Utc::now().timestamp()));
+                tx.put(Self::record_key(account, "uncertain", id), b"1")?;
                 tx.put(k, self.pack(&draft))?;
             }
             _ => tx.put(k, self.pack(&draft))?,

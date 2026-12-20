@@ -103,6 +103,14 @@ fn removing_an_account_says_how_much_waiting_mail_goes_with_it() {
     v.w.accounts[0].outbox_count = 2;
     v.command("Remove account").unwrap();
     assert!(v.ui.get_status().contains("2 messages in the Outbox will be deleted without being sent."), "{}", v.ui.get_status());
+    // The count shown goes with the request, so Bareed can check it again.
+    let request = v.w.submit("Remove", &v.ui).unwrap().unwrap();
+    assert_eq!((request["op"].clone(), request["outbox"].clone()), (json!("remove-account"), json!(2)));
+    // It changed meanwhile: the warning comes back with the new number.
+    v.w.confirm_remove_account("a", 5, &v.ui);
+    assert_eq!(v.ui.get_form().as_str(), "Remove account");
+    assert!(v.ui.get_status().contains("5 messages in the Outbox will be deleted without being sent."), "{}", v.ui.get_status());
+    assert_eq!(v.w.submit("Remove", &v.ui).unwrap().unwrap()["outbox"], 5);
 }
 
 #[test]
@@ -147,6 +155,7 @@ fn outbox_strings_are_in_arabic() {
         "This message may have been sent. Check Sent, then choose Edit to send it again.",
         "Message sent, but saving a Sent copy failed. {}",
         "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.",
+        "Still not in Sent after a day: choose Retry to send it again.",
     ] {
         let shown = crate::i18n::tr_str(key);
         assert_ne!(shown, key, "{key} has no Arabic translation");

@@ -1062,7 +1062,7 @@ fn workers(
                             w.purge_account_avatars(&account);
                             w.request_visible_avatars();
                         }
-                        if op == "remove-account" && !v["error"].is_string() {
+                        if op == "remove-account" && !v["error"].is_string() && v["outboxChanged"] != true {
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
@@ -1295,6 +1295,9 @@ fn workers(
                             if op == "download-attachments" {
                                 let _ = w.refresh(&ui);
                             }
+                        }
+                        Ok(v) if op == "remove-account" && v["outboxChanged"] == true => {
+                            w.confirm_remove_account(&account, v["outbox"].as_u64().unwrap_or(0), &ui);
                         }
                         Ok(v) if op == "run" && v["needsConfirm"] == true => {
                             w.confirm_rule_sends(

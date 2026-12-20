@@ -19022,7 +19022,7 @@ fn a_permanent_failure_stays_in_the_outbox_with_its_reason_until_retried_or_dele
     assert_eq!(smtp.lock().unwrap().submissions, 1);
 
     // Retry, once the cause is fixed, sends it as it is.
-    jobs::outbox_retry_ready(&failed).unwrap();
+    jobs::outbox_retry_ready(&failed, at(200).timestamp()).unwrap();
     smtp.lock().unwrap().reject_data = false;
     let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":failed["revision"]}), at(200)).unwrap();
     assert_eq!(r["ok"], true, "{r}");
@@ -19065,14 +19065,29 @@ fn a_send_whose_outcome_is_unknown_is_never_sent_twice() {
     assert_eq!(unsure["outbox"], true);
     assert!(unsure["deliveryNote"].is_string() && unsure["deliveryNeverSent"].is_null());
     assert_eq!(s.outbox_count("box"), 1);
-    // Neither the timer, nor a reconnect, nor Retry sends it again.
+    let first = smtp.lock().unwrap().message.clone();
+    // Neither the timer, nor a reconnect, nor Retry within the day sends it again.
     smtp.lock().unwrap().drop_after_data = false;
     assert_eq!(s.wake_outbox("box", at(10).timestamp()).unwrap(), 0);
     Clock::mail_due(&s, "box", at(100_000)).unwrap();
-    assert!(jobs::outbox_retry_ready(&unsure).is_err());
-    let err = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(100_001)).unwrap_err();
+    assert!(jobs::outbox_retry_ready(&unsure, at(80_000).timestamp()).is_err());
+    let err = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(80_001)).unwrap_err();
     assert!(err.to_string().contains("may have been sent"), "{err}");
     assert_eq!(smtp.lock().unwrap().submissions, 1);
+    // A day on and still not in Sent: it keeps its mark, and Retry is offered.
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0);
+    let unsure = s.record("box", "drafts", &id).unwrap();
+    assert!(unsure["deliveryNote"].is_string() && unsure["outbox"] == true, "{unsure}");
+    assert!(!jobs::send_again_offered(&unsure, at(5 + 86_399).timestamp()));
+    assert!(jobs::send_again_offered(&unsure, at(5 + 86_400).timestamp()));
+    let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(86_405)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(smtp.lock().unwrap().submissions, 2, "sent again once");
+    let header = |m: &[u8]| String::from_utf8_lossy(m).lines().find(|l| l.starts_with("Message-ID:")).map(str::to_owned);
+    assert_eq!(header(&smtp.lock().unwrap().message), header(&first), "with the same Message-ID");
+    assert!(header(&first).is_some());
+    assert_eq!(s.outbox_count("box"), 0);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "nothing left to look for");
 }
 
 #[test]
@@ -19521,4 +19536,142 @@ fn a_leftover_outlook_draft_is_removed_on_the_next_try() {
     let log = log.lock().unwrap();
     assert_eq!(log.iter().filter(|r| r.path.ends_with("/send")).count(), 1);
     assert!(!log.iter().any(|r| r.method == "DELETE" && r.path.contains("/d2")), "the message itself is left alone");
+}
+
+/// A message marked "may have been sent" that shows up in Sent went: it
+/// leaves Drafts and the Outbox. Each provider finds it its own way.
+#[test]
+fn may_have_been_sent_clears_itself_when_it_shows_up_in_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    // Bareed lost track of each message half an hour before its copy's date.
+    let lost = chrono::DateTime::parse_from_rfc3339("2026-12-10T08:30:00Z").unwrap().timestamp();
+    let unsure = |account: &str, provider: &str, draft: Value, step: &dyn Fn(&str)| -> String {
+        s.save_config(account, &json!({"id":account,"provider":provider,"email":"me@box.example",
+            "folders":[{"id":"S","name":"Sent","role":"sent"},{"id":"Inbox","name":"Inbox","role":"inbox"}]})).unwrap();
+        let id = val(&s.store_item(account, "drafts", draft, true).unwrap(), "/id");
+        step(&id);
+        s.finish_send(account, &id, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+        assert_eq!(s.outbox_count(account), 1);
+        id
+    };
+    let sent = |account: &str, id: &str, fields: Value| {
+        let mut m = mail("Quarterly report");
+        m["folder"] = json!("S");
+        m["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+        for (k, v) in fields.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        s.ingest(account, id, m, &[]).unwrap();
+    };
+    let draft = |extra: Value| {
+        let mut d = json!({"to":"Friend <Friend@Example.test>","subject":"Quarterly report","body":"b"});
+        for (k, v) in extra.as_object().unwrap() {
+            d[k] = v.clone();
+        }
+        d
+    };
+    let gone = |account: &str, id: &str| {
+        assert_eq!(s.settle_uncertain(account).unwrap(), 1, "{account}");
+        assert!(s.record(account, "drafts", id).is_err(), "{account}: settled as sent");
+        assert_eq!(s.outbox_count(account), 0, "{account}");
+        assert_eq!(s.settle_uncertain(account).unwrap(), 0, "{account}: once");
+    };
+    let none = |_: &str| {};
+
+    // IMAP: by Message-ID. A copy that only looks alike is not it.
+    let id = unsure("imap", "imap", draft(json!({"messageId":"<q7@box.example>"})), &none);
+    sent("imap", "alike", json!({"internetMessageId":"<other@box.example>"}));
+    assert_eq!(s.settle_uncertain("imap").unwrap(), 0);
+    assert!(s.record("imap", "drafts", &id).is_ok());
+    sent("imap", "copy", json!({"internetMessageId":"<Q7@box.example>"}));
+    gone("imap", &id);
+
+    // Proton: the draft it went from keeps its ID in Sent.
+    let id = unsure("proton", "proton-native", draft(json!({})), &|id| s.checkpoint_proton("proton", id, "P1").unwrap());
+    sent("proton", "p-local", json!({"remote":"P1"}));
+    gone("proton", &id);
+
+    // Outlook, sent from a draft on the server: by that draft's ID.
+    let id = unsure("outlook", "outlook", draft(json!({})), &|id| {
+        s.checkpoint_step("outlook", id, &json!({"serverDraft":"G1"})).unwrap();
+        s.checkpoint_step("outlook", id, &json!({"handover":true,"serverDraft":"G1"})).unwrap();
+    });
+    sent("outlook", "G2", json!({}));
+    assert_eq!(s.settle_uncertain("outlook").unwrap(), 0, "the same subject and recipients are not enough here");
+    sent("outlook", "G1", json!({}));
+    gone("outlook", &id);
+
+    // Outlook's direct sends: by subject and recipients, dated after it was lost track of.
+    let id = unsure("direct", "outlook", draft(json!({})), &none);
+    sent("direct", "older", json!({"receivedDateTime":"2026-12-10T06:00:00Z"}));
+    sent("direct", "elsewhere", json!({"toRecipients":[{"emailAddress":{"address":"someone@example.test"}}]}));
+    sent("direct", "inbox", json!({"folder":"Inbox"}));
+    assert_eq!(s.settle_uncertain("direct").unwrap(), 0);
+    sent("direct", "copy", json!({}));
+    gone("direct", &id);
+
+    // Never shows up: the mark stays, and a day on Retry may send it again.
+    let id = unsure("late", "imap", draft(json!({"messageId":"<never@box.example>"})), &none);
+    assert_eq!(s.settle_uncertain("late").unwrap(), 0);
+    let d = s.record("late", "drafts", &id).unwrap();
+    assert!(val(&d, "/deliveryNote").contains("May have been sent"));
+    assert!(jobs::outbox_retry_ready(&d, lost + 3600).is_err());
+    jobs::outbox_retry_ready(&d, lost + 86_400).unwrap();
+}
+
+/// The warning says how many Outbox messages go with the account. Should
+/// that change before the removal, Bareed asks again with the new number.
+#[test]
+fn removing_an_account_counts_the_outbox_again_first() {
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    outbox_mailbox(&s, closed_port(), closed_port(), &cert.pem);
+    send_offline(&s, "Waiting");
+    let r = jobs::execute(&s, "box", json!({"op":"remove-account","account":"box","outbox":0})).unwrap();
+    assert_eq!((r["outboxChanged"].clone(), r["outbox"].clone()), (json!(true), json!(1)), "{r}");
+    assert!(s.config("box").is_ok(), "nothing was removed");
+    assert_eq!(s.outbox_count("box"), 1);
+    let r = jobs::execute(&s, "box", json!({"op":"remove-account","account":"box","outbox":1})).unwrap();
+    assert!(r["outboxChanged"].is_null(), "{r}");
+    assert!(s.config("box").is_err(), "removed once the count was the one shown");
+}
+
+/// The server saved its own Sent copy only after Bareed stopped looking:
+/// the next sync takes Bareed's back, never the server's.
+#[test]
+fn a_late_server_sent_copy_takes_the_place_of_bareeds() {
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap = Arc::new(std::sync::Mutex::new(fixtures::ImapState { append_uid: true, ..Default::default() }));
+    let imap_port = fixtures::imap(cert.server.clone(), imap.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, smtp_port, imap_port, &cert.pem);
+    config["folders"] = json!([{"id":"Sent Mail","name":"Sent Mail","role":"sent"}]);
+    s.save_config("box", &config).unwrap();
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Late","body":"Hello"}}), at(0)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(imap.lock().unwrap().sent_copies, vec![41], "Bareed saved the only copy");
+    assert_eq!(s.sent_copies("box", at(1).timestamp()).unwrap().len(), 1);
+    // No server copy yet: Bareed's stays, and is looked at again.
+    jobs::run_at(&s, "box", json!({"op":"sync"}), at(60)).unwrap();
+    assert_eq!(imap.lock().unwrap().sent_copies, vec![41]);
+    assert_eq!(s.sent_copies("box", at(61).timestamp()).unwrap().len(), 1);
+    // The server's own copy arrives.
+    imap.lock().unwrap().sent_copies = vec![40, 41];
+    jobs::run_at(&s, "box", json!({"op":"sync"}), at(120)).unwrap();
+    assert_eq!(imap.lock().unwrap().sent_copies, vec![40], "only Bareed's copy went");
+    assert!(s.sent_copies("box", at(121).timestamp()).unwrap().is_empty());
+    // A copy the server never doubles is let go after two days, untouched.
+    imap.lock().unwrap().sent_copies.clear();
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Alone","body":"Hi"}}), at(200)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(s.sent_copies("box", at(201).timestamp()).unwrap().len(), 1);
+    assert!(s.sent_copies("box", at(200 + 2 * 86_400 + 1).timestamp()).unwrap().is_empty());
+    assert_eq!(imap.lock().unwrap().sent_copies, vec![41]);
 }

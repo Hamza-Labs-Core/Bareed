@@ -2288,7 +2288,26 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         Err(e) if e.is::<Offline>() => s.online.lost(account),
         _ => {}
     }
+    if synced.is_ok() && !sample {
+        // Mail that may have been sent and has shown up in Sent went.
+        let _ = s.settle_uncertain(account);
+        let _ = take_back_sent_copies(s, account, now);
+    }
     synced
+}
+/// Bareed's own Sent copies, where the server's copy arrived after Bareed
+/// stopped looking for it: Bareed's goes, never the server's.
+fn take_back_sent_copies(s: &Store, account: &str, now: DateTime<Utc>) -> Result<()> {
+    let copies = s.sent_copies(account, now.timestamp())?;
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let config = s.config(account)?;
+    let done = call(s, &config, json!({"op":"sent-duplicates","copies":copies}))?;
+    for copy in done["done"].as_array().into_iter().flatten() {
+        s.forget_sent_copy(account, copy)?;
+    }
+    Ok(())
 }
 /// One bounded write buffer. A checkpoint can lag committed mail (replay
 /// is idempotent), but must never precede the membership writes.
@@ -3622,6 +3641,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+            // No timer send starts meanwhile, and the warning said what goes.
+            let _outbox = claim_outbox(s, account)?;
+            let unsent = s.unsent_count(account) as u64;
+            if req["outbox"].as_u64().is_some_and(|shown| shown != unsent) {
+                return Ok(json!({"outboxChanged":true,"outbox":unsent}));
+            }
             let config = s.config(account)?;
             let kept = s.remove_account(account)?;
             if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
@@ -4913,9 +4938,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if draft["revision"] != req["revision"] {
                 return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
             }
-            outbox_retry_ready(&draft)?;
+            outbox_retry_ready(&draft, now.timestamp())?;
             if let Some(fields) = draft.as_object_mut() {
-                for field in ["deliveryNote", "deliveryNeverSent", "retryAt", "attempt", "outboxReason"] {
+                for field in ["deliveryNote", "deliveryNeverSent", "retryAt", "attempt", "outboxReason", "uncertainAt"] {
                     fields.remove(field);
                 }
             }
@@ -5531,6 +5556,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     "neverSent":result["certificate"]==true || (in_outbox && status == "permanent")})
             };
             s.finish_send(account, &id, status, settlement)?;
+            if status == "ok" && result["ownSentCopy"].is_object() {
+                let _ = s.remember_sent_copy(account, &result["ownSentCopy"], now.timestamp());
+            }
             if status == "ok" {
                 let mut sent_to = vec![];
                 for field in ["to", "cc", "bcc"] {
@@ -5582,16 +5610,22 @@ fn claim_outbox(s: &Store, account: &str) -> Result<AccountSync> {
     }
 }
 
+/// A message that may have been sent and still isn't in Sent a day later
+/// probably never went: Retry sends it again, with the same Message-ID.
+pub(crate) fn send_again_offered(draft: &Value, now: i64) -> bool {
+    draft["uncertainAt"].as_i64().is_some_and(|at| now - at >= 86400)
+}
 /// Whether Retry may send an Outbox message now. A message that may already
-/// have gone is never sent again without the user editing it first.
-pub(crate) fn outbox_retry_ready(draft: &Value) -> Result<()> {
+/// have gone is not sent again until a day has shown it isn't in Sent,
+/// unless the user edits it first.
+pub(crate) fn outbox_retry_ready(draft: &Value, now: i64) -> Result<()> {
     if draft["outbox"] != true {
         return Err(crate::i18n::tr("This message is no longer in the Outbox.").into());
     }
     if draft["delivery"].is_string() {
         return Err(crate::i18n::tr("Submission is in progress").into());
     }
-    if draft["deliveryNote"].is_string() && draft["deliveryNeverSent"] != true {
+    if draft["deliveryNote"].is_string() && draft["deliveryNeverSent"] != true && !send_again_offered(draft, now) {
         return Err(crate::i18n::tr(
             "This message may have been sent. Check Sent, then choose Edit to send it again.",
         )

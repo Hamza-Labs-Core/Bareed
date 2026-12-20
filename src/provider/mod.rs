@@ -1095,10 +1095,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"accepted":true}))?;
                 }
                 let redirected = !val(&data["body"], "/rawMime").is_empty();
-                if let Err(e) = imap::append_sent(&config, &bytes, redirected) {
-                    return io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)}));
-                }
-                return io.emit(&json!({"ok":true}));
+                return match imap::append_sent(&config, &bytes, redirected) {
+                    Err(e) => io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)})),
+                    Ok(own) => io.emit(&json!({"ok":true,"ownSentCopy":own})),
+                };
+            }
+            if op == "sent-duplicates" {
+                let copies = data["copies"].as_array().cloned().unwrap_or_default();
+                return io.emit(&json!({"ok":true,"done":imap::sent_duplicates(&config, &copies)?}));
             }
             if op == "attachments" {
                 return Err("IMAP messages arrive with their attachments.".into());

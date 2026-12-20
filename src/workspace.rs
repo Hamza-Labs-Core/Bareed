@@ -5826,6 +5826,9 @@ impl Workspace {
                         self.show_attachments(&v, ui);
                         if let Some(note) = v["deliveryNote"].as_str() {
                             info.push_str(&format!(" - {}", crate::bidi::strip_bidi_controls(note)));
+                            if v["outbox"] == true && crate::jobs::send_again_offered(&v, chrono::Utc::now().timestamp()) {
+                                info.push_str(&format!(" {}", crate::i18n::tr("Still not in Sent after a day: choose Retry to send it again.")));
+                            }
                         }
                         if v["delivery"].is_string() {
                             info.push_str(&format!(" · {}", crate::i18n::tr("Check Sent before resending")));
@@ -7199,21 +7202,8 @@ impl Workspace {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
-                let email = acc.email.clone();
-                let unsent = acc.outbox_count;
-                self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                let mut line = crate::i18n::tr1(
-                    "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
-                    &crate::bidi::safe_address(&email),
-                );
-                if unsent > 0 {
-                    line = format!("{} {line}", crate::i18n::tr_n(
-                        "{} message in the Outbox will be deleted without being sent.",
-                        "{} messages in the Outbox will be deleted without being sent.",
-                        unsent as i64,
-                    ));
-                }
-                ui.set_status(line.into());
+                let (email, unsent) = (acc.email.clone(), acc.outbox_count);
+                self.ask_remove_account(&email, unsent, ui);
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -7319,7 +7309,7 @@ impl Workspace {
                 return Ok(Some(json!({"op":"outbox-edit","id":id,"revision":v["revision"]})));
             }
             "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
-                crate::jobs::outbox_retry_ready(&v)?;
+                crate::jobs::outbox_retry_ready(&v, chrono::Utc::now().timestamp())?;
                 ui.set_status(crate::i18n::tr("Sending...").into());
                 return Ok(Some(json!({"op":"outbox-retry","id":id,"revision":v["revision"]})));
             }
@@ -8080,7 +8070,9 @@ impl Workspace {
                 })));
             }
             "Remove account" => {
-                return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
+                // The count the warning showed: Bareed checks it again before deleting.
+                let unsent = self.accounts.iter().find(|a| a.id == self.picked_account).map_or(0, |a| a.outbox_count);
+                return Ok(Some(json!({"op":"remove-account","account":self.picked_account,"outbox":unsent})));
             }
             "Discard waiting changes" | "Ignore conversation" | "Empty folder" | "Delete permanently" => {
                 let expected = if form == "Discard waiting changes" { "Discard" }
@@ -8799,6 +8791,32 @@ impl Workspace {
     }
     /// Bareed is closing while the message in the open form is being sent.
     /// The first time, say what happens; closing again goes ahead.
+    fn ask_remove_account(&mut self, email: &str, unsent: u64, ui: &Desktop) {
+        self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
+        let mut line = crate::i18n::tr1(
+            "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
+            &crate::bidi::safe_address(email),
+        );
+        if unsent > 0 {
+            line = format!("{} {line}", crate::i18n::tr_n(
+                "{} message in the Outbox will be deleted without being sent.",
+                "{} messages in the Outbox will be deleted without being sent.",
+                unsent as i64,
+            ));
+        }
+        ui.set_status(line.into());
+    }
+    /// The Outbox changed after the removal warning was shown: ask again with
+    /// the number that would go now.
+    pub fn confirm_remove_account(&mut self, account: &str, unsent: u64, ui: &Desktop) {
+        let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else {
+            return;
+        };
+        acc.outbox_count = unsent;
+        let email = acc.email.clone();
+        self.picked_account = account.to_owned();
+        self.ask_remove_account(&email, unsent, ui);
+    }
     pub fn warn_exit_while_sending(&mut self, sending: usize, ui: &Desktop) -> bool {
         if sending == 0 || self.exit_warned == Some(self.form_version) {
             return false;

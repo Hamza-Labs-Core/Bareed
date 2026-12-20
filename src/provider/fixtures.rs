@@ -161,6 +161,9 @@ pub struct ImapState {
     pub late_sent_copy: bool,
     /// The connection drops at APPEND.
     pub drop_at_append: bool,
+    /// APPEND to Sent answers with the copy's number (APPENDUID 99 41), and a
+    /// search by Message-ID then finds it.
+    pub append_uid: bool,
     pub logged_out: bool,
     pub scan_failure: &'static str,
     /// The server acknowledges STORE but forgets the flag.
@@ -378,6 +381,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     s.appends += 1;
                     if s.late_sent_copy {
                         s.sent_copies = vec![40, 41];
+                        c.say(&format!("{tag} OK [APPENDUID 99 41] saved"));
+                        continue;
+                    }
+                    if s.append_uid {
+                        s.sent_copies.push(41);
                         c.say(&format!("{tag} OK [APPENDUID 99 41] saved"));
                         continue;
                     }

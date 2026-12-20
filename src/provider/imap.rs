@@ -2384,17 +2384,20 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
 /// Saves the Sent copy of a message that just went out, unless the server
 /// saved one itself. A redirected message (`redirected`) keeps the original's
 /// Message-ID, so a message with that ID in Sent says nothing about it.
-pub fn append_sent(config: &Value, data: &[u8], redirected: bool) -> Result<()> {
+///
+/// Returns Bareed's own copy while the server might still add one of its own,
+/// so a later sync can take Bareed's back: `{folder, validity, uid, messageId}`.
+pub fn append_sent(config: &Value, data: &[u8], redirected: bool) -> Result<Option<Value>> {
     let host = val(config, "/smtpHost").to_ascii_lowercase();
     if config["provider"] == "proton" || matches!(host.as_str(), "smtp.gmail.com" | "smtp.googlemail.com") {
-        return Ok(());
+        return Ok(None);
     }
     // Microsoft saves the copy itself, a few seconds later.
     let looks = if matches!(host.as_str(), "smtp.office365.com" | "smtp-mail.outlook.com" | "outlook.office365.com") { 8 } else { 2 };
     append_copy(config, open(config)?, data, if redirected { 0 } else { looks })
 }
 /// `looks`: how many times, a second apart, to look for the server's own copy.
-pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8], looks: u32) -> Result<()> {
+pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8], looks: u32) -> Result<Option<Value>> {
     let result = append_message(config, &mut c, data, looks);
     c.logout();
     result
@@ -2404,7 +2407,7 @@ pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8], looks: u32) 
 fn with_message_id(c: &mut Imap, id: &str) -> Vec<u32> {
     c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.as_bytes())]).unwrap_or_default()
 }
-fn append_message(config: &Value, c: &mut Imap, data: &[u8], looks: u32) -> Result<()> {
+fn append_message(config: &Value, c: &mut Imap, data: &[u8], looks: u32) -> Result<Option<Value>> {
     let sent = match crate::timed::folder(config, "role", "sent") {
         Some(id) => id,
         None => folders(config, c)?
@@ -2424,7 +2427,7 @@ fn append_message(config: &Value, c: &mut Imap, data: &[u8], looks: u32) -> Resu
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
                 if !with_message_id(c, id).is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -2437,16 +2440,60 @@ fn append_message(config: &Value, c: &mut Imap, data: &[u8], looks: u32) -> Resu
     ])?;
     // The server saved its own copy in the meantime: take Bareed's back.
     // Only with the number the server gave it, so no other message can go.
-    let own = code(&saved.text, "APPENDUID").and_then(|t| t.split_whitespace().nth(1)?.parse::<u32>().ok());
-    if let (Some(id), Some(own), true) = (&id, own, c.has("UIDPLUS")) {
-        if c.select(&sent, false).is_ok() {
-            let copies = with_message_id(c, id);
-            if copies.len() > 1 && copies.contains(&own) && c.store(own, true, r"\Deleted").is_ok() {
-                let _ = c.command(&[Arg::Raw(&format!("UID EXPUNGE {own}"))]);
+    let appended = code(&saved.text, "APPENDUID").map(|t| t.split_whitespace().filter_map(|n| n.parse::<u64>().ok()).collect::<Vec<_>>());
+    let Some((validity, own)) = appended.as_deref().and_then(|a| match a {
+        &[validity, own] => Some((validity, u32::try_from(own).ok()?)),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let (Some(id), true) = (&id, c.has("UIDPLUS")) else {
+        return Ok(None);
+    };
+    match c.select(&sent, false) {
+        Ok(m) if m.validity == validity => {
+            if take_back_own_copy(c, id, own) {
+                return Ok(None);
             }
         }
+        _ => return Ok(None),
     }
-    Ok(())
+    Ok(Some(json!({"folder":sent,"validity":validity,"uid":own,"messageId":id})))
+}
+/// In the open folder: when the server has its own copy of a message besides
+/// Bareed's (`own`), removes Bareed's, and only that one by its number.
+/// True when nothing more is left to do.
+fn take_back_own_copy(c: &mut Imap, id: &str, own: u32) -> bool {
+    let copies = with_message_id(c, id);
+    if !copies.contains(&own) {
+        // Moved or deleted since: nothing of Bareed's is left to take.
+        return !copies.is_empty();
+    }
+    if copies.len() > 1 && c.store(own, true, r"\Deleted").is_ok() {
+        return c.command(&[Arg::Raw(&format!("UID EXPUNGE {own}"))]).is_ok();
+    }
+    false
+}
+/// Bareed's own Sent copies (`append_sent`) whose server copy arrived late:
+/// Bareed's is taken back. Returns the copies that need no more looking at.
+pub fn sent_duplicates(config: &Value, copies: &[Value]) -> Result<Vec<Value>> {
+    let mut c = open(config)?;
+    let mut done = vec![];
+    for copy in copies {
+        let (folder, id) = (val(copy, "/folder"), val(copy, "/messageId"));
+        let (Some(validity), Some(own)) = (copy["validity"].as_u64(), copy["uid"].as_u64().and_then(|u| u32::try_from(u).ok())) else {
+            done.push(copy.clone());
+            continue;
+        };
+        match c.select(&folder, false) {
+            // The folder was renumbered: that number may now be another message.
+            Ok(m) if m.validity != validity => done.push(copy.clone()),
+            Ok(_) if take_back_own_copy(&mut c, &id, own) => done.push(copy.clone()),
+            _ => {}
+        }
+    }
+    c.logout();
+    Ok(done)
 }
 pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
     if config["provider"] == "proton" {
