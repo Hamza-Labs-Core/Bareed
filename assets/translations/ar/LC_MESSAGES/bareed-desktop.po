@@ -6426,3 +6426,6 @@ msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({
 
 msgid "Missing {0} directory"
 msgstr "المجلد {0} غير موجود"
+
+msgid "Windows could not finish this step."
+msgstr "تعذّر على Windows إكمال هذه الخطوة."
