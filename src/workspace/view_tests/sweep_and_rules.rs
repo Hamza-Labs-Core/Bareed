@@ -626,6 +626,6 @@ fn review_picking_another_accounts_rule_keeps_mail_consistent() {
     let i = v.w.entries.iter().position(|e| e.title == "Bob rule").unwrap();
     v.w.pick(i, &v.ui).unwrap();
     v.command("Mail").unwrap();
-    let (acct, folder) = (v.w.current().id.clone(), v.w.folder.clone());
-    assert!(v.w.current().folders.iter().any(|f| f.0 == folder), "account {acct} shown with folder {folder}");
+    let folder = v.w.folder.clone();
+    assert!(v.w.current().folders.iter().any(|f| f.0 == folder), "the folder shown belongs to the account shown");
 }

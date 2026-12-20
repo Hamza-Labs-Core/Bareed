@@ -19219,7 +19219,7 @@ fn review_archive_sweep_works_on_gmail_all_mail() {
         {"id":"[Gmail]/Trash","name":"Trash","role":"trash"}]), "imap");
     rv_add(&s, "m", "INBOX", "p@shop.test", "x", "2026-12-20");
     let r = s.sweep("a", &json!({"folder":"INBOX","sender":"p@shop.test","destination":"[Gmail]/All Mail","action":"archive","scope":"All messages","always":false}), rv_now());
-    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    assert!(r.is_ok(), "archiving to All Mail is allowed");
 }
 
 #[test]
