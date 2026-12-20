@@ -12,6 +12,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
+    thread,
     time::Duration,
 };
 
@@ -187,7 +188,39 @@ pub struct Plan {
     pub profile: PathBuf,
     /// %LOCALAPPDATA%\Packages, where Windows keeps app container data.
     pub packages: Option<PathBuf>,
+    /// The folder this copy runs from, cleared as it exits.
+    pub worker: PathBuf,
     pub delete_data: bool,
+    /// Words problems and errors, in Arabic when the window is. `{0}` takes
+    /// the second argument.
+    pub say: Say,
+}
+
+pub type Say = fn(&str, &str) -> String;
+pub fn english(text: &str, arg: &str) -> String {
+    text.replace("{0}", arg)
+}
+
+/// Every string this file passes to `Plan::say`.
+pub const TEXT: &[&str] = &[
+    "Some files could not be removed: {0}",
+    "another program is using it",
+    "access was denied",
+    "Unable to delete the attachment viewer's container. {0}",
+    "Windows answered {0}.",
+    "Bareed could not be taken off the list of installed apps. {0}",
+];
+
+/// What uninstall left behind.
+#[derive(Debug, Default)]
+pub struct Done {
+    /// Items that stayed without harm, such as a shortcut.
+    pub problems: Vec<String>,
+    /// Mail data the user asked to delete that stayed, because only a link
+    /// led to it and it may not be Bareed's alone.
+    pub kept: Vec<PathBuf>,
+    /// Where the running uninstaller was moved, for `leave` to delete.
+    pub parked: Option<PathBuf>,
 }
 
 impl Plan {
@@ -200,7 +233,9 @@ impl Plan {
             start_menu: base("APPDATA").ok().map(|a| a.join("Microsoft/Windows/Start Menu/Programs")),
             profile: local.join("Bareed").join("Desktop"),
             packages: Some(local.join("Packages")),
+            worker: worker().unwrap_or_else(env::temp_dir),
             delete_data: false,
+            say: english,
         })
     }
 
@@ -216,7 +251,41 @@ impl Plan {
         }
         links
     }
+
+    /// Why Windows refused, without Rust's English error number. Windows
+    /// words the rest in its own language.
+    fn reason(&self, e: &io::Error) -> String {
+        match e.raw_os_error() {
+            Some(32 | 33) => (self.say)("another program is using it", ""),
+            Some(5) => (self.say)("access was denied", ""),
+            _ => {
+                let text = e.to_string();
+                (self.say)(text.split(" (os error ").next().unwrap_or_default().trim(), "")
+            }
+        }
+    }
+
+    fn item(&self, path: &Path, e: &io::Error) -> String {
+        format!("{} ({})", shown(path), self.reason(e))
+    }
+
+    /// An error in the window's language. Cancelling is no error to show, so
+    /// it keeps the text callers look for.
+    pub fn explain(&self, e: Box<dyn std::error::Error>) -> String {
+        match e.downcast_ref::<io::Error>() {
+            Some(e) => self.reason(e),
+            None if e.to_string() == CANCELLED => CANCELLED.into(),
+            None => (self.say)(&e.to_string(), ""),
+        }
+    }
+
+    fn unfinished(&self, left: &[String]) -> Box<dyn std::error::Error> {
+        (self.say)("Some files could not be removed: {0}", &left.join("; ")).into()
+    }
 }
+
+/// What `closing::close` answers when the user cancels.
+pub const CANCELLED: &str = "Installation cancelled";
 
 /// Whether a shell link names `target`. Links keep the target as ANSI and
 /// as UTF-16 text; either will do.
@@ -228,90 +297,279 @@ fn opens(link: &Path, target: &Path) -> bool {
     narrow.contains(&wanted) || String::from_utf16_lossy(&units).to_lowercase().contains(&wanted)
 }
 
+/// How often to retry a busy file, SETTLE_DELAY apart: 30 seconds, and less
+/// in tests, which hold files open on purpose.
+const PATIENCE: u32 = if cfg!(test) { 12 } else { SETTLE_RETRIES };
+
+/// Like `closing::settle`, but keeps Windows' error code and can't be
+/// cancelled.
+fn patient<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match step() {
+            Err(e) if tries < PATIENCE && closing::busy(&e) => {
+                tries += 1;
+                thread::sleep(SETTLE_DELAY);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Whether this is a junction or a symbolic link to a folder.
+fn folder_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    return std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Deletes a file, a folder with everything in it, or a link. Links, also
+/// those inside the folder, go without what they point to.
 fn remove(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    // remove_dir_all takes a junction away without following it.
-    let step = || if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    match closing::settle(path, false, &mut |_, _, _| false, step) {
+    match patient(|| {
+        if folder_link(&meta) {
+            fs::remove_dir(path)
+        } else if meta.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
 }
 
-/// Removes Bareed. Returns what could be left behind without harm, such as
-/// a container Windows would not delete, for the caller to report. Fails,
-/// and keeps the Settings > Apps entry so the user can try again, if any
-/// program file stays.
+/// A path as people write it, without the `\\?\` Windows resolves links to.
+pub fn shown(path: &Path) -> String {
+    let text = windows_path(path);
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
+/// Whether Bareed puts something of this name in a mail profile.
+fn profile_name(name: &str) -> bool {
+    ["vault", "vault.lock", "mail.rocks", "updates", "theme.txt", "Print", "Opened attachments"].contains(&name)
+        || name.starts_with(".bareed-vault-tmp-")
+}
+
+/// Deletes the mail profile, as the ticked box asks. When the profile folder
+/// is itself a link, what it points to goes only if it is a Bareed profile
+/// with nothing else in it; otherwise both stay. Links inside the profile are
+/// never followed. Returns the folders whose data stayed.
+fn remove_mail(profile: &Path) -> std::result::Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+    let at = |path: &Path| {
+        let path = path.to_owned();
+        move |e| (path, e)
+    };
+    let meta = match fs::symlink_metadata(profile) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(at(profile))?,
+    };
+    let linked = meta.file_type().is_symlink();
+    let folder = if linked {
+        match fs::canonicalize(profile) {
+            // The link leads nowhere, so there is only the link to remove.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return remove(profile).map(|()| Vec::new()).map_err(at(profile));
+            }
+            other => other.map_err(at(profile))?,
+        }
+    } else {
+        profile.to_owned()
+    };
+    if linked && (!folder.is_dir() || folder.parent().is_none()) {
+        return Ok(vec![folder]);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&folder).map_err(at(&folder))? {
+        names.push(entry.map_err(at(&folder))?.file_name());
+    }
+    if linked && !names.is_empty() {
+        let ours = plain(&folder.join("vault"), false) || plain(&folder.join("mail.rocks"), true);
+        if !ours || !names.iter().all(|n| n.to_str().is_some_and(profile_name)) {
+            return Ok(vec![folder]);
+        }
+    }
+    let kept = names
+        .iter()
+        .map(|n| folder.join(n))
+        .filter(|p| p.is_symlink())
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    // The mailbox and then its key go last, so after a failure the folder
+    // still shows it is a Bareed profile.
+    names.sort_by_key(|n| (n == "vault", n == "mail.rocks"));
+    for name in &names {
+        let path = folder.join(name);
+        remove(&path).map_err(at(&path))?;
+    }
+    // A folder that was already empty behind the link may be wanted.
+    if linked && !names.is_empty() {
+        let _ = fs::remove_dir(&folder);
+    }
+    remove(profile).map_err(at(profile))?;
+    Ok(kept)
+}
+
+/// Removes the folder around the profile if nothing is left in it. A link is
+/// removed only together with the empty folder it points to.
+fn remove_empty_parent(parent: &Path) {
+    if plain(parent, true) {
+        let _ = fs::remove_dir(parent);
+    } else if let Ok(folder) = fs::canonicalize(parent) {
+        if fs::remove_dir(folder).is_ok() {
+            let _ = remove(parent);
+        }
+    }
+}
+
+/// Empties the app's folder except for the uninstaller, stopping at the
+/// first file that stays. The app and its version marker go last: while they
+/// are there, Bareed still opens and setup can repair it.
+fn remove_app(dir: &Path) -> std::result::Result<(), (PathBuf, io::Error)> {
+    if !plain(dir, true) {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| (dir.to_owned(), e))?;
+    let (app, marker) = (executable(dir), dir.join(".bareed-version"));
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| (dir.to_owned(), e))?.path();
+        if !path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(UNINSTALLER)) {
+            paths.push(path);
+        }
+    }
+    paths.sort_by_key(|p| (*p == marker, *p == app));
+    for path in paths {
+        remove(&path).map_err(|e| (path, e))?;
+    }
+    Ok(())
+}
+
+/// The last steps: the uninstaller, the app's folder and the entry in
+/// Settings > Apps. If one fails, the others are put back, so the entry
+/// always runs an uninstaller that is there.
+fn finish(plan: &Plan) -> Result<Option<PathBuf>> {
+    let dir = &plan.dir;
+    let running = dir.join(UNINSTALLER);
+    let failed = |path: &Path, e: &io::Error| plan.unfinished(&[plan.item(path, e)]);
+    let parked = if running.is_file() {
+        // The uninstaller Settings started waits for the copy this is, so
+        // its image is still in use: it can be moved but not deleted.
+        Some(park(&running, &plan.worker).map_err(|e| failed(&running, &e))?)
+    } else {
+        None
+    };
+    let restore = || {
+        if let Some(parked) = &parked {
+            let _ = fs::create_dir(dir);
+            if patient(|| fs::rename(parked, &running)).is_ok() {
+                unpark(parked, &plan.worker);
+            }
+        }
+    };
+    // Only an empty folder or a link is left here.
+    if let Err(e) = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => patient(|| fs::remove_dir(dir)),
+    } {
+        restore();
+        return Err(failed(dir, &e));
+    }
+    #[cfg(windows)]
+    if let Some(parent) = &plan.scope.registry {
+        if let Err(e) = registry::delete(parent, NAME) {
+            restore();
+            // Part of the entry may be gone already.
+            let _ = register(dir, &plan.scope);
+            let reason = plan.reason(&e);
+            return Err((plan.say)("Bareed could not be taken off the list of installed apps. {0}", &reason).into());
+        }
+    }
+    Ok(parked.filter(|parked| {
+        let gone = fs::remove_file(parked).is_ok();
+        if gone {
+            unpark(parked, &plan.worker);
+        }
+        !gone
+    }))
+}
+
+/// Removes Bareed and says what could be left behind without harm. Fails,
+/// and keeps the Settings > Apps entry and its uninstaller so the user can
+/// try again, if any program file stays.
 pub fn run(
     plan: &Plan,
     cancel: &AtomicBool,
     limit: Option<Duration>,
     mut notify: impl FnMut(&str, bool),
-) -> Result<Vec<String>> {
+) -> Result<Done> {
     let dir = &plan.dir;
     let base = dir.parent().unwrap();
-    let mut problems = Vec::new();
-    let lock = if base.is_dir() { Some(closing::close(dir, cancel, true, limit, &mut notify)?) } else { None };
+    let mut done = Done::default();
+    let lock = if base.is_dir() {
+        Some(closing::close(dir, cancel, true, limit, &mut notify).map_err(|e| plan.explain(e))?)
+    } else {
+        None
+    };
     notify("Removing Bareed...", false);
-    for link in plan.shortcuts() {
-        if let Err(e) = remove(&link) {
-            problems.push(format!("{} ({e})", link.display()));
-        }
-    }
-    for staged in staged_updates(&plan.profile.join("updates")) {
-        if let Err(e) = remove(&staged) {
-            problems.push(format!("{} ({e})", staged.display()));
-        }
-    }
-    let _ = fs::remove_dir(plan.profile.join("updates"));
     let mut left = Vec::new();
-    // The uninstaller Settings started waits for the copy this is, so its
-    // image is still in use: move it out before the folder goes.
-    let running = dir.join(UNINSTALLER);
-    if let Err(e) = match fs::remove_file(&running) {
-        Err(e) if closing::busy(&e) => park(&running),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    } {
-        left.push(format!("{} ({e})", running.display()));
-    }
-    for path in program_files(base) {
+    for path in program_files(base).into_iter().filter(|p| p != dir) {
         if let Err(e) = remove(&path) {
-            left.push(format!("{} ({e})", path.display()));
+            left.push(plan.item(&path, &e));
         }
+    }
+    if left.is_empty() {
+        if let Err((path, e)) = remove_app(dir) {
+            left.push(plan.item(&path, &e));
+        }
+    }
+    if !left.is_empty() {
+        return Err(plan.unfinished(&left));
+    }
+    let updates = plan.profile.join("updates");
+    for path in plan.shortcuts().into_iter().chain(staged_updates(&updates)) {
+        if let Err(e) = remove(&path) {
+            done.problems.push(plan.item(&path, &e));
+        }
+    }
+    if plain(&updates, true) {
+        let _ = fs::remove_dir(&updates);
     }
     if plan.delete_data {
-        if let Err(e) = remove(&plan.profile) {
-            left.push(format!("{} ({e})", plan.profile.display()));
-        }
+        done.kept = remove_mail(&plan.profile).map_err(|(path, e)| plan.unfinished(&[plan.item(&path, &e)]))?;
         if let Some(parent) = plan.profile.parent() {
-            let _ = fs::remove_dir(parent);
+            remove_empty_parent(parent);
         }
     }
     #[cfg(windows)]
     if plan.scope.container {
-        if let Err(e) = delete_container(CONTAINER) {
-            problems.push(format!("Unable to delete the attachment viewer's container. {e}"));
+        if let Err(hr) = delete_container(CONTAINER) {
+            let answer = (plan.say)("Windows answered {0}.", &format!("0x{hr:08X}"));
+            done.problems.push((plan.say)("Unable to delete the attachment viewer's container. {0}", &answer));
         }
     }
     if let Some(packages) = &plan.packages {
         let leftover = packages.join(CONTAINER);
         if plain(&leftover, true) {
             if let Err(e) = remove(&leftover) {
-                problems.push(format!("{} ({e})", leftover.display()));
+                done.problems.push(plan.item(&leftover, &e));
             }
         }
     }
-    if !left.is_empty() {
-        return Err(format!("Some files could not be removed: {}", left.join("; ")).into());
-    }
-    #[cfg(windows)]
-    if let Some(parent) = &plan.scope.registry {
-        registry::delete(parent, NAME)?;
-    }
+    done.parked = finish(plan)?;
     if let Some(lock) = lock {
         drop(lock);
         let _ = fs::remove_file(base.join(".bareed-install.lock"));
@@ -322,30 +580,35 @@ pub fn run(
         use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST};
         SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST | SHCNF_FLUSH, std::ptr::null(), std::ptr::null());
     }
-    for problem in &problems {
+    for problem in &done.problems {
         eprintln!("Bareed uninstall: {problem}");
     }
-    Ok(problems)
+    Ok(done)
 }
 
-/// Moves a running image out of the install folder, which Windows allows on
-/// the same volume, into the folder this copy runs from so it goes with it.
-/// Elsewhere, Windows deletes it at the next restart where it may.
-fn park(path: &Path) -> io::Result<()> {
-    let folder = env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_owned))
-        .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORKER)))
-        .unwrap_or_else(env::temp_dir);
-    let parked = folder.join(format!("BareedUninstall-{}.exe", uuid::Uuid::new_v4().simple()));
-    match fs::rename(path, &parked) {
-        Ok(()) => {
-            delete_at_restart(&parked);
-            Ok(())
-        }
-        Err(e) => {
-            if delete_at_restart(path) { Ok(()) } else { Err(e) }
-        }
+/// Moves a running image out of the install folder, which Windows allows only
+/// on the same drive: into the folder this copy runs from, so it goes with
+/// it, or, when that is on another drive, into a new folder next to the
+/// install. Returns where it went.
+fn park(path: &Path, worker: &Path) -> io::Result<PathBuf> {
+    let name = format!("{WORKER}{}.exe", uuid::Uuid::new_v4().simple());
+    let beside = worker.join(&name);
+    if fs::rename(path, &beside).is_ok() {
+        return Ok(beside);
+    }
+    // <here>/Bareed/current/BareedUninstall.exe
+    let here = path.ancestors().nth(3).ok_or(io::ErrorKind::NotFound)?;
+    let folder = tempfile::Builder::new().prefix(WORKER).tempdir_in(here)?;
+    let parked = folder.path().join(&name);
+    patient(|| fs::rename(path, &parked))?;
+    let _ = folder.keep();
+    Ok(parked)
+}
+
+/// Removes the folder `park` made next to the install, once it is empty.
+fn unpark(parked: &Path, worker: &Path) {
+    if let Some(folder) = parked.parent().filter(|f| *f != worker) {
+        let _ = fs::remove_dir(folder);
     }
 }
 
@@ -390,47 +653,82 @@ pub fn relocate(dir: &Path) -> Result<Option<i32>> {
     Ok(Some(status.code().unwrap_or(1)))
 }
 
-/// Run by the copy in %TEMP% as it exits: removes its folder once it and
-/// the setup that started it are gone, through a hidden command prompt, the
-/// usual way for an uninstaller.
+/// The folder of the copy `relocate` started, when this is that copy.
+fn worker() -> Option<PathBuf> {
+    let folder = env::current_exe().ok()?.parent()?.to_owned();
+    folder.file_name()?.to_string_lossy().starts_with(WORKER).then_some(folder)
+}
+
+/// System32, asked of Windows rather than the environment.
 #[cfg(windows)]
-pub fn leave() {
+fn system_folder() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = [0u16; 260];
+    let n = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
+    } as usize;
+    (n > 0 && n < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..n]).into())
+}
+
+/// The hidden command prompt that removes `folders` after a few seconds. It
+/// names programs by their full path and starts in System32: a command prompt
+/// looks for a bare name in its working folder first, and anything running as
+/// this user can put a ping.exe in %TEMP%.
+#[cfg(windows)]
+fn cleanup(system: &Path, folders: &[PathBuf]) -> Option<std::process::Command> {
     use std::os::windows::process::CommandExt;
-    let Ok(exe) = env::current_exe() else { return };
-    let Some(folder) = exe.parent() else { return };
-    if !folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORKER)) {
-        return;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut line = format!("\"{}\" -n 6 127.0.0.1 >nul", windows_path(&system.join("ping.exe")));
+    for folder in folders {
+        line.push_str(&format!(" & rd /s /q \"{}\"", windows_path(folder)));
     }
-    if let Ok(entries) = fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            delete_at_restart(&entry.path());
+    if line.contains('%') {
+        return None;
+    }
+    let mut command = std::process::Command::new(system.join("cmd.exe"));
+    command
+        .raw_arg(format!("/d /q /v:off /s /c \"{line}\""))
+        .current_dir(system)
+        .creation_flags(CREATE_NO_WINDOW);
+    Some(command)
+}
+
+/// Run by the copy in %TEMP% as it exits: removes its folder, and the one
+/// holding the uninstaller that started it if that had to be moved elsewhere,
+/// once both programs are gone.
+#[cfg(windows)]
+pub fn leave(parked: Option<&Path>) {
+    let mut folders: Vec<_> = worker().into_iter().collect();
+    if let Some(folder) = parked.and_then(Path::parent) {
+        let ours = folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORKER));
+        if ours && !folders.iter().any(|f| f == folder) {
+            folders.push(folder.to_owned());
         }
     }
-    delete_at_restart(folder);
-    let text = windows_path(folder);
-    let Some(system) = env::var_os("SystemRoot").map(PathBuf::from) else { return };
-    if text.contains(['%', '"']) {
-        return;
+    for folder in &folders {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            delete_at_restart(&entry.path());
+        }
+        delete_at_restart(folder);
     }
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new(system.join("System32").join("cmd.exe"))
-        .raw_arg(format!("/d /q /s /c \"ping -n 6 127.0.0.1 >nul & rd /s /q \"{text}\"\""))
-        .current_dir(env::temp_dir())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    if !folders.is_empty() {
+        if let Some(mut command) = system_folder().and_then(|system| cleanup(&system, &folders)) {
+            let _ = command.spawn();
+        }
+    }
 }
 
 /// Deletes an app container profile by name. One that is not there counts
-/// as deleted.
+/// as deleted. Fails with Windows' HRESULT.
 #[cfg(windows)]
-pub fn delete_container(name: &str) -> Result<()> {
+pub fn delete_container(name: &str) -> std::result::Result<(), u32> {
     use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let hr = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
     if hr >= 0 || not_found(hr) {
         return Ok(());
     }
-    Err(format!("Windows answered 0x{:08X}.", hr as u32).into())
+    Err(hr as u32)
 }
 
 /// HRESULT_FROM_WIN32 of ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND and
@@ -700,7 +998,7 @@ mod tests {
         assert_eq!(registry::read(&parent, NAME, "EstimatedSize"), Some(Value::Number(size(&dir))));
         // The uninstaller Settings started is still running from the app
         // folder: here a copy of cmd.exe that waits on its input.
-        fs::copy(env::var_os("ComSpec").unwrap(), dir.join(UNINSTALLER)).unwrap();
+        fs::copy(system_folder().unwrap().join("cmd.exe"), dir.join(UNINSTALLER)).unwrap();
         let _running = Running(
             std::process::Command::new(dir.join(UNINSTALLER))
                 .arg("/d")
@@ -721,11 +1019,13 @@ mod tests {
             start_menu: Some(start_menu.clone()),
             profile: profile.clone(),
             packages: Some(packages.clone()),
+            worker: env::temp_dir(),
             delete_data: false,
+            say: english,
         };
         let mut heard = Vec::new();
-        let problems = run(&plan, &AtomicBool::new(false), Some(Duration::from_secs(5)), |m, _| heard.push(m.to_owned())).unwrap();
-        assert!(problems.is_empty(), "{problems:?}");
+        let done = run(&plan, &AtomicBool::new(false), Some(Duration::from_secs(5)), |m, _| heard.push(m.to_owned())).unwrap();
+        assert!(done.problems.is_empty() && done.kept.is_empty(), "{done:?}");
         assert_eq!(heard, ["Removing Bareed..."]);
         assert!(!base.exists(), "install folder left: {:?}", fs::read_dir(&base).map(|d| d.count()));
         assert!(!start_menu.join("Bareed.lnk").exists() && !desktop.join("Bareed.lnk").exists());
@@ -736,7 +1036,7 @@ mod tests {
         assert_eq!(registry::read(&parent, NAME, "DisplayName"), None);
         // Its image moved out of the way, to go when it exits.
         let moved: Vec<_> = parked().into_iter().filter(|p| !before.contains(p)).collect();
-        assert_eq!(moved.len(), 1);
+        assert_eq!(done.parked.as_slice(), moved);
         drop(_running);
         fs::remove_file(&moved[0]).unwrap();
 
@@ -747,6 +1047,290 @@ mod tests {
         run(&plan, &AtomicBool::new(false), Some(Duration::from_secs(5)), |_, _| {}).unwrap();
         assert!(!temp.path().join("Local/Bareed").exists());
         assert!(desktop.join("Bareed.lnk").exists());
+    }
+
+    /// An install, a mail profile and an entry under a throwaway key, all in
+    /// a temporary folder.
+    #[cfg(windows)]
+    struct Sandbox {
+        plan: Plan,
+        parent: String,
+        _key: TestKey,
+        temp: tempfile::TempDir,
+    }
+    #[cfg(windows)]
+    impl Sandbox {
+        fn new() -> Sandbox {
+            let temp = tempfile::tempdir().unwrap();
+            let key = test_key();
+            let parent = test_parent(&key.0).unwrap();
+            let dir = temp.path().join("Local/Programs/Bareed/current");
+            fixture(&dir);
+            fs::write(dir.join("README.md"), b"read me").unwrap();
+            let worker = temp.path().join("worker");
+            fs::create_dir(&worker).unwrap();
+            let plan = Plan {
+                scope: Scope { registry: Some(parent.clone()), ..Scope::isolated() },
+                start_menu: None,
+                profile: temp.path().join("Local/Bareed/Desktop"),
+                packages: None,
+                worker,
+                delete_data: false,
+                say: english,
+                dir,
+            };
+            register(&plan.dir, &plan.scope).unwrap();
+            Sandbox { plan, parent, _key: key, temp }
+        }
+        fn run(&self) -> Result<Done> {
+            run(&self.plan, &AtomicBool::new(false), Some(Duration::from_secs(5)), |_, _| {})
+        }
+        fn gone(&self) -> bool {
+            registry::read(&self.parent, NAME, "UninstallString").is_none() && !self.plan.dir.parent().unwrap().exists()
+        }
+        /// The entry is there and the program it runs is too.
+        fn can_retry(&self) -> bool {
+            let exe = self.plan.dir.join(UNINSTALLER);
+            registry::read(&self.parent, NAME, "UninstallString") == Some(Value::Text(format!("\"{}\"", windows_path(&exe))))
+                && fs::read(exe).is_ok_and(|b| !b.is_empty())
+        }
+        /// Starts the installed uninstaller, as Settings does: a copy of
+        /// cmd.exe that waits on its input.
+        fn start_uninstaller(&self) -> Running {
+            let exe = self.plan.dir.join(UNINSTALLER);
+            fs::copy(system_folder().unwrap().join("cmd.exe"), &exe).unwrap();
+            waiting(std::process::Command::new(exe).arg("/d"))
+        }
+    }
+
+    #[cfg(windows)]
+    fn waiting(command: &mut std::process::Command) -> Running {
+        Running(command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap())
+    }
+
+    /// Opens a file the way a program that shares nothing does.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        assert!(std::process::Command::new(system_folder().unwrap().join("cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([windows_path(link), windows_path(target)])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[cfg(windows)]
+    fn mail(folder: &Path) {
+        fs::create_dir_all(folder.join("mail.rocks")).unwrap();
+        fs::write(folder.join("mail.rocks/1.sst"), b"mail").unwrap();
+        fs::write(folder.join("vault"), b"key").unwrap();
+        fs::write(folder.join("theme.txt"), b"Dark").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_never_runs_a_planted_ping() {
+        let temp = tempfile::tempdir().unwrap();
+        let planted = temp.path().join("planted");
+        fs::create_dir(&planted).unwrap();
+        let ran = temp.path().join("ran.txt");
+        fs::write(planted.join("ping.bat"), format!("@echo x>\"{}\"\r\n", windows_path(&ran))).unwrap();
+        let folders = [temp.path().join("one & two"), temp.path().join("three")];
+        for folder in &folders {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join(UNINSTALLER), b"x").unwrap();
+        }
+        let system = system_folder().unwrap();
+        // A bare name does reach the planted file, so this test can fail.
+        std::process::Command::new(system.join("cmd.exe"))
+            .args(["/d", "/c", "ping"])
+            .current_dir(&planted)
+            .env("PATH", &planted)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        fs::remove_file(&ran).unwrap();
+        let mut command = cleanup(&system, &folders).unwrap();
+        assert_eq!(command.get_current_dir(), Some(system.as_path()));
+        assert!(command.env("PATH", &planted).status().unwrap().success());
+        assert!(!ran.exists(), "the planted ping ran");
+        assert!(!folders[0].exists() && !folders[1].exists());
+        assert!(cleanup(&system, &[temp.path().join("%PATH%")]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finishes_when_the_worker_folder_cannot_take_the_uninstaller() {
+        let mut sandbox = Sandbox::new();
+        sandbox.plan.worker = sandbox.temp.path().join("missing");
+        let running = sandbox.start_uninstaller();
+        let done = sandbox.run().unwrap();
+        assert!(sandbox.gone());
+        let parked = done.parked.unwrap();
+        let folder = parked.parent().unwrap();
+        assert_eq!(folder.parent().unwrap(), sandbox.temp.path().join("Local/Programs"));
+        assert!(folder.file_name().unwrap().to_string_lossy().starts_with(WORKER));
+        drop(running);
+        assert!(cleanup(&system_folder().unwrap(), &[folder.to_owned()]).unwrap().status().unwrap().success());
+        assert!(!folder.exists());
+    }
+
+    /// Runs where the build folder and %TEMP% are on different drives, as on
+    /// CI. The test above covers the rest of the way everywhere.
+    #[cfg(windows)]
+    #[test]
+    fn finishes_when_temp_is_on_another_drive() {
+        let build = env::current_exe().unwrap().parent().unwrap().to_owned();
+        let drive = |p: &Path| p.canonicalize().unwrap().components().next().unwrap().as_os_str().to_ascii_lowercase();
+        if drive(&build) == drive(&env::temp_dir()) {
+            eprintln!("The build folder and %TEMP% share a drive; not run.");
+            return;
+        }
+        let other = tempfile::tempdir_in(build).unwrap();
+        let mut sandbox = Sandbox::new();
+        sandbox.plan.worker = other.path().to_owned();
+        // ERROR_NOT_SAME_DEVICE
+        let probe = sandbox.temp.path().join("probe");
+        fs::write(&probe, b"x").unwrap();
+        assert_eq!(fs::rename(&probe, other.path().join("probe")).unwrap_err().raw_os_error(), Some(17));
+        let running = sandbox.start_uninstaller();
+        let done = sandbox.run().unwrap();
+        assert!(sandbox.gone() && done.parked.unwrap().is_file());
+        drop(running);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_keeps_the_entry_and_its_uninstaller() {
+        // In the order uninstall reaches them.
+        for locked in ["README.md", "Bareed.exe", UNINSTALLER] {
+            let mut sandbox = Sandbox::new();
+            let tick = locked != UNINSTALLER;
+            mail(&sandbox.plan.profile);
+            sandbox.plan.delete_data = tick;
+            let held = hold(&sandbox.plan.dir.join(locked));
+            let error = sandbox.run().unwrap_err().to_string();
+            assert!(error.contains(locked) && error.contains("another program is using it"), "{error}");
+            drop(held);
+            assert!(sandbox.can_retry(), "{locked}");
+            if tick {
+                // Setup still recognizes the install, so it can repair it.
+                managed_version(&sandbox.plan.dir).unwrap();
+            }
+            assert!(sandbox.plan.profile.join("mail.rocks/1.sst").is_file(), "{locked}");
+            let _running = sandbox.start_uninstaller();
+            sandbox.run().unwrap();
+            assert!(sandbox.gone(), "{locked}");
+            assert_eq!(sandbox.plan.profile.exists(), !tick);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_mail_file_keeps_the_entry_too() {
+        let mut sandbox = Sandbox::new();
+        mail(&sandbox.plan.profile);
+        sandbox.plan.delete_data = true;
+        let held = hold(&sandbox.plan.profile.join("mail.rocks/1.sst"));
+        assert!(sandbox.run().is_err());
+        assert!(sandbox.can_retry());
+        drop(held);
+        sandbox.run().unwrap();
+        assert!(sandbox.gone() && !sandbox.temp.path().join("Local/Bareed").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_stays_puts_the_uninstaller_back() {
+        for missing_worker in [false, true] {
+            let mut sandbox = Sandbox::new();
+            if missing_worker {
+                sandbox.plan.worker = sandbox.temp.path().join("missing");
+            }
+            // A program working in the folder keeps Windows from removing it.
+            let mut command = std::process::Command::new(system_folder().unwrap().join("cmd.exe"));
+            let inside = waiting(command.arg("/d").current_dir(&sandbox.plan.dir));
+            assert!(sandbox.run().is_err());
+            assert!(sandbox.can_retry());
+            let programs = sandbox.temp.path().join("Local/Programs");
+            assert_eq!(fs::read_dir(programs).unwrap().count(), 1, "a parking folder was left");
+            drop(inside);
+            sandbox.run().unwrap();
+            assert!(sandbox.gone());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_linked_profile_goes_only_when_it_is_all_bareeds() {
+        // A moved Bareed profile: the link and its data both go.
+        let mut sandbox = Sandbox::new();
+        let moved = sandbox.temp.path().join("moved");
+        mail(&moved);
+        fs::create_dir_all(sandbox.plan.profile.parent().unwrap()).unwrap();
+        junction(&sandbox.plan.profile, &moved);
+        // Without the tick everything stays.
+        sandbox.run().unwrap();
+        assert!(moved.join("mail.rocks/1.sst").is_file() && sandbox.plan.profile.is_symlink());
+        sandbox.plan.delete_data = true;
+        assert!(sandbox.run().unwrap().kept.is_empty());
+        assert!(!moved.exists() && !sandbox.temp.path().join("Local/Bareed").exists());
+
+        // A folder with anything else in it, or with no mailbox, stays whole
+        // and is named. Bareed itself still goes.
+        for stranger in [true, false] {
+            let mut sandbox = Sandbox::new();
+            let shared = sandbox.temp.path().join("shared");
+            if stranger {
+                mail(&shared);
+                fs::write(shared.join("taxes.xlsx"), b"mine").unwrap();
+            } else {
+                fs::create_dir_all(shared.join("Print")).unwrap();
+            }
+            let before = fs::read_dir(&shared).unwrap().count();
+            fs::create_dir_all(sandbox.plan.profile.parent().unwrap()).unwrap();
+            junction(&sandbox.plan.profile, &shared);
+            sandbox.plan.delete_data = true;
+            let done = sandbox.run().unwrap();
+            assert_eq!(done.kept, [shared.canonicalize().unwrap()]);
+            assert!(!shown(&done.kept[0]).starts_with(r"\\?"));
+            assert_eq!(fs::read_dir(&shared).unwrap().count(), before);
+            assert!(sandbox.plan.profile.is_symlink() && sandbox.gone());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_inside_or_above_the_profile_are_never_followed() {
+        let mut sandbox = Sandbox::new();
+        let (outside, deep) = (sandbox.temp.path().join("outside"), sandbox.temp.path().join("deep"));
+        for folder in [&outside, &deep] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("keep.txt"), b"mine").unwrap();
+        }
+        fs::write(outside.join("BareedSetup-x.exe"), b"mine").unwrap();
+        // %LOCALAPPDATA%\Bareed is a link to a folder with other things in it.
+        let root = sandbox.temp.path().join("root");
+        mail(&root.join("Desktop"));
+        fs::write(root.join("keep.txt"), b"mine").unwrap();
+        junction(sandbox.plan.profile.parent().unwrap(), &root);
+        junction(&sandbox.plan.profile.join("updates"), &outside);
+        junction(&sandbox.plan.profile.join("mail.rocks/link"), &deep);
+        sandbox.run().unwrap();
+        assert!(sandbox.plan.profile.join("updates").is_symlink());
+        sandbox.plan.delete_data = true;
+        assert_eq!(sandbox.run().unwrap().kept, [outside.canonicalize().unwrap()]);
+        assert!(!root.join("Desktop").exists());
+        assert!(root.join("keep.txt").is_file() && sandbox.plan.profile.parent().unwrap().is_symlink());
+        assert!(outside.join("keep.txt").is_file() && outside.join("BareedSetup-x.exe").is_file());
+        assert!(deep.join("keep.txt").is_file());
     }
 
     /// A child process this test started, stopped when the test ends.
@@ -774,7 +1358,9 @@ mod tests {
             start_menu: None,
             profile: temp.path().join("profile"),
             packages: None,
+            worker: env::temp_dir(),
             delete_data: false,
+            say: english,
         };
         let error = run(&plan, &AtomicBool::new(false), Some(Duration::from_millis(400)), |_, _| {}).unwrap_err();
         assert_eq!(error.to_string(), "Timed out waiting for Bareed to close.");

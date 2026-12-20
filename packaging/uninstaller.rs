@@ -4,6 +4,7 @@
 //! [--quiet]`. It carries no app payload and no UI toolkit; its window is a
 //! Windows task dialog, in Arabic when Windows is.
 #[cfg(windows)]
+#[allow(dead_code)]
 mod closing;
 #[cfg(windows)]
 #[path = "../src/install_paths.rs"]
@@ -41,6 +42,9 @@ const TEXT: &[&str] = &[
     "Bareed and your mail data were removed.",
     "Some items could not be removed: {0}",
     "Uninstall didn't finish. {0}",
+    "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it.",
+    "Windows could not show the uninstall window ({0}).",
+    "Missing {0} directory",
 ];
 
 /// `text` in Arabic when Windows is, from the app's catalog; `{0}` takes `arg`.
@@ -51,15 +55,61 @@ fn say(arabic: bool, text: &str, arg: &str) -> String {
 }
 
 #[cfg(windows)]
+fn say_arabic(text: &str, arg: &str) -> String {
+    say(true, text, arg)
+}
+
+#[cfg(windows)]
 #[test]
 fn every_string_is_translated() {
-    for text in TEXT {
+    for text in TEXT.iter().chain(uninstall::TEXT) {
         let arabic = say(true, text, "X");
         assert_ne!(arabic, say(false, text, "X"), "{text}");
         assert_eq!(arabic.contains('X'), text.contains("{0}"), "{text}");
     }
     // Errors from closing Bareed reuse setup's translations.
     assert_ne!(say(true, "Timed out waiting for Bareed to close.", ""), "Timed out waiting for Bareed to close.");
+}
+
+/// Errors reach the window as `run` words them: with the Arabic wording, no
+/// English is left but file names.
+#[cfg(windows)]
+#[test]
+fn errors_are_arabic_in_the_arabic_window() {
+    use std::{fs, os::windows::fs::OpenOptionsExt, sync::atomic::AtomicBool, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("Bareed/current");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("1.txt"), b"x").unwrap();
+    let plan = uninstall::Plan {
+        dir: dir.clone(),
+        scope: uninstall::Scope::isolated(),
+        start_menu: None,
+        profile: temp.path().join("profile"),
+        packages: None,
+        worker: temp.path().to_owned(),
+        delete_data: false,
+        say: say_arabic,
+    };
+    let run = |cancel: bool, limit: Option<Duration>| {
+        uninstall::run(&plan, &AtomicBool::new(cancel), limit, |_, _| {}).unwrap_err().to_string()
+    };
+    let limit = Some(Duration::from_millis(100));
+    let english = |text: &str| text.chars().any(|c| c.is_ascii_alphabetic());
+    let held = fs::File::options().read(true).share_mode(0).open(dir.join("1.txt")).unwrap();
+    let error = run(false, limit);
+    let rest = error.replace(&uninstall::shown(&dir.join("1.txt")), "");
+    assert!(rest != error && !english(&rest), "{error}");
+    drop(held);
+    let open = paths::lock(&dir).unwrap();
+    open.lock_shared().unwrap();
+    let error = run(false, limit);
+    assert!(!english(&error), "{error}");
+    // Cancelling is recognized, not shown.
+    assert_eq!(run(true, None), uninstall::CANCELLED);
+    // Windows' own wording keeps its language but loses the English number.
+    let other = plan.explain(Box::new(std::io::Error::from_raw_os_error(17)));
+    assert!(!other.is_empty() && !other.contains("os error"), "{other}");
 }
 
 fn main() {
@@ -80,7 +130,7 @@ mod windows {
     use crate::{paths, say, uninstall, Result};
     use std::{
         env,
-        path::Path,
+        path::{Path, PathBuf},
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc, Mutex,
@@ -94,22 +144,39 @@ mod windows {
     };
 
     pub fn start() -> Result<()> {
-        let dir = paths::destination()?;
+        let quiet = env::args_os().skip(1).any(|a| a == "--quiet");
+        let result = uninstall(quiet);
+        // Nobody reads a windowed program's error output, so without --quiet
+        // show what kept the uninstall window from opening.
+        if let (Err(e), false) = (&result, quiet) {
+            let ar = arabic();
+            let text = wide(&say(ar, "Uninstall didn't finish. {0}", &e.to_string()));
+            let title = wide(&say(ar, "Uninstall Bareed", ""));
+            let style = MB_OK | MB_ICONERROR | if ar { MB_RTLREADING | MB_RIGHT } else { 0 };
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
+        }
+        result
+    }
+
+    fn uninstall(quiet: bool) -> Result<()> {
+        let words: uninstall::Say = if !quiet && arabic() { crate::say_arabic } else { uninstall::english };
+        let dir = paths::destination().map_err(|_| words("Missing {0} directory", "LOCALAPPDATA"))?;
         // Out of any folder uninstall removes.
         let _ = env::set_current_dir(env::temp_dir());
-        if let Some(code) = uninstall::relocate(&dir)? {
+        let mut plan = uninstall::Plan::system(&dir)?;
+        plan.say = words;
+        if let Some(code) = uninstall::relocate(&dir).map_err(|e| plan.explain(e))? {
             std::process::exit(code);
         }
-        let mut plan = uninstall::Plan::system(&dir)?;
-        let result = if env::args_os().skip(1).any(|a| a == "--quiet") {
+        let result = if quiet {
             // Like `--quiet --close`: ask a running Bareed to close, but not
             // forever. Quiet never deletes mail data.
-            uninstall::run(&plan, &AtomicBool::new(false), Some(Duration::from_secs(90)), |_, _| {}).map(|_| ())
+            uninstall::run(&plan, &AtomicBool::new(false), Some(Duration::from_secs(90)), |_, _| {}).map(|d| d.parked)
         } else {
             interactive(&dir, &mut plan)
         };
-        uninstall::leave();
-        result
+        uninstall::leave(result.as_ref().ok().and_then(|p| p.as_deref()));
+        result.map(|_| ())
     }
 
     /// Whether Windows shows its own text in Arabic.
@@ -151,7 +218,7 @@ mod windows {
         }
     }
 
-    fn interactive(dir: &Path, plan: &mut uninstall::Plan) -> Result<()> {
+    fn interactive(dir: &Path, plan: &mut uninstall::Plan) -> Result<Option<PathBuf>> {
         let ar = arabic();
         let dialog = Dialog {
             title: wide(&say(ar, "Uninstall Bareed", "")),
@@ -180,10 +247,10 @@ mod windows {
         let (mut button, mut checked) = (0, 0);
         let hr = unsafe { TaskDialogIndirect(&config, &mut button, std::ptr::null_mut(), &mut checked) };
         if hr < 0 {
-            return Err(format!("Windows could not show the uninstall window (0x{:08X}).", hr as u32).into());
+            return Err(say(ar, "Windows could not show the uninstall window ({0}).", &format!("0x{hr:08X}")).into());
         }
         if button != UNINSTALL {
-            return Ok(());
+            return Ok(None);
         }
         plan.delete_data = checked != 0;
         let progress = Arc::new(Progress {
@@ -202,23 +269,30 @@ mod windows {
         config.lpCallbackData = Arc::as_ptr(&progress) as isize;
         let hr = unsafe { TaskDialogIndirect(&config, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         if hr < 0 {
-            return Err(format!("Windows could not show the uninstall window (0x{:08X}).", hr as u32).into());
+            return Err(say(ar, "Windows could not show the uninstall window ({0}).", &format!("0x{hr:08X}")).into());
         }
         let delete_data = progress.plan.lock().unwrap().delete_data;
-        let result = progress.result.lock().unwrap().take().unwrap_or_else(|| Err("Installation cancelled".into()));
-        let (text, icon) = match result {
-            Err(e) if e == "Installation cancelled" => return Ok(()),
-            Err(e) => (say(ar, "Uninstall didn't finish. {0}", &say(ar, &e, "")), TD_ERROR_ICON),
-            Ok(problems) => {
-                let mut text = if delete_data {
+        let result = progress.result.lock().unwrap().take().unwrap_or_else(|| Err(uninstall::CANCELLED.into()));
+        let (text, icon, parked) = match result {
+            Err(e) if e == uninstall::CANCELLED => return Ok(None),
+            Err(e) => (say(ar, "Uninstall didn't finish. {0}", &e), TD_ERROR_ICON, None),
+            Ok(done) => {
+                let mut text = if !done.kept.is_empty() {
+                    let kept: Vec<_> = done.kept.iter().map(|p| uninstall::shown(p)).collect();
+                    format!(
+                        "{}\n\n{}",
+                        say(ar, "Bareed was removed. Your mail data was left in {0}.", &kept.join("; ")),
+                        say(ar, "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it.", ""),
+                    )
+                } else if delete_data {
                     say(ar, "Bareed and your mail data were removed.", "")
                 } else {
                     say(ar, "Bareed was removed. Your mail data was left in {0}.", &profile)
                 };
-                if !problems.is_empty() {
-                    text = format!("{text}\n\n{}", say(ar, "Some items could not be removed: {0}", &problems.join("; ")));
+                if !done.problems.is_empty() {
+                    text = format!("{text}\n\n{}", say(ar, "Some items could not be removed: {0}", &done.problems.join("; ")));
                 }
-                (text, TD_INFORMATION_ICON)
+                (text, TD_INFORMATION_ICON, done.parked)
             }
         };
         let text = wide(&text);
@@ -227,7 +301,7 @@ mod windows {
         config.Anonymous1.pszMainIcon = icon;
         config.hInstance = std::ptr::null_mut();
         unsafe { TaskDialogIndirect(&config, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
-        Ok(())
+        Ok(parked)
     }
 
     /// A plan that removes nothing, left behind once the real one moves to
@@ -239,7 +313,9 @@ mod windows {
             start_menu: None,
             profile: Default::default(),
             packages: None,
+            worker: Default::default(),
             delete_data: false,
+            say: uninstall::english,
         }
     }
 
@@ -249,7 +325,7 @@ mod windows {
         cancel: AtomicBool,
         can_cancel: AtomicBool,
         done: AtomicBool,
-        result: Mutex<Option<std::result::Result<Vec<String>, String>>>,
+        result: Mutex<Option<std::result::Result<uninstall::Done, String>>>,
     }
 
     unsafe extern "system" fn progress_callback(hwnd: HWND, msg: u32, wparam: WPARAM, _: LPARAM, data: isize) -> i32 {

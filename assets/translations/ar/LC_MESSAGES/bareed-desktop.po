@@ -6390,3 +6390,30 @@ msgstr "تعذّرت إزالة بعض العناصر: {0}"
 
 msgid "Uninstall didn't finish. {0}"
 msgstr "لم يكتمل إلغاء التثبيت. {0}"
+
+msgid "Some files could not be removed: {0}"
+msgstr "تعذّرت إزالة بعض الملفات: {0}"
+
+msgid "another program is using it"
+msgstr "يستخدمه برنامج آخر"
+
+msgid "access was denied"
+msgstr "رُفض الوصول"
+
+msgid "Unable to delete the attachment viewer's container. {0}"
+msgstr "تعذّر حذف الحاوية المعزولة لعارض المرفقات. {0}"
+
+msgid "Windows answered {0}."
+msgstr "كان رد Windows هو {0}."
+
+msgid "Bareed could not be taken off the list of installed apps. {0}"
+msgstr "تعذّرت إزالة بريد من قائمة التطبيقات المثبّتة. {0}"
+
+msgid "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it."
+msgstr "الوصول إلى هذا المجلد يتم عبر رابط، وقد يحتوي المجلد على ملفات أخرى. احذفه بنفسك إذا لم تكن بحاجة إليه."
+
+msgid "Windows could not show the uninstall window ({0})."
+msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({0})."
+
+msgid "Missing {0} directory"
+msgstr "المجلد {0} غير موجود"
