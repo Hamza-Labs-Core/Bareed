@@ -6525,3 +6525,9 @@ msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({
 
 msgid "Missing {0} directory"
 msgstr "المجلد {0} غير موجود"
+
+msgid "An update is ready to download. Choose Check for updates to get it."
+msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه."
+
+msgid "The check stopped unexpectedly. Try again."
+msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
