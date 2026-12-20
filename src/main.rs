@@ -1324,6 +1324,7 @@ fn workers(
                                         let sent = v["sent"].as_i64().unwrap_or(0);
                                         let paused = v["paused"].as_u64().unwrap_or(0);
                                         let skipped = v["skipped"].as_u64().unwrap_or(0);
+                                        let retrying = v["retrying"].as_u64().unwrap_or(0);
                                         let mut line = i18n::tr_n(
                                             "{} message matched.",
                                             "{} messages matched.",
@@ -1349,6 +1350,14 @@ fn workers(
                                                 "{} rule send was skipped.",
                                                 "{} rule sends were skipped.",
                                                 skipped as i64,
+                                            ));
+                                        }
+                                        if retrying > 0 {
+                                            line.push(' ');
+                                            line.push_str(&i18n::tr_n(
+                                                "{} rule send is waiting to retry.",
+                                                "{} rule sends are waiting to retry.",
+                                                retrying as i64,
                                             ));
                                         }
                                         line

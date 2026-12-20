@@ -11524,6 +11524,14 @@ pub fn rule_sync_notice(v: &Value) -> Option<String> {
             skipped as i64,
         ));
     }
+    let retrying = v["ruleSendsRetrying"].as_u64().unwrap_or(0);
+    if retrying > 0 {
+        parts.push(crate::i18n::tr_n(
+            "{} rule send is waiting to retry.",
+            "{} rule sends are waiting to retry.",
+            retrying as i64,
+        ));
+    }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 /// The status line after a sync: complete, and how many messages the change
@@ -30650,11 +30658,15 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(resend_req["body"]["confirmSends"], true);
         assert_eq!(resend_req["body"]["resend"], true);
 
-        // Sync notice reports skipped rule sends.
-        let status = sync_status(&json!({"unplaced": 0, "ruleSendsSkipped": 3}));
+        // Sync notice reports skipped and retrying rule sends.
+        let status = sync_status(&json!({"unplaced": 0, "ruleSendsSkipped": 3, "ruleSendsRetrying": 2}));
         assert!(
             status.contains("3 rule sends were skipped."),
             "sync_status must report skipped sends: {status}"
+        );
+        assert!(
+            status.contains("2 rule sends are waiting to retry."),
+            "sync_status must report retrying sends: {status}"
         );
     }
 }

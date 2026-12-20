@@ -22,7 +22,7 @@ pub const RULE_SENT_RETENTION_SECS: i64 = 90 * 24 * 3600;
 pub const LOOP_HEADERS_VERSION: u64 = 1;
 /// Fields populated by [`apply_loop_headers`] that must be persisted when
 /// caching on-demand policy headers or Proton message bodies.
-pub const LOOP_HEADER_FIELDS: [&str; 9] = [
+pub const LOOP_HEADER_FIELDS: [&str; 11] = [
     "autoSubmitted",
     "precedence",
     "listId",
@@ -31,6 +31,8 @@ pub const LOOP_HEADER_FIELDS: [&str; 9] = [
     "autoResponseSuppress",
     "resentFrom",
     "returnPath",
+    "xLoop",
+    "isReport",
     "loopHeaders",
 ];
 /// Marker header placed on mail automatically sent by Bareed rules so it is
@@ -455,6 +457,17 @@ pub fn header_values(msg: &Value, name: &str) -> Vec<String> {
                 push(v);
             }
         }
+        "x-loop" => {
+            if let Some(v) = msg["xLoop"].as_str() {
+                push(v);
+            } else if let Some(arr) = msg["xLoop"].as_array() {
+                for item in arr {
+                    if let Some(v) = item.as_str() {
+                        push(v);
+                    }
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -468,6 +481,7 @@ pub fn apply_loop_headers<'a>(
     target: &mut Value,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
+    let mut x_loops: Vec<String> = Vec::new();
     for (name, value) in headers {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -484,8 +498,22 @@ pub fn apply_loop_headers<'a>(
             "x-auto-response-suppress" => target["autoResponseSuppress"] = json!(trimmed),
             "resent-from" => target["resentFrom"] = json!(trimmed),
             "return-path" => target["returnPath"] = json!(trimmed),
+            "x-loop" => {
+                if x_loops.len() < 16 && !x_loops.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+                    x_loops.push(trimmed.to_owned());
+                }
+            }
+            "content-type" => {
+                let media = trimmed.split(';').next().unwrap_or("").trim();
+                if media.eq_ignore_ascii_case("multipart/report") {
+                    target["isReport"] = json!(true);
+                }
+            }
             _ => {}
         }
+    }
+    if !x_loops.is_empty() {
+        target["xLoop"] = json!(x_loops);
     }
     target["loopHeaders"] = json!(LOOP_HEADERS_VERSION);
 }
@@ -602,9 +630,63 @@ pub fn is_bulk_or_list_for_reply(msg: &Value) -> bool {
     false
 }
 
+/// True if `msg` is a delivery-status or disposition notification
+/// (`Content-Type: multipart/report`, RFC 6522 / DSN / MDN) that must never be
+/// auto-forwarded, redirected, or auto-replied to.
+pub fn is_report_message(msg: &Value) -> bool {
+    if msg["isReport"] == true {
+        return true;
+    }
+    header_values(msg, "Content-Type").iter().any(|ct| {
+        ct.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("multipart/report")
+    })
+}
+
+/// True if `msg` already carries an `X-Loop:` header matching any address in
+/// `own` or `targets`.
+pub fn has_x_loop(msg: &Value, own: &HashSet<String>, targets: &[String]) -> bool {
+    for val in header_values(msg, "X-Loop") {
+        if let Some(norm) = crate::junk::normalize_address(&val) {
+            if own.contains(&norm) || targets.iter().any(|t| t == &norm) {
+                return true;
+            }
+        }
+        if let Ok(addrs) = crate::provider::mime::recipients(&val) {
+            for (_, addr) in addrs {
+                if let Some(norm) = crate::junk::normalize_address(&addr) {
+                    if own.contains(&norm) || targets.iter().any(|t| t == &norm) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True if `address` is empty, invalid, or a bounce/daemon sender
+/// (`mailer-daemon`, `postmaster`, `bounce*`) that must never be auto-forwarded,
+/// redirected, or auto-replied to (while still permitting `noreply` receipts to
+/// be forwarded).
+pub fn is_bounce_or_daemon_sender(address: &str) -> bool {
+    let Some(norm) = crate::junk::normalize_address(address) else {
+        return true;
+    };
+    let local = norm.split('@').next().unwrap_or("");
+    let base = local.split('+').next().unwrap_or(local);
+    matches!(base, "mailer-daemon" | "postmaster") || local.starts_with("bounce")
+}
+
 /// True if `address` is empty, invalid, or a standard bounce/daemon/noreply/list
 /// sender that should never receive an automatic reply.
 pub fn is_system_or_empty_sender(address: &str) -> bool {
+    if is_bounce_or_daemon_sender(address) {
+        return true;
+    }
     let Some(norm) = crate::junk::normalize_address(address) else {
         return true;
     };
@@ -612,9 +694,7 @@ pub fn is_system_or_empty_sender(address: &str) -> bool {
     let base = local.split('+').next().unwrap_or(local);
     matches!(
         base,
-        "mailer-daemon"
-            | "postmaster"
-            | "auto-reply"
+        "auto-reply"
             | "autoreply"
             | "noreply"
             | "no-reply"
@@ -622,8 +702,7 @@ pub fn is_system_or_empty_sender(address: &str) -> bool {
             | "do-not-reply"
             | "listserv"
             | "majordomo"
-    ) || local.starts_with("bounce")
-        || local.starts_with("owner-")
+    ) || local.starts_with("owner-")
         || local.ends_with("-request")
 }
 
@@ -795,6 +874,12 @@ pub fn check_send_safety(
             if is_auto_forwarded_or_replied(msg) {
                 return Err(SkipReason::AutoSubmitted);
             }
+            if is_null_return_path(msg)
+                || is_report_message(msg)
+                || is_bounce_or_daemon_sender(&from)
+            {
+                return Err(SkipReason::SystemOrEmptySender);
+            }
             let targets = match parse_target_addresses(
                 action["value"].as_str().unwrap_or(""),
                 own_addresses,
@@ -806,6 +891,9 @@ pub fn check_send_safety(
                 return Err(SkipReason::SelfRecipient);
             }
             if !from.is_empty() && targets.iter().any(|t| t == &from) {
+                return Err(SkipReason::SenderIsTarget);
+            }
+            if has_x_loop(msg, &own, &targets) {
                 return Err(SkipReason::SenderIsTarget);
             }
             for resent in header_values(msg, "Resent-From") {
@@ -832,7 +920,7 @@ pub fn check_send_safety(
             if is_bulk_or_list_for_reply(msg) {
                 return Err(SkipReason::MailingListOrBulk);
             }
-            if is_null_return_path(msg) {
+            if is_null_return_path(msg) || is_report_message(msg) {
                 return Err(SkipReason::SystemOrEmptySender);
             }
             let Some(target) = reply_recipient(msg) else {
@@ -843,6 +931,9 @@ pub fn check_send_safety(
             }
             if own.contains(&target) || (!from.is_empty() && own.contains(&from)) {
                 return Err(SkipReason::SelfRecipient);
+            }
+            if has_x_loop(msg, &own, &[]) {
+                return Err(SkipReason::SenderIsTarget);
             }
             if senders.is_blocked(&target) {
                 return Err(SkipReason::BlockedSender);
@@ -1677,5 +1768,93 @@ Bcc: keep-this-body-line@example.test\r\n";
             conversation_key(&json!({"subject": "Re: Fwd: Hello", "from": {"emailAddress": {"address": "a@b.test"}}})),
             "subj:a@b.test\0hello"
         );
+    }
+
+    #[test]
+    fn bounce_with_null_return_path_daemon_sender_report_or_x_loop_is_not_forwarded_or_redirected() {
+        let cfg = account_cfg("imap");
+        let own = vec!["me@example.test".to_owned()];
+        let senders = crate::junk::Senders::default();
+        let since = 1_700_000_000;
+        let ts = DateTime::from_timestamp(since + 60, 0).unwrap().to_rfc3339();
+        let rule = fwd_rule(since, "dest@work.test");
+        let fwd = json!({"type": "forward", "value": "dest@work.test"});
+        let redir = json!({"type": "redirect", "value": "dest@work.test"});
+        let reply = json!({"type": "reply", "value": "t1"});
+
+        // Bounce with Return-Path: <> and NO Auto-Submitted header is neither forwarded nor redirected.
+        let mut bounce = clean_msg(&ts);
+        bounce["subject"] = json!("Undeliverable: Fwd: invoice 42");
+        apply_loop_headers(&mut bounce, [("Return-Path", "<>")]);
+        for act in [&fwd, &redir, &reply] {
+            assert_eq!(
+                check_send_safety(act, &rule, &bounce, &cfg, &senders, &own, false),
+                Err(SkipReason::SystemOrEmptySender),
+                "null Return-Path bounce must be blocked for {act}"
+            );
+        }
+
+        // MAILER-DAEMON / postmaster / bounce* senders are blocked for forward and redirect.
+        for addr in [
+            "MAILER-DAEMON@exchange.test",
+            "postmaster@corp.test",
+            "bounces+123@relay.test",
+        ] {
+            let mut m = clean_msg(&ts);
+            m["from"]["emailAddress"]["address"] = json!(addr);
+            for act in [&fwd, &redir] {
+                assert_eq!(
+                    check_send_safety(act, &rule, &m, &cfg, &senders, &own, false),
+                    Err(SkipReason::SystemOrEmptySender),
+                    "bounce/daemon sender {addr} must be blocked for {act}"
+                );
+            }
+        }
+
+        // Ordinary noreply receipts/invoices are still allowed for forward/redirect (blocked for reply).
+        let mut receipt = clean_msg(&ts);
+        receipt["from"]["emailAddress"]["address"] = json!("no-reply@billing.test");
+        assert_eq!(
+            check_send_safety(&fwd, &rule, &receipt, &cfg, &senders, &own, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_send_safety(&redir, &rule, &receipt, &cfg, &senders, &own, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_send_safety(&reply, &rule, &receipt, &cfg, &senders, &own, false),
+            Err(SkipReason::SystemOrEmptySender)
+        );
+
+        // DSN/MDN (Content-Type: multipart/report) is blocked for forward, redirect, and reply.
+        let mut dsn = clean_msg(&ts);
+        apply_loop_headers(
+            &mut dsn,
+            [("Content-Type", "multipart/report; report-type=delivery-status; boundary=abc")],
+        );
+        assert_eq!(dsn["isReport"], true);
+        for act in [&fwd, &redir, &reply] {
+            assert_eq!(
+                check_send_safety(act, &rule, &dsn, &cfg, &senders, &own, false),
+                Err(SkipReason::SystemOrEmptySender),
+                "multipart/report must be blocked for {act}"
+            );
+        }
+
+        // X-Loop carrying our own address is recorded by apply_loop_headers and blocks all sends.
+        let mut looped = clean_msg(&ts);
+        apply_loop_headers(
+            &mut looped,
+            [("X-Loop", "other@relay.test"), ("X-Loop", "<me@example.test>")],
+        );
+        assert_eq!(looped["xLoop"], json!(["other@relay.test", "<me@example.test>"]));
+        for act in [&fwd, &redir, &reply] {
+            assert_eq!(
+                check_send_safety(act, &rule, &looped, &cfg, &senders, &own, false),
+                Err(SkipReason::SenderIsTarget),
+                "X-Loop for own address must block {act}"
+            );
+        }
     }
 }

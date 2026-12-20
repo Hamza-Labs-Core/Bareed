@@ -524,16 +524,10 @@ fn apply_proton_headers(m: &Value, patch: &mut Value) {
             "exchangeScl",
             "pathHints",
             "policyEvidenceVersion",
-            "autoSubmitted",
-            "precedence",
-            "listId",
-            "listIdValue",
-            "bareedAuto",
-            "autoResponseSuppress",
-            "resentFrom",
-            "returnPath",
-            "loopHeaders",
-        ] {
+        ]
+        .into_iter()
+        .chain(crate::rules::LOOP_HEADER_FIELDS)
+        {
             obj.remove(field);
         }
     }

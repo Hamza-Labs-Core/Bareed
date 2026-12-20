@@ -219,10 +219,7 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
     let notice = if d["ruleSend"] == true {
         if let Some(error) = result["error"].as_str() {
             if result["certificate"] == true {
-                crate::i18n::tr1(
-                    "Automatic rule send stopped: server certificate problem. Check Drafts and your account settings. {}",
-                    &error,
-                )
+                error.to_owned()
             } else if result["permanent"] == true
                 && d["ruleAction"] == "redirect"
                 && d["rawMime"].is_string()
@@ -236,10 +233,7 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
                     jobs::RedirectFallbackOutcome::Failed(fb) => {
                         let err = val(&fb, "/error");
                         if fb["certificate"] == true {
-                            crate::i18n::tr1(
-                                "Automatic rule send stopped: server certificate problem. Check Drafts and your account settings. {}",
-                                &err,
-                            )
+                            err
                         } else if fb["permanent"] == true {
                             crate::i18n::tr1("Automatic rule send rejected. Check Drafts. {}", &err)
                         } else if fb["retry"] == true {
@@ -266,10 +260,7 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
         }
     } else if let Some(error) = result["error"].as_str() {
         if result["certificate"] == true {
-            crate::i18n::tr1(
-                "Scheduled delivery stopped: server certificate problem. Check Drafts and your account settings. {}",
-                &error,
-            )
+            error.to_owned()
         } else if result["permanent"] == true {
             crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
         } else if result["retry"] == true {

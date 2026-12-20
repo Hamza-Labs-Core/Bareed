@@ -2740,6 +2740,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         "ruleSends": rule_sends.sent,
         "rulesPaused": rule_sends.paused,
         "ruleSendsSkipped": rule_sends.skipped,
+        "ruleSendsRetrying": rule_sends.retrying,
     }))
 }
 
@@ -4047,6 +4048,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "queued": report.queued,
                 "paused": report.paused,
                 "skipped": report.skipped,
+                "retrying": report.retrying,
             }));
         }
         "folder" => {
@@ -5267,6 +5269,28 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             } else {
                 "failed"
             };
+            let error_text = if result["certificate"] == true {
+                let server = {
+                    let smtp = val(&config, "/smtpHost");
+                    if !smtp.trim().is_empty() {
+                        smtp
+                    } else if config["provider"] == "outlook" {
+                        "graph.microsoft.com".to_owned()
+                    } else if config["provider"] == "proton-native" {
+                        "mail.proton.me".to_owned()
+                    } else {
+                        val(&config, "/imapHost")
+                    }
+                };
+                let detail = val(&result, "/error");
+                if !server.trim().is_empty() {
+                    crate::i18n::tr2("Check the server certificate for {}. {}", &server, &detail)
+                } else {
+                    crate::i18n::tr1("Check the server certificate. {}", &detail)
+                }
+            } else {
+                val(&result, "/error")
+            };
             let settlement = if local {
                 let to_list = crate::provider::mime::graph_recipients(&val(&draft, "/to"))
                     .unwrap_or_else(|_| json!([]));
@@ -5298,7 +5322,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 sent
             } else {
-                json!({"now":now.timestamp(),"error":result["error"]})
+                json!({"now":now.timestamp(),"error":error_text})
             };
             s.finish_send(account, &id, status, settlement)?;
             if status == "ok" {
@@ -5317,7 +5341,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             if status != "ok" {
                 return Ok(json!({
-                    "error": result["error"],
+                    "error": error_text,
                     "draftId": id,
                     "revision": revision,
                     "retry": status == "retry",
@@ -5341,6 +5365,7 @@ pub(crate) struct RuleSendReport {
     pub paused: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub retrying: usize,
 }
 
 pub(crate) enum RedirectFallbackOutcome {
@@ -5961,7 +5986,15 @@ pub(crate) fn execute_rule_sends(
                             paused_in_msg.insert(rule_id);
                             rules_dirty = true;
                         }
-                        Ok(RedirectFallbackOutcome::Failed(_)) | Err(_) => {
+                        Ok(RedirectFallbackOutcome::Failed(fb)) => {
+                            report.failed += 1;
+                            if fb["retry"] == true {
+                                report.retrying += 1;
+                            } else {
+                                report.skipped += 1;
+                            }
+                        }
+                        Err(_) => {
                             report.failed += 1;
                             report.skipped += 1;
                         }
@@ -5976,7 +6009,9 @@ pub(crate) fn execute_rule_sends(
                         "rule send did not complete immediately; left in outbox/drafts"
                     );
                     report.failed += 1;
-                    if res["permanent"] == true {
+                    if res["retry"] == true {
+                        report.retrying += 1;
+                    } else if res["permanent"] == true {
                         report.skipped += 1;
                     }
                 }
@@ -7080,8 +7115,8 @@ Contract terms.\r\n";
         let notice = Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(120)).unwrap();
         let text = val(&notice, "/notice");
         assert!(
-            text.contains("server certificate problem"),
-            "certificate failure must surface a visible action-needed notice: {text}"
+            text.contains("Check the server certificate for 127.0.0.1"),
+            "certificate failure must name the server in a visible notice: {text}"
         );
         assert!(
             !text.contains("will retry") && !text.contains("delayed"),
@@ -7093,7 +7128,7 @@ Contract terms.\r\n";
         );
         let saved_draft = s.record("imap-bad-tls", "drafts", &draft_id).unwrap();
         assert!(
-            val(&saved_draft, "/deliveryNote").contains("certificate"),
+            val(&saved_draft, "/deliveryNote").contains("Check the server certificate for 127.0.0.1"),
             "draft in Drafts must record the certificate error: {saved_draft}"
         );
         assert_eq!(
@@ -7101,6 +7136,45 @@ Contract terms.\r\n";
             0,
             "certificate error must not trigger attachment fallback or submit mail"
         );
+
+        // Applies to ordinary (non-rule) scheduled outbox sends too, and the user can retry once fixed.
+        let mut normal = json!({
+            "to": "alice@work.test",
+            "subject": "Quarterly update",
+            "body": "Hello",
+            "sendAt": t0.timestamp() + 180,
+        });
+        let stored_normal = s.store_item("imap-bad-tls", "drafts", normal.clone(), false).unwrap();
+        let normal_id = val(&stored_normal, "/id");
+        let normal_notice = Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(240)).unwrap();
+        let normal_text = val(&normal_notice, "/notice");
+        assert!(
+            normal_text.contains("Check the server certificate for 127.0.0.1"),
+            "ordinary outbox send must also stop with server certificate notice: {normal_text}"
+        );
+        assert!(
+            !normal_text.contains("will retry") && !normal_text.contains("delayed"),
+            "ordinary outbox send must not retry silently on bad cert: {normal_text}"
+        );
+        assert!(s.due("imap-bad-tls", "outbox", i64::MAX).unwrap().is_empty());
+        let failed_normal = s.record("imap-bad-tls", "drafts", &normal_id).unwrap();
+        assert!(val(&failed_normal, "/deliveryNote").contains("Check the server certificate for 127.0.0.1"));
+
+        // Once the certificate is trusted/fixed, retrying the draft succeeds.
+        let mut fixed_cfg = s.config("imap-bad-tls").unwrap();
+        fixed_cfg["certificate"] = json!(cert.pem);
+        fixed_cfg["testPinnedTls"] = json!(true);
+        s.save_config("imap-bad-tls", &fixed_cfg).unwrap();
+        normal = s.record("imap-bad-tls", "drafts", &normal_id).unwrap();
+        let retry_res = run_at(
+            &s,
+            "imap-bad-tls",
+            json!({"op": "send", "body": normal}),
+            t0 + chrono::Duration::seconds(300),
+        )
+        .unwrap();
+        assert_eq!(retry_res["ok"], true, "retrying draft after fixing cert must succeed: {retry_res}");
+        assert_eq!(smtp_state.lock().unwrap().submissions, 1);
     }
 }
 
