@@ -18,6 +18,12 @@ name = "bareed-setup"
 path = "packaging/installer.rs"
 required-features = ["installer"]
 
+# The small uninstaller setup ships in the app's folder (packaging/uninstaller.rs).
+[[bin]]
+name = "bareed-uninstall"
+path = "packaging/uninstaller.rs"
+required-features = ["installer"]
+
 [dependencies]
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 arboard = { version = "3.7", default-features = false }

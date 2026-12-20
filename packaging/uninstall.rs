@@ -1,13 +1,13 @@
 //! Removing Bareed the way Windows apps uninstall. Setup lists Bareed under
 //! HKCU's Uninstall key, so Settings > Apps and Programs and Features show
-//! it, and keeps a copy of itself beside the app for them to run with
-//! `--uninstall`. Uninstalling removes the program, its shortcuts, the
+//! it, and the app's folder carries a small uninstaller, BareedUninstall.exe,
+//! for them to run. Uninstalling removes the program, its shortcuts, the
 //! update downloads, the attachment viewer's app container and the entry.
 //! The mail profile stays unless the user asks for it to go.
 //!
 //! Bareed registers no autostart entry and no file or protocol (mailto:)
 //! association, so there are none to take back.
-use crate::{install, paths::*, Result, VERSION};
+use crate::{closing, paths::*, Result, VERSION};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -19,8 +19,11 @@ use std::{
 pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 /// Bareed's own subkey under it.
 pub const NAME: &str = "Bareed";
-/// The copy of setup kept in the install folder, run by Settings > Apps.
-pub const SETUP: &str = "BareedSetup.exe";
+/// The uninstaller in the app's folder, run by Settings > Apps.
+pub const UNINSTALLER: &str = "BareedUninstall.exe";
+/// Points tests, xtask and the update e2e script at a throwaway HKCU key
+/// (`Software\BareedTest-...`), and keeps them off the real app container.
+pub const TEST_ROOT: &str = "BAREED_TEST_REGISTRY_ROOT";
 /// The attachment viewer's app container profile.
 pub const CONTAINER: &str = "hamzalabs.bareed.attachmentviewer";
 /// Where a copy of setup runs from while it removes the one it started as.
@@ -43,7 +46,7 @@ fn windows_path(path: &Path) -> String {
 pub fn entry(dir: &Path, size: u32) -> Vec<(&'static str, Value)> {
     use Value::*;
     let base = dir.parent().unwrap();
-    let setup = windows_path(&base.join(SETUP));
+    let uninstaller = windows_path(&dir.join(UNINSTALLER));
     vec![
         ("DisplayName", Text("Bareed".into())),
         ("DisplayVersion", Text(VERSION.into())),
@@ -51,8 +54,8 @@ pub fn entry(dir: &Path, size: u32) -> Vec<(&'static str, Value)> {
         ("DisplayIcon", Text(format!("{},0", windows_path(&executable(dir))))),
         ("InstallLocation", Text(windows_path(base))),
         ("EstimatedSize", Number(size)),
-        ("UninstallString", Text(format!("\"{setup}\" --uninstall"))),
-        ("QuietUninstallString", Text(format!("\"{setup}\" --uninstall --quiet"))),
+        ("UninstallString", Text(format!("\"{uninstaller}\""))),
+        ("QuietUninstallString", Text(format!("\"{uninstaller}\" --quiet"))),
         ("URLInfoAbout", Text("https://bareed.hamzalabs.dev/".into())),
         ("NoModify", Number(1)),
         ("NoRepair", Number(1)),
@@ -67,16 +70,14 @@ fn bytes(path: &Path) -> u64 {
     fs::read_dir(path).map_or(0, |entries| entries.flatten().map(|e| bytes(&e.path())).sum())
 }
 
-/// The app and the kept setup, in KiB, as EstimatedSize wants it.
+/// The app folder, uninstaller included, in KiB, as EstimatedSize wants it.
 pub fn size(dir: &Path) -> u32 {
-    let total = bytes(dir) + bytes(&dir.parent().unwrap().join(SETUP));
-    total.div_ceil(1024).min(u32::MAX as u64) as u32
+    bytes(dir).div_ceil(1024).min(u32::MAX as u64) as u32
 }
 
-/// What setup may change outside the install folder. A test install, run
-/// with LOCALAPPDATA pointed at a throwaway folder, must not list itself in
-/// the real Settings > Apps or delete the real attachment viewer container,
-/// so those only happen when LOCALAPPDATA is the account's own.
+/// What setup and the uninstaller may change outside the install folder.
+/// With BAREED_TEST_REGISTRY_ROOT set, a test install lists itself under that
+/// throwaway key and leaves the real app container and desktop alone.
 pub struct Scope {
     /// Parent of the Uninstall entry, under HKCU.
     pub registry: Option<String>,
@@ -93,18 +94,25 @@ impl Scope {
 
     #[cfg(windows)]
     pub fn system() -> Scope {
-        use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData};
-        let own = |path: Option<PathBuf>| path.and_then(|p| p.canonicalize().ok());
-        let local = own(base("LOCALAPPDATA").ok());
-        if local.is_none() || local != own(known(&FOLDERID_LocalAppData)) {
-            return Scope::isolated();
-        }
-        Scope {
-            registry: Some(UNINSTALL_KEY.into()),
-            container: true,
-            desktop: known(&FOLDERID_Desktop),
+        use windows_sys::Win32::UI::Shell::FOLDERID_Desktop;
+        match env::var(TEST_ROOT) {
+            Ok(root) => Scope { registry: test_parent(&root), ..Scope::isolated() },
+            Err(_) => Scope {
+                registry: Some(UNINSTALL_KEY.into()),
+                container: true,
+                desktop: known(&FOLDERID_Desktop),
+            },
         }
     }
+}
+
+/// The Uninstall key under a test root. Anything but a BareedTest key is
+/// refused, so a stray value can never point setup at real settings.
+pub fn test_parent(root: &str) -> Option<String> {
+    let root = root.strip_prefix(r"HKCU\").unwrap_or(root).trim_end_matches('\\');
+    let name = root.strip_prefix(r"Software\BareedTest-")?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| format!(r"{root}\Uninstall"))
 }
 
 #[cfg(windows)]
@@ -123,44 +131,29 @@ fn known(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
     }
 }
 
-/// Keeps a copy of the running setup in the install folder, for Settings >
-/// Apps to uninstall with, and lists Bareed there. Install and update both
-/// end here.
+/// Lists Bareed in Settings > Apps. Install and update both end here, so
+/// the version and size stay current.
 #[cfg(windows)]
 pub fn register(dir: &Path, scope: &Scope) -> Result<()> {
-    keep_setup(dir.parent().unwrap())?;
     if let Some(parent) = &scope.registry {
         registry::write(parent, NAME, &entry(dir, size(dir)))?;
     }
     Ok(())
 }
 
-#[cfg(windows)]
-fn keep_setup(base: &Path) -> Result<()> {
-    let exe = env::current_exe()?;
-    let kept = base.join(SETUP);
-    if kept.canonicalize().is_ok_and(|k| exe.canonicalize().is_ok_and(|e| e == k)) {
-        return Ok(());
-    }
-    let mut copy = tempfile::Builder::new().prefix(".bareed-setup-").tempfile_in(base)?;
-    io::copy(&mut fs::File::open(&exe)?, copy.as_file_mut())?;
-    copy.persist(kept)?;
-    Ok(())
-}
-
 /// The program files in the install folder's parent `base`: the app, its
-/// backup, unfinished stages, the kept setup, setup's own notes and the
+/// backup, unfinished stages, setup's own notes and the
 /// Python providers 0.4 and earlier installed. Not the install lock, which
 /// goes last, and nothing setup did not put there.
 pub fn program_files(base: &Path) -> Vec<PathBuf> {
-    let fixed = ["current", ".bareed-previous", SETUP, ".bareed-quit", ".bareed-update-failed", ".bareed-recover", "providers"];
+    let fixed = ["current", ".bareed-previous", ".bareed-quit", ".bareed-update-failed", ".bareed-recover", "providers"];
     let Ok(entries) = fs::read_dir(base) else { return Vec::new() };
     let mut found: Vec<_> = entries
         .flatten()
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            fixed.contains(&name.as_ref()) || name.starts_with(".bareed-stage-") || name.starts_with(".bareed-setup-")
+            fixed.contains(&name.as_ref()) || name.starts_with(".bareed-stage-")
         })
         .map(|entry| entry.path())
         .collect();
@@ -235,10 +228,6 @@ fn opens(link: &Path, target: &Path) -> bool {
     narrow.contains(&wanted) || String::from_utf16_lossy(&units).to_lowercase().contains(&wanted)
 }
 
-fn busy(e: &io::Error) -> bool {
-    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
-}
-
 fn remove(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -246,7 +235,7 @@ fn remove(path: &Path) -> io::Result<()> {
     };
     // remove_dir_all takes a junction away without following it.
     let step = || if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    match install::settle(path, false, &mut |_, _, _| false, step) {
+    match closing::settle(path, false, &mut |_, _, _| false, step) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
@@ -265,7 +254,7 @@ pub fn run(
     let dir = &plan.dir;
     let base = dir.parent().unwrap();
     let mut problems = Vec::new();
-    let lock = if base.is_dir() { Some(install::close(dir, cancel, true, limit, &mut notify)?) } else { None };
+    let lock = if base.is_dir() { Some(closing::close(dir, cancel, true, limit, &mut notify)?) } else { None };
     notify("Removing Bareed...", false);
     for link in plan.shortcuts() {
         if let Err(e) = remove(&link) {
@@ -279,18 +268,18 @@ pub fn run(
     }
     let _ = fs::remove_dir(plan.profile.join("updates"));
     let mut left = Vec::new();
+    // The uninstaller Settings started waits for the copy this is, so its
+    // image is still in use: move it out before the folder goes.
+    let running = dir.join(UNINSTALLER);
+    if let Err(e) = match fs::remove_file(&running) {
+        Err(e) if closing::busy(&e) => park(&running),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    } {
+        left.push(format!("{} ({e})", running.display()));
+    }
     for path in program_files(base) {
-        let result = if path.file_name().is_some_and(|n| n == SETUP) {
-            match fs::remove_file(&path) {
-                // The kept setup is running: it started the copy this is.
-                Err(e) if busy(&e) => park(&path),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            }
-        } else {
-            remove(&path)
-        };
-        if let Err(e) = result {
+        if let Err(e) = remove(&path) {
             left.push(format!("{} ({e})", path.display()));
         }
     }
@@ -348,7 +337,7 @@ fn park(path: &Path) -> io::Result<()> {
         .and_then(|exe| exe.parent().map(Path::to_owned))
         .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORKER)))
         .unwrap_or_else(env::temp_dir);
-    let parked = folder.join(format!("BareedSetup-{}.exe", uuid::Uuid::new_v4().simple()));
+    let parked = folder.join(format!("BareedUninstall-{}.exe", uuid::Uuid::new_v4().simple()));
     match fs::rename(path, &parked) {
         Ok(()) => {
             delete_at_restart(&parked);
@@ -378,7 +367,7 @@ fn delete_at_restart(path: &Path) -> bool {
 }
 
 /// A running program cannot delete its own image. When started from the
-/// setup kept in the install folder, run a copy from %TEMP% instead and wait
+/// install folder, as Settings > Apps does, run a copy from %TEMP% and wait
 /// for it, so whoever started uninstall sees how it ended. Returns the
 /// copy's exit code, or None when this process should uninstall itself.
 #[cfg(windows)]
@@ -392,7 +381,7 @@ pub fn relocate(dir: &Path) -> Result<Option<i32>> {
         return Ok(None);
     }
     let folder = tempfile::Builder::new().prefix(WORKER).tempdir()?.keep();
-    let copy = folder.join(SETUP);
+    let copy = folder.join(UNINSTALLER);
     fs::copy(&exe, &copy)?;
     let status = std::process::Command::new(&copy)
         .args(env::args_os().skip(1))
@@ -537,6 +526,7 @@ mod tests {
         fs::create_dir_all(executable(dir).parent().unwrap()).unwrap();
         fs::write(executable(dir), vec![7u8; 3000]).unwrap();
         fs::write(dir.join(".bareed-version"), VERSION).unwrap();
+        fs::write(dir.join(UNINSTALLER), vec![1u8; 5000]).unwrap();
     }
 
     #[test]
@@ -551,20 +541,28 @@ mod tests {
         assert_eq!(get("DisplayIcon"), text(r"C:\Users\someone\AppData\Local\Programs\Bareed\current\Bareed.exe,0"));
         assert_eq!(get("InstallLocation"), text(r"C:\Users\someone\AppData\Local\Programs\Bareed"));
         assert_eq!(get("EstimatedSize"), Value::Number(2048));
-        assert_eq!(get("UninstallString"), text(r#""C:\Users\someone\AppData\Local\Programs\Bareed\BareedSetup.exe" --uninstall"#));
-        assert_eq!(get("QuietUninstallString"), text(r#""C:\Users\someone\AppData\Local\Programs\Bareed\BareedSetup.exe" --uninstall --quiet"#));
+        assert_eq!(get("UninstallString"), text(r#""C:\Users\someone\AppData\Local\Programs\Bareed\current\BareedUninstall.exe""#));
+        assert_eq!(get("QuietUninstallString"), text(r#""C:\Users\someone\AppData\Local\Programs\Bareed\current\BareedUninstall.exe" --quiet"#));
         assert_eq!(get("NoModify"), Value::Number(1));
         assert_eq!(get("NoRepair"), Value::Number(1));
     }
 
     #[test]
-    fn size_counts_the_app_and_the_kept_setup_in_kib() {
+    fn size_counts_the_app_folder_in_kib() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("current");
         fixture(&dir);
-        fs::write(temp.path().join(SETUP), vec![0u8; 5000]).unwrap();
         let total = 3000 + VERSION.len() as u64 + 5000;
         assert_eq!(size(&dir) as u64, total.div_ceil(1024));
+    }
+
+    #[test]
+    fn only_a_bareed_test_key_can_stand_in_for_the_registry() {
+        assert_eq!(test_parent(r"HKCU\Software\BareedTest-1f2e").as_deref(), Some(r"Software\BareedTest-1f2e\Uninstall"));
+        assert_eq!(test_parent(r"Software\BareedTest-ab-12\").as_deref(), Some(r"Software\BareedTest-ab-12\Uninstall"));
+        for wrong in ["", r"Software\Microsoft\Windows\CurrentVersion", r"Software\BareedTest-", r"Software\BareedTest-x\..\Microsoft", r"HKLM\Software\BareedTest-1"] {
+            assert_eq!(test_parent(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -574,7 +572,7 @@ mod tests {
         for dir in ["current", ".bareed-previous", ".bareed-stage-aB3dE9", "providers"] {
             fixture(&base.join(dir));
         }
-        for file in [SETUP, ".bareed-quit", ".bareed-update-failed", ".bareed-setup-x1Y2z3", ".bareed-install.lock", "notes.txt"] {
+        for file in [".bareed-quit", ".bareed-update-failed", ".bareed-install.lock", "notes.txt"] {
             fs::write(base.join(file), b"x").unwrap();
         }
         fs::create_dir(base.join("Other")).unwrap();
@@ -583,8 +581,7 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, [
-            ".bareed-previous", ".bareed-quit", ".bareed-setup-x1Y2z3", ".bareed-stage-aB3dE9",
-            ".bareed-update-failed", SETUP, "current", "providers",
+            ".bareed-previous", ".bareed-quit", ".bareed-stage-aB3dE9", ".bareed-update-failed", "current", "providers",
         ]);
     }
 
@@ -659,7 +656,7 @@ mod tests {
     #[test]
     fn registry_entry_round_trips_and_deletes() {
         let key = test_key();
-        let parent = format!(r"{}\Uninstall", key.0);
+        let parent = test_parent(&key.0).unwrap();
         let dir = Path::new(r"C:\Users\someone\AppData\Local\Programs\Bareed\current");
         registry::write(&parent, NAME, &entry(dir, 4096)).unwrap();
         for (name, value) in entry(dir, 4096) {
@@ -674,7 +671,7 @@ mod tests {
     #[test]
     fn uninstalls_a_temporary_install_and_keeps_the_mail() {
         let key = test_key();
-        let parent = format!(r"{}\Uninstall", key.0);
+        let parent = test_parent(&key.0).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("Local/Programs/Bareed");
         let dir = base.join("current");
@@ -697,11 +694,27 @@ mod tests {
         let packages = temp.path().join("Local/Packages");
         fs::create_dir_all(packages.join(CONTAINER).join("AC")).unwrap();
         fs::create_dir_all(packages.join("someone.else")).unwrap();
-        // Registered as install and update do, with the setup kept beside.
-        keep_setup(&base).unwrap();
+        // Registered as install and update do.
         let scope = Scope { registry: Some(parent.clone()), container: false, desktop: Some(desktop.clone()) };
-        registry::write(&parent, NAME, &entry(&dir, size(&dir))).unwrap();
-        assert!(base.join(SETUP).is_file());
+        register(&dir, &scope).unwrap();
+        assert_eq!(registry::read(&parent, NAME, "EstimatedSize"), Some(Value::Number(size(&dir))));
+        // The uninstaller Settings started is still running from the app
+        // folder: here a copy of cmd.exe that waits on its input.
+        fs::copy(env::var_os("ComSpec").unwrap(), dir.join(UNINSTALLER)).unwrap();
+        let _running = Running(
+            std::process::Command::new(dir.join(UNINSTALLER))
+                .arg("/d")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let parked = || -> Vec<PathBuf> {
+            fs::read_dir(env::temp_dir()).unwrap().flatten().map(|e| e.path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("BareedUninstall-") && p.is_file())
+                .collect()
+        };
+        let before = parked();
         let mut plan = Plan {
             dir: dir.clone(),
             scope,
@@ -721,6 +734,11 @@ mod tests {
         assert_eq!(fs::read(profile.join("updates/release")).unwrap(), b"watermark");
         assert!(!packages.join(CONTAINER).exists() && packages.join("someone.else").exists());
         assert_eq!(registry::read(&parent, NAME, "DisplayName"), None);
+        // Its image moved out of the way, to go when it exits.
+        let moved: Vec<_> = parked().into_iter().filter(|p| !before.contains(p)).collect();
+        assert_eq!(moved.len(), 1);
+        drop(_running);
+        fs::remove_file(&moved[0]).unwrap();
 
         // Asked to, a second uninstall also takes the mail; nothing else is
         // left to remove and that is no failure.
@@ -729,6 +747,17 @@ mod tests {
         run(&plan, &AtomicBool::new(false), Some(Duration::from_secs(5)), |_, _| {}).unwrap();
         assert!(!temp.path().join("Local/Bareed").exists());
         assert!(desktop.join("Bareed.lnk").exists());
+    }
+
+    /// A child process this test started, stopped when the test ends.
+    #[cfg(windows)]
+    struct Running(std::process::Child);
+    #[cfg(windows)]
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[cfg(windows)]

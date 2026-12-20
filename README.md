@@ -16,7 +16,7 @@ Installed copies check the Bareed website for a signed preview release at startu
 
 ### Uninstall
 
-On Windows, uninstall Bareed from **Settings → Apps → Installed apps** or from **Programs and Features**, like any other app. Setup keeps a copy of itself beside the app for this, and the window it opens closes Bareed if it is running. Uninstalling removes the program, its Start menu shortcut, downloaded updates and the attachment viewer's sandbox, and keeps your mail profile (`%LOCALAPPDATA%\Bareed\Desktop`) unless you tick **Also delete my mail data**. For unattended removal run `"%LOCALAPPDATA%\Programs\Bareed\BareedSetup.exe" --uninstall --quiet`, which never deletes mail data.
+On Windows, uninstall Bareed from **Settings → Apps → Installed apps** or from **Programs and Features**, like any other app. Settings runs the small uninstaller in the app's folder, which closes Bareed if it is running. Uninstalling removes the program, its Start menu shortcut, downloaded updates and the attachment viewer's sandbox, and keeps your mail profile (`%LOCALAPPDATA%\Bareed\Desktop`) unless you tick **Also delete my mail data**. For unattended removal run `"%LOCALAPPDATA%\Programs\Bareed\current\BareedUninstall.exe" --quiet`, which never deletes mail data.
 
 On macOS, quit Bareed and drag **Bareed** from the Applications folder in your home folder to the Trash. On Linux, quit Bareed and delete `~/.local/opt/Bareed` and `~/.local/share/applications/dev.hamzalabs.bareed.desktop`. Your mail profile stays on your computer until you delete it.
 

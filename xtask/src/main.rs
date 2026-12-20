@@ -24,6 +24,9 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const TARGETS: [&str; 3] = ["windows-x64", "macos-arm64", "linux-x64"];
 const MAX_SETUP: u64 = 100 * 1024 * 1024;
+/// The uninstaller in the app's folder is small like other Windows apps'
+/// (no payload, no UI toolkit): fail the build if it ever grows past this.
+const MAX_UNINSTALLER: u64 = 3 * 1024 * 1024;
 const REPO: &str = "https://github.com/Hamza-Labs-Core/Bareed";
 /// Feed for Bareed 0.5.3 and later, signed in CI with packaging/release.pub's key.
 const FEED: &str = "website/release.json";
@@ -245,10 +248,24 @@ fn setup(target: &str, test: bool) -> Result {
     let version = version()?;
     let dist = Path::new("dist");
     let folder = dist.join(format!("Bareed-{version}-{target}"));
+    let flags = ["--release", "--locked", "--features", "installer"];
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     if target == "windows-x64" {
         package(target)?;
         // Sign the app before the setup embeds it, so the installed copy is signed too.
         authenticode(&folder.join("Bareed.exe"))?;
+        // The small uninstaller Settings > Apps runs ships in the app's folder.
+        let mut build = cmd(&cargo, &["build"]);
+        build.args(flags).args(["--bin", "bareed-uninstall"]);
+        status(build)?;
+        let uninstaller = folder.join("BareedUninstall.exe");
+        copy("target/release/bareed-uninstall.exe", &uninstaller)?;
+        let size = fs::metadata(&uninstaller)?.len();
+        println!("BareedUninstall.exe: {size} bytes, limit {MAX_UNINSTALLER}");
+        if size > MAX_UNINSTALLER {
+            return Err(format!("BareedUninstall.exe is {size} bytes, over the {MAX_UNINSTALLER} byte limit").into());
+        }
+        authenticode(&uninstaller)?;
     }
     let payload = dist.join(format!("{target}.tgz"));
     {
@@ -258,6 +275,7 @@ fn setup(target: &str, test: bool) -> Result {
             "windows-x64" => {
                 for name in [
                     "Bareed.exe",
+                    "BareedUninstall.exe",
                     ".bareed-version",
                     "README.md",
                     "OFL-NotoSansArabic.txt",
@@ -275,7 +293,6 @@ fn setup(target: &str, test: bool) -> Result {
     }
     let payload = fs::canonicalize(&payload)?;
     let flags = ["--release", "--locked", "--features", "installer", "--bin", "bareed-setup"];
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = cmd(&cargo, &["build"]);
     build.args(flags).env("BAREED_PAYLOAD", &payload);
     status(build)?;
@@ -313,6 +330,11 @@ fn setup(target: &str, test: bool) -> Result {
         let mut t = cmd(&cargo, &["test"]);
         t.args(flags).env("BAREED_PAYLOAD", &payload);
         status(t)?;
+        if target == "windows-x64" {
+            let mut t = cmd(&cargo, &["test"]);
+            t.args(["--release", "--locked", "--features", "installer", "--bin", "bareed-uninstall"]);
+            status(t)?;
+        }
     }
     println!("{}", out.display());
     Ok(())
@@ -324,6 +346,12 @@ fn test_setup(target: &str) -> Result {
     let setup = fs::canonicalize(format!("dist/BareedSetup-{version}-{target}{}", exe(target)))?;
     let home = tempfile::tempdir()?;
     let h = home.path();
+    // Every setup and uninstaller run below lists itself under this
+    // throwaway key instead of the real Settings > Apps.
+    let key = TestKey(format!(r"Software\BareedTest-{}", std::process::id()));
+    if target == "windows-x64" {
+        env::set_var("BAREED_TEST_REGISTRY_ROOT", format!(r"HKCU\{}", key.0));
+    }
     for _ in 0..2 {
         let mut c = Command::new(&setup);
         c.arg("--quiet");
@@ -363,7 +391,7 @@ fn test_setup(target: &str) -> Result {
     }
     if target == "windows-x64" {
         close_running_for_update(&setup, h, &app)?;
-        uninstall_windows(h)?;
+        uninstall_windows(h, &key)?;
     }
     #[cfg(unix)]
     {
@@ -643,26 +671,56 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     Ok(())
 }
 
-/// Uninstall as Settings > Apps does, through the setup kept in the install
-/// folder, and check it removes the program and keeps the mail profile. The
-/// throwaway home keeps setup off the real registry and app container.
-fn uninstall_windows(h: &Path) -> Result {
+/// A throwaway HKCU key, deleted when test-setup ends however it ends.
+struct TestKey(String);
+impl Drop for TestKey {
+    fn drop(&mut self) {
+        if cfg!(windows) {
+            let _ = Command::new("reg").args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        }
+    }
+}
+
+/// One value of the test install's Settings > Apps entry, as `reg` prints it.
+fn listed(key: &TestKey, name: &str) -> Option<String> {
+    let out = Command::new("reg")
+        .args(["query", &format!(r"HKCU\{}\Uninstall\Bareed", key.0), "/v", name])
+        .output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    out.status.success().then(|| text.lines().find(|l| l.trim_start().starts_with(name))
+        .and_then(|l| l.split("    ").filter(|p| !p.is_empty()).last()).unwrap_or_default().trim().to_owned())
+}
+
+/// Uninstall as Settings > Apps does, through the uninstaller in the app's
+/// folder, and check it removes the program and its entry and keeps the
+/// mail profile. The throwaway home and key keep it off the real ones.
+fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     let base = h.join("Local/Programs/Bareed");
-    let kept = base.join("BareedSetup.exe");
-    if !kept.is_file() {
-        return Err("Setup did not keep a copy of itself for uninstall".into());
+    let uninstaller = base.join("current/BareedUninstall.exe");
+    let size = fs::metadata(&uninstaller).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || size > MAX_UNINSTALLER {
+        return Err(format!("Setup installed an uninstaller of {size} bytes").into());
+    }
+    let command = listed(key, "QuietUninstallString").ok_or("Setup did not list Bareed in Settings > Apps")?;
+    let expected = format!("\"{}\" --quiet", uninstaller.display().to_string().replace('/', "\\"));
+    if !command.eq_ignore_ascii_case(&expected) {
+        return Err(format!("Settings > Apps would run {command}, not {expected}").into());
     }
     let profile = h.join("Local/Bareed/Desktop");
     fs::create_dir_all(profile.join("updates"))?;
     fs::write(profile.join("keep-me"), b"mail")?;
     fs::write(profile.join("updates/BareedSetup-test.exe"), b"staged")?;
-    let mut c = Command::new(&kept);
-    c.args(["--uninstall", "--quiet"])
+    let mut c = Command::new(&uninstaller);
+    c.arg("--quiet")
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     status(c)?;
     if base.exists() {
         return Err(format!("Uninstall left {}", base.display()).into());
+    }
+    if listed(key, "DisplayName").is_some() {
+        return Err("Uninstall left Bareed in Settings > Apps".into());
     }
     if h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk").exists() {
         return Err("Uninstall left the Start menu shortcut".into());
@@ -673,7 +731,7 @@ fn uninstall_windows(h: &Path) -> Result {
     if fs::read(profile.join("keep-me")).ok().as_deref() != Some(&b"mail"[..]) {
         return Err("Uninstall touched the mail profile".into());
     }
-    println!("setup uninstalled Bareed and kept the mail profile");
+    println!("BareedUninstall.exe ({size} bytes) removed Bareed and kept the mail profile");
     Ok(())
 }
 
