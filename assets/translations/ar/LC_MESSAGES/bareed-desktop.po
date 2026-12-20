@@ -6666,3 +6666,51 @@ msgstr[2] "حُفظت القاعدة ونُفّذت على رسالتين."
 msgstr[3] "حُفظت القاعدة ونُفّذت على {} رسائل."
 msgstr[4] "حُفظت القاعدة ونُفّذت على {} رسالة."
 msgstr[5] "حُفظت القاعدة ونُفّذت على {} رسالة."
+
+msgid "Any folder"
+msgstr "أي مجلد"
+
+msgid "{} (folder not found)"
+msgstr "{} (المجلد غير موجود)"
+
+msgid "Matches any of its conditions"
+msgstr "تكفي مطابقة أي شرط من شروطها"
+
+msgid "This rule also has settings this form doesn't show. They stay when you save: {}"
+msgstr "لهذه القاعدة إعدادات أخرى لا يعرضها هذا النموذج، وستبقى كما هي عند الحفظ: {}"
+
+msgid "Wait until the matching messages are counted."
+msgstr "انتظر حتى ينتهي عدّ الرسائل المطابقة."
+
+msgid "This rule changed. Open Sweep again."
+msgstr "تغيّرت هذه القاعدة. افتح التنظيف من جديد."
+
+msgid "A Sweep rule already exists ({}) for another folder: {}."
+msgstr "توجد قاعدة تنظيف بالفعل ({}) لمجلد آخر: {}."
+
+msgid "Couldn't confirm that the server rule is on, so no messages were moved. Check it in Rules."
+msgstr "تعذّر التأكد من أن القاعدة تعمل على الخادم، لذلك لم تُنقل أي رسالة. تحقق منها في القواعد."
+
+msgid "The rule was saved on the server, but it isn't on, so no messages were moved. Turn it on in Rules."
+msgstr "حُفظت القاعدة على الخادم لكنها غير مفعّلة، لذلك لم تُنقل أي رسالة. فعّلها من القواعد."
+
+msgid "The server rule is on, but the messages here weren't moved: {}"
+msgstr "القاعدة مفعّلة على الخادم، لكن لم تُنقل الرسائل الموجودة هنا: {}"
+
+msgid "Action undone. The rule on the server was removed too."
+msgstr "تم التراجع عن الإجراء، وأُزيلت القاعدة من الخادم أيضًا."
+
+msgid "The messages are back, but the rule on the server stays on. Delete it in Rules."
+msgstr "عادت الرسائل إلى مكانها، لكن القاعدة ما زالت تعمل على الخادم. احذفها من القواعد."
+
+msgid "The rule on the server stays on. You can delete it in Rules."
+msgstr "ما زالت القاعدة تعمل على الخادم. يمكنك حذفها من القواعد."
+
+msgid "Running this rule on {0} will send {1} message (forward, redirect, or reply)."
+msgid_plural "Running this rule on {0} will send {1} messages (forward, redirect, or reply)."
+msgstr[0] "لن يرسل تشغيل هذه القاعدة على {0} أي رسالة."
+msgstr[1] "سيرسل تشغيل هذه القاعدة على {0} رسالة واحدة (إعادة توجيه أو تحويل أو رد)."
+msgstr[2] "سيرسل تشغيل هذه القاعدة على {0} رسالتين (إعادة توجيه أو تحويل أو رد)."
+msgstr[3] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسائل (إعادة توجيه أو تحويل أو رد)."
+msgstr[4] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
+msgstr[5] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."

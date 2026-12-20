@@ -50,16 +50,12 @@ impl Store {
     }
 }
 
-/// Parsed local sweep plan used by `sweep`, `preview_sweep`, and `run_sweeps`.
+/// A Sweep as the dialog asks for it, checked against the folders.
 struct SweepPlan {
-    source_folders: Vec<String>,
     folder_scope: String,
-    destination: String,
     actions: Vec<Value>,
     sender: String,
     match_domain: bool,
-    keep_latest: Option<usize>,
-    older_than_days: Option<u64>,
     rule_name: String,
     conditions: Vec<Value>,
 }
@@ -82,6 +78,12 @@ fn is_archive_all_folder(config: &Value, folder_id: &str) -> bool {
             .any(|f| f["id"] == folder_id && f["role"] == "all")
 }
 
+/// Whether mail can be moved to `folder`: a folder of its own, or Gmail's All
+/// Mail, where archiving puts it.
+fn move_target(config: &Value, folder: &str) -> bool {
+    physical_id(config, folder) || is_archive_all_folder(config, folder)
+}
+
 fn move_action_for(config: &Value, destination: &str) -> Value {
     let mut action = json!({"type": "move", "value": destination});
     if is_archive_all_folder(config, destination) {
@@ -90,24 +92,7 @@ fn move_action_for(config: &Value, destination: &str) -> Value {
     action
 }
 
-fn all_physical_sweep_folders(config: &Value, exclude_dest: &str) -> Vec<String> {
-    config["folders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|f| {
-            let role = val(f, "/role");
-            let id = val(f, "/id");
-            !id.is_empty()
-                && id != exclude_dest
-                && physical_folder(&role, f["virtual"] == true)
-                && !matches!(role.as_str(), "sent" | "drafts")
-        })
-        .map(|f| val(f, "/id"))
-        .collect()
-}
-
-fn resolve_sweep_plan(config: &Value, spec: &Value, automatic: bool) -> Result<Option<SweepPlan>> {
+fn resolve_sweep_plan(config: &Value, spec: &Value) -> Result<SweepPlan> {
     let folder_scope = val(spec, "/folder").trim().to_owned();
     let match_domain = spec["matchDomain"] == true;
     let raw_sender = val(spec, "/sender").trim().to_lowercase();
@@ -147,23 +132,9 @@ fn resolve_sweep_plan(config: &Value, spec: &Value, automatic: bool) -> Result<O
     if sender.is_empty() || folder_scope.is_empty() || destination.is_empty() || destination == folder_scope {
         return Err(crate::i18n::tr("Choose a sender and a different destination.").into());
     }
-    if !physical_id(config, &destination) {
-        if automatic {
-            return Ok(None);
-        }
+    if !move_target(config, &destination) || (folder_scope != "*" && !physical_id(config, &folder_scope)) {
         return Err(crate::i18n::tr("Sweep folder no longer exists.").into());
     }
-    let source_folders = if folder_scope == "*" {
-        all_physical_sweep_folders(config, &destination)
-    } else {
-        if !physical_id(config, &folder_scope) {
-            if automatic {
-                return Ok(None);
-            }
-            return Err(crate::i18n::tr("Sweep folder no longer exists.").into());
-        }
-        vec![folder_scope.clone()]
-    };
 
     let (keep_latest, older_than_days, scope_label) = if let Some(n) = spec["keepLatest"]
         .as_u64()
@@ -218,140 +189,406 @@ fn resolve_sweep_plan(config: &Value, spec: &Value, automatic: bool) -> Result<O
         sender.clone()
     };
     let rule_name = format!("Sweep: {display_target} ({scope_label})");
-    Ok(Some(SweepPlan {
-        source_folders,
+    Ok(SweepPlan {
         folder_scope,
-        destination,
         actions,
         sender,
         match_domain,
-        keep_latest,
-        older_than_days,
         rule_name,
         conditions,
-    }))
+    })
 }
 
-fn address_matches_sweep(addr: &str, sender: &str, match_domain: bool) -> bool {
-    if match_domain {
-        crate::rules::address_matches_domain(addr, sender)
-    } else {
-        addr.trim().to_lowercase() == sender
-    }
+/// The rule a Sweep makes, or `old` with the Sweep's sender, folder, how much
+/// to keep and where the mail goes. Everything else `old` has stays: its name,
+/// exceptions, other conditions and actions, order, and "stop".
+fn sweep_rule(plan: &SweepPlan, old: Option<&Value>, now: i64) -> Value {
+    let mut rule = match old {
+        Some(old) => {
+            let (conditions, actions) = crate::rules::sweep_extras(old);
+            let mut rule = crate::rules::migrate_sweep_rule(old);
+            rule["conditions"] = json!(plan.conditions.iter().cloned().chain(conditions).collect::<Vec<_>>());
+            rule["actions"] = json!(actions.into_iter().chain(plan.actions.iter().cloned()).collect::<Vec<_>>());
+            if crate::rules::rule_folder_scope(old) != plan.folder_scope {
+                // Subfolders of another folder were never asked for.
+                if let Some(fields) = rule.as_object_mut() {
+                    fields.remove("includeSubfolders");
+                }
+            }
+            if val(old, "/name").trim().is_empty() || val(old, "/name").starts_with("Sweep:") {
+                rule["name"] = json!(plan.rule_name);
+            }
+            rule
+        }
+        None => json!({
+            "id": latest_id(),
+            "name": plan.rule_name,
+            "stop": false,
+            "exceptions": [],
+            "conditions": plan.conditions,
+            "actions": plan.actions,
+        }),
+    };
+    rule["enabled"] = json!(true);
+    rule["sweepRule"] = json!(true);
+    rule["sweepSender"] = json!(plan.sender);
+    rule["folder"] = json!(plan.folder_scope);
+    // One sender only, so nothing is widened by asking for all conditions.
+    rule["mode"] = json!("all");
+    rule["activeSince"] = json!(now / 1_000_000);
+    rule
 }
 
-/// Removes the newest `keep_n` entries from `eligible` (sorted by `(date, id)`).
-fn retain_non_kept<T>(eligible: &mut Vec<(Option<i64>, String, T)>, keep_n: usize) {
-    if keep_n == 0 || eligible.is_empty() {
-        return;
+/// Where and on what a rule goes over mail that is already there.
+#[derive(Default)]
+pub(crate) struct Pick<'a> {
+    pub folders: Vec<String>,
+    /// `"read"` or `"unread"`.
+    pub read: Option<&'a str>,
+    /// Only these messages: the ones a preview counted.
+    pub only: Option<std::collections::HashSet<String>>,
+    /// Set when Bareed runs the rule by itself: the rules before it, any of
+    /// which may have stopped it, and no message a second time.
+    pub earlier: Option<&'a [Value]>,
+}
+
+/// A message a rule acts on.
+pub(crate) struct Found {
+    pub id: String,
+    date: Option<i64>,
+    label: String,
+}
+
+/// What a rule does here besides sending.
+struct Acts {
+    actions: Vec<Value>,
+    destination: String,
+    sends: bool,
+    senders: crate::junk::Senders,
+    junk: String,
+}
+
+/// What the caller did in the transaction, before the mail is changed.
+enum Before {
+    /// Change nothing.
+    Skip,
+    Go,
+    /// Something was written, so save even when no mail changes.
+    Wrote,
+}
+
+impl Acts {
+    /// The actions for `msg`: a trusted sender's mail never goes to Junk.
+    fn on(&self, msg: &Value) -> Vec<Value> {
+        let mut actions = self.actions.clone();
+        crate::junk::spare_safe(&mut actions, msg, &self.senders, &self.junk);
+        actions
     }
-    if eligible.len() <= keep_n {
-        eligible.clear();
-        return;
-    }
-    // Sort ascending by (date, id); keep the largest `keep_n` entries at the end.
-    eligible.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let move_count = eligible.len().saturating_sub(keep_n);
-    eligible.truncate(move_count);
 }
 
 impl Store {
-    fn sweep_candidates_for_folders(
-        &self,
-        account: &str,
-        folders: &[String],
-        sender: &str,
-        match_domain: bool,
-    ) -> Result<Vec<String>> {
-        let snapshot = self.db.snapshot();
-        let mut candidates = Vec::new();
-        for folder in folders {
-            let mut bounds = ReadOptions::default();
-            let prefix = key(&["list", account, folder]);
-            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
-                let (_, ptr) = hit?;
-                let Some(bytes) = snapshot.get(ptr)? else { continue };
-                let brief = self.unpack(&bytes)?;
-                let addr = val(&brief, "/address");
-                if !address_matches_sweep(&addr, sender, match_domain) {
-                    continue;
+    fn acts(&self, account: &str, config: &Value, rule: &Value) -> Result<Acts> {
+        let all = rule["actions"].as_array().cloned().unwrap_or_default();
+        let sends = all.iter().any(crate::rules::is_send_action);
+        let actions: Vec<Value> = all
+            .into_iter()
+            .filter(|a| !crate::rules::is_send_action(a))
+            .map(|mut a| {
+                if a["type"] == "move" && is_archive_all_folder(config, &val(&a, "/value")) {
+                    a["archiveAll"] = json!(true);
                 }
-                candidates.push(val(&brief, "/id"));
-            }
-        }
-        Self::sort_mail_ids_by_key(account, &mut candidates);
-        candidates.dedup();
-        Ok(candidates)
+                a
+            })
+            .collect();
+        let destination = crate::rules::move_destination(rule).unwrap_or("").to_owned();
+        Ok(Acts {
+            actions,
+            destination,
+            sends,
+            senders: self.junk_senders(account)?,
+            junk: self.junk_folder(account)?.unwrap_or_default(),
+        })
     }
 
-    /// Dry-run preview for the Sweep dialog: returns how many messages would be
-    /// affected right now, plus any existing local Sweep rule for the same
-    /// sender (or domain) so the UI can offer to update it instead of making a
-    /// duplicate.
-    pub fn preview_sweep(&self, account: &str, spec: &Value, now: i64) -> Result<Value> {
-        let config = self.config(account)?;
-        let Some(plan) = resolve_sweep_plan(&config, spec, false)? else {
-            return Ok(json!({"count": 0}));
+    /// The folders `rule` goes over: `folder`, or its own. Every folder means
+    /// the inbox alone when the mail is archived to Gmail's All Mail: in any
+    /// other folder there it would lose that label.
+    pub(crate) fn rule_folders(config: &Value, rule: &Value, folder: Option<&str>, subfolders: Option<bool>) -> Vec<String> {
+        let scope = folder.map(str::to_owned).unwrap_or_else(|| crate::rules::rule_folder_scope(rule));
+        let destination = crate::rules::move_destination(rule).unwrap_or("");
+        let (scope, subfolders) = if scope == "*" && is_archive_all_folder(config, destination) {
+            ("", false)
+        } else {
+            (scope.as_str(), subfolders.unwrap_or(rule["includeSubfolders"] == true))
         };
-        let candidates = self.sweep_candidates_for_folders(
-            account,
-            &plan.source_folders,
-            &plan.sender,
-            plan.match_domain,
-        )?;
-        let snapshot = self.db.snapshot();
-        let mut eligible: Vec<(Option<i64>, String, ())> = Vec::new();
-        for id in &candidates {
-            let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", id))? else {
-                continue;
-            };
-            let msg = self.unpack(&bytes)?;
-            let msg_folder = val(&msg, "/folder");
-            if !plan.source_folders.iter().any(|f| f == &msg_folder)
-                || msg_folder == plan.destination
-                || msg["pendingPurge"].is_string()
-                || msg["pendingPurge"] == true
-                || msg["wakeAt"].is_number()
-                || !address_matches_sweep(
-                    &val(&msg, "/from/emailAddress/address"),
-                    &plan.sender,
-                    plan.match_domain,
-                )
-            {
-                continue;
+        let mut folders = crate::rules::scope_folders(config, scope, subfolders);
+        folders.retain(|f| f != destination);
+        folders
+    }
+
+    /// Makes the sender entries of mail stored before Bareed kept them. Runs
+    /// once for each account, the first time a Sweep needs them.
+    fn index_senders(&self, account: &str) -> Result<()> {
+        let ready = key(&["from-ready", account]);
+        if self.db.get(&ready)?.is_some() {
+            return Ok(());
+        }
+        let mut ids: Vec<String> = self
+            .rows(key(&["brief", account]))
+            .map(|row| Ok(split_key(&row?.0).last().map(|id| String::from_utf8_lossy(id).into_owned()).unwrap_or_default()))
+            .collect::<Result<_>>()?;
+        Self::sort_mail_ids_by_key(account, &mut ids);
+        for batch in ids.chunks(200) {
+            self.retrying(|| {
+                let tx = self.tx();
+                for id in batch {
+                    // Held so the message can't move between the read and the write.
+                    if tx.get_for_update(Self::record_key(account, "Mail", id), true)?.is_none() {
+                        continue;
+                    }
+                    let summary = key(&["brief", account, id]);
+                    let Some(bytes) = tx.get(&summary)? else { continue };
+                    let brief = self.unpack(&bytes)?;
+                    for k in self.sender_keys(account, &val(&brief, "/folder"), &val(&brief, "/address"), id) {
+                        tx.put(k, &summary)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), false)?.is_some() {
+                tx.put(&ready, b"1")?;
+                tx.commit()?;
             }
-            let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
-                .ok()
-                .map(|t| t.timestamp_micros());
-            if let Some(days) = plan.older_than_days {
-                let cutoff = now.saturating_sub((days as i64).saturating_mul(86_400_000_000));
-                if !date.is_some_and(|d| d < cutoff) {
-                    continue;
+            Ok(())
+        })
+    }
+
+    /// The messages in `folders` that `rule` might match, read from the index:
+    /// one sender's alone when the rule names one.
+    fn rule_candidates(&self, account: &str, rule: &Value, folders: &[String]) -> Result<Vec<String>> {
+        let tag = match crate::rules::only_sender(rule) {
+            Some((sender, domain)) => {
+                self.index_senders(account)?;
+                Some(self.sender_tag(&sender, domain))
+            }
+            None => None,
+        };
+        let snapshot = self.db.snapshot();
+        let mut ids = Vec::new();
+        for folder in folders {
+            let prefix = match &tag {
+                Some(tag) => key(&["from", account, tag, folder]),
+                None => key(&["list", account, folder]),
+            };
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+                if let Some(id) = split_key(&hit?.0).last() {
+                    ids.push(String::from_utf8_lossy(id).into_owned());
                 }
             }
-            eligible.push((date, id.clone(), ()));
         }
-        if let Some(keep_n) = plan.keep_latest {
-            retain_non_kept(&mut eligible, keep_n);
+        Self::sort_mail_ids_by_key(account, &mut ids);
+        Ok(ids)
+    }
+
+    /// Whether `rule` acts on `msg` as it is now, before keeping the latest.
+    fn rule_fits(config: &Value, rule: &Value, acts: &Acts, pick: &Pick, id: &str, msg: &Value, now: i64) -> bool {
+        let folder = val(msg, "/folder");
+        pick.only.as_ref().is_none_or(|ids| ids.contains(id))
+            && pick.folders.contains(&folder)
+            && folder != acts.destination
+            && !msg["pendingPurge"].is_string()
+            && msg["pendingPurge"] != true
+            && !msg["wakeAt"].is_number()
+            && match pick.read {
+                Some("read") => msg["isRead"] == true,
+                Some("unread") => msg["isRead"] != true,
+                _ => true,
+            }
+            && crate::rules::meets_conditions(rule, msg, now)
+            && (acts.sends || acts.actions.is_empty() || !acts.on(msg).is_empty())
+            && pick.earlier.is_none_or(|earlier| {
+                !crate::rules::already_ran(rule, msg) && !crate::rules::stopped_before(config, earlier, rule, msg, now)
+            })
+    }
+
+    /// The messages `rule` acts on now, and the latest ones it keeps. Every
+    /// preview, Sweep, "run now" and automatic pass asks here, so what is
+    /// counted is what is changed.
+    fn rule_picks(&self, account: &str, config: &Value, rule: &Value, acts: &Acts, pick: &Pick, now: i64) -> Result<(Vec<Found>, Vec<String>)> {
+        // Which ones are the latest is asked of all the mail, not only of
+        // what a preview counted.
+        let every = Pick { folders: pick.folders.clone(), read: pick.read, only: None, earlier: pick.earlier };
+        let ids = self.rule_candidates(account, rule, &pick.folders)?;
+        let keep = crate::rules::keep_latest_count(rule);
+        let snapshot = self.db.snapshot();
+        let mut found = Vec::new();
+        for id in ids {
+            let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", &id))? else { continue };
+            let msg = self.unpack(&bytes)?;
+            if !Self::rule_fits(config, rule, acts, &every, &id, &msg, now) {
+                continue;
+            }
+            let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime")).ok().map(|t| t.timestamp_micros());
+            if keep.is_some() && date.is_none() {
+                // It can't be told from the latest, so it stays.
+                continue;
+            }
+            let (subject, from) = (val(&msg, "/subject"), val(&msg, "/from/emailAddress/address"));
+            let label = match (subject.trim().is_empty(), from.trim().is_empty()) {
+                (true, _) => from,
+                (_, true) => subject,
+                _ => format!("{subject} — {from}"),
+            };
+            found.push(Found { id, date, label });
         }
-        let existing = self.rules(account)?;
-        let dup = crate::rules::find_existing_sweep_rule(
-            &existing,
-            &plan.sender,
-            plan.match_domain,
-        );
-        let mut out = json!({"count": eligible.len()});
-        if let Some(existing_rule) = dup {
-            out["existingRuleId"] = existing_rule["id"].clone();
-            out["existingRuleName"] = json!(display_rule_name(existing_rule));
+        found.sort_by(|a, b| (b.date, &b.id).cmp(&(a.date, &a.id)));
+        let kept = keep.map_or(vec![], |n| found.drain(..n.min(found.len())).map(|f| f.id).collect());
+        if let Some(only) = &pick.only {
+            found.retain(|f| only.contains(&f.id));
+        }
+        Ok((found, kept))
+    }
+
+    /// Applies `rule` to the mail it picks, in one transaction. Only that mail
+    /// and the latest it keeps are locked, and each is checked again once it
+    /// is. `before` runs after the locks and before any mail is changed.
+    fn apply_rule(
+        &self,
+        account: &str,
+        config: &Value,
+        rule: &Value,
+        pick: &Pick,
+        now: i64,
+        mut before: impl FnMut(&Tx) -> Result<Before>,
+    ) -> Result<(Vec<UndoEdit>, usize)> {
+        let acts = self.acts(account, config, rule)?;
+        let remembers = crate::rules::needs_sweep_pass(rule);
+        self.retrying(|| {
+            let (found, kept) = if acts.actions.is_empty() {
+                Default::default()
+            } else {
+                self.rule_picks(account, config, rule, &acts, pick, now)?
+            };
+            let tx = self.tx();
+            let mut locks: Vec<(String, bool)> =
+                found.into_iter().map(|f| (f.id, true)).chain(kept.into_iter().map(|id| (id, false))).collect();
+            Self::sort_by_mail_key(account, &mut locks, |l| l.0.as_str());
+            let every = Pick { folders: pick.folders.clone(), read: pick.read, only: None, earlier: pick.earlier };
+            let mut picked = Vec::new();
+            for (id, act) in locks {
+                let msg = tx
+                    .get_for_update(Self::record_key(account, "Mail", &id), true)?
+                    .map(|b| self.unpack(&b))
+                    .transpose()?;
+                let fits = msg.as_ref().is_some_and(|m| Self::rule_fits(config, rule, &acts, &every, &id, m, now));
+                match msg {
+                    Some(msg) if fits && act => picked.push((id, msg)),
+                    _ if fits || act => {}
+                    // A message kept as one of the latest has gone, so
+                    // another takes its place: choose again.
+                    _ => return Err(Box::new(RemoteChanged)),
+                }
+            }
+            let wrote = match before(&tx)? {
+                Before::Skip => return Ok((vec![], 0)),
+                Before::Go => false,
+                Before::Wrote => true,
+            };
+            let mut ctx = WriteBatchCtx::default();
+            let mut edits = vec![];
+            let mut count = 0usize;
+            let mut dirty = false;
+            for (id, old) in picked {
+                let mut msg = old.clone();
+                for action in &acts.on(&old) {
+                    let step = msg.clone();
+                    self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
+                    edits.extend(UndoEdit::capture(&id, action, &step, &msg));
+                }
+                count += usize::from(msg != old);
+                if remembers {
+                    crate::rules::mark_ran(rule, &mut msg);
+                }
+                if msg != old {
+                    self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
+                    dirty = true;
+                }
+            }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            if dirty || wrote {
+                self.commit(tx)?;
+            }
+            Ok((edits, count))
+        })
+    }
+
+    /// The rule a Sweep `spec` runs, and the stored one it updates.
+    fn swept_rule(&self, account: &str, plan: &SweepPlan, spec: &Value, now: i64) -> Result<(Value, Option<Value>)> {
+        let old = match spec["updateRuleId"].as_str().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) if spec["always"] == true => self.record_if_present(account, "Rules", id)?,
+            _ => None,
+        };
+        Ok((sweep_rule(plan, old.as_ref(), now), old))
+    }
+
+    /// Dry-run preview for the Sweep dialog: how many messages would be
+    /// affected right now and which (`ids`), plus any existing local Sweep rule
+    /// for the same sender (or domain) so the UI can offer to update it instead
+    /// of making a duplicate.
+    pub fn preview_sweep(&self, account: &str, spec: &Value, now: i64) -> Result<Value> {
+        let config = self.config(account)?;
+        let plan = resolve_sweep_plan(&config, spec)?;
+        let (rule, _) = self.swept_rule(account, &plan, spec, now)?;
+        let pick = Pick { folders: Self::rule_folders(&config, &rule, None, None), ..Default::default() };
+        let acts = self.acts(account, &config, &rule)?;
+        let (found, _) = self.rule_picks(account, &config, &rule, &acts, &pick, now)?;
+        let mut out = json!({"count": found.len(), "ids": found.iter().map(|f| &f.id).collect::<Vec<_>>()});
+        let rules = self.rules(account)?;
+        if let Some(existing) = crate::rules::find_existing_sweep_rule(&rules, &plan.sender, plan.match_domain, &plan.folder_scope) {
+            let (conditions, actions) = crate::rules::sweep_extras(existing);
+            out["existingRuleId"] = existing["id"].clone();
+            out["existingRuleName"] = json!(display_rule_name(existing));
+            out["existingRuleFolder"] = json!(crate::rules::rule_folder_scope(existing));
+            // Updating it is the obvious choice only when the dialog shows
+            // all there is to it.
+            out["existingRuleSame"] = json!(crate::rules::rule_folder_scope(existing) == plan.folder_scope
+                && conditions.is_empty()
+                && actions.is_empty()
+                && existing["exceptions"].as_array().is_none_or(|e| e.is_empty())
+                && existing["includeSubfolders"] != true
+                && existing["stop"] != true);
         }
         Ok(out)
     }
 
+    /// The messages one rule acts on when run by hand. `folder` and
+    /// `subfolders` replace the rule's own.
+    pub(crate) fn rule_matches(
+        &self,
+        account: &str,
+        rule: &Value,
+        folder: Option<&str>,
+        subfolders: Option<bool>,
+        read: Option<&str>,
+        only: Option<std::collections::HashSet<String>>,
+        now: i64,
+    ) -> Result<Vec<Found>> {
+        let config = self.config(account)?;
+        let rule = crate::rules::migrate_sweep_rule(rule);
+        let pick = Pick { folders: Self::rule_folders(&config, &rule, folder, subfolders), read, only, earlier: None };
+        let acts = self.acts(account, &config, &rule)?;
+        Ok(self.rule_picks(account, &config, &rule, &acts, &pick, now)?.0)
+    }
+
     /// Dry-run preview for any local rule (used by the local rule editor's
-    /// "Test rule" preview and the "Run rule now" dialog).
-    /// Returns `{"count": usize, "matches": [String, ...]}` (up to 10 recent matching titles).
+    /// "Test rule" preview and the "Run rule now" dialog): the count, every
+    /// message (`ids`), and up to 10 recent titles (`matches`).
     pub fn preview_local_rule_details(
         &self,
         account: &str,
@@ -361,101 +598,18 @@ impl Store {
         read_filter: Option<&str>,
         now: i64,
     ) -> Result<Value> {
-        let config = self.config(account)?;
-        let normalized = crate::rules::migrate_sweep_rule(rule);
-        let dest = normalized["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|a| a["type"] == "move")
-            .and_then(|a| a["value"].as_str())
-            .unwrap_or("");
-        let folder_scope = folder_override
-            .map(str::to_owned)
-            .unwrap_or_else(|| crate::rules::rule_folder_scope(&normalized));
-        let include_sub = include_subfolders_override
-            .unwrap_or_else(|| normalized["includeSubfolders"] == true);
-        let mut folders = if folder_scope == "*" {
-            all_physical_sweep_folders(&config, dest)
-        } else if folder_scope.is_empty() {
-            if let Some(inbox) = folder_by_role(&config, "inbox") {
-                crate::rules::resolve_folder_with_subfolders(&config, &inbox, include_sub)
-            } else {
-                all_physical_sweep_folders(&config, dest)
-            }
-        } else {
-            crate::rules::resolve_folder_with_subfolders(&config, &folder_scope, include_sub)
-        };
-        if !dest.is_empty() {
-            folders.retain(|f| f != dest);
-        }
-        if folders.is_empty() {
-            return Ok(json!({"count": 0, "matches": []}));
-        }
-        let snapshot = self.db.snapshot();
-        let mut ids = Vec::new();
-        for folder in &folders {
-            let mut bounds = ReadOptions::default();
-            let prefix = key(&["list", account, folder]);
-            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
-                let (_, ptr) = hit?;
-                let Some(bytes) = snapshot.get(ptr)? else { continue };
-                let brief = self.unpack(&bytes)?;
-                ids.push(val(&brief, "/id"));
-            }
-        }
-        Self::sort_mail_ids_by_key(account, &mut ids);
-        ids.dedup();
-        let mut eligible: Vec<(Option<i64>, String, String)> = Vec::new();
-        for id in &ids {
-            let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", id))? else {
-                continue;
-            };
-            let msg = self.unpack(&bytes)?;
-            let msg_folder = val(&msg, "/folder");
-            if !folders.iter().any(|f| f == &msg_folder)
-                || (!dest.is_empty() && msg_folder == dest)
-                || msg["pendingPurge"].is_string()
-                || msg["pendingPurge"] == true
-                || msg["wakeAt"].is_number()
-            {
-                continue;
-            }
-            match read_filter {
-                Some("read") if msg["isRead"] != true => continue,
-                Some("unread") if msg["isRead"] == true => continue,
-                _ => {}
-            }
-            if !crate::rules::matches_rule_for_sweep(&normalized, &msg, now) {
-                continue;
-            }
-            let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
-                .ok()
-                .map(|t| t.timestamp_micros());
-            let subj = val(&msg, "/subject");
-            let from = val(&msg, "/from/emailAddress/address");
-            let label = if subj.trim().is_empty() {
-                from
-            } else if from.trim().is_empty() {
-                subj
-            } else {
-                format!("{subj} — {from}")
-            };
-            eligible.push((date, id.clone(), label));
-        }
-        if let Some(keep_n) = crate::rules::keep_latest_count(&normalized) {
-            retain_non_kept(&mut eligible, keep_n);
-        }
-        let count = eligible.len();
-        eligible.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
-        let matches: Vec<String> = eligible.into_iter().take(10).map(|(_, _, l)| l).collect();
-        Ok(json!({"count": count, "matches": matches}))
+        let found = self.rule_matches(account, rule, folder_override, include_subfolders_override, read_filter, None, now)?;
+        Ok(json!({
+            "count": found.len(),
+            "matches": found.iter().take(10).map(|f| &f.label).collect::<Vec<_>>(),
+            "ids": found.iter().map(|f| &f.id).collect::<Vec<_>>(),
+        }))
     }
 
     /// Runs a single local rule immediately ("Run rule now") on `folder` (with
-    /// optional subfolders and read/unread filter) and records an `UndoGroup`
-    /// so the user can undo the run.
+    /// optional subfolders and read/unread filter), or only on the `only`
+    /// messages there, and records an `UndoGroup` so the user can undo the run.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_rule_now(
         &self,
         account: &str,
@@ -463,521 +617,149 @@ impl Store {
         folder_override: Option<&str>,
         include_subfolders_override: Option<bool>,
         read_filter: Option<&str>,
+        only: Option<std::collections::HashSet<String>>,
         now: i64,
     ) -> Result<usize> {
         let config = self.config(account)?;
-        let normalized = crate::rules::migrate_sweep_rule(rule);
-        let actions: Vec<Value> = normalized["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|a| !crate::rules::is_send_action(a))
-            .cloned()
-            .collect();
-        if actions.is_empty() {
-            return Ok(0);
-        }
-        let dest = actions
-            .iter()
-            .find(|a| a["type"] == "move")
-            .and_then(|a| a["value"].as_str())
-            .unwrap_or("");
-        if !dest.is_empty() && !physical_id(&config, dest) {
+        let rule = crate::rules::migrate_sweep_rule(rule);
+        if crate::rules::move_destination(&rule).is_some_and(|d| !move_target(&config, d)) {
             return Err(crate::i18n::tr("Destination folder no longer exists.").into());
         }
-        let folder_scope = folder_override
-            .map(str::to_owned)
-            .unwrap_or_else(|| crate::rules::rule_folder_scope(&normalized));
-        let include_sub = include_subfolders_override
-            .unwrap_or_else(|| normalized["includeSubfolders"] == true);
-        let mut folders = if folder_scope == "*" {
-            all_physical_sweep_folders(&config, dest)
-        } else if folder_scope.is_empty() {
-            if let Some(inbox) = folder_by_role(&config, "inbox") {
-                crate::rules::resolve_folder_with_subfolders(&config, &inbox, include_sub)
-            } else {
-                all_physical_sweep_folders(&config, dest)
-            }
-        } else {
-            crate::rules::resolve_folder_with_subfolders(&config, &folder_scope, include_sub)
+        let pick = Pick {
+            folders: Self::rule_folders(&config, &rule, folder_override, include_subfolders_override),
+            read: read_filter,
+            only,
+            earlier: None,
         };
-        if !dest.is_empty() {
-            folders.retain(|f| f != dest);
-        }
-        if folders.is_empty() {
-            return Ok(0);
-        }
         let order = undo_order();
-        let snapshot = self.db.snapshot();
-        let mut candidates = Vec::new();
-        for folder in &folders {
-            let mut bounds = ReadOptions::default();
-            let prefix = key(&["list", account, folder]);
-            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
-                let (_, ptr) = hit?;
-                let Some(bytes) = snapshot.get(ptr)? else { continue };
-                let brief = self.unpack(&bytes)?;
-                candidates.push(val(&brief, "/id"));
-            }
-        }
-        Self::sort_mail_ids_by_key(account, &mut candidates);
-        candidates.dedup();
-        let keep_n = crate::rules::keep_latest_count(&normalized);
-        let safe = (
-            self.junk_senders(account)?,
-            self.junk_folder(account)?.unwrap_or_default(),
-        );
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
-        let (edits, count) = self.retrying(|| {
-            let tx = self.tx();
-            let mut edits = vec![];
-            let mut ctx = WriteBatchCtx::default();
-            let mut eligible: Vec<(Option<i64>, String, ())> = Vec::new();
-            for id in &candidates {
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                    continue;
-                };
-                let msg = self.unpack(&bytes)?;
-                let msg_folder = val(&msg, "/folder");
-                if !folders.iter().any(|f| f == &msg_folder)
-                    || (!dest.is_empty() && msg_folder == dest)
-                    || msg["pendingPurge"].is_string()
-                    || msg["pendingPurge"] == true
-                    || msg["wakeAt"].is_number()
-                {
-                    continue;
-                }
-                match read_filter {
-                    Some("read") if msg["isRead"] != true => continue,
-                    Some("unread") if msg["isRead"] == true => continue,
-                    _ => {}
-                }
-                if !crate::rules::matches_rule_for_sweep(&normalized, &msg, now) {
-                    continue;
-                }
-                let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
-                    .ok()
-                    .map(|t| t.timestamp_micros());
-                eligible.push((date, id.clone(), ()));
-            }
-            if let Some(n) = keep_n {
-                retain_non_kept(&mut eligible, n);
-            }
-            let mut touched = 0usize;
-            for (_, id, _) in eligible {
-                let Some(bytes) = tx.get(Self::record_key(account, "Mail", &id))? else {
-                    continue;
-                };
-                let old = self.unpack(&bytes)?;
-                let mut msg = old.clone();
-                let mut step_actions = actions.clone();
-                crate::junk::spare_safe(&mut step_actions, &msg, &safe.0, &safe.1);
-                if step_actions.is_empty() {
-                    continue;
-                }
-                let mut changed_any = false;
-                for action in &step_actions {
-                    let before_step = msg.clone();
-                    self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
-                    if let Some(edit) = UndoEdit::capture(&id, action, &before_step, &msg) {
-                        edits.push(edit);
-                        changed_any = true;
-                    }
-                }
-                if changed_any || old != msg {
-                    self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
-                    touched += 1;
-                }
-            }
-            self.flush_batch_ctx(&tx, &mut ctx)?;
-            if touched > 0 {
-                self.commit(tx)?;
-            }
-            Ok((edits, touched))
-        })?;
+        let (edits, count) = self.apply_rule(account, &config, &rule, &pick, now, |_| Ok(Before::Go))?;
         if !edits.is_empty() {
-            UndoGroup {
-                order,
-                edits,
-                rule: None,
-                previous_rule: None,
-            }
-            .record(&mut stack);
+            UndoGroup { order, edits, rule: None, previous_rule: None, server: None }.record(&mut stack);
         }
         Ok(count)
     }
 
-    /// Select by the actual receipt date, independent of pin and snooze order.
-    /// Recheck the sender and folder under record locks before applying actions.
-    pub fn sweep(&self, account: &str, spec: &Value, automatic: bool, now: i64) -> Result<usize> {
+    /// Moves a sender's mail now and, with `always`, saves the rule that keeps
+    /// doing it. `ids` limits it to the messages the preview counted;
+    /// `serverUndo` is how to take back a server rule made just before, for
+    /// the same Undo.
+    pub fn sweep(&self, account: &str, spec: &Value, now: i64) -> Result<usize> {
         let config = self.config(account)?;
-        let Some(plan) = resolve_sweep_plan(&config, spec, automatic)? else {
-            return Ok(0);
+        let plan = resolve_sweep_plan(&config, spec)?;
+        let always = spec["always"] == true;
+        let (mut rule, previous) = self.swept_rule(account, &plan, spec, now)?;
+        if let Some(previous) = &previous {
+            crate::server_rules::linked::record(previous, &mut rule, "edit", now / 1_000_000);
+        } else if always {
+            let existing = self.rules(account)?;
+            let last = existing.iter().filter_map(|r| r["order"].as_u64()).max().unwrap_or(existing.len() as u64);
+            rule["order"] = json!(last + 1);
+            crate::server_rules::linked::made(&mut rule, "new", now / 1_000_000);
+        } else if let Some(fields) = rule.as_object_mut() {
+            // No rule is saved, so no message remembers one.
+            fields.remove("id");
+        }
+        let pick = Pick {
+            folders: Self::rule_folders(&config, &rule, None, None),
+            only: spec["ids"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+            ..Default::default()
         };
         let order = undo_order();
-        let candidates = self.sweep_candidates_for_folders(
-            account,
-            &plan.source_folders,
-            &plan.sender,
-            plan.match_domain,
-        )?;
-        let update_rule_id = (!automatic && spec["always"] == true)
-            .then(|| spec["updateRuleId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
-            .flatten();
-        let next_order = if !automatic && spec["always"] == true && update_rule_id.is_none() {
-            let existing = self.rules(account)?;
-            existing
-                .iter()
-                .filter_map(|r| r["order"].as_u64())
-                .max()
-                .unwrap_or(existing.len() as u64)
-                + 1
-        } else {
-            0
-        };
-        let new_rule_template = (!automatic && spec["always"] == true).then(|| {
-            let mut r = json!({
-                "id": update_rule_id.clone().unwrap_or_else(latest_id),
-                "name": plan.rule_name,
-                "enabled": true,
-                "sweepRule": true,
-                "sweepSender": plan.sender,
-                "folder": plan.folder_scope,
-                "mode": "all",
-                "stop": false,
-                "exceptions": [],
-                "conditions": plan.conditions,
-                "actions": plan.actions,
-            });
-            if update_rule_id.is_none() {
-                r["order"] = json!(next_order);
-                crate::server_rules::linked::made(&mut r, "new", now / 1_000_000);
-            }
-            r
-        });
-        let safe = (
-            self.junk_senders(account)?,
-            self.junk_folder(account)?.unwrap_or_default(),
-        );
         let history = self.history(account);
-        let mut stack = (!automatic).then(|| history.lock().unwrap_or_else(|e| e.into_inner()));
-        let (edits, saved_rule, previous_rule) = self.retrying(|| {
-            let tx = self.tx();
-            let mut edits = vec![];
-            let mut ctx = WriteBatchCtx::default();
-            let mut eligible: Vec<(Option<i64>, String, ())> = Vec::new();
-            for id in &candidates {
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                    continue;
-                };
-                let msg = self.unpack(&bytes)?;
-                let msg_folder = val(&msg, "/folder");
-                if !plan.source_folders.iter().any(|f| f == &msg_folder)
-                    || msg_folder == plan.destination
-                    || msg["pendingPurge"].is_string()
-                    || msg["pendingPurge"] == true
-                    || msg["wakeAt"].is_number()
-                    || !address_matches_sweep(
-                        &val(&msg, "/from/emailAddress/address"),
-                        &plan.sender,
-                        plan.match_domain,
-                    )
-                {
-                    continue;
-                }
-                let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
-                    .ok()
-                    .map(|t| t.timestamp_micros());
-                if let Some(days) = plan.older_than_days {
-                    let cutoff = now.saturating_sub((days as i64).saturating_mul(86_400_000_000));
-                    if !date.is_some_and(|d| d < cutoff) {
-                        continue;
-                    }
-                }
-                eligible.push((date, id.clone(), ()));
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        let (edits, count) = self.apply_rule(account, &config, &rule, &pick, now, |tx| {
+            if !always {
+                return Ok(Before::Go);
             }
-            if let Some(keep_n) = plan.keep_latest {
-                retain_non_kept(&mut eligible, keep_n);
+            let at = Self::record_key(account, "Rules", &val(&rule, "/id"));
+            let current = tx.get_for_update(&at, true)?.map(|b| self.unpack(&b)).transpose()?;
+            if current != previous {
+                return Err(crate::i18n::tr("This rule changed. Open Sweep again.").into());
             }
-            if automatic {
-                let key = Self::record_key(account, "Rules", &val(spec, "/ruleId"));
-                let Some(bytes) = tx.get_for_update(key, true)? else {
-                    return Ok((edits, None, None));
-                };
-                let current = self.unpack(&bytes)?;
-                if current["enabled"] != true || current["sweep"] != spec["original"] {
-                    return Ok((edits, None, None));
-                }
-            }
-            let mut saved_rule = None;
-            let mut previous_rule = None;
-            if let Some(template) = &new_rule_template {
-                let rid = val(template, "/id");
-                let rkey = Self::record_key(account, "Rules", &rid);
-                let mut to_save = template.clone();
-                if update_rule_id.is_some() {
-                    if let Some(raw_old) = tx.get_for_update(&rkey, true)? {
-                        let old_rule = self.unpack(&raw_old)?;
-                        if old_rule["order"].is_u64() {
-                            to_save["order"] = old_rule["order"].clone();
-                        }
-                        if old_rule["source"].is_object() {
-                            to_save["source"] = old_rule["source"].clone();
-                        }
-                        crate::server_rules::linked::record(
-                            &old_rule,
-                            &mut to_save,
-                            "edit",
-                            now / 1_000_000,
-                        );
-                        previous_rule = Some(old_rule);
-                    }
-                }
-                tx.put(&rkey, self.pack(&to_save))?;
-                saved_rule = Some(to_save);
-            }
-            for (_, id, _) in eligible {
-                let Some(bytes) = tx.get(Self::record_key(account, "Mail", &id))? else {
-                    continue;
-                };
-                let old = self.unpack(&bytes)?;
-                let mut msg = old.clone();
-                let mut actions = plan.actions.clone();
-                crate::junk::spare_safe(&mut actions, &msg, &safe.0, &safe.1);
-                if actions.is_empty() {
-                    continue;
-                }
-                let mut changed_any = false;
-                for action in &actions {
-                    let before_step = msg.clone();
-                    self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
-                    if let Some(edit) = UndoEdit::capture(&id, action, &before_step, &msg) {
-                        edits.push(edit);
-                        changed_any = true;
-                    }
-                }
-                if changed_any {
-                    self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
-                }
-            }
-            self.flush_batch_ctx(&tx, &mut ctx)?;
-            if !edits.is_empty() || saved_rule.is_some() {
-                self.commit(tx)?;
-                if saved_rule.is_some() {
-                    self.changed("Rules");
-                }
-            }
-            Ok((edits, saved_rule, previous_rule))
+            tx.put(&at, self.pack(&rule))?;
+            Ok(Before::Wrote)
         })?;
-        let count = {
-            let mut moved_ids: Vec<&str> = edits.iter().map(|e| e.id.as_str()).collect();
-            moved_ids.sort_unstable();
-            moved_ids.dedup();
-            moved_ids.len()
-        };
-        if let Some(stack) = stack.as_mut() {
-            if count > 0 || saved_rule.is_some() {
-                UndoGroup {
-                    order,
-                    edits,
-                    rule: saved_rule,
-                    previous_rule,
-                }
-                .record(stack);
-            }
+        if always {
+            self.changed("Rules");
+        }
+        let server = spec.get("serverUndo").filter(|u| u.is_object()).cloned();
+        if !edits.is_empty() || always || server.is_some() {
+            UndoGroup { order, edits, rule: always.then_some(rule), previous_rule: previous, server }.record(&mut stack);
         }
         Ok(count)
     }
 
-    /// Runs one folder-level local rule (Sweep, `keepLatest`, or `age`) on
-    /// `folder_override` (if Some) or on the rule's configured folder scope.
-    /// Honors `includeSubfolders` and `stopped_ids` (from earlier rules with
-    /// `stop: true`), recording matched IDs into `stopped_ids` when `rule["stop"] == true`.
-    pub(crate) fn run_folder_rule_with_stop(
-        &self,
-        account: &str,
-        rule: &Value,
-        folder_override: Option<&str>,
-        now: i64,
-        stopped_ids: &mut std::collections::HashSet<String>,
-    ) -> Result<usize> {
-        let config = self.config(account)?;
-        let normalized = crate::rules::migrate_sweep_rule(rule);
-        let actions: Vec<Value> = normalized["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|a| !crate::rules::is_send_action(a))
-            .cloned()
-            .collect();
-        if actions.is_empty() {
-            return Ok(0);
-        }
-        let dest = actions
-            .iter()
-            .find(|a| a["type"] == "move")
-            .and_then(|a| a["value"].as_str())
-            .unwrap_or("");
-        if !dest.is_empty() && !physical_id(&config, dest) {
-            return Ok(0);
-        }
-        let include_sub = normalized["includeSubfolders"] == true;
-        let folders = if let Some(f) = folder_override {
-            let scope = crate::rules::rule_folder_scope(&normalized);
-            let allowed = if scope.is_empty() || scope == "*" {
-                true
-            } else {
-                crate::rules::resolve_folder_with_subfolders(&config, &scope, include_sub)
-                    .iter()
-                    .any(|id| id == f)
-            };
-            if !allowed || !physical_id(&config, f) || (!dest.is_empty() && f == dest) {
-                return Ok(0);
-            }
-            vec![f.to_owned()]
-        } else {
-            let scope = crate::rules::rule_folder_scope(&normalized);
-            let mut list = if scope == "*" {
-                all_physical_sweep_folders(&config, dest)
-            } else if scope.is_empty() {
-                if let Some(inbox) = folder_by_role(&config, "inbox") {
-                    crate::rules::resolve_folder_with_subfolders(&config, &inbox, include_sub)
-                } else {
-                    all_physical_sweep_folders(&config, dest)
-                }
-            } else {
-                crate::rules::resolve_folder_with_subfolders(&config, &scope, include_sub)
-            };
-            if !dest.is_empty() {
-                list.retain(|f| f != dest);
-            }
-            if list.is_empty() {
-                return Ok(0);
-            }
-            list
-        };
-        let snapshot = self.db.snapshot();
-        let mut candidates = Vec::new();
-        for folder in &folders {
-            let mut bounds = ReadOptions::default();
-            let prefix = key(&["list", account, folder]);
-            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
-                let (_, ptr) = hit?;
-                let Some(bytes) = snapshot.get(ptr)? else { continue };
-                let brief = self.unpack(&bytes)?;
-                let id = val(&brief, "/id");
-                if !stopped_ids.contains(&id) {
-                    candidates.push(id);
-                }
-            }
-        }
-        Self::sort_mail_ids_by_key(account, &mut candidates);
-        candidates.dedup();
-        let keep_n = crate::rules::keep_latest_count(&normalized);
-        let rule_id = val(rule, "/id");
-        let stops = normalized["stop"] == true;
-        let safe = (
-            self.junk_senders(account)?,
-            self.junk_folder(account)?.unwrap_or_default(),
-        );
-        let (count, matched_ids) = self.retrying(|| {
-            let tx = self.tx();
-            let mut ctx = WriteBatchCtx::default();
-            let mut eligible: Vec<(Option<i64>, String, ())> = Vec::new();
-            for id in &candidates {
-                if stopped_ids.contains(id) {
-                    continue;
-                }
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                    continue;
-                };
-                let msg = self.unpack(&bytes)?;
-                let msg_folder = val(&msg, "/folder");
-                if !folders.iter().any(|f| f == &msg_folder)
-                    || (!dest.is_empty() && msg_folder == dest)
-                    || msg["pendingPurge"].is_string()
-                    || msg["pendingPurge"] == true
-                    || msg["wakeAt"].is_number()
-                {
-                    continue;
-                }
-                if !crate::rules::matches_rule_for_sweep(&normalized, &msg, now) {
-                    continue;
-                }
-                let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
-                    .ok()
-                    .map(|t| t.timestamp_micros());
-                eligible.push((date, id.clone(), ()));
-            }
-            if let Some(n) = keep_n {
-                retain_non_kept(&mut eligible, n);
-            }
-            if !rule_id.is_empty() {
-                let rkey = Self::record_key(account, "Rules", &rule_id);
-                let Some(bytes) = tx.get_for_update(rkey, true)? else {
-                    return Ok((0, vec![]));
-                };
-                let current = self.unpack(&bytes)?;
-                if current["enabled"] != true {
-                    return Ok((0, vec![]));
-                }
-            }
-            let mut count = 0usize;
-            let mut matched_ids = vec![];
-            for (_, id, _) in eligible {
-                let Some(bytes) = tx.get(Self::record_key(account, "Mail", &id))? else {
-                    continue;
-                };
-                let old = self.unpack(&bytes)?;
-                let mut msg = old.clone();
-                let mut step_actions = actions.clone();
-                crate::junk::spare_safe(&mut step_actions, &msg, &safe.0, &safe.1);
-                if step_actions.is_empty() {
-                    continue;
-                }
-                for action in &step_actions {
-                    self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
-                }
-                matched_ids.push(id.clone());
-                if old != msg {
-                    self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
-                    count += 1;
-                }
-            }
-            self.flush_batch_ctx(&tx, &mut ctx)?;
-            if count > 0 {
-                self.commit(tx)?;
-            }
-            Ok((count, matched_ids))
-        })?;
-        if stops {
-            stopped_ids.extend(matched_ids);
-        }
-        Ok(count)
+    /// Makes the next Undo take back a server rule made without moving mail.
+    pub(crate) fn record_server_undo(&self, account: &str, change: Value) {
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        UndoGroup { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: Some(change) }.record(&mut stack);
     }
 
-    pub(crate) fn run_folder_rule(
-        &self,
-        account: &str,
-        rule: &Value,
-        folder_override: Option<&str>,
-        now: i64,
-    ) -> Result<usize> {
-        let mut stopped = std::collections::HashSet::new();
-        self.run_folder_rule_with_stop(account, rule, folder_override, now, &mut stopped)
-    }
-
+    /// Runs the rules that go over mail already there (Sweep, older than, keep
+    /// the latest) after a sync, in their order among all the rules: one that
+    /// says to stop holds here too. Each goes over a message once, so mail the
+    /// reader moves back stays back.
     pub fn run_sweeps(&self, account: &str, now: i64) -> Result<()> {
-        let mut stopped = std::collections::HashSet::new();
-        for rule in self.rules(account)? {
-            if rule["enabled"] != true || !crate::rules::needs_sweep_pass(&rule) {
+        let rules = self.rules(account)?;
+        if !rules.iter().any(|r| r["enabled"] == true && crate::rules::needs_sweep_pass(r)) {
+            return Ok(());
+        }
+        let config = self.config(account)?;
+        for (i, stored) in rules.iter().enumerate() {
+            if stored["enabled"] != true || !crate::rules::needs_sweep_pass(stored) {
                 continue;
             }
-            self.run_folder_rule_with_stop(account, &rule, None, now, &mut stopped)?;
+            let rule = crate::rules::migrate_sweep_rule(stored);
+            if crate::rules::move_destination(&rule).is_some_and(|d| !move_target(&config, d)) {
+                continue;
+            }
+            let pick = Pick {
+                folders: Self::rule_folders(&config, &rule, None, None),
+                earlier: Some(&rules[..i]),
+                ..Default::default()
+            };
+            self.apply_rule(account, &config, &rule, &pick, now, |tx| {
+                // Changed, turned off or removed since the rules were read.
+                let current = tx.get_for_update(Self::record_key(account, "Rules", &val(stored, "/id")), true)?;
+                let same = current.map(|b| self.unpack(&b)).transpose()?.as_ref() == Some(stored);
+                Ok(if same { Before::Go } else { Before::Skip })
+            })?;
         }
         Ok(())
+    }
+
+    /// For each rule that keeps the latest, the messages in `folder` past the
+    /// ones it keeps. Mail an earlier rule stops or moves away isn't counted.
+    pub(super) fn past_kept(&self, account: &str, config: &Value, rules: &[Value], folder: &str, now: i64) -> Result<crate::rules::PastKept> {
+        let mut past = crate::rules::PastKept::new();
+        for (i, rule) in rules.iter().enumerate() {
+            let Some(keep) = crate::rules::keep_latest_count(rule).filter(|_| rule["enabled"] == true && !rule["sweep"].is_object()) else {
+                continue;
+            };
+            if !crate::rules::applies_in(config, rule, folder) {
+                continue;
+            }
+            let snapshot = self.db.snapshot();
+            let mut dated = vec![];
+            for id in self.rule_candidates(account, rule, &[folder.to_owned()])? {
+                let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", &id))? else { continue };
+                let msg = self.unpack(&bytes)?;
+                if msg["folder"] != folder || !crate::rules::meets_conditions(rule, &msg, now) {
+                    continue;
+                }
+                let (before, stopped) = crate::rules::rules_for(config, &rules[..i], &msg, now, &past);
+                let leaves = before.iter().flat_map(|m| &m.actions).any(|a| a["type"] == "move" && a["value"] != folder);
+                let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime")).ok();
+                if let Some(date) = date.filter(|_| !stopped && !leaves) {
+                    dated.push((date.timestamp_micros(), id));
+                }
+            }
+            dated.sort_by(|a, b| b.cmp(a));
+            past.insert(val(rule, "/id"), dated.into_iter().skip(keep).map(|(_, id)| id).collect());
+        }
+        Ok(past)
     }
 }

@@ -2407,3 +2407,156 @@ fn sweep_server_rules_map_and_link_for_graph_gmail_proton_and_managesieve() {
     assert!(final_script.contains("fileinto \"Trash\""), "{final_script}");
     assert!(ms_cmds.lock().unwrap().iter().any(|l| l.starts_with("PUTSCRIPT")));
 }
+
+type SieveScripts = Arc<Mutex<Vec<(String, String, bool)>>>;
+
+/// A mail account whose server keeps `first` as its scripts (name, text,
+/// whether it runs). `activates` is whether it does what it is asked to.
+fn sieve_account(first: &[(&str, &str, bool)], activates: bool) -> (Cert, SieveScripts, Value) {
+    let cert = cert();
+    let scripts: SieveScripts = Arc::new(Mutex::new(first.iter().map(|(n, s, on)| (n.to_string(), s.to_string(), *on)).collect()));
+    let state = scripts.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if !c.line().unwrap_or_default().starts_with("STARTTLS") { return; }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"VERSION\" \"1.0\"");
+        c.say("\"SIEVE\" \"fileinto imap4flags\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            let name = line.split('"').nth(1).unwrap_or("").to_owned();
+            let len = || line.rsplit_once('{').and_then(|(_, r)| r.trim().trim_end_matches("+}").parse::<usize>().ok()).unwrap_or(0);
+            match line.split_whitespace().next().unwrap_or("") {
+                "AUTHENTICATE" | "HAVESPACE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    for (n, _, on) in state.lock().unwrap().iter() {
+                        c.say(&format!("\"{n}\"{}", if *on { " ACTIVE" } else { "" }));
+                    }
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    let s = state.lock().unwrap().iter().find(|s| s.0 == name).map(|s| s.1.clone()).unwrap_or_default();
+                    c.say(&format!("{{{}}}", s.len()));
+                    c.say(&s);
+                    c.say("OK");
+                }
+                "CHECKSCRIPT" => { let n = len(); let _ = c.read_exact(n); let _ = c.line(); c.say("OK"); }
+                "PUTSCRIPT" => {
+                    let n = len();
+                    let buf = String::from_utf8(c.read_exact(n)).unwrap();
+                    let _ = c.line();
+                    let mut state = state.lock().unwrap();
+                    match state.iter_mut().find(|s| s.0 == name) {
+                        Some(s) => s.1 = buf,
+                        None => state.push((name, buf, false)),
+                    }
+                    c.say("OK");
+                }
+                "SETACTIVE" => {
+                    if activates {
+                        for s in state.lock().unwrap().iter_mut() { s.2 = s.0 == name; }
+                    }
+                    c.say("OK");
+                }
+                "DELETESCRIPT" => {
+                    state.lock().unwrap().retain(|s| s.0 != name);
+                    c.say("OK");
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut cfg = proton(&cert, port, port);
+    cfg["id"] = json!("im");
+    cfg["provider"] = json!("imap");
+    cfg["testPinnedTls"] = json!(true);
+    cfg["testEnv"] = json!({"sievePort": port});
+    cfg["folders"] = json!([{"id":"INBOX","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"}]);
+    (cert, scripts, cfg)
+}
+
+/// Runs the server Sweep of d@v.test's mail to Trash as the dialog asks for it
+/// when it has no list of the server's rules.
+fn sieve_sweep(store: &crate::store::Store, cfg: &Value) -> crate::Result<Value> {
+    let acct = crate::store::Account { id: "im".into(), provider: "imap".into(), ..Default::default() };
+    let (change, activate) = crate::workspace::sweep::build_server_sweep_change(&acct, "d@v.test", "Trash", "Trash", "trash", None).unwrap();
+    store.save_config("im", cfg).unwrap();
+    crate::jobs::execute(store, "im", json!({"op":"sweep-server","account":"im","change":change,"activateAfterCreate":activate,
+        "body":{"folder":"INBOX","destination":"Trash","sender":"d@v.test","scope":"All messages","always":false}}))
+}
+
+#[test]
+fn review_sieve_sweep_without_a_loaded_list_never_claims_a_rule_that_is_off() {
+    let (_cert, scripts, cfg) = sieve_account(&[("main", "keep;\r\n", true)], true);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    let res = sieve_sweep(&store, &cfg);
+    let now = scripts.lock().unwrap().clone();
+    let running = now.iter().any(|(_, body, on)| *on && body.contains("d@v.test"));
+    let claims = res.as_ref().is_ok_and(|v| v["ok"] == true);
+    assert!(!claims || running);
+}
+
+fn sieve_mail(store: &crate::store::Store, cfg: &Value) {
+    store.save_config("im", cfg).unwrap();
+    store.ingest("im", "m", json!({"folder":"INBOX","subject":"x","receivedDateTime":"2026-12-01T00:00:00Z",
+        "from":{"emailAddress":{"name":"D","address":"d@v.test"}}}), &[]).unwrap();
+}
+
+/// The Sweep joins the script the server runs, and one Undo takes both the
+/// mail and the rule back, leaving that script as it was.
+#[test]
+fn undoing_a_server_sweep_takes_the_server_rule_back_too() {
+    for (first, left) in [(vec![("main", "keep;\r\n", true)], 1), (vec![], 0)] {
+        let (_cert, scripts, cfg) = sieve_account(&first, true);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(tmp.path()).unwrap();
+        sieve_mail(&store, &cfg);
+        let res = sieve_sweep(&store, &cfg).unwrap();
+        assert_eq!((&res["ok"], &res["undoable"], &res["count"]), (&json!(true), &json!(true), &json!(1)));
+        assert!(scripts.lock().unwrap().iter().any(|(_, body, on)| *on && body.contains("d@v.test")));
+        assert_eq!(store.record("im", "Mail", "m").unwrap()["folder"], "Trash");
+        let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-mail"})).unwrap();
+        assert_eq!(store.record("im", "Mail", "m").unwrap()["folder"], "INBOX");
+        let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-server-rule","change":undone["serverUndo"]})).unwrap();
+        assert_eq!(undone["ok"], true);
+        let now = scripts.lock().unwrap().clone();
+        assert_eq!(now.len(), left);
+        assert!(now.iter().all(|(_, body, on)| *on && body.trim() == "keep;"));
+    }
+}
+
+/// A server that takes the rule but doesn't turn it on: said as it is, and no
+/// mail is moved on the strength of it.
+#[test]
+fn a_server_sweep_that_is_not_on_moves_nothing_and_says_so() {
+    let (_cert, _scripts, cfg) = sieve_account(&[], false);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    sieve_mail(&store, &cfg);
+    let res = sieve_sweep(&store, &cfg).unwrap();
+    assert_eq!(res["ok"], false);
+    assert!(val(&res, "/detail").contains("isn't on"));
+    assert_eq!(store.record("im", "Mail", "m").unwrap()["folder"], "INBOX");
+    assert!(store.undo_mail("im").is_err());
+}
+
+/// When the script was changed since, Undo leaves the server alone and says
+/// that the rule stays.
+#[test]
+fn undo_says_when_the_server_rule_stays() {
+    let (_cert, scripts, cfg) = sieve_account(&[("main", "keep;\r\n", true)], true);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    sieve_mail(&store, &cfg);
+    sieve_sweep(&store, &cfg).unwrap();
+    scripts.lock().unwrap()[0].1.push_str("# mine\r\n");
+    let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-mail"})).unwrap();
+    let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-server-rule","change":undone["serverUndo"]})).unwrap();
+    assert_eq!(undone["ok"], false);
+    assert!(val(&undone, "/note").contains("stays on"));
+    assert!(scripts.lock().unwrap()[0].1.contains("# mine"));
+}

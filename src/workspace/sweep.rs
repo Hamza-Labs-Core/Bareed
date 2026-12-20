@@ -41,9 +41,16 @@ pub(crate) struct SweepState {
     /// Preview state.
     pub(crate) preview_rev: u64,
     pub(crate) preview_count: Option<usize>,
+    /// The messages that count stands for, so a Sweep moves those and no others.
+    pub(crate) preview_ids: Value,
     pub(crate) existing_rule_id: Option<String>,
     pub(crate) existing_rule_name: Option<String>,
+    /// The folder of that rule, when it isn't the one being swept.
+    pub(crate) existing_rule_folder: Option<String>,
     pub(crate) update_existing: bool,
+    /// Whether the reader chose `update_existing`; until then it follows the
+    /// rule found.
+    pub(crate) update_chosen: bool,
     /// Whether the server tab currently needs OAuth consent to create rules.
     pub(crate) needs_consent: bool,
     /// Optional server error / notice shown inside the Server tab.
@@ -169,67 +176,77 @@ pub(crate) fn build_server_sweep_change(
             });
             Ok((json!({"kind": "create", "before": Value::Null, "patch": patch}), false))
         }
-        "imap" if !account.gmail && !account.bridge => {
-            let block = format!(
-                "if address :is \"From\" {} {{\r\n  fileinto {};\r\n  stop;\r\n}}",
-                sieve_quote(&sender),
-                sieve_quote(dest_id),
-            );
-            let rules = cache
-                .and_then(|d| d["rules"].as_array())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let caps = cache
-                .and_then(|d| d["capabilities"]["sieve"].as_str())
-                .unwrap_or("fileinto");
-            if let Some(active) = rules.iter().find(|r| r["enabled"] == true) {
-                let existing = active["script"].as_str().unwrap_or("");
-                if Script::parse(existing).is_err() {
-                    return Err(crate::i18n::tr(
-                        "Your active Sieve script couldn't be updated automatically. Use the Local tab or edit it in Rules.",
-                    )
-                    .into());
-                }
-                let mut appended = server::append_sieve_rule(existing, &block, caps)?;
-                let ast = Script::parse(&appended)?;
-                if !ast
-                    .required()
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case("fileinto"))
-                {
-                    appended.insert_str(0, "require \"fileinto\";\r\n");
-                }
-                return Ok((
-                    json!({
-                        "kind": "update",
-                        "before": active,
-                        "patch": {"script": appended},
-                    }),
-                    false,
-                ));
-            }
-            let mut script_name = "bareed".to_owned();
-            if rules.iter().any(|r| r["id"] == script_name.as_str()) {
-                for n in 1..=999 {
-                    let cand = format!("bareed-sweep-{n}");
-                    if !rules.iter().any(|r| r["id"] == cand.as_str()) {
-                        script_name = cand;
-                        break;
-                    }
-                }
-            }
-            let full = format!("require [\"fileinto\"];\r\n{block}\r\n");
-            Ok((
-                json!({
-                    "kind": "create",
-                    "before": Value::Null,
-                    "patch": {"id": script_name, "script": full},
-                }),
-                true,
-            ))
-        }
+        "imap" if !account.gmail && !account.bridge => sieve_sweep_change(&sender, dest_id, cache),
         _ => Err(crate::i18n::tr("This account doesn't support server rules.").into()),
     }
+}
+
+/// The Sweep rule for a server that runs one script at a time: added to the
+/// script it runs, or a new script, to be turned on once made (`true`).
+/// `cache` is the server's rules list.
+pub(crate) fn sieve_sweep_change(sender: &str, dest_id: &str, cache: Option<&Value>) -> Result<(Value, bool)> {
+    let sender = sender.trim().to_lowercase();
+    let dest_id = dest_id.trim();
+    if sender.is_empty() || dest_id.is_empty() {
+        return Err(crate::i18n::tr("Choose a sender in this folder.").into());
+    }
+    let block = format!(
+        "if address :is \"From\" {} {{\r\n  fileinto {};\r\n  stop;\r\n}}",
+        sieve_quote(&sender),
+        sieve_quote(dest_id),
+    );
+    let rules = cache
+        .and_then(|d| d["rules"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let caps = cache
+        .and_then(|d| d["capabilities"]["sieve"].as_str())
+        .unwrap_or("fileinto");
+    if let Some(active) = rules.iter().find(|r| r["enabled"] == true) {
+        let existing = active["script"].as_str().unwrap_or("");
+        if Script::parse(existing).is_err() {
+            return Err(crate::i18n::tr(
+                "Your active Sieve script couldn't be updated automatically. Use the Local tab or edit it in Rules.",
+            )
+            .into());
+        }
+        let mut appended = server::append_sieve_rule(existing, &block, caps)?;
+        let ast = Script::parse(&appended)?;
+        if !ast
+            .required()
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("fileinto"))
+        {
+            appended.insert_str(0, "require \"fileinto\";\r\n");
+        }
+        return Ok((
+            json!({
+                "kind": "update",
+                "before": active,
+                "patch": {"script": appended},
+            }),
+            false,
+        ));
+    }
+    let mut script_name = "bareed".to_owned();
+    if rules.iter().any(|r| r["id"] == script_name.as_str()) {
+        for n in 1..=999 {
+            let cand = format!("bareed-sweep-{n}");
+            if !rules.iter().any(|r| r["id"] == cand.as_str()) {
+                script_name = cand;
+                break;
+            }
+        }
+    }
+    let full = format!("require [\"fileinto\"];\r\n{block}\r\n");
+    Ok((
+        json!({
+            "kind": "create",
+            "before": Value::Null,
+            "patch": {"id": script_name, "script": full},
+        }),
+        true,
+    ))
 }
 
 /// Plain-sentence explanation when an Outlook Sweep option cannot be kept
@@ -266,6 +283,17 @@ pub(crate) fn format_sweep_preview(action: &str, count: usize) -> String {
             "This moves {} messages now.",
             count as i64,
         ),
+    }
+}
+
+impl SweepState {
+    /// The rule found was for another sender or folder: look again.
+    fn forget_existing_rule(&mut self) {
+        self.existing_rule_id = None;
+        self.existing_rule_name = None;
+        self.existing_rule_folder = None;
+        self.update_existing = false;
+        self.update_chosen = false;
     }
 }
 
@@ -341,9 +369,12 @@ impl Workspace {
             always: false,
             preview_rev: 0,
             preview_count: None,
+            preview_ids: Value::Null,
             existing_rule_id: None,
             existing_rule_name: None,
-            update_existing: true,
+            existing_rule_folder: None,
+            update_existing: false,
+            update_chosen: false,
             needs_consent,
             server_error: String::new(),
             pending_preview: None,
@@ -509,14 +540,17 @@ impl Workspace {
 
         // Duplicate Sweep rule update offer.
         let show_dup = s.existing_rule_id.is_some()
-            && ((s.tab == "local" && s.always) || (s.tab == "server" && server_unsupported));
+            && ((s.tab == "local" && s.always) || (s.tab == "server" && server_unsupported && !s.match_domain));
+        let existing_name = crate::bidi::safe_identity(s.existing_rule_name.as_deref().unwrap_or(""));
         ui.set_sweep_dup_notice(if show_dup {
-            crate::i18n::tr1(
-                "A Sweep rule already exists ({}).",
-                &crate::bidi::safe_identity(
-                    s.existing_rule_name.as_deref().unwrap_or(""),
+            match &s.existing_rule_folder {
+                Some(folder) => crate::i18n::tr2(
+                    "A Sweep rule already exists ({}) for another folder: {}.",
+                    &existing_name,
+                    &crate::bidi::safe_identity(folder),
                 ),
-            )
+                None => crate::i18n::tr1("A Sweep rule already exists ({}).", &existing_name),
+            }
             .into()
         } else {
             "".into()
@@ -628,14 +662,15 @@ impl Workspace {
     /// Queues a non-destructive `sweep-preview` request for the current Local
     /// tab settings.
     pub(super) fn queue_sweep_preview(&mut self) {
-        let Ok(spec) = self.build_local_sweep_spec() else {
-            if let Some(s) = self.sweep.as_mut() {
-                s.preview_count = None;
-            }
-            return;
-        };
+        let spec = self.build_local_sweep_spec();
         if let Some(s) = self.sweep.as_mut() {
+            // What was counted is for other settings now, and so is any
+            // answer still on its way.
+            s.preview_count = None;
+            s.preview_ids = Value::Null;
             s.preview_rev = s.preview_rev.wrapping_add(1);
+            s.pending_preview = None;
+            let Ok(spec) = spec else { return };
             s.pending_preview = Some(json!({
                 "op": "sweep-preview",
                 "account": s.account,
@@ -667,6 +702,14 @@ impl Workspace {
             }
         }
         s.preview_count = result["count"].as_u64().map(|n| n as usize);
+        s.preview_ids = result["ids"].clone();
+        s.existing_rule_folder = result["existingRuleFolder"]
+            .as_str()
+            .filter(|f| *f != if s.folder_scope == "all" { "*" } else { s.folder_id.as_str() })
+            .map(str::to_owned);
+        if !s.update_chosen {
+            s.update_existing = result["existingRuleSame"] == true;
+        }
         s.existing_rule_id = result["existingRuleId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -675,6 +718,12 @@ impl Workspace {
             .as_str()
             .filter(|n| !n.is_empty())
             .map(str::to_owned);
+        if let Some(folder) = self.sweep.as_ref().and_then(|s| s.existing_rule_folder.clone()) {
+            let label = crate::rules::format_rule_folder_scope(&json!({"folder": folder}), &self.current().folders);
+            if let Some(s) = self.sweep.as_mut() {
+                s.existing_rule_folder = Some(label);
+            }
+        }
         self.sync_sweep_ui(ui);
     }
 
@@ -753,6 +802,7 @@ impl Workspace {
             "customize-local" => {
                 s.tab = "local".into();
                 s.match_domain = false;
+                s.forget_existing_rule();
                 s.folder_scope = "this".into();
                 s.local_action = "move".into();
                 s.local_dest_index = s.server_dest_index;
@@ -782,10 +832,12 @@ impl Workspace {
             "match-domain" => {
                 if s.domain.is_some() {
                     s.match_domain = value == "true" || value == "1";
+                    s.forget_existing_rule();
                     need_preview = true;
                 }
             }
             "folder-scope" => {
+                s.forget_existing_rule();
                 s.folder_scope = if value == "1" || value == "all" || value == "*" {
                     "all".into()
                 } else {
@@ -835,9 +887,12 @@ impl Workspace {
             }
             "when" => {
                 s.always = value == "1" || value == "future" || value == "true";
+                need_preview = true;
             }
             "update-existing" => {
                 s.update_existing = value == "true" || value == "1";
+                s.update_chosen = true;
+                need_preview = true;
             }
             _ => {}
         }
@@ -885,6 +940,9 @@ impl Workspace {
                         return self.reconnect_account_with(&acc, true, ui);
                     }
                     let cache = self.server.cache.get(&s.account).map(|(_, d)| d);
+                    // The server knows the folder by its own name, not by the
+                    // one shown here.
+                    let dest_name = acc.folders.iter().find(|f| f.0 == dest_id).map_or(dest_name, |f| f.1.clone());
                     let (change, activate_after_create) = build_server_sweep_change(
                         &acc,
                         &s.sender,
@@ -920,7 +978,7 @@ impl Workspace {
                     } else {
                         spec["olderThanDays"] = json!(10);
                     }
-                    if s.update_existing {
+                    if s.update_existing && !s.match_domain {
                         if let Some(id) = &s.existing_rule_id {
                             spec["updateRuleId"] = json!(id);
                         }
@@ -931,8 +989,25 @@ impl Workspace {
             }
         }
         // Local tab submission.
-        let spec = self.build_local_sweep_spec()?;
+        let mut spec = self.build_local_sweep_spec()?;
+        if s.preview_ids.is_array() {
+            spec["ids"] = s.preview_ids.clone();
+        }
         Ok(Some(json!({"op": "sweep", "body": spec})))
+    }
+
+    /// Shows the server's rules as they are after an undone Sweep took one back.
+    pub fn undo_server_rule_done(&mut self, account: &str, listed: &Value, ui: &Desktop) {
+        if listed["rules"].is_array() {
+            let mut listed = listed.clone();
+            listed["conflict"] = json!(false);
+            // Not while a form is open: it may be about one of those rules.
+            if ui.get_form().is_empty() {
+                self.server_result(account, Ok(listed), ui);
+            } else {
+                self.server.cache.remove(account);
+            }
+        }
     }
 
     /// Handles the completion of a `sweep-server` job: updates the server rules
@@ -964,6 +1039,12 @@ impl Workspace {
                     return;
                 }
                 let detail = val(&v, "/detail");
+                if v["serverRules"]["rules"].is_array() {
+                    // What the server has now, so the next try starts from it.
+                    let mut listed = v["serverRules"].clone();
+                    listed["conflict"] = json!(false);
+                    self.server_result(account, Ok(listed), ui);
+                }
                 if let Some(s) = self.sweep.as_mut() {
                     s.needs_consent = v["needsConsent"] == true;
                     s.server_error = if detail.is_empty() {

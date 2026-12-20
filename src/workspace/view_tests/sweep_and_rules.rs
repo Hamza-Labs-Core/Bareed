@@ -437,3 +437,195 @@ fn multi_account_local_rules_grouping_searchable_combo_and_arabic_rtl() {
     assert!(crate::bidi::has_rtl(&ar_opts[0]), "{ar_opts:?}");
     assert!(crate::bidi::has_rtl(&ar_opts[3]), "{ar_opts:?}");
 }
+
+#[test]
+fn review_renaming_a_rule_keeps_its_other_conditions_and_actions() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = setup_account_view("imap", false, false, false);
+    v.store.save_item("a", "Rules", json!({"id":"two","name":"Two","enabled":true,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"contains","value":"shop.test"},{"field":"subject","op":"contains","value":"receipt"}],
+        "actions":[{"type":"move","value":"Trash"},{"type":"flag"}]})).unwrap();
+    v.command("Rules").unwrap();
+    v.run(Lane::List);
+    let i = v.w.entries.iter().position(|e| e.title == "Two").unwrap();
+    v.w.pick(i, &v.ui).unwrap();
+    v.run(Lane::Detail);
+    v.command("Edit").unwrap();
+    v.w.edit_field(0, "Renamed".into(), &v.ui);
+    let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+    assert_eq!((req["body"]["conditions"].as_array().unwrap().len(), req["body"]["actions"].as_array().unwrap().len()), (2, 2));
+}
+
+#[test]
+fn review_proton_server_sweep_names_the_nested_folder_path() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = setup_account_view("proton-native", false, false, false);
+    v.command("Sweep").unwrap();
+    v.w.sweep_change("server-option", "1", &v.ui);
+    v.w.sweep_change("server-dest", "fld-proj", &v.ui);
+    let req = v.w.submit("Sweep", &v.ui).unwrap().unwrap();
+    assert!(val(&req, "/change/patch/Sieve").contains("fileinto \"Projects/2026\""));
+}
+
+/// Opens the editor on `rule`, saved in the store.
+fn edit_rule(v: &mut View, rule: Value) {
+    let name = val(&rule, "/name");
+    v.store.save_item("a", "Rules", rule).unwrap();
+    v.command("Rules").unwrap();
+    v.run(Lane::List);
+    let i = v.w.entries.iter().position(|e| e.title == name).unwrap();
+    v.w.pick(i, &v.ui).unwrap();
+    v.run(Lane::Detail);
+    v.command("Edit").unwrap();
+}
+fn field_at(v: &View, key: &str) -> usize {
+    v.w.fields.iter().position(|f| f.key == key).unwrap()
+}
+
+#[test]
+fn saving_a_rule_unchanged_changes_nothing_and_says_what_the_form_leaves_out() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    for rule in [
+        // No folder, any of its conditions, exceptions, several actions.
+        json!({"id":"1","name":"Any","enabled":true,"mode":"any","stop":true,"custom":{"kept":1},
+            "exceptions":[{"field":"subject","op":"contains","value":"refund"}],
+            "conditions":[{"field":"sender","op":"contains","value":"shop.test"},{"field":"importance","op":"equals","value":"high"}],
+            "actions":[{"type":"categorize","value":"Blue"},{"type":"move","value":"Trash"},{"type":"flag"}]}),
+        // Folders that are gone, both amounts to keep.
+        json!({"id":"2","name":"Gone","enabled":true,"mode":"all","stop":false,"exceptions":[],"folder":"was-here","includeSubfolders":true,
+            "conditions":[{"field":"age","op":"older than","value":"9"},{"field":"sender","op":"equals","value":"p@shop.test"},
+                {"field":"keepLatest","op":"keep","value":"3"}],
+            "actions":[{"type":"move","value":"was-there"}]}),
+        json!({"id":"3","name":"Everywhere","enabled":true,"mode":"all","stop":false,"exceptions":[],"folder":"*","includeSubfolders":true,
+            "conditions":[{"field":"conversationId","op":"equals","value":"c"}],"actions":[{"type":"mark read"},{"type":"move","value":"Trash"}]}),
+    ] {
+        let mut v = setup_account_view("imap", false, false, false);
+        edit_rule(&mut v, rule.clone());
+        let shown = v.ui.get_form_message().to_string();
+        if rule["id"] == "1" {
+            for part in ["refund", "high", "flag", "stay when you save"] {
+                assert!(shown.contains(part), "{part}");
+            }
+        }
+        let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        for key in ["name", "mode", "stop", "custom", "exceptions", "folder", "includeSubfolders", "conditions", "actions"] {
+            assert_eq!(req["body"][key], rule[key], "{key} of rule {}", rule["id"]);
+        }
+    }
+}
+
+#[test]
+fn changing_one_part_of_a_rule_keeps_the_others() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = setup_account_view("imap", false, false, false);
+    edit_rule(&mut v, json!({"id":"1","name":"Two","enabled":true,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"contains","value":"shop.test"},{"field":"subject","op":"contains","value":"receipt"}],
+        "actions":[{"type":"move","value":"Trash"},{"type":"flag"}]}));
+    assert_eq!(v.w.fields[field_at(&v, "Apply to")].value, "Any folder");
+    v.w.edit_field(3, "store.test".into(), &v.ui);
+    v.w.edit_field(4, "mark read".into(), &v.ui);
+    let keep = field_at(&v, "What to keep");
+    v.w.edit_field(keep, "older-than".into(), &v.ui);
+    // Going over old mail is for a folder, and the form shows which.
+    assert_eq!(v.w.fields[field_at(&v, "Apply to")].value, "Inbox");
+    let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+    assert_eq!(req["body"]["conditions"], json!([{"field":"sender","op":"contains","value":"store.test"},
+        {"field":"subject","op":"contains","value":"receipt"},{"field":"age","op":"older than","value":"10"}]));
+    assert_eq!(req["body"]["actions"], json!([{"type":"mark read"},{"type":"flag"}]));
+}
+
+#[test]
+fn review_combo_arrows_and_enter_pick() {
+    use slint::platform::{Key, WindowEvent};
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = setup_account_view("imap", false, false, false);
+    v.ui.window().set_size(slint::LogicalSize::new(1280.0, 900.0));
+    v.ui.show().unwrap();
+    let _ = v.command("Rules");
+    v.run(Lane::List);
+    v.command("New").unwrap();
+    let picked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let p = picked.clone();
+    v.ui.on_change_field(move |i, k| p.borrow_mut().push((i, k.to_string())));
+    v.ui.set_open_combo_id("field-2".into());
+    slint::platform::update_timers_and_animations();
+    let _ = v.ui.window().take_snapshot();
+    let key = |t: slint::SharedString| {
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+    };
+    key("e".into());
+    key("q".into());
+    key(Key::Return.into());
+    assert_eq!(*picked.borrow(), [(2, "equals".to_owned())], "open={}", v.ui.get_open_combo_id());
+}
+
+/// Every key that moves in the list works while the text field has the focus,
+/// in English and in Arabic.
+#[test]
+fn the_searchable_list_is_worked_by_the_keys_while_typing() {
+    use slint::platform::{Key, WindowEvent};
+    for (lang, typed) in [(crate::i18n::Lang::En, "wit"), (crate::i18n::Lang::Ar, "")] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let mut v = setup_account_view("imap", false, false, false);
+        v.ui.window().set_size(slint::LogicalSize::new(1280.0, 900.0));
+        v.ui.show().unwrap();
+        let _ = v.command("Rules");
+        v.run(Lane::List);
+        v.command("New").unwrap();
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let p = picked.clone();
+        v.ui.on_change_field(move |_, k| p.borrow_mut().push(k.to_string()));
+        let settle = || {
+            slint::platform::update_timers_and_animations();
+            let _ = v.ui.window().take_snapshot();
+        };
+        let press = |keys: &[slint::SharedString]| {
+            v.ui.set_open_combo_id("field-2".into());
+            settle();
+            for t in keys {
+                v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+                v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: t.clone() });
+                settle();
+            }
+            v.ui.set_open_combo_id("".into());
+            settle();
+            picked.borrow_mut().drain(..).collect::<Vec<_>>()
+        };
+        let key = |k: Key| -> slint::SharedString { k.into() };
+        let (down, up, enter) = (key(Key::DownArrow), key(Key::UpArrow), key(Key::Return));
+        assert_eq!(press(&[key(Key::End), enter.clone()]), ["regex"]);
+        assert_eq!(press(&[key(Key::End), key(Key::Home), enter.clone()]), ["wildcard"]);
+        assert_eq!(press(&[down.clone(), down.clone(), up.clone(), enter.clone()]), ["contains"]);
+        assert_eq!(press(&[up.clone(), enter.clone()]), ["wildcard"], "it stops at the ends");
+        assert_eq!(press(&[key(Key::End), down.clone(), enter.clone()]), ["regex"]);
+        // "starts with" and "ends with" are the ones left.
+        let mut keys: Vec<slint::SharedString> = typed.chars().map(|c| c.to_string().into()).collect();
+        if !keys.is_empty() {
+            keys.extend([down.clone(), enter.clone()]);
+            assert_eq!(press(&keys), ["ends with"]);
+        }
+        v.ui.set_open_combo_id("field-2".into());
+        settle();
+        v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: key(Key::Escape) });
+        settle();
+        assert_eq!(v.ui.get_open_combo_id(), "");
+        assert_eq!(v.ui.get_form(), "New rule", "only the list closes");
+    }
+}
+
+#[test]
+fn review_picking_another_accounts_rule_keeps_mail_consistent() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = setup_account_view("outlook", false, false, false);
+    v.store.save_config("b", &json!({"id":"b","email":"bob@work.test","provider":"imap","folders":[{"id":"BOX-B","name":"Inbox","role":"inbox"}]})).unwrap();
+    v.store.save_item("b", "Rules", json!({"id":"rb","name":"Bob rule","enabled":true,"conditions":[{"field":"subject","op":"contains","value":"b"}],"actions":[{"type":"flag"}]})).unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    v.command("Rules").unwrap();
+    v.run(Lane::List);
+    let i = v.w.entries.iter().position(|e| e.title == "Bob rule").unwrap();
+    v.w.pick(i, &v.ui).unwrap();
+    v.command("Mail").unwrap();
+    let (acct, folder) = (v.w.current().id.clone(), v.w.folder.clone());
+    assert!(v.w.current().folders.iter().any(|f| f.0 == folder), "account {acct} shown with folder {folder}");
+}

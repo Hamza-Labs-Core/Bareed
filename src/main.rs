@@ -393,8 +393,10 @@ impl WorkQueues {
         if work.sign_in.is_some() {
             return self.sign_in.try_send(work).is_ok();
         }
+        // Sending takes the network, however long: it must not hold up clicks.
+        let sends = work.request["op"] == "run-rule-now" && work.request["body"]["confirmSends"] == true;
         // Preserve click order even when provider workers finish out of order.
-        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "run-rule-now" | "ignore-conversation" | "run-step")) {
+        if !sends && (work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "run-rule-now" | "ignore-conversation" | "run-step"))) {
             return self.toggles.try_send(work).is_ok();
         }
         if matches!(work.request["op"].as_str(), Some("message-source" | "message-details")) {
@@ -403,7 +405,7 @@ impl WorkQueues {
         let network = match work.request["op"].as_str() {
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
-                | "server-rules" | "server-rules-batch" | "sweep-server" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
+                | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
             Some("import-server-rules") => true,
@@ -509,6 +511,7 @@ fn schedule_reconcile_timeout(ui: &Desktop, account: String, token: u64) {
         }
     });
 }
+const SERVER_RULE_STAYS: &str = "The messages are back, but the rule on the server stays on. Delete it in Rules.";
 fn dispatch_server_refresh(
     ui: &Desktop,
     account: String,
@@ -518,6 +521,7 @@ fn dispatch_server_refresh(
     request: Value,
 ) {
     let reconcile_token = request["reconcileToken"].as_u64();
+    let undoes = request["op"] == "undo-server-rule";
     let submitted = if let Some((_, queue)) = RULE_CHECKER.with(|c| c.borrow().clone()) {
         queue.submit(
             Work {
@@ -536,6 +540,9 @@ fn dispatch_server_refresh(
         false
     };
     if !submitted {
+        if undoes {
+            ui.set_status(i18n::tr(SERVER_RULE_STAYS).into());
+        }
         if let Some(tok) = reconcile_token {
             with_state(|w| {
                 w.fail_pending_create_reconcile_for_token(&account, tok, "", ui);
@@ -1223,6 +1230,23 @@ fn workers(
                         }
                         return;
                     }
+                    // The mail is back; the server rule of the same action goes
+                    // next, whatever is on screen by now.
+                    if let Some(change) = result.as_ref().ok().filter(|_| op == "undo-mail").map(|v| &v["serverUndo"]).filter(|c| c.is_object()) {
+                        let provider = w.accounts.iter().find(|a| a.id == account).map(|a| a.provider.clone()).unwrap_or_default();
+                        let request = json!({"op":"undo-server-rule","account":account,"change":change});
+                        follow_up_refresh = Some((account.clone(), provider, w.view_version, w.form_version, request));
+                    }
+                    if op == "undo-server-rule" {
+                        match result {
+                            Ok(v) => {
+                                w.undo_server_rule_done(&account, &v["serverRules"], &ui);
+                                ui.set_status(store::val(&v, "/note").into());
+                            }
+                            Err(e) => ui.set_status(format!("{} {e}", i18n::tr(SERVER_RULE_STAYS)).into()),
+                        }
+                        return;
+                    }
                     if matches!(op.as_str(), "message-source" | "message-details") {
                         finish_inspection(w, &ui, &account, view, form, result, source);
                         return;
@@ -1345,6 +1369,7 @@ fn workers(
                                 &store::val(&v, "/folder"),
                                 v["includeSubfolders"] == true,
                                 &store::val(&v, "/readFilter"),
+                                &v["ids"],
                                 v["sendCount"].as_u64().unwrap_or(0) as usize,
                                 v["alreadySent"].as_u64().unwrap_or(0) as usize,
                                 &ui,

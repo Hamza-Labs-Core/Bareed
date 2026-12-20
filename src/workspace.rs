@@ -3112,7 +3112,7 @@ impl Workspace {
         account.folders.iter().filter(|f| crate::store::physical_folder(&f.2, f.3)
             && (action != "Sweep" || f.0 != self.folder)
             && (!(matches!(action, "Quick step" | "Sweep") || account.provider == "proton-native")
-                || !matches!(f.2.as_str(), "sent" | "drafts"))).collect()
+                || !matches!(f.2.as_str(), "sent" | "drafts" | "outbox"))).collect()
     }
 
     fn destination(&self, action: &str, name: &str) -> Result<String> {
@@ -6603,17 +6603,42 @@ impl Workspace {
         folder: &str,
         include_subfolders: bool,
         read_filter: &str,
+        ids: &Value,
         send_count: usize,
         already_sent: usize,
         ui: &Desktop,
     ) {
         self.confirm_rule_sends(folder, send_count, already_sent, ui);
+        if send_count > 0 {
+            ui.set_form_message(
+                crate::i18n::tr_n_fmt(
+                    "Running this rule on {0} will send {1} message (forward, redirect, or reply).",
+                    "Running this rule on {0} will send {1} messages (forward, redirect, or reply).",
+                    send_count as i64,
+                    &[&self.run_folder_label(folder), &send_count],
+                )
+                .into(),
+            );
+        }
         self.draft_base = json!({
             "ruleId": rule_id,
             "folder": folder,
             "includeSubfolders": include_subfolders,
             "readFilter": read_filter,
+            // The messages counted: confirming acts on these and no others.
+            "ids": ids,
         });
+    }
+    fn run_folder_label(&self, folder: &str) -> String {
+        if folder == "*" {
+            return crate::i18n::tr("All folders").to_owned();
+        }
+        self.current()
+            .folders
+            .iter()
+            .find(|f| f.0 == folder)
+            .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
+            .unwrap_or_else(|| folder.to_owned())
     }
     /// Opens the confirmation dialog showing how many outbound messages running
     /// rules on `folder` will send (forward, redirect, or reply), with an
@@ -6625,13 +6650,7 @@ impl Workspace {
         already_sent: usize,
         ui: &Desktop,
     ) {
-        let folder_label = self
-            .current()
-            .folders
-            .iter()
-            .find(|f| f.0 == folder)
-            .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
-            .unwrap_or_else(|| folder.to_owned());
+        let folder_label = self.run_folder_label(folder);
         self.draft_base = json!({"folder": folder});
         self.dialog(
             ui,
@@ -6788,6 +6807,15 @@ impl Workspace {
             let match_op = canonical_field_value(&self.fields[2]);
             ui.set_rule_pattern_help(crate::rules::pattern_help(&match_field, &match_op).into());
         }
+        if ui.get_form() == "Edit rule" {
+            let more = ShownRule::of(&crate::rules::migrate_sweep_rule(&self.selected)).more();
+            if !more.is_empty() {
+                notes.push(crate::i18n::tr1(
+                    "This rule also has settings this form doesn't show. They stay when you save: {}",
+                    &more.join(if crate::i18n::is_rtl() { "؛ " } else { "; " }),
+                ));
+            }
+        }
         if !self.local_rule_preview_note.is_empty() {
             notes.push(self.local_rule_preview_note.clone());
         }
@@ -6797,6 +6825,7 @@ impl Workspace {
         if self.fields.len() < 6 {
             return;
         }
+        let edited = (ui.get_form() == "Edit rule").then(|| ShownRule::of(&crate::rules::migrate_sweep_rule(&self.selected)));
         let default_inbox = self.role("inbox").unwrap_or_else(|| "*".into());
         let saved_folder = {
             let v = self.rule_field_value("Apply to");
@@ -6821,7 +6850,14 @@ impl Workspace {
         let mut need_inline_template = false;
         match action {
             "move" | "mark read and move" => {
-                let pairs = self.rule_folder_pairs();
+                let mut pairs = self.rule_folder_pairs();
+                // A folder that is gone stays the rule's choice until another
+                // is picked, so nothing starts going somewhere else.
+                if let Some(shown) = edited.as_ref().filter(|e| {
+                    e.kind.ends_with("move") && !e.target.is_empty() && !pairs.iter().any(|(id, _)| *id == e.target)
+                }) {
+                    pairs.push((shown.target.clone(), crate::rules::missing_folder_label(&shown.target)));
+                }
                 if !pairs.is_empty() {
                     let current = pairs
                         .iter()
@@ -6860,14 +6896,26 @@ impl Workspace {
                 self.fields[5] = field("Destination folder or category", keep);
             }
         }
-        let scope_pairs = self.rule_scope_folder_pairs();
+        let mut scope_pairs = self.rule_scope_folder_pairs();
+        if let Some(shown) = &edited {
+            if shown.scope == ANY_FOLDER {
+                // Only rules for arriving mail work in any folder.
+                if saved_keep == "all" {
+                    scope_pairs.insert(0, (ANY_FOLDER.to_owned(), crate::i18n::tr("Any folder").to_owned()));
+                }
+            } else if !shown.scope.is_empty() && !scope_pairs.iter().any(|(id, _)| *id == shown.scope) {
+                scope_pairs.push((shown.scope.clone(), crate::rules::missing_folder_label(&shown.scope)));
+            }
+        }
+        let inbox = self.role("inbox").unwrap_or_else(|| "*".into());
+        let saved_folder = if scope_pairs.iter().any(|(id, _)| *id == saved_folder) { saved_folder } else { inbox };
         let scope_cur = scope_pairs
             .iter()
             .find(|(id, _)| id == &saved_folder)
             .map(|(id, _)| id.as_str())
             .unwrap_or_else(|| scope_pairs.first().map(|(id, _)| id.as_str()).unwrap_or("*"));
         self.fields.push(choose_mapped_value("Apply to", &scope_pairs, scope_cur));
-        ui.set_rule_subfolders_visible(scope_cur != "*");
+        ui.set_rule_subfolders_visible(!matches!(scope_cur, "*" | ANY_FOLDER));
         let keep_pairs = Self::rule_keep_pairs();
         let keep_cur = keep_pairs
             .iter()
@@ -6961,6 +7009,8 @@ impl Workspace {
         let read_filter = canonical_field_value(&self.fields[1]);
         let include_sub = ui.get_rule_include_subfolders() && folder != "*";
         ui.set_rule_subfolders_visible(folder != "*");
+        self.draft_base["ids"] = Value::Null;
+        ui.set_form_message(crate::i18n::tr("Counting matching messages…").into());
         self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
         self.pending_local_rule_preview = Some(json!({
             "op": "local-rule-preview",
@@ -7000,6 +7050,7 @@ impl Workspace {
             .map(|s| SharedString::from(crate::bidi::strip_bidi_controls(s)))
             .collect();
         if ui.get_form().as_str() == "Run rule now" {
+            self.draft_base["ids"] = result["ids"].clone();
             ui.set_form_message(summary.into());
         } else {
             ui.set_rule_preview_summary(summary.into());
@@ -7989,34 +8040,13 @@ impl Workspace {
                 };
                 let edit_rule_state = if name == "Edit rule" {
                     let norm = crate::rules::migrate_sweep_rule(&v);
-                    let actions_arr = norm["actions"].as_array();
-                    let has_mark_read = actions_arr
-                        .into_iter()
-                        .flatten()
-                        .any(|a| a["type"] == "mark read");
-                    let move_target = actions_arr
-                        .into_iter()
-                        .flatten()
-                        .find(|a| a["type"] == "move")
-                        .map(|a| val(a, "/value"));
-                    let (action_type, target) = match (has_mark_read, move_target) {
-                        (true, Some(dest)) => ("mark read and move".to_owned(), dest),
-                        _ => (val(&norm, "/actions/0/type"), val(&norm, "/actions/0/value")),
-                    };
-                    let primary_cond = norm["conditions"]
-                        .as_array()
-                        .and_then(|arr| {
-                            arr.iter()
-                                .find(|c| !matches!(c["field"].as_str(), Some("keepLatest" | "age")))
-                                .or_else(|| arr.first())
-                        })
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let shown = ShownRule::of(&norm);
+                    let (action_type, target) = (shown.kind.clone(), shown.target.clone());
                     let current = [
                         val(&norm, "/name"),
-                        val(&primary_cond, "/field"),
-                        val(&primary_cond, "/op"),
-                        val(&primary_cond, "/value"),
+                        shown.field.clone(),
+                        shown.op.clone(),
+                        shown.value.clone(),
                         action_type.clone(),
                         target.clone(),
                     ];
@@ -8028,23 +8058,14 @@ impl Workspace {
                             field.value = value.into();
                         }
                     }
-                    let scope_folder = {
-                        let raw = crate::rules::rule_folder_scope(&norm);
-                        if raw.is_empty() {
-                            self.role("inbox").unwrap_or_else(|| "*".into())
-                        } else {
-                            raw
-                        }
+                    let scope_folder = if shown.scope.is_empty() {
+                        self.role("inbox").unwrap_or_else(|| "*".into())
+                    } else {
+                        shown.scope.clone()
                     };
                     let include_sub = norm["includeSubfolders"] == true;
                     let stop_proc = norm["stop"] == true;
-                    let (keep_mode, keep_val) = if let Some(n) = crate::rules::keep_latest_count(&norm) {
-                        ("keep-latest".to_owned(), n.to_string())
-                    } else if let Some(d) = crate::rules::older_than_days(&norm) {
-                        ("older-than".to_owned(), d.to_string())
-                    } else {
-                        ("all".to_owned(), String::new())
-                    };
+                    let (keep_mode, keep_val) = (shown.keep.clone(), shown.keep_value.clone());
                     Some((action_type, target, scope_folder, include_sub, stop_proc, keep_mode, keep_val))
                 } else {
                     None
@@ -8273,6 +8294,9 @@ impl Workspace {
                 let folder = f(0);
                 let read_filter = f(1);
                 let include_sub = ui.get_rule_include_subfolders() && folder != "*";
+                if !self.draft_base["ids"].is_array() {
+                    return Err(crate::i18n::tr("Wait until the matching messages are counted.").into());
+                }
                 return Ok(Some(json!({
                     "op": "run-rule-now",
                     "body": {
@@ -8280,6 +8304,7 @@ impl Workspace {
                         "folder": folder,
                         "includeSubfolders": include_sub,
                         "readFilter": read_filter,
+                        "ids": self.draft_base["ids"],
                     }
                 })));
             }
@@ -8301,6 +8326,7 @@ impl Workspace {
                                 "folder": target,
                                 "includeSubfolders": include_sub,
                                 "readFilter": if read_filter.is_empty() { "all" } else { read_filter.as_str() },
+                                "ids": self.draft_base["ids"],
                                 "confirmSends": true,
                                 "resend": resend,
                             }
@@ -8314,6 +8340,7 @@ impl Workspace {
                                 "folder": target,
                                 "includeSubfolders": include_sub,
                                 "readFilter": if read_filter.is_empty() { "all" } else { read_filter.as_str() },
+                                "ids": self.draft_base["ids"],
                                 "skipSends": true,
                             }
                         })));
@@ -8643,8 +8670,22 @@ impl Workspace {
             "New rule" | "Edit rule" => {
                 let is_test = action == "Test rule";
                 let kind = f(4);
+                let mut rule = if form == "Edit rule" {
+                    crate::rules::migrate_sweep_rule(&self.selected)
+                } else {
+                    json!({"mode":"all","enabled":true,"stop":false,"exceptions":[],"actions":[],"conditions":[]})
+                };
+                // What the form showed of the rule. Only what was changed here
+                // is replaced; all the rest of the rule stays as it is.
+                let shown = ShownRule::of(&rule);
+                let same_action = form == "Edit rule"
+                    && !shown.action_at.is_empty()
+                    && kind == shown.kind
+                    && (f(5) == shown.target || !ShownRule::has_target(&kind));
                 let mut actions_list: Vec<Value> = vec![];
-                if kind == "move" || kind == "mark read and move" {
+                if same_action && !matches!(kind.as_str(), "forward" | "redirect") {
+                    // Kept below, its other details with it.
+                } else if kind == "move" || kind == "mark read and move" {
                     let picked = f(5);
                     let target = self
                         .current()
@@ -8750,54 +8791,69 @@ impl Workspace {
                 if f(2) == "regex" {
                     crate::rules::validate_regex(&f(3))?;
                 }
-                let mut conditions_list = vec![json!({"field": f(1), "op": f(2), "value": f(3)})];
                 let keep_mode = self.rule_field_value("What to keep");
-                if keep_mode == "keep-latest" {
-                    let raw_n = self.rule_field_value("Number of messages to keep");
-                    let n: u64 = raw_n
+                let whole = |label: &str| -> Result<String> {
+                    let n: u64 = self
+                        .rule_field_value(label)
                         .trim()
                         .parse()
                         .ok()
                         .filter(|&n| n > 0)
                         .ok_or_else(|| crate::i18n::tr("Enter a whole number greater than 0."))?;
-                    conditions_list.push(json!({
-                        "field": "keepLatest",
-                        "op": "keep",
-                        "value": n.to_string(),
-                    }));
-                } else if keep_mode == "older-than" {
-                    let raw_d = self.rule_field_value("Older than (days)");
-                    let d: u64 = raw_d
-                        .trim()
-                        .parse()
-                        .ok()
-                        .filter(|&d| d > 0)
-                        .ok_or_else(|| crate::i18n::tr("Enter a whole number greater than 0."))?;
-                    conditions_list.push(json!({
-                        "field": "age",
-                        "op": "older than",
-                        "value": d.to_string(),
-                    }));
-                }
-                let mut rule = if form == "Edit rule" {
-                    crate::rules::migrate_sweep_rule(&self.selected)
-                } else {
-                    json!({"mode":"all","enabled":true,"stop":false,"exceptions":[],"actions":[],"conditions":[]})
+                    Ok(n.to_string())
+                };
+                let keep = match keep_mode.as_str() {
+                    "keep-latest" => {
+                        let n = whole("Number of messages to keep")?;
+                        Some((n.clone(), json!({"field": "keepLatest", "op": "keep", "value": n})))
+                    }
+                    "older-than" => {
+                        let n = whole("Older than (days)")?;
+                        Some((n.clone(), json!({"field": "age", "op": "older than", "value": n})))
+                    }
+                    _ => None,
                 };
                 rule["name"] = json!(f(0));
-                rule["conditions"] = Value::Array(conditions_list);
-                rule["actions"] = Value::Array(actions_list);
+                let mut changes: Vec<(Option<usize>, Option<Value>)> = vec![];
+                let same_keep = keep_mode == shown.keep
+                    && keep.as_ref().map_or("", |(n, _)| n.as_str()) == shown.keep_value;
+                if !same_keep {
+                    changes.push((shown.keep_at, keep.map(|(_, c)| c)));
+                }
+                let written = (f(1), f(2), f(3));
+                if form == "New rule" || written != (shown.field.clone(), shown.op.clone(), shown.value.trim().to_owned()) {
+                    let (field, op, value) = written;
+                    if form == "New rule" || shown.condition_at.is_some() || !value.trim().is_empty() {
+                        changes.push((shown.condition_at, Some(json!({"field": field, "op": op, "value": value}))));
+                    }
+                }
+                let mut conditions = rule["conditions"].as_array().cloned().unwrap_or_default();
+                put_back(&mut conditions, changes);
+                rule["conditions"] = Value::Array(conditions);
+                if !same_action {
+                    let mut actions = rule["actions"].as_array().cloned().unwrap_or_default();
+                    let mut at = shown.action_at.clone();
+                    at.sort_unstable();
+                    let first = at.first().copied().unwrap_or(0);
+                    for i in at.into_iter().rev() {
+                        actions.remove(i);
+                    }
+                    let first = first.min(actions.len());
+                    actions.splice(first..first, actions_list);
+                    rule["actions"] = Value::Array(actions);
+                }
                 rule["stop"] = json!(ui.get_rule_stop());
                 let scope_folder = self.rule_field_value("Apply to");
-                if scope_folder.is_empty() {
+                if matches!(scope_folder.as_str(), "" | ANY_FOLDER) {
                     if let Some(o) = rule.as_object_mut() {
                         o.remove("folder");
                     }
-                    rule["includeSubfolders"] = json!(false);
                 } else {
                     rule["folder"] = json!(scope_folder);
-                    rule["includeSubfolders"] =
-                        json!(ui.get_rule_include_subfolders() && scope_folder != "*");
+                    // Not asked for with every folder, where it changes nothing.
+                    if scope_folder != "*" {
+                        rule["includeSubfolders"] = json!(ui.get_rule_include_subfolders());
+                    }
                 }
                 if is_test {
                     self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
@@ -12227,6 +12283,111 @@ fn format_rule(v: &Value) -> String {
     }
     lines.join("\n")
 }
+/// "Apply to" for a rule that names no folder.
+const ANY_FOLDER: &str = "@any";
+
+/// The parts of a Bareed rule its editor has fields for, and where they are in
+/// the rule. A rule can have more: see [`ShownRule::more`].
+#[derive(Default)]
+struct ShownRule {
+    field: String,
+    op: String,
+    value: String,
+    condition_at: Option<usize>,
+    /// `"all"`, `"keep-latest"` or `"older-than"`, as "What to keep" has it.
+    keep: String,
+    keep_value: String,
+    keep_at: Option<usize>,
+    kind: String,
+    target: String,
+    action_at: Vec<usize>,
+    /// A folder ID, `"*"`, [`ANY_FOLDER`], or empty for the inbox.
+    scope: String,
+    rule: Value,
+}
+
+impl ShownRule {
+    /// Whether an action of this kind is about a folder, address, category or
+    /// template.
+    fn has_target(kind: &str) -> bool {
+        !matches!(kind, "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin")
+    }
+
+    fn of(rule: &Value) -> Self {
+        let rows = |key: &str| rule[key].as_array().cloned().unwrap_or_default();
+        let (conditions, actions) = (rows("conditions"), rows("actions"));
+        let mut shown = Self { keep: "all".into(), rule: rule.clone(), ..Default::default() };
+        for (kind, name) in [("keepLatest", "keep-latest"), ("age", "older-than")] {
+            if shown.keep_at.is_some() {
+                break;
+            }
+            if let Some(i) = conditions.iter().position(|c| c["field"] == kind) {
+                let value = &conditions[i]["value"];
+                shown.keep = name.into();
+                shown.keep_value = value.as_str().map_or_else(|| value.to_string(), |v| v.trim().to_owned());
+                shown.keep_at = Some(i);
+            }
+        }
+        if let Some(i) = conditions.iter().position(|c| !matches!(c["field"].as_str(), Some("keepLatest" | "age"))) {
+            let c = &conditions[i];
+            (shown.field, shown.op, shown.value) = (val(c, "/field"), val(c, "/op"), val(c, "/value"));
+            shown.condition_at = Some(i);
+        }
+        let place = |kind: &str| actions.iter().position(|a| a["type"] == kind);
+        if let (Some(read), Some(moved)) = (place("mark read"), place("move")) {
+            shown.kind = "mark read and move".into();
+            shown.target = val(&actions[moved], "/value");
+            shown.action_at = vec![read, moved];
+        } else if let Some(first) = actions.first() {
+            shown.kind = val(first, "/type");
+            shown.target = val(first, "/value");
+            shown.action_at = vec![0];
+        }
+        shown.scope = crate::rules::rule_folder_scope(rule);
+        if shown.scope.is_empty() && !crate::rules::needs_sweep_pass(rule) {
+            shown.scope = ANY_FOLDER.into();
+        }
+        shown
+    }
+
+    /// What the rule has besides, in the reader's words.
+    fn more(&self) -> Vec<String> {
+        let rest = |key: &str, shown: &[usize]| -> Vec<Value> {
+            let rows = self.rule[key].as_array().into_iter().flatten().enumerate();
+            rows.filter(|(i, _)| !shown.contains(i)).map(|(_, row)| row.clone()).collect()
+        };
+        let at: Vec<usize> = [self.condition_at, self.keep_at].into_iter().flatten().collect();
+        let mut more = vec![];
+        if self.rule["mode"] == "any" && self.rule["conditions"].as_array().is_some_and(|c| c.len() > 1) {
+            more.push(crate::i18n::tr("Matches any of its conditions").to_owned());
+        }
+        more.extend(rest("conditions", &at).iter().map(crate::rules::format_condition_summary));
+        more.extend(rest("exceptions", &[]).iter().map(|e| crate::i18n::tr1("Except {}", &crate::rules::format_condition_summary(e))));
+        more.extend(rest("actions", &self.action_at).iter().map(crate::rules::format_action_summary));
+        more.retain(|m| !m.trim().is_empty());
+        more
+    }
+}
+
+/// Puts each changed row where the row it replaces was, or at the end; one
+/// changed to nothing is taken out.
+fn put_back(rows: &mut Vec<Value>, mut changes: Vec<(Option<usize>, Option<Value>)>) {
+    // From the end, so the positions before still hold.
+    changes.sort_by_key(|(at, _)| std::cmp::Reverse(at.unwrap_or(0)));
+    let mut added = vec![];
+    for (at, row) in changes {
+        match (at, row) {
+            (Some(at), Some(row)) => rows[at] = row,
+            (Some(at), None) => drop(rows.remove(at)),
+            (None, Some(row)) => added.push(row),
+            (None, None) => {}
+        }
+    }
+    // The text to match first, then what to keep.
+    added.sort_by_key(|row| matches!(row["field"].as_str(), Some("keepLatest" | "age")));
+    rows.extend(added);
+}
+
 fn move_action(account: &Account, dest: &str) -> Value {
     let mut action = json!({"type":"move","value":dest});
     if account.provider == "imap" && account.folders.iter().any(|f| f.0 == dest && f.2 == "all") {

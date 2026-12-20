@@ -783,7 +783,7 @@ fn a_copy_kept_as_it_is_is_left_alone_when_the_rules_are_copied_again() {
     let request = v.command(KEEP).unwrap().unwrap();
     job(&mut v, request).unwrap();
     let result = copy_all(&mut v);
-    assert_eq!(result["import"]["updated"], 0, "{}", result["import"]);
+    assert_eq!(result["import"]["updated"], 0);
     assert_eq!(result["import"]["copied"], 0);
     assert_eq!(result["import"]["already"], 10);
     assert_eq!(v.store.rules("a").unwrap().len(), 13);

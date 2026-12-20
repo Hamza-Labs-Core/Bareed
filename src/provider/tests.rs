@@ -2035,7 +2035,7 @@ fn graph_maps_junkemail_and_junk_actions_move_then_report() {
     });
     let g = graph::Graph::new("live", &test_env(&url));
     let folders = g.folders().unwrap();
-    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk","roleSource":"provider","verified":true}));
+    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk","roleSource":"provider","verified":true,"parentFolderId":""}));
     log.lock().unwrap().clear();
     let (events, result) = run_with(
         json!({"op":"queue","config":outlook(&url, &url)}),

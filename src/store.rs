@@ -186,6 +186,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-coverage",
     "folder-job",
     "folder-target",
+    "from",
+    "from-ready",
     "focused-reindex",
     "junk-filtered",
     "junk-senders",
@@ -883,6 +885,9 @@ struct UndoGroup {
     edits: Vec<UndoEdit>,
     rule: Option<Value>,
     previous_rule: Option<Value>,
+    /// The change that takes back a rule the same action made on the server.
+    /// Only the server can make it, so it is handed back by `undo_mail_and_server`.
+    server: Option<Value>,
 }
 impl UndoGroup {
     fn record(self, stack: &mut std::collections::VecDeque<Self>) {
@@ -3795,8 +3800,27 @@ impl Store {
                 keys.push(key(&["search2", account, view, &t, &sort, id]));
             }
         }
+        keys.extend(self.sender_keys(account, &folder, &val(msg, "/from/emailAddress/address"), id));
         keys.extend(self.thread_keys(account, id, msg, group));
         (keys, brief)
+    }
+    /// A message's entries under its sender and the sender's domain, so a
+    /// Sweep reads that sender's mail alone.
+    fn sender_keys(&self, account: &str, folder: &str, address: &str, id: &str) -> Vec<Vec<u8>> {
+        use unicode_casefold::UnicodeCaseFold;
+        let address: String = address.trim().case_fold().collect();
+        if address.is_empty() {
+            return vec![];
+        }
+        let mut keys = vec![key(&["from", account, &self.sender_tag(&address, false), folder, id])];
+        if let Some((_, domain)) = address.rsplit_once('@').filter(|(_, d)| !d.trim().is_empty()) {
+            keys.push(key(&["from", account, &self.sender_tag(domain.trim(), true), folder, id]));
+        }
+        keys
+    }
+    /// The index tag of an address or, with `domain`, of everyone there.
+    fn sender_tag(&self, sender: &str, domain: bool) -> String {
+        self.keyed_tag(if domain { b"from-domain" } else { b"from" }, sender)
     }
     /// The conversation index entries of one message, each pointing at its
     /// summary: the folder's messages newest first, with the conversation
@@ -5830,7 +5854,7 @@ impl Store {
         self.edit_mail(account, None, &[id.to_owned()], action, None, undo_order()).map(|(_, recorded)| recorded)
     }
 
-    fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
+    pub(crate) fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
         rule: Option<Value>, order: u64) -> Result<(usize, bool)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
@@ -5893,22 +5917,35 @@ impl Store {
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            UndoGroup { order, edits: changes, rule, previous_rule: None }.record(&mut stack);
+            UndoGroup { order, edits: changes, rule, previous_rule: None, server: None }.record(&mut stack);
         }
         Ok((count, recorded))
     }
 
     pub fn undo_mail(&self, account: &str) -> Result<usize> {
+        self.undo_mail_and_server(account).map(|(count, _)| count)
+    }
+    /// Undoes the last action. When it also made a rule on the server, returns
+    /// the change that takes that rule back, for the caller to send. An error
+    /// leaves the server rule on, and says so.
+    pub fn undo_mail_and_server(&self, account: &str) -> Result<(usize, Option<Value>)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let group = stack.back().ok_or(crate::i18n::tr("Nothing to undo."))?;
         let changes = &group.edits;
+        let server = group.server.clone();
+        let refused = |why: &str| -> Box<dyn std::error::Error> {
+            match server {
+                Some(_) => format!("{why} {}", crate::i18n::tr("The rule on the server stays on. You can delete it in Rules.")).into(),
+                None => why.into(),
+            }
+        };
         if changes.iter().any(|edit| edit.field == "folder") {
             let config = self.config(account)?;
             if changes.iter().any(|edit| edit.field == "folder" && !config["folders"].as_array()
                 .is_some_and(|folders| folders.iter().any(|f| f["id"] == edit.inverse["value"]))) {
                 stack.pop_back();
-                return Err(crate::i18n::tr("The original folder no longer exists.").into());
+                return Err(refused(crate::i18n::tr("The original folder no longer exists.")));
             }
         }
         // Capture order was sorted by record key. Lock every message before
@@ -5950,8 +5987,8 @@ impl Store {
         })?;
         let count = changes.len();
         stack.pop_back();
-        if !result { return Err(crate::i18n::tr("The message changed. This action could not be undone.").into()); }
-        Ok(count)
+        if !result { return Err(refused(crate::i18n::tr("The message changed. This action could not be undone."))); }
+        Ok((count, server))
     }
     fn account_meta<'a>(&self, ctx: &'a mut WriteBatchCtx, account: &str) -> &'a AccountMeta {
         ctx.accounts.entry(account.to_owned()).or_insert_with(|| {
@@ -10652,10 +10689,11 @@ impl Store {
         let mut msg = msg;
         msg["id"] = json!(id);
         let mut ctx = WriteBatchCtx::default();
-        for action in crate::rules::actions(rules, &msg)
-            .into_iter()
-            .filter(|a| !crate::rules::is_send_action(a))
-        {
+        let config = self.config(account).unwrap_or_default();
+        let arrived = msg.clone();
+        let matched = crate::rules::matched_rules_in(&config, rules, &arrived);
+        crate::rules::mark_all_ran(&matched, &mut msg);
+        for action in crate::rules::changes_of(&matched) {
             self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?;
         }
         self.write_mail_with(&tx, account, id, None, &msg, &mut ctx)?;
@@ -10726,6 +10764,15 @@ impl Store {
     pub fn corrupt_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
         self.db.put(Self::record_key(account, "Mail", id), b"not a valid record")?;
         Ok(())
+    }
+    /// Leaves the profile as one from before the sender index.
+    #[cfg(test)]
+    pub fn forget_sender_index_for_test(&self) {
+        for family in ["from", "from-ready"] {
+            for row in self.rows(key(&[family])) {
+                self.db.delete(row.unwrap().0).unwrap();
+            }
+        }
     }
     #[cfg(test)]
     pub fn delete_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
@@ -11600,7 +11647,6 @@ impl Store {
         account: &str,
         folder: &str,
     ) -> Result<RuleSendPreview> {
-        let mut preview = RuleSendPreview::default();
         let rules = self.rules(account)?;
         if !rules.iter().any(|r| {
             r["enabled"] == true
@@ -11608,9 +11654,33 @@ impl Store {
                 && !r["sweep"].is_object()
                 && crate::rules::rule_has_send_action(r)
         }) {
-            return Ok(preview);
+            return Ok(RuleSendPreview::default());
         }
         let config = self.config(account)?;
+        let ids = self.folder_message_ids(account, folder)?;
+        self.count_sends(account, &config, &ids, |msg| {
+            if msg["folder"] != folder {
+                return vec![];
+            }
+            crate::rules::matched_rules_in(&config, &rules, msg).into_iter().map(|m| (m.rule.clone(), m.actions)).collect()
+        })
+    }
+    /// How many messages `rule` alone would send for `ids`.
+    pub fn count_one_rule_sends(&self, account: &str, rule: &Value, ids: &[String]) -> Result<RuleSendPreview> {
+        let sends = crate::rules::sends_of(rule);
+        if sends.is_empty() {
+            return Ok(RuleSendPreview::default());
+        }
+        self.count_sends(account, &self.config(account)?, ids, |_| vec![(rule.clone(), sends.clone())])
+    }
+    fn count_sends(
+        &self,
+        account: &str,
+        config: &Value,
+        ids: &[String],
+        matched: impl Fn(&Value) -> Vec<(Value, Vec<Value>)>,
+    ) -> Result<RuleSendPreview> {
+        let mut preview = RuleSendPreview::default();
         let senders = self.junk_senders(account)?;
         let own = self.own_addresses(account)?;
         let templates = self.templates(account)?;
@@ -11618,29 +11688,28 @@ impl Store {
         let mut replied_preview: std::collections::HashSet<(String, String)> = Default::default();
         let mut sender_preview: std::collections::HashSet<(String, String)> = Default::default();
         let mut sent_preview: std::collections::HashSet<(String, String)> = Default::default();
-        for id in self.folder_message_ids(account, folder)? {
-            let Some(msg) = self.record_if_present(account, "Mail", &id)? else {
+        for id in ids {
+            let Some(msg) = self.record_if_present(account, "Mail", id)? else {
                 continue;
             };
-            if msg["folder"] != folder || msg["pendingPurge"].is_string() {
+            if msg["pendingPurge"].is_string() {
                 continue;
             }
             let msg_dedupe = crate::rules::message_dedupe_key(&msg);
-            for matched in crate::rules::matched_rules(&rules, &msg) {
-                let rule_id = val(matched.rule, "/id");
+            for (rule, actions) in matched(&msg) {
+                let rule_id = val(&rule, "/id");
                 let already = self.rule_has_sent(account, &rule_id, &msg_dedupe)?
                     || sent_preview.contains(&(rule_id.clone(), msg_dedupe.clone()));
                 let mut rule_counted_new = false;
-                for action in matched
-                    .actions
+                for action in actions
                     .iter()
                     .filter(|a| crate::rules::is_send_action(a))
                 {
                     match crate::rules::check_send_safety(
                         action,
-                        matched.rule,
+                        &rule,
                         &msg,
-                        &config,
+                        config,
                         &senders,
                         &own,
                         true,
@@ -11677,25 +11746,19 @@ impl Store {
         }
         Ok(preview)
     }
+    /// Runs every rule, in order, on the mail in `folder`; returns how many
+    /// messages one matched.
     pub fn run_rules(&self, account: &str, folder: &str) -> Result<usize> {
         let rules = self.rules(account)?;
+        let config = self.config(account)?;
+        let now = Utc::now().timestamp_micros();
         // Rules never move a safe sender's mail to Junk either.
         let safe = (self.junk_senders(account)?, self.junk_folder(account)?.unwrap_or_default());
+        let past_kept = self.past_kept(account, &config, &rules, folder, now)?;
         let mut matched = 0;
-        for row in self.rows(key(&["list", account, folder])) {
-            let ptr = row?.1;
-            let Some(brief) = self.db.get(ptr)? else {
-                continue;
-            };
-            let id = val(&self.unpack(&brief)?, "/id");
-            if self.retrying(|| self.run_rules_on(account, folder, &rules, &safe, &id))? {
+        for id in self.folder_message_ids(account, folder)? {
+            if self.retrying(|| self.run_rules_on(account, folder, (&config, &rules, &past_kept), now, &safe, &id))? {
                 matched += 1;
-            }
-        }
-        let now = Utc::now().timestamp_micros();
-        for rule in &rules {
-            if rule["enabled"] == true && crate::rules::keep_latest_count(rule).is_some() {
-                matched += self.run_folder_rule(account, rule, Some(folder), now)?;
             }
         }
         Ok(matched)
@@ -11706,7 +11769,8 @@ impl Store {
         &self,
         account: &str,
         folder: &str,
-        rules: &[Value],
+        (config, rules, past_kept): (&Value, &[Value], &crate::rules::PastKept),
+        now: i64,
         (senders, junk): &(crate::junk::Senders, String),
         id: &str,
     ) -> Result<bool> {
@@ -11719,10 +11783,8 @@ impl Store {
             return Ok(false);
         }
         let mut msg = old.clone();
-        let mut actions: Vec<Value> = crate::rules::actions(rules, &msg)
-            .into_iter()
-            .filter(|a| !crate::rules::is_send_action(a))
-            .collect();
+        let (matched, _) = crate::rules::rules_for(config, rules, &old, now, past_kept);
+        let mut actions: Vec<Value> = crate::rules::changes_of(&matched);
         if actions.is_empty() {
             return Ok(false);
         }
@@ -11731,6 +11793,7 @@ impl Store {
         for a in actions {
             self.apply_with(&tx, account, id, &mut msg, &a, &mut ctx)?;
         }
+        crate::rules::mark_all_ran(&matched, &mut msg);
         if old != msg {
             self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
             self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -13736,10 +13799,10 @@ impl Store {
                     tx.put(key(&["focused-reindex", account, &id]), b"")?;
                 }
             }
-            let mut actions: Vec<Value> = crate::rules::actions(rules, &msg)
-                .into_iter()
-                .filter(|a| !crate::rules::is_send_action(a))
-                .collect();
+            let arrived = msg.clone();
+            let matched = crate::rules::matched_rules_in(&config, rules, &arrived);
+            let mut actions: Vec<Value> = crate::rules::changes_of(&matched);
+            crate::rules::mark_all_ran(&matched, &mut msg);
             if let Some(folder) = junk {
                 let senders: crate::junk::Senders = match tx.get_for_update(key(&["junk-senders", account]), false)? {
                     Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
