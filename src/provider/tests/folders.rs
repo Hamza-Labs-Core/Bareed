@@ -82,6 +82,7 @@ fn imap_server(listed: &[&str], gmail: bool) -> (Value, Arc<Mutex<ImapState>>) {
     let port = imap(cert.server.clone(), state.clone());
     let mut config = proton(&cert, port, 1);
     config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
     (config, state)
 }
 fn folder_commands(state: &Arc<Mutex<ImapState>>) -> Vec<String> {

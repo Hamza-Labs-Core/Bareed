@@ -14,6 +14,11 @@ fn pane() -> View {
     for id in ["Projects", "Projects/2026", "Clients"] {
         v.w.accounts[0].folders.push((id.into(), id.into(), String::new(), false));
     }
+    let mut config = v.store.config("a").unwrap();
+    for id in ["Projects", "Projects/2026", "Clients"] {
+        config["folders"].as_array_mut().unwrap().push(json!({"id":id,"name":id,"role":""}));
+    }
+    v.store.save_config("a", &config).unwrap();
     v.w.refresh(&v.ui).unwrap();
     v
 }
@@ -86,7 +91,7 @@ fn special_folders_and_views_are_dimmed_with_a_reason_never_hidden() {
         for cmd in [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY] {
             assert_eq!(find(&m, cmd).tip, "This is a view, not a folder of its own.", "{id} {cmd}");
         }
-        assert!(find(&m, ADD_FAVORITE).enabled || find(&m, REMOVE_FAVORITE).enabled);
+        assert!(m.iter().any(|a| a.enabled && (a.id == ADD_FAVORITE || a.id == REMOVE_FAVORITE)), "{id}");
     }
     // A dimmed command does nothing but say why.
     assert_eq!(run(&mut v, "Inbox", RENAME).unwrap_err(), "Outlook keeps this special folder in place.");
@@ -235,13 +240,13 @@ fn sort_a_to_z_orders_subfolders_and_persists() {
     let mut v = pane();
     v.w.accounts[0].folders.push(("Projects/1999".into(), "Projects/1999".into(), String::new(), false));
     let order = |v: &View| v.w.sidebar().into_iter().map(|f| f.0).filter(|f| !f.starts_with('@')).collect::<Vec<_>>();
-    assert_eq!(order(&v)[3..], ["Projects", "Projects/2026", "Clients", "Projects/1999"]);
+    assert_eq!(order(&v)[4..], ["Projects", "Projects/2026", "Clients", "Projects/1999"]);
     let out = run(&mut v, "", SORT_ALL).unwrap();
     // The account's own folders, A to Z, each still in its place.
-    assert_eq!(order(&v)[3..], ["Clients", "Projects/2026", "Projects", "Projects/1999"]);
+    assert_eq!(order(&v)[4..], ["Clients", "Projects/2026", "Projects", "Projects/1999"]);
     assert!(find(&menu(&mut v, ""), SORT_ALL).checked);
     run(&mut v, "Projects", SORT).unwrap();
-    assert_eq!(order(&v)[3..], ["Clients", "Projects/1999", "Projects", "Projects/2026"]);
+    assert_eq!(order(&v)[4..], ["Clients", "Projects/1999", "Projects", "Projects/2026"]);
     let account = v.w.current().id.clone();
     let saved = run(&mut v, "Projects", SORT).unwrap().save.unwrap();
     let (acct, list): (String, Vec<String>) = serde_json::from_str(saved.strip_prefix("folder-sort:").unwrap()).unwrap();
@@ -393,19 +398,25 @@ fn sample_mailbox_folder_jobs_rename_move_copy_delete_and_mark_read() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     s.save_config(
-        "s",
-        &json!({"id":"s","provider":"sample","folders":[
+        "sample",
+        &json!({"id":"sample","provider":"sample","folders":[
             {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"},
             {"id":"Projects","name":"Projects","role":""},{"id":"Projects / 2026","name":"Projects / 2026","role":""}]}),
     )
     .unwrap();
-    let run = |op: &str, body: Value| crate::jobs::execute(&s, "s", json!({"op":op,"body":body}));
+    let run = |op: &str, body: Value| crate::jobs::execute(&s, "sample", json!({"op":op,"body":body}));
     let names = || -> Vec<String> {
-        s.config("s").unwrap()["folders"].as_array().unwrap().iter().map(|f| val(f, "/id")).collect()
+        s.config("sample").unwrap()["folders"].as_array().unwrap().iter().map(|f| val(f, "/id")).collect()
     };
     run("folder", json!({"name":"Q1","parent":"Projects"})).unwrap();
     assert!(names().contains(&"Projects / Q1".to_owned()));
-    run("folder-rename", json!({"id":"Projects","name":"Work"})).unwrap();
+    // A renamed folder stays in Favorites, and stays sorted.
+    s.save_favorite_folders("sample", &["Projects / 2026".into(), "Inbox".into()]).unwrap();
+    s.save_folder_sort("sample", &["Projects".into()]).unwrap();
+    let done = run("folder-rename", json!({"id":"Projects","name":"Work"})).unwrap();
+    assert_eq!(done["renamed"], json!({"Projects":"Work","Projects / 2026":"Work / 2026","Projects / Q1":"Work / Q1"}));
+    assert_eq!(s.favorite_folders("sample").unwrap().unwrap(), ["Work / 2026", "Inbox"]);
+    assert_eq!(s.folder_sort("sample").unwrap().unwrap(), ["Work"]);
     assert!(names().contains(&"Work / 2026".to_owned()) && !names().iter().any(|n| n.starts_with("Projects")));
     run("folder-move", json!({"id":"Work / 2026","parent":""})).unwrap();
     assert!(names().contains(&"2026".to_owned()));
@@ -419,7 +430,7 @@ fn sample_mailbox_folder_jobs_rename_move_copy_delete_and_mark_read() {
     for i in 0..3 {
         let mut m = message(&format!("M{i}"), "Ann", "2026-12-09T09:00:00Z", &format!("<m{i}@x>"), "");
         m["size"] = json!(2048);
-        s.ingest("s", &format!("m{i}"), m, &[]).unwrap();
+        s.ingest("sample", &format!("m{i}"), m, &[]).unwrap();
     }
     let props = run("folder-properties", json!({"folder":"Inbox"})).unwrap();
     assert_eq!((props["total"].as_u64(), props["unread"].as_u64()), (Some(3), Some(3)));
@@ -428,4 +439,28 @@ fn sample_mailbox_folder_jobs_rename_move_copy_delete_and_mark_read() {
     assert_eq!(read["note"], "Marked 3 messages as read.");
     let props = run("folder-properties", json!({"folder":"Inbox"})).unwrap();
     assert_eq!(props["unread"], 0);
+}
+
+#[test]
+fn the_pane_follows_renamed_and_deleted_folders() {
+    let mut v = pane();
+    let account = v.w.current().id.clone();
+    v.w.favorite_folders.insert(account.clone(), vec!["Projects/2026".into(), "Inbox".into()]);
+    v.w.folder_sort.insert(account.clone(), vec!["Projects".into()]);
+    v.w.folder = "Projects/2026".into();
+    let folders = |ids: &[&str]| -> Vec<Value> { ids.iter().map(|id| json!({"id":id})).collect() };
+    v.w.folders_changed(&account, &json!({
+        "folders": folders(&["Inbox", "Work", "Work/2026"]),
+        "renamed": {"Projects":"Work","Projects/2026":"Work/2026"},
+    }));
+    assert_eq!(v.w.folder, "Work/2026");
+    assert_eq!(v.w.favorite_folders[&account], ["Work/2026", "Inbox"]);
+    assert_eq!(v.w.folder_sort[&account], ["Work"]);
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.ui.get_favorites().iter().any(|f| f.id == "Work/2026"));
+    // Deleted while shown: back to the Inbox. Another account's change is not ours.
+    v.w.folders_changed("other", &json!({"folders": []}));
+    assert_eq!(v.w.folder, "Work/2026");
+    v.w.folders_changed(&account, &json!({"folders": folders(&["Inbox", "Work"])}));
+    assert_eq!(v.w.folder, "Inbox");
 }

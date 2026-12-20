@@ -1194,6 +1194,11 @@ fn workers(
                         }
                         return;
                     }
+                    if let Ok(v) = &result {
+                        if v["folders"].is_array() {
+                            w.folders_changed(&account, v);
+                        }
+                    }
                     if matches!(op.as_str(), "message-source" | "message-details") {
                         finish_inspection(w, &ui, &account, view, form, result, source);
                         return;

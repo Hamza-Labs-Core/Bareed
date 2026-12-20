@@ -824,17 +824,49 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     if !rows.is_array() {
         return Err(crate::i18n::tr("The mail server did not list the folders.").into());
     }
-    s.change_folders(account, Some(&rows), None)?;
     let after: std::collections::HashSet<String> = rows
         .as_array()
         .into_iter()
         .flatten()
         .map(|f| val(f, "/id"))
         .collect();
+    let renamed = if matches!(op, "folder-rename" | "folder-move") { renamed_folders(&id, &before, &after) } else { Default::default() };
+    let (pins, sorted) = (s.favorite_folders(account)?, s.folder_sort(account)?);
+    s.change_folders(account, Some(&rows), None)?;
+    if !renamed.is_empty() {
+        s.rename_folder_settings(account, pins, sorted, &renamed)?;
+    }
     for gone in before.iter().filter(|f| !after.contains(*f)) {
         s.prune(account, gone, &Default::default())?;
     }
-    Ok(json!({"ok":true,"folders":rows}))
+    Ok(json!({"ok":true,"folders":rows,"renamed":renamed}))
+}
+/// The new IDs of folder `id` and the folders under it, where the folder's
+/// name is its ID (IMAP): the one folder that is new, and the same endings
+/// under it. Empty when the IDs stayed (Microsoft, native Proton).
+fn renamed_folders(
+    id: &str,
+    before: &[String],
+    after: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if after.contains(id) {
+        return out;
+    }
+    let under: Vec<&String> = before.iter().filter(|f| f.starts_with(id) && !after.contains(*f)).collect();
+    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
+    // The folder's new name takes every folder under it along.
+    let Some(root) = fresh
+        .iter()
+        .filter(|root| under.iter().all(|f| after.contains(&format!("{root}{}", &f[id.len()..]))))
+        .min_by_key(|root| root.len())
+    else {
+        return out;
+    };
+    for f in under {
+        out.insert(f.clone(), format!("{root}{}", &f[id.len()..]));
+    }
+    out
 }
 /// The sample mailbox's folders after a folder command: names are IDs, and
 /// a subfolder's name is its parent's, " / ", then its own, as Outlook's are.

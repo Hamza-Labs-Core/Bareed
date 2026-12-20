@@ -530,6 +530,35 @@ impl Workspace {
         Ok(Some(Some(job)))
     }
 
+    /// Follows the folders through a finished folder command: Favorites, the
+    /// sorted folders and the folder shown keep a renamed or moved folder,
+    /// and a deleted folder that was shown gives way to the Inbox.
+    pub fn folders_changed(&mut self, account: &str, v: &Value) {
+        let renamed = |id: &mut String| {
+            if let Some(new) = v["renamed"][id.as_str()].as_str() {
+                *id = new.to_owned();
+            }
+        };
+        for list in [self.favorite_folders.get_mut(account), self.folder_sort.get_mut(account)].into_iter().flatten() {
+            list.iter_mut().for_each(renamed);
+        }
+        let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
+        // Until the accounts are read again, so no refresh drops the new names.
+        for f in &mut acc.folders {
+            if v["renamed"][f.0.as_str()].is_string() {
+                renamed(&mut f.0);
+                f.1 = f.0.clone();
+            }
+        }
+        if self.current().id != account || self.folder.starts_with('@') || self.folder.is_empty() {
+            return;
+        }
+        renamed(&mut self.folder);
+        if !v["folders"].as_array().into_iter().flatten().any(|f| f["id"] == self.folder.as_str()) {
+            self.folder = self.role("inbox").unwrap_or_default();
+        }
+    }
+
     /// The keys of the pane: F2 renames, Delete deletes the folder.
     pub fn folder_key(&mut self, target: &str, key: &str, ui: &Desktop) -> Result<FolderOutcome> {
         let action = match key {

@@ -1548,7 +1548,7 @@ export component Desktop inherits Window {
     // A menu taken away with its view or by a form gives the keys back too.
     changed mail-menu => {
         if (mail-menu.length == 0) { root.row-menu-index = -1; }
-        if (mail-menu.length == 0 && form == "" && flyout.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if (mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
@@ -1764,7 +1764,7 @@ export component Desktop inherits Window {
         root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 : 16);
     in-out property <[string]> flyout;
     changed flyout => {
-        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;

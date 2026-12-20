@@ -3033,6 +3033,28 @@ impl Store {
         Ok(self.unpack(&raw)?.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()))
     }
 
+    /// Keeps the Favorites and the sorted folders of `account` through a
+    /// rename or a move that gave folders new IDs: `pins` and `sorted` are
+    /// the lists as they were before the folders changed.
+    pub fn rename_folder_settings(
+        &self,
+        account: &str,
+        pins: Option<Vec<String>>,
+        sorted: Option<Vec<String>>,
+        renamed: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        let map = |ids: Vec<String>| -> Vec<String> {
+            ids.into_iter().map(|id| renamed.get(&id).cloned().unwrap_or(id)).collect()
+        };
+        if let Some(pins) = pins {
+            self.save_favorite_folders(account, &map(pins))?;
+        }
+        if let Some(sorted) = sorted {
+            self.save_folder_sort(account, &map(sorted))?;
+        }
+        Ok(())
+    }
+
     /// Saves [`Self::folder_sort`], never for an account already removed.
     pub fn save_folder_sort(&self, account: &str, ids: &[String]) -> Result<()> {
         self.retrying(|| {
@@ -13751,7 +13773,6 @@ impl Store {
             })?;
         }
     }
-    #[cfg(test)]
     pub fn prune(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>) -> Result<()> {
         self.prune_list(account, folder, None, seen)
     }
