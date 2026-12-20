@@ -3905,20 +3905,41 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 Err(crate::i18n::tr("Couldn't save the rule in order.").into())
             };
-            let outcome = to_local::copy_all(&rules, &names, &cx, &mut existing, &mut save);
+            // Every rule of the account in the order the server runs them,
+            // when only some are copied.
+            let all = req["all"].as_array().cloned().unwrap_or_default();
+            let outcome = to_local::copy_all(&rules, &names, &all, &cx, &mut existing, &mut save);
             let mut result = json!({});
             let mut turned_off = 0;
             let mut still_on = vec![];
             if req["turnOff"] == true && !outcome.whole.is_empty() {
+                // What the server can do is asked of the server, not taken
+                // from the question: where a rule can't be turned off alone,
+                // none is.
+                let listed = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}));
+                let problem = match &listed {
+                    Ok(v) if to_local::can_turn_off(&v["capabilities"]) => None,
+                    Ok(_) => Some(crate::i18n::tr("This server can't turn off one rule and leave the others on.").to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
                 for &k in &outcome.whole {
+                    let label = names.get(k).cloned().unwrap_or_default();
+                    if let Some(problem) = &problem {
+                        still_on.push(json!({"label": label, "problem": problem}));
+                        continue;
+                    }
                     let change = json!({"kind":"toggle","enabled":false,"before":rules[k]});
                     match call(s, &config, json!({"op":"server-rules","change":change})) {
                         Ok(_) => turned_off += 1,
-                        Err(e) => still_on.push(json!({"label": names.get(k).cloned().unwrap_or_default(), "problem": e.to_string()})),
+                        Err(e) => still_on.push(json!({"label": label, "problem": e.to_string()})),
                     }
                 }
-                result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
-                    .unwrap_or_else(|e| json!({"listError": e.to_string()}));
+                result = if turned_off > 0 {
+                    call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
+                        .unwrap_or_else(|e| json!({"listError": e.to_string()}))
+                } else {
+                    listed.unwrap_or_else(|e| json!({"listError": e.to_string()}))
+                };
             }
             let mut report = outcome.report;
             report["turnedOff"] = json!(turned_off);

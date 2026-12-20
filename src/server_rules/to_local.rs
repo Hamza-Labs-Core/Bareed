@@ -53,8 +53,7 @@ pub enum Fit {
 pub struct Copy {
     pub fit: Fit,
     pub name: String,
-    /// The server rule's ID; with `#n` for the n-th block of a Sieve script
-    /// that has several.
+    /// The server rule's ID; every block of a Sieve script has the script's.
     pub server_id: String,
     /// Changes when what the server rule matches or does changes.
     pub fingerprint: String,
@@ -62,6 +61,49 @@ pub struct Copy {
     pub rule: Value,
     /// What was left out (see `gap_text`).
     pub gaps: Vec<Value>,
+    /// The copy matches the very mail the server rule does, not less of it:
+    /// only then can the server rule be turned off for the copy.
+    pub exact: bool,
+    /// The conditions any one of which holding is the server rule matching,
+    /// when that can be said so. For the rules after one that stops others.
+    pub only_when: Option<Vec<Value>>,
+}
+impl Copy {
+    /// Leaves `gap` out as well: a copy that was whole is then made turned off.
+    fn add_gap(&mut self, gap: Value) {
+        if self.gaps.contains(&gap) {
+            return;
+        }
+        self.gaps.push(gap);
+        if self.fit == Fit::Full {
+            self.fit = Fit::Partial;
+        }
+        if self.rule.is_object() {
+            self.rule["enabled"] = json!(false);
+            self.rule["source"]["gaps"] = json!(self.gaps);
+        }
+    }
+    /// An earlier server rule stops the rules after it on the mail it
+    /// matches, and nothing in Bareed rules does that for it: this copy
+    /// passes over that mail (`when`), or says it can't.
+    fn hold_back(&mut self, when: &Option<Vec<Value>>) {
+        match when {
+            Some(found) => {
+                if let Some(list) = self
+                    .rule
+                    .get_mut("exceptions")
+                    .and_then(Value::as_array_mut)
+                {
+                    for c in found {
+                        if !list.contains(c) {
+                            list.push(c.clone());
+                        }
+                    }
+                }
+            }
+            None => self.add_gap(gap("stopped", "", "", "")),
+        }
+    }
 }
 /// Whether a copy of the same server rule is already among `existing`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,20 +113,69 @@ pub enum Known {
     Changed,
     Same,
 }
-pub fn known(copy: &Copy, existing: &[Value]) -> Known {
-    let mut found = Known::New;
+/// `current` holds the fingerprints of every copy the server rule has now:
+/// a Sieve script's blocks are told apart by what they say, not by their
+/// place, so a block that only moved is still the same one.
+pub fn known(copy: &Copy, existing: &[Value], current: &[String]) -> Known {
     if copy.server_id.is_empty() {
-        return found;
+        return Known::New;
     }
-    for e in existing {
-        if e["source"]["serverId"] == copy.server_id.as_str() {
-            if e["source"]["fingerprint"] == copy.fingerprint.as_str() {
-                return Known::Same;
-            }
-            found = Known::Changed;
-        }
+    if stored(copy, existing).is_some() {
+        return Known::Same;
     }
-    found
+    let gone = existing.iter().any(|e| {
+        e["source"]["serverId"] == copy.server_id.as_str()
+            && !current
+                .iter()
+                .any(|f| e["source"]["fingerprint"] == f.as_str())
+    });
+    if gone {
+        Known::Changed
+    } else {
+        Known::New
+    }
+}
+/// The copy of the same server rule, unchanged, already among `existing`.
+fn stored<'a>(copy: &Copy, existing: &'a [Value]) -> Option<&'a Value> {
+    existing.iter().find(|e| {
+        e["source"]["serverId"] == copy.server_id.as_str()
+            && e["source"]["fingerprint"] == copy.fingerprint.as_str()
+    })
+}
+/// A stored copy that is on and left nothing out.
+fn on_and_whole(e: &Value) -> bool {
+    e["enabled"] == true
+        && !e["source"]["gaps"]
+            .as_array()
+            .is_some_and(|g| !g.is_empty())
+}
+fn fingerprints(copies: &[Copy]) -> Vec<String> {
+    copies.iter().map(|c| c.fingerprint.clone()).collect()
+}
+/// Whether the server lets one rule be turned off without the others:
+/// Gmail filters have no off, and a server that runs a single script would
+/// stop filtering altogether.
+pub fn can_turn_off(capabilities: &Value) -> bool {
+    capabilities["toggle"] != false && capabilities["singleActive"] != true
+}
+/// Whether server rule `r` can be turned off once copied as `copies`: it is
+/// on and can be changed, and every copy, new or made before, is on, left
+/// nothing out and matches the very mail the server rule does.
+pub fn turn_off_ok(r: &Value, copies: &[Copy], existing: &[Value]) -> bool {
+    let current = fingerprints(copies);
+    enabled(r)
+        && r["isReadOnly"] != true
+        && r["hasError"] != true
+        && !copies.is_empty()
+        && copies.iter().all(|c| {
+            c.fit == Fit::Full
+                && c.exact
+                && match known(c, existing, &current) {
+                    Known::New => true,
+                    Known::Same => stored(c, existing).is_some_and(on_and_whole),
+                    Known::Changed => false,
+                }
+        })
 }
 /// The sentence a left-out part is told with, by its kind; `named` when
 /// there is something to name in it.
@@ -102,13 +193,20 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
         ("words", _) => {
             "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject"
         }
+        ("stopped", _) => {
+            "An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is"
+        }
+        ("spam", _) => "On the server it leaves spam alone, and Bareed rules run on spam too",
+        ("earlier", _) => {
+            "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules"
+        }
         (_, true) => "{} isn't available in Bareed rules",
         (_, false) => "Part of it isn't available in Bareed rules",
     }
 }
 /// Every sentence `gap_template` can give.
 #[cfg(test)]
-pub const GAP_TEMPLATES: [&str; 10] = [
+pub const GAP_TEMPLATES: [&str; 13] = [
     "The folder {} wasn't found on this account",
     "The folder it moves mail to wasn't found on this account",
     "{} can't be combined with the other conditions in Bareed rules",
@@ -117,6 +215,9 @@ pub const GAP_TEMPLATES: [&str; 10] = [
     "Nothing it does is available in Bareed rules",
     "Bareed couldn't read this script",
     "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject",
+    "An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is",
+    "On the server it leaves spam alone, and Bareed rules run on spam too",
+    "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules",
     "{} isn't available in Bareed rules",
     "Part of it isn't available in Bareed rules",
 ];
@@ -159,17 +260,78 @@ pub fn map(rule: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         vec![graph(rule, name, cx)]
     }
 }
+/// A Microsoft rule that is on and stops the rules after it.
+fn stops(r: &Value) -> bool {
+    enabled(r) && is_set(&r["actions"]["stopProcessingRules"])
+}
+/// The Bareed rules each of `rules` would be copied as, in the order given.
+/// `all` is every rule of the account in the order the server runs them
+/// (empty when `rules` is all of them): a rule that stops the rules after
+/// it, and whose copy won't be there and on to do the same, is kept out of
+/// the later copies' way, or they say they can't tell its mail.
+pub fn plan(
+    rules: &[Value],
+    names: &[String],
+    all: &[Value],
+    cx: &Context,
+    existing: &[Value],
+) -> Vec<Vec<Copy>> {
+    let all = if all.is_empty() { rules } else { all };
+    let mut out: Vec<Option<Vec<Copy>>> = rules.iter().map(|_| None).collect();
+    let mut earlier: Vec<Option<Vec<Value>>> = vec![];
+    for r in all {
+        let id = rule_id(r);
+        let at = rules
+            .iter()
+            .position(|p| !id.is_empty() && rule_id(p) == id)
+            .filter(|&k| out[k].is_none());
+        let name = at.and_then(|k| names.get(k)).map_or("", String::as_str);
+        let mut copies = map(r, name, cx);
+        if at.is_some() {
+            for c in &mut copies {
+                for when in &earlier {
+                    c.hold_back(when);
+                }
+            }
+        }
+        if stops(r) {
+            let current = fingerprints(&copies);
+            // Its copy stops the later copies as it does, while it is on.
+            let kept = copies.len() == 1
+                && copies[0].fit == Fit::Full
+                && match known(&copies[0], existing, &current) {
+                    Known::New => at.is_some(),
+                    Known::Same => stored(&copies[0], existing).is_some_and(on_and_whole),
+                    Known::Changed => false,
+                };
+            if !kept {
+                earlier.push(copies.first().and_then(|c| c.only_when.clone()));
+            }
+        }
+        if let Some(k) = at {
+            out[k] = Some(copies);
+        }
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(k, copies)| {
+            copies.unwrap_or_else(|| map(&rules[k], names.get(k).map_or("", String::as_str), cx))
+        })
+        .collect()
+}
 /// What copying `rules` did, and the rules (by their place in `rules`) that
 /// were copied whole and can be turned off on the server.
 pub struct Outcome {
     pub report: Value,
     pub whole: Vec<usize>,
 }
-/// Copies `rules` in the order given: each copy not already among
-/// `existing` is handed to `save`, which stores it and answers its ID.
+/// Copies `rules` in the order given (see `plan` for `all`): each copy not
+/// already among `existing` is handed to `save`, which stores it and
+/// answers its ID.
 pub fn copy_all(
     rules: &[Value],
     names: &[String],
+    all: &[Value],
     cx: &Context,
     existing: &mut Vec<Value>,
     save: &mut dyn FnMut(&Value) -> crate::Result<String>,
@@ -178,28 +340,36 @@ pub fn copy_all(
     let mut skipped = vec![];
     let mut failed = vec![];
     let mut whole = vec![];
-    for (k, r) in rules.iter().enumerate() {
-        let name = names.get(k).map_or("", String::as_str);
-        let copies = map(r, name, cx);
+    let planned = plan(rules, names, all, cx, existing);
+    for (k, (r, copies)) in rules.iter().zip(planned).enumerate() {
+        let current = fingerprints(&copies);
         let mut all = !copies.is_empty();
-        for c in copies {
+        for mut c in copies {
             if c.fit == Fit::None {
                 all = false;
                 skipped.push(json!({"label": c.name, "gaps": c.gaps}));
                 continue;
             }
-            if c.fit == Fit::Partial {
-                all = false;
-            }
-            let state = known(&c, existing);
+            let state = known(&c, existing, &current);
             if state == Known::Same {
                 already += 1;
+                // A copy turned off, or one that left something out, does
+                // not stand in for the server rule.
+                if !(c.exact && stored(&c, existing).is_some_and(on_and_whole)) {
+                    all = false;
+                }
                 continue;
             }
-            let mut rule = c.rule.clone();
             if state == Known::Changed {
-                rule["name"] = json!(crate::i18n::tr1("{} (updated)", &c.name));
+                // The earlier copy is still there: this one waits, turned
+                // off, so the two never both run unseen.
+                c.add_gap(gap("earlier", "", "", ""));
+                c.rule["name"] = json!(crate::i18n::tr1("{} (updated)", &c.name));
             }
+            if c.fit == Fit::Partial || !c.exact {
+                all = false;
+            }
+            let mut rule = c.rule.clone();
             match save(&rule) {
                 Ok(id) => {
                     rule["id"] = json!(id);
@@ -311,6 +481,10 @@ struct Draft {
     moved: bool,
     stop: bool,
     gaps: Vec<Value>,
+    /// A match was kept that finds less mail than the server's does.
+    inexact: bool,
+    /// A condition or an exception of the server rule was left out.
+    lossy: bool,
 }
 impl Draft {
     fn finish(
@@ -347,6 +521,7 @@ impl Draft {
                 }
             }
             for (_, what) in several {
+                self.lossy = true;
                 self.gaps.push(what);
             }
         }
@@ -361,6 +536,12 @@ impl Draft {
         if self.actions.is_empty() && self.gaps.is_empty() {
             self.gaps.push(gap("nothing", "", "", ""));
         }
+        let only_when = (!self.lossy
+            && !self.inexact
+            && self.exceptions.is_empty()
+            && !conditions.is_empty()
+            && (conditions.len() == 1 || mode == "any"))
+            .then(|| conditions.clone());
         let fit = if conditions.is_empty() || self.actions.is_empty() {
             Fit::None
         } else if self.gaps.is_empty() {
@@ -394,6 +575,8 @@ impl Draft {
             fingerprint,
             rule,
             gaps: self.gaps,
+            exact: !self.inexact,
+            only_when,
         }
     }
 }
@@ -461,6 +644,7 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
         }
         let found = graph_conditions(k, v);
         if found.is_empty() {
+            d.lossy = true;
             d.gaps.push(gap("unavailable", k, "", &shown(v)));
         } else {
             d.groups.push((found, gap("combine", k, "", &shown(v))));
@@ -473,6 +657,7 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
         // The rule holds back when any exception holds, as a Bareed rule does.
         let found = graph_conditions(k, v);
         if found.is_empty() {
+            d.lossy = true;
             d.gaps.push(gap("unavailable", k, "", &shown(v)));
         } else {
             d.exceptions.extend(found);
@@ -526,7 +711,9 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
 
 /// The addresses a Gmail From or To names, as conditions on `fields`: any
 /// holding is the criterion holding. None when it names anything else (a
-/// word of a name, a search operator), which Bareed rules can't match.
+/// word of a name, a search operator), which Bareed rules can't match. A
+/// word with a dot in it may be a domain or part of an address
+/// ("alice.smith"), so only "@domain" is taken as a domain.
 fn gmail_addresses(v: &str, fields: &[&str]) -> Option<Vec<Value>> {
     let t = v.trim();
     let braces = t.len() > 1 && t.starts_with('{') && t.ends_with('}');
@@ -566,13 +753,6 @@ fn gmail_addresses(v: &str, fields: &[&str]) -> Option<Vec<Value>> {
                         },
                         p,
                     ));
-                }
-            }
-            // A domain alone: mail from it, or from a part of it.
-            None if p.contains('.') && !p.starts_with('.') && !p.ends_with('.') => {
-                for field in fields {
-                    out.push(cond(field, "ends with", &format!("@{p}")));
-                    out.push(cond(field, "ends with", &format!(".{p}")));
                 }
             }
             _ => return None,
@@ -797,8 +977,11 @@ fn snippet(ast: &Script, n: &Node) -> String {
     }
 }
 /// The conditions a Sieve test is in Bareed rules: any of them holding is
-/// the test holding. None when Bareed rules can't make the same match.
-fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<Vec<Value>> {
+/// the test holding. None when Bareed rules can't make the same match. With
+/// them, whether they find the very mail the test does: false when they
+/// find less of it, which is safe for a condition and never for an
+/// exception.
+fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> {
     let o = operands(ast, n);
     let known = |t: &String| {
         matches!(
@@ -829,6 +1012,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<Vec<Value>> {
         .unwrap_or(":all");
     let parted = has(":all") || has(":localpart") || has(":domain");
     let mut out = vec![];
+    let mut exact = true;
     match n.key.as_str() {
         "header" | "address" => {
             let address = n.key == "address";
@@ -855,6 +1039,8 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<Vec<Value>> {
                         if kind != ":contains" {
                             return None;
                         }
+                        // The server finds it in the name as well.
+                        exact = false;
                         ("contains", value.clone())
                     } else {
                         match (part, kind) {
@@ -885,14 +1071,17 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<Vec<Value>> {
         }
         _ => return None,
     }
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some((out, exact))
 }
-fn sieve_leaves(ast: &Script, ids: &[usize], vars: bool) -> Option<Vec<Value>> {
+fn sieve_leaves(ast: &Script, ids: &[usize], vars: bool) -> Option<(Vec<Value>, bool)> {
     let mut out = vec![];
+    let mut exact = true;
     for &id in ids {
-        out.extend(sieve_leaf(ast, &ast.nodes[id], vars)?);
+        let (found, same) = sieve_leaf(ast, &ast.nodes[id], vars)?;
+        out.extend(found);
+        exact &= same;
     }
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some((out, exact))
 }
 /// One of the tests that must all hold.
 fn sieve_part(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
@@ -905,9 +1094,11 @@ fn sieve_part(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
         }
         "true" => {}
         "anyof" => match sieve_leaves(ast, &n.children, vars) {
-            Some(found) => d
-                .groups
-                .push((found, gap("combine", "", "", &snippet(ast, n)))),
+            Some((found, exact)) => {
+                d.inexact |= !exact;
+                d.groups
+                    .push((found, gap("combine", "", "", &snippet(ast, n))));
+            }
             None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
         },
         // "Not this" is an exception when Bareed rules can match "this".
@@ -920,15 +1111,19 @@ fn sieve_part(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
                     _ => sieve_leaf(ast, m, vars),
                 }
             });
+            // An exception that finds less mail would let the rule run on
+            // mail the server holds it back from.
             match found {
-                Some(found) => d.exceptions.extend(found),
-                None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
+                Some((found, true)) => d.exceptions.extend(found),
+                _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
             }
         }
         _ => match sieve_leaf(ast, n, vars) {
-            Some(found) => d
-                .groups
-                .push((found, gap("combine", "", "", &snippet(ast, n)))),
+            Some((found, exact)) => {
+                d.inexact |= !exact;
+                d.groups
+                    .push((found, gap("combine", "", "", &snippet(ast, n))));
+            }
             None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
         },
     }
@@ -941,7 +1136,10 @@ fn sieve_test(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
             let mut all = vec![];
             for &child in &n.children {
                 match sieve_leaf(ast, &ast.nodes[child], vars) {
-                    Some(found) => all.extend(found),
+                    Some((found, exact)) => {
+                        d.inexact |= !exact;
+                        all.extend(found);
+                    }
                     None => {
                         d.gaps
                             .push(gap("unavailable", "", "", &snippet(ast, &ast.nodes[child])))
@@ -958,15 +1156,64 @@ fn sieve_test(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
     }
 }
 /// What an earlier branch matches, as the exceptions of a later one. None
-/// when Bareed rules can't say "unless the earlier branch matched".
+/// when Bareed rules can't say "unless the earlier branch matched" for the
+/// very mail it matches.
 fn branch_exceptions(ast: &Script, id: usize, vars: bool) -> Option<Vec<Value>> {
     let n = &ast.nodes[id];
-    match n.key.as_str() {
-        "anyof" => sieve_leaves(ast, &n.children, vars),
-        "allof" if n.children.len() == 1 => branch_exceptions(ast, n.children[0], vars),
-        "allof" | "not" | "true" | "false" => None,
-        _ => sieve_leaf(ast, n, vars),
+    let (found, exact) = match n.key.as_str() {
+        "anyof" => sieve_leaves(ast, &n.children, vars)?,
+        "allof" if n.children.len() == 1 => return branch_exceptions(ast, n.children[0], vars),
+        "allof" | "not" | "true" | "false" => return None,
+        _ => sieve_leaf(ast, n, vars)?,
+    };
+    exact.then_some(found)
+}
+/// An earlier part of a script that ends the script for the mail it
+/// matches, so nothing after it runs on that mail.
+struct Halt {
+    root: usize,
+    /// What it matches, when Bareed rules can say so exactly.
+    when: Option<Vec<Value>>,
+    /// Proton's leading block, which leaves spam alone.
+    spam: bool,
+}
+fn ends_script(key: &str) -> bool {
+    matches!(key, "stop" | "return")
+}
+/// `stop` or `return` anywhere in it.
+fn may_end(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    ends_script(&n.key) || n.children.iter().any(|&child| may_end(ast, child))
+}
+/// The halt a block of a script is, if it may end the script.
+fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
+    let n = &ast.nodes[root];
+    if n.key == "if" && spam_guard(ast, n) {
+        return Some(Halt {
+            root,
+            when: None,
+            spam: true,
+        });
     }
+    if !may_end(ast, root) {
+        return None;
+    }
+    // Only a plain `if` that ends the script itself ends it for all the
+    // mail its test matches, and no other.
+    let direct = n
+        .children
+        .iter()
+        .skip(1)
+        .any(|&c| ends_script(&ast.nodes[c].key));
+    let when = (n.key == "if" && direct)
+        .then(|| n.children.first().copied())
+        .flatten()
+        .and_then(|test| branch_exceptions(ast, test, vars));
+    Some(Halt {
+        root,
+        when,
+        spam: false,
+    })
 }
 fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut Draft) {
     for &id in ids {
@@ -1014,8 +1261,16 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
         }
     }
 }
-/// One `if`, `elsif` or `else` with the branches before it in its chain.
-fn sieve_block(ast: &Script, id: usize, earlier: &[usize], vars: bool, cx: &Context) -> Draft {
+/// One `if`, `elsif` or `else` with the branches before it in its chain
+/// and the earlier parts of the script that end it.
+fn sieve_block(
+    ast: &Script,
+    id: usize,
+    earlier: &[usize],
+    halts: &[Halt],
+    vars: bool,
+    cx: &Context,
+) -> Draft {
     let n = &ast.nodes[id];
     let mut d = Draft::default();
     if n.key == "else" {
@@ -1027,18 +1282,41 @@ fn sieve_block(ast: &Script, id: usize, earlier: &[usize], vars: bool, cx: &Cont
     };
     sieve_test(ast, test, vars, &mut d);
     let mut kept = true;
+    let mut spam = false;
+    let mut unless: Vec<Value> = vec![];
     for &branch in earlier {
+        if spam_guard(ast, &ast.nodes[branch]) {
+            spam = true;
+            continue;
+        }
         match ast.nodes[branch]
             .children
             .first()
             .and_then(|&t| branch_exceptions(ast, t, vars))
         {
-            Some(found) => d.exceptions.extend(found),
+            Some(found) => unless.extend(found),
             None => kept = false,
+        }
+    }
+    for h in halts.iter().filter(|h| !earlier.contains(&h.root)) {
+        if h.spam {
+            spam = true;
+        } else if let Some(found) = &h.when {
+            unless.extend(found.iter().cloned());
+        } else {
+            kept = false;
+        }
+    }
+    for c in unless {
+        if !d.exceptions.contains(&c) {
+            d.exceptions.push(c);
         }
     }
     if !kept {
         d.gaps.push(gap("branch", "", "", ""));
+    }
+    if spam {
+        d.gaps.push(gap("spam", "", "", ""));
     }
     sieve_commands(ast, commands, vars, cx, &mut d);
     d
@@ -1084,6 +1362,7 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
     // Each draft with the text its fingerprint is taken from.
     let mut drafts: Vec<(Draft, String)> = vec![];
     let mut chain: Vec<usize> = vec![];
+    let mut halts: Vec<Halt> = vec![];
     let mut loose = false;
     for &root in &ast.roots {
         let n = &ast.nodes[root];
@@ -1093,24 +1372,28 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
             "set" if dollar_helper(&ast, n) => {}
             // Nothing after it runs.
             "stop" => break,
-            "if" => {
+            "if" | "elsif" | "else" => {
                 loose = false;
-                chain.clear();
-                if !spam_guard(&ast, n) {
-                    drafts.push((sieve_block(&ast, root, &[], vars, cx), text.to_owned()));
-                    chain.push(root);
+                if n.key == "if" {
+                    chain.clear();
                 }
-            }
-            "elsif" | "else" => {
-                loose = false;
+                // What the block does depends on the parts before it that
+                // keep mail from it: a change to them changes it.
                 let mut print = String::new();
+                for h in halts.iter().filter(|h| !chain.contains(&h.root)) {
+                    print.push_str(&ast.source[ast.nodes[h.root].span.clone()]);
+                    print.push('\n');
+                }
                 for &branch in &chain {
                     print.push_str(&ast.source[ast.nodes[branch].span.clone()]);
                     print.push('\n');
                 }
                 print.push_str(text);
-                drafts.push((sieve_block(&ast, root, &chain, vars, cx), print));
+                if !(n.key == "if" && spam_guard(&ast, n)) {
+                    drafts.push((sieve_block(&ast, root, &chain, &halts, vars, cx), print));
+                }
                 chain.push(root);
+                halts.extend(halt(&ast, root, vars));
             }
             // A command outside any `if` runs on every message.
             _ => {
@@ -1135,10 +1418,12 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         .enumerate()
         .map(|(i, (d, text))| {
             if several {
+                // Every block is a copy of the one script: they are told
+                // apart by what they say, so a block that moves stays itself.
                 d.finish(
                     &format!("{name} ({})", i + 1),
                     on,
-                    format!("{id}#{}", i + 1),
+                    id.to_owned(),
                     fnv(&text),
                     cx,
                 )

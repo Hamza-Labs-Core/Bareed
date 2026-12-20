@@ -334,17 +334,23 @@ fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
         c.rule["conditions"],
         json!([{"field": "sender", "op": "equals", "value": "news@shop.example"}])
     );
-    // A domain is its mail and the mail of its parts.
-    let c = one(gmail(json!({"from": "shop.example"}), read.clone()));
+    // "@domain" is everyone at the domain.
+    let c = one(gmail(json!({"from": "@shop.example"}), read.clone()));
     assert_eq!(c.fit, Fit::Full);
-    assert_eq!(c.rule["mode"], "any");
     assert_eq!(
         c.rule["conditions"],
-        json!([
-            {"field": "sender", "op": "ends with", "value": "@shop.example"},
-            {"field": "sender", "op": "ends with", "value": ".shop.example"}
-        ])
+        json!([{"field": "sender", "op": "ends with", "value": "@shop.example"}])
     );
+    // A word with a dot in it may be a domain or part of an address: it is
+    // not guessed at, and never copied as a match that finds nothing.
+    for word in ["alice.smith", "shop.example"] {
+        let c = one(gmail(json!({"from": word}), read.clone()));
+        assert_eq!(c.fit, Fit::None, "{word}");
+        assert_eq!(
+            told(&c),
+            [format!("From {word} isn't available in Bareed rules")]
+        );
+    }
     // Every word of a subject, or its quoted phrase.
     // Gmail matches whole words and "contains" finds more, so the copy is
     // made turned off and says so.
@@ -407,7 +413,7 @@ fn a_sieve_script_is_one_rule_for_each_block() {
     let (first, second) = (&copies[0], &copies[1]);
     assert_eq!(first.fit, Fit::Full, "{:?}", first.gaps);
     assert_eq!(first.name, "Named (1)");
-    assert_eq!(first.server_id, "s1#1");
+    assert_eq!(first.server_id, "s1");
     assert_eq!(first.rule["enabled"], true);
     assert_eq!(first.rule["stop"], true);
     assert_eq!(
@@ -421,7 +427,7 @@ fn a_sieve_script_is_one_rule_for_each_block() {
     // The second runs only when the first did not match.
     assert_eq!(second.fit, Fit::Full, "{:?}", second.gaps);
     assert_eq!(second.name, "Named (2)");
-    assert_eq!(second.server_id, "s1#2");
+    assert_eq!(second.server_id, "s1");
     assert_eq!(
         second.rule["conditions"],
         json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
@@ -546,7 +552,7 @@ fn copy_into(rules: &[Value], names: &[String], stored: &mut Vec<Value>) -> Outc
         next += 1;
         Ok(format!("id{next:03}"))
     };
-    copy_all(rules, names, &cx, stored, &mut save)
+    copy_all(rules, names, &[], &cx, stored, &mut save)
 }
 
 #[test]
@@ -583,9 +589,19 @@ fn a_rule_copied_before_is_skipped_and_a_changed_one_is_copied_anew() {
     // The rule changed on the server: a new copy, and the old one is kept.
     rules[0]["actions"]["markAsRead"] = json!(true);
     let changed = copy_into(&rules, &names, &mut stored);
-    assert_eq!(changed.report["copied"], 1);
+    // The earlier copy is still on, so the new one waits turned off: the
+    // two never both run unseen, and the server rule is left on.
+    assert_eq!(changed.report["copied"], 0);
+    assert_eq!(changed.report["partial"], 1);
     assert_eq!(changed.report["already"], 2);
+    assert!(changed.whole.is_empty());
     assert_eq!(stored.len(), 4);
+    assert_eq!(stored[0]["enabled"], true);
+    assert_eq!(stored[3]["enabled"], false);
+    assert_eq!(
+        gap_text(&stored[3]["source"]["gaps"][0], &|key| key.to_owned()),
+        "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules"
+    );
     assert_eq!(stored[0]["name"], "FedEx");
     assert_eq!(
         stored[0]["actions"],
@@ -622,7 +638,7 @@ fn a_copy_that_cannot_be_stored_is_told_and_the_rest_go_on() {
             Ok(format!("id{calls}"))
         }
     };
-    let outcome = copy_all(&rules, &names, &cx, &mut stored, &mut save);
+    let outcome = copy_all(&rules, &names, &[], &cx, &mut stored, &mut save);
     assert_eq!(
         outcome.report["failed"],
         json!([{"label": "FedEx", "problem": "The disk is full."}])
@@ -661,6 +677,7 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
     copy_all(
         &[rule],
         &["فواتير المورّدين".to_owned()],
+        &[],
         &cx,
         &mut stored,
         &mut save,
@@ -687,8 +704,308 @@ fn gap_template_known(template: &str) -> bool {
         "nothing",
         "unread",
         "words",
+        "stopped",
+        "spam",
+        "earlier",
         "unavailable",
     ]
     .iter()
     .any(|kind| gap_template(kind, true) == template || gap_template(kind, false) == template)
+}
+
+// What a review of the first version found.
+
+fn context<'a>(folders: &'a [Folder], labels: &'a Value) -> Context<'a> {
+    Context {
+        account: "a",
+        imap: false,
+        folders,
+        labels,
+    }
+}
+fn mail(name: &str, address: &str, subject: &str) -> Value {
+    json!({"from": {"emailAddress": {"name": name, "address": address}}, "subject": subject})
+}
+/// What the copies do to `message`, run as Bareed runs its rules.
+fn done(copies: &[Copy], message: &Value) -> Vec<Value> {
+    let rules: Vec<Value> = copies
+        .iter()
+        .filter(|c| c.rule.is_object())
+        .map(|c| c.rule.clone())
+        .collect();
+    crate::rules::actions(&rules, message)
+}
+const BRANCH: &str =
+    "It runs only when an earlier part of the script doesn't match, which Bareed rules can't keep";
+
+#[test]
+fn a_block_after_one_that_stops_the_script_leaves_its_mail_alone() {
+    let _lang = ScopedLang::new(Lang::En);
+    // The first block can't be copied, and it stops the script for the
+    // boss's mail: the second is not left to trash the boss's invoices.
+    let copies = all(sieve(
+        "require [\"regex\", \"fileinto\"];\nif header :regex \"from\" \"boss\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    ));
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert_eq!(copies[0].fit, Fit::None);
+    assert_eq!(copies[1].fit, Fit::Partial, "{:?}", told(&copies[1]));
+    assert_eq!(copies[1].rule["enabled"], false);
+    assert_eq!(told(&copies[1]), [BRANCH]);
+    assert!(done(&copies, &mail("The Boss", "boss@x.test", "invoice 7")).is_empty());
+    // A test Bareed rules can make exactly is the later block's exception.
+    let copies = all(sieve(
+        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    ));
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert_eq!(copies[1].fit, Fit::Full, "{:?}", told(&copies[1]));
+    assert_eq!(copies[1].rule["enabled"], true);
+    assert_eq!(
+        copies[1].rule["exceptions"],
+        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+    );
+    assert!(done(&copies, &mail("The Boss", "boss@x.test", "invoice 7")).is_empty());
+    assert_eq!(
+        done(&copies, &mail("A Shop", "shop@x.test", "invoice 7")),
+        [json!({"type": "move", "value": "trash-id"})]
+    );
+    // A stop inside an `elsif` ends the script for mail no test here names.
+    let copies = all(sieve(
+        "require \"fileinto\";\nif header :contains \"subject\" \"a\" {\n    fileinto \"Work\";\n}\nelsif header :contains \"subject\" \"b\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    ));
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    assert_eq!(copies[2].rule["enabled"], false);
+    assert_eq!(told(&copies[2]), [BRANCH]);
+}
+
+#[test]
+fn a_match_that_finds_less_mail_is_never_an_exception() {
+    let _lang = ScopedLang::new(Lang::En);
+    // The server finds "Boss" in the sender's name; Bareed rules look at
+    // the address alone. As a condition that only matches less mail. As
+    // what holds the next branch back it would let that branch run on the
+    // boss's mail.
+    let copies = all(sieve(
+        "require \"fileinto\";\nif header :contains \"from\" \"Boss\" {\n    fileinto \"Work\";\n}\nelsif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    ));
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    let (first, second) = (&copies[0], &copies[1]);
+    assert_eq!(first.fit, Fit::Full, "{:?}", told(first));
+    assert!(!first.exact, "it finds less mail than the server does");
+    assert_eq!(second.fit, Fit::Partial, "{:?}", told(second));
+    assert_eq!(second.rule["enabled"], false);
+    assert_eq!(told(second), [BRANCH]);
+    let moved = done(&copies, &mail("Boss", "b@x.test", "invoice"));
+    assert!(
+        !moved.contains(&json!({"type": "move", "value": "trash-id"})),
+        "{moved:?}"
+    );
+    // The same for "not".
+    let c = one(sieve(
+        "require \"fileinto\";\nif allof (header :contains \"subject\" \"x\", not header :contains \"from\" \"Boss\") {\n    fileinto \"Work\";\n}\n",
+    ));
+    assert_eq!(c.fit, Fit::Partial, "{:?}", told(&c));
+    assert_eq!(c.rule["enabled"], false);
+    assert_eq!(c.rule["exceptions"], json!([]));
+    // An exact one is kept as the exception it is.
+    let c = one(sieve(
+        "require \"fileinto\";\nif allof (header :contains \"subject\" \"x\", not address :is \"from\" \"boss@x.test\") {\n    fileinto \"Work\";\n}\n",
+    ));
+    assert_eq!(c.fit, Fit::Full, "{:?}", told(&c));
+    assert_eq!(
+        c.rule["exceptions"],
+        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+    );
+}
+
+#[test]
+fn a_server_rule_is_turned_off_only_for_copies_that_are_on_whole_and_exact() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (rules, names) = microsoft_set();
+    let mut stored = vec![];
+    assert_eq!(copy_into(&rules, &names, &mut stored).whole, [0]);
+    // Copied before and still on: the copy stands in for the server rule.
+    assert_eq!(copy_into(&rules, &names, &mut stored).whole, [0]);
+    // The reader turned the copy off since: the server rule stays on.
+    stored[0]["enabled"] = json!(false);
+    let again = copy_into(&rules, &names, &mut stored);
+    assert_eq!(again.report["already"], 3);
+    assert!(again.whole.is_empty(), "{:?}", again.whole);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let copies = map(&rules[0], "FedEx", &cx);
+    assert!(!turn_off_ok(&rules[0], &copies, &stored));
+    stored[0]["enabled"] = json!(true);
+    assert!(turn_off_ok(&rules[0], &copies, &stored));
+    // A copy that left something out does not stand in for it either.
+    stored[0]["source"]["gaps"] = json!([{"t": "stopped"}]);
+    assert!(!turn_off_ok(&rules[0], &copies, &stored));
+    assert!(copy_into(&rules, &names, &mut stored).whole.is_empty());
+    // A copy that matches less mail than the server rule is made and on,
+    // and the server rule is left on to catch the rest.
+    let script = sieve(
+        "require \"fileinto\";\nif header :contains \"from\" \"shop\" {\n    fileinto \"Work\";\n}\n",
+    );
+    let mut stored = vec![];
+    let outcome = copy_into(&[script.clone()], &["Shop".to_owned()], &mut stored);
+    assert_eq!(outcome.report["copied"], 1);
+    assert_eq!(stored[0]["enabled"], true);
+    assert!(outcome.whole.is_empty());
+    assert!(!turn_off_ok(&script, &map(&script, "Shop", &cx), &[]));
+}
+
+#[test]
+fn only_a_server_that_turns_one_rule_off_is_asked_to() {
+    assert!(can_turn_off(&json!({})));
+    assert!(can_turn_off(
+        &json!({"toggle": true, "singleActive": false})
+    ));
+    // Gmail filters have no off.
+    assert!(!can_turn_off(&json!({"toggle": false})));
+    // A server that runs one script would stop filtering altogether.
+    assert!(!can_turn_off(&json!({"singleActive": true})));
+}
+
+fn stopping(id: &str, conditions: Value, actions: Value) -> Value {
+    let mut rule = graph(conditions, actions);
+    rule["id"] = json!(id);
+    rule
+}
+
+#[test]
+fn a_microsoft_rule_that_stops_the_others_is_kept_out_of_their_way() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let b = stopping(
+        "g-b",
+        json!({"senderContains": ["shop"]}),
+        json!({"delete": true}),
+    );
+    let trash = json!({"type": "move", "value": "trash-id"});
+    let both = mail("Shop", "orders@shop.test", "boss asks");
+    // A forwards and stops: it is not copied, and B passes over A's mail.
+    let a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}], "stopProcessingRules": true}),
+    );
+    let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx, &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(copies[0].fit, Fit::None);
+    assert_eq!(copies[1].fit, Fit::Full, "{:?}", told(&copies[1]));
+    assert_eq!(
+        copies[1].rule["exceptions"],
+        json!([{"field": "subject", "op": "contains", "value": "boss"}])
+    );
+    assert!(done(&copies, &both).is_empty());
+    assert_eq!(
+        done(&copies, &mail("Shop", "orders@shop.test", "hello")),
+        [trash.clone()]
+    );
+    // What A matches can't be said as an exception: B is made turned off.
+    let a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"], "bodyContains": ["urgent"]}),
+        json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}], "stopProcessingRules": true}),
+    );
+    let copies: Vec<Copy> = plan(&[a, b.clone()], &names, &[], &cx, &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(copies[1].fit, Fit::Partial);
+    assert_eq!(copies[1].rule["enabled"], false);
+    assert_eq!(
+        told(&copies[1]),
+        ["An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is"]
+    );
+    assert!(done(&copies, &both).is_empty());
+    // A copies whole and stops in Bareed rules as it does on the server.
+    let a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx, &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(copies[0].rule["stop"], true);
+    assert_eq!(copies[1].rule["exceptions"], json!([]));
+    assert_eq!(done(&copies, &both), [json!({"type": "mark read"})]);
+    // B copied alone: A is not among the Bareed rules, and still counts.
+    let alone = plan(&[b.clone()], &names[1..], &[a.clone(), b.clone()], &cx, &[]).remove(0);
+    assert_eq!(alone[0].name, "B");
+    assert_eq!(
+        alone[0].rule["exceptions"],
+        json!([{"field": "subject", "op": "contains", "value": "boss"}])
+    );
+    // Unless A's copy is already there and on.
+    let mut stored = copies[0].rule.clone();
+    let rest = [a.clone(), b.clone()];
+    let alone = plan(&[b.clone()], &names[1..], &rest, &cx, &[stored.clone()]).remove(0);
+    assert_eq!(alone[0].rule["exceptions"], json!([]));
+    stored["enabled"] = json!(false);
+    let alone = plan(&[b], &names[1..], &rest, &cx, &[stored]).remove(0);
+    assert_eq!(
+        alone[0].rule["exceptions"],
+        json!([{"field": "subject", "op": "contains", "value": "boss"}])
+    );
+}
+
+#[test]
+fn a_block_that_moved_in_its_script_is_not_copied_again() {
+    let _lang = ScopedLang::new(Lang::En);
+    let blocks = "if header :contains \"subject\" \"a\" {\n    addflag \"\\\\Flagged\";\n}\nif header :contains \"subject\" \"b\" {\n    addflag \"\\\\Seen\";\n}\n";
+    let head = "require [\"fileinto\", \"imap4flags\"];\n";
+    let names = ["Filters".to_owned()];
+    let mut stored = vec![];
+    let first = copy_into(&[sieve(&format!("{head}{blocks}"))], &names, &mut stored);
+    assert_eq!(first.report["copied"], 2, "{:?}", first.report);
+    // A block is put before the two: they are the same blocks still.
+    let grown = format!(
+        "{head}if header :contains \"subject\" \"c\" {{\n    fileinto \"Work\";\n}}\n{blocks}"
+    );
+    let second = copy_into(&[sieve(&grown)], &names, &mut stored);
+    assert_eq!(second.report["already"], 2, "{:?}", second.report);
+    assert_eq!(second.report["copied"], 1);
+    assert_eq!(second.report["partial"], 0);
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[2]["name"], "Filters (1)");
+    assert_eq!(stored[2]["enabled"], true);
+    assert!(stored.iter().all(|r| r["source"]["serverId"] == "s1"));
+    // A block rewritten is a new copy, made turned off beside the old one.
+    let third = copy_into(
+        &[sieve(&grown.replace("\"b\"", "\"bb\""))],
+        &names,
+        &mut stored,
+    );
+    assert_eq!(third.report["already"], 2, "{:?}", third.report);
+    assert_eq!(third.report["partial"], 1);
+    assert_eq!(stored[3]["name"], "Filters (3) (updated)");
+    assert_eq!(stored[3]["enabled"], false);
+}
+
+#[test]
+fn protons_spam_guard_is_told_since_bareed_rules_run_on_spam() {
+    let _lang = ScopedLang::new(Lang::En);
+    let spam = "On the server it leaves spam alone, and Bareed rules run on spam too";
+    let guard = "require [\"fileinto\", \"environment\", \"variables\", \"relational\", \"comparator-i;ascii-numeric\", \"spamtest\"];\nif allof (environment :matches \"vnd.proton.spam-threshold\" \"*\", spamtest :value \"ge\" :comparator \"i;ascii-numeric\" \"${1}\") {\n    return;\n}\n";
+    for next in ["if", "elsif"] {
+        let script = format!(
+            "{guard}{next} address :is \"from\" \"a@x.test\" {{\n    fileinto \"Work\";\n}}\n"
+        );
+        let c = one(sieve(&script));
+        assert_eq!(c.name, "Named", "{next}");
+        assert_eq!(c.fit, Fit::Partial, "{next}: {:?}", told(&c));
+        assert_eq!(c.rule["enabled"], false, "{next}");
+        assert_eq!(told(&c), [spam], "{next}");
+        assert_eq!(
+            c.rule["actions"],
+            json!([{"type": "move", "value": "f-work"}]),
+            "{next}"
+        );
+    }
 }

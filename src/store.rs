@@ -500,6 +500,9 @@ pub struct Entry {
     /// to it is not confirmed, or it is a copy of a server rule that left
     /// part of the rule out and has not been turned on since.
     pub rule_problem: bool,
+    /// A rule's row: where a copy of a server rule came from (its `source`,
+    /// as JSON). Empty for any other rule.
+    pub rule_source: String,
     /// A rule's row: the rule can only be changed elsewhere.
     pub rule_locked: bool,
     /// Rules: the state its icon draws, on a source ("local", "server",
@@ -8623,6 +8626,11 @@ impl Store {
                 rule_problem: kind == "Rules"
                     && v["enabled"] != true
                     && v["source"]["gaps"].as_array().is_some_and(|g| !g.is_empty()),
+                rule_source: if kind == "Rules" && v["source"].is_object() {
+                    v["source"].to_string()
+                } else {
+                    String::new()
+                },
                 preview: line,
                 ..Default::default()
             });

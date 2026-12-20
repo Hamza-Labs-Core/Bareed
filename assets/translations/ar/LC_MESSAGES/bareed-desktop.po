@@ -5699,3 +5699,24 @@ msgstr[2] "تعذّر إيقاف قاعدتي خادم."
 msgstr[3] "تعذّر إيقاف {0} قواعد خادم."
 msgstr[4] "تعذّر إيقاف {0} قاعدة خادم."
 msgstr[5] "تعذّر إيقاف {0} قاعدة خادم."
+
+msgid "An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is"
+msgstr "قاعدة سابقة توقف القواعد التي بعدها عن رسائلها، ولا تستطيع هذه النسخة تحديد تلك الرسائل"
+
+msgid "On the server it leaves spam alone, and Bareed rules run on spam too"
+msgstr "على الخادم لا تمسّ البريد العشوائي، أما قواعد بريد فتعمل على البريد العشوائي أيضًا"
+
+msgid "The server rule changed since it was copied, and the earlier copy is still among the Bareed rules"
+msgstr "تغيّرت قاعدة الخادم منذ نسخها، وما زالت النسخة السابقة ضمن قواعد بريد"
+
+msgid "This server can't turn off one rule and leave the others on."
+msgstr "لا يستطيع هذا الخادم إيقاف قاعدة واحدة وإبقاء القواعد الأخرى تعمل."
+
+msgid "{0} Bareed rule will be made."
+msgid_plural "{0} Bareed rules will be made."
+msgstr[0] "لن تُنشأ أي قاعدة في بريد."
+msgstr[1] "ستُنشأ قاعدة واحدة في بريد."
+msgstr[2] "ستُنشأ قاعدتان في بريد."
+msgstr[3] "ستُنشأ {0} قواعد في بريد."
+msgstr[4] "ستُنشأ {0} قاعدة في بريد."
+msgstr[5] "ستُنشأ {0} قاعدة في بريد."

@@ -18,6 +18,8 @@ pub(super) struct PendingCopy {
     account: String,
     rules: Vec<Value>,
     names: Vec<String>,
+    /// Every rule of the account, when only some are copied.
+    all: Vec<Value>,
 }
 
 /// A part a copy left out, as it is told.
@@ -46,8 +48,10 @@ pub(super) fn left_out(rule: &Value) -> Option<String> {
 impl Workspace {
     /// The server rules a copy takes, in the order they run: every rule of
     /// the account (`all`, or a source is picked), the rules picked
-    /// together, or the rule picked.
-    fn copy_rules(&self, all: bool) -> Option<(String, Vec<Value>)> {
+    /// together, or the rule picked. With them, every rule of the account
+    /// when only some are taken: a rule that stops the rules after it
+    /// counts for them whether or not it is copied.
+    fn copy_rules(&self, all: bool) -> Option<(String, Vec<Value>, Vec<Value>)> {
         let row = self.entries.iter().find(|e| e.id == self.row_id)?;
         if row.folder.is_empty() || !row.id.starts_with("@rules/") || row.tab == "unsupported" {
             return None;
@@ -77,13 +81,34 @@ impl Workspace {
                 .cloned()
                 .collect()
         };
-        (!rules.is_empty()).then_some((account, rules))
+        let others = if rules.len() == listed.len() {
+            vec![]
+        } else {
+            listed.clone()
+        };
+        (!rules.is_empty()).then_some((account, rules, others))
+    }
+    /// The copies of server rules among the Bareed rules listed for
+    /// `account`, as far as a copy needs them: whether each is on, and where
+    /// it came from.
+    fn copied_before(&self, account: &str) -> Vec<Value> {
+        self.entries
+            .iter()
+            .filter(|e| !e.rule_source.is_empty())
+            .filter_map(|e| {
+                let source: Value = serde_json::from_str(&e.rule_source).ok()?;
+                (source["account"] == account)
+                    .then(|| json!({"enabled": e.rule_enabled, "source": source}))
+            })
+            .collect()
     }
     /// The names of `rules` and the Bareed rules each would be copied as.
     fn copy_plan(
         &self,
         account: &str,
         rules: &[Value],
+        all: &[Value],
+        existing: &[Value],
     ) -> Option<(Vec<String>, Vec<Vec<to_local::Copy>>)> {
         let a = self.accounts.iter().find(|a| a.id == account)?;
         let folders: Vec<to_local::Folder> = a
@@ -104,11 +129,7 @@ impl Workspace {
             labels: &labels,
         };
         let names: Vec<String> = rules.iter().map(server::label).collect();
-        let copies: Vec<Vec<to_local::Copy>> = rules
-            .iter()
-            .zip(&names)
-            .map(|(r, name)| to_local::map(r, name, &cx))
-            .collect();
+        let copies = to_local::plan(rules, &names, all, &cx, existing);
         Some((names, copies))
     }
     /// Gmail's label names, as the account's server last listed them.
@@ -174,14 +195,30 @@ impl Workspace {
     /// not at all, and whether to turn off on the server those that copy in
     /// full.
     fn confirm_rule_copy(&mut self, all: bool, ui: &Desktop) -> Result<Option<Value>> {
-        let Some((account, rules)) = self.copy_rules(all) else {
+        let Some((account, rules, others)) = self.copy_rules(all) else {
             return Ok(None);
         };
-        let Some((names, copies)) = self.copy_plan(&account, &rules) else {
+        let existing = self.copied_before(&account);
+        let Some((names, copies)) = self.copy_plan(&account, &rules, &others, &existing) else {
             return Ok(None);
         };
-        let count = |fit: Fit| copies.iter().flatten().filter(|c| c.fit == fit).count();
-        let (full, partial, none) = (count(Fit::Full), count(Fit::Partial), count(Fit::None));
+        // Server rules are counted, as the reader picked them: a script
+        // with several blocks is one rule that becomes several Bareed rules.
+        let (mut full, mut partial, mut none, mut made) = (0, 0, 0, 0);
+        for of_rule in &copies {
+            let current: Vec<String> = of_rule.iter().map(|c| c.fingerprint.clone()).collect();
+            made += of_rule.iter().filter(|c| c.fit != Fit::None).count();
+            if of_rule.iter().all(|c| c.fit == Fit::None) {
+                none += 1;
+            } else if of_rule.iter().all(|c| {
+                c.fit == Fit::Full
+                    && to_local::known(c, &existing, &current) != to_local::Known::Changed
+            }) {
+                full += 1;
+            } else {
+                partial += 1;
+            }
+        }
         let total = full + partial + none;
         if full + partial == 0 {
             // Nothing to ask: says why none can be copied.
@@ -204,16 +241,11 @@ impl Workspace {
             .unwrap_or_default();
         // Gmail filters can't be turned off, and a server that runs one
         // script has it turned off on its own.
-        let whole = if caps["toggle"] != false && caps["singleActive"] != true {
+        let whole = if to_local::can_turn_off(&caps) {
             rules
                 .iter()
                 .zip(&copies)
-                .filter(|(r, c)| {
-                    server::enabled(r)
-                        && !server::locked(r)
-                        && !c.is_empty()
-                        && c.iter().all(|c| c.fit == Fit::Full)
-                })
+                .filter(|(r, c)| to_local::turn_off_ok(r, c, &existing))
                 .count()
         } else {
             0
@@ -244,6 +276,14 @@ impl Workspace {
                 &[&digits(none)],
             ));
         }
+        if made != full + partial {
+            message.push(crate::i18n::tr_n_fmt(
+                "{0} Bareed rule will be made.",
+                "{0} Bareed rules will be made.",
+                made as i64,
+                &[&digits(made)],
+            ));
+        }
         message.push(crate::i18n::tr("Bareed rules run only while Bareed is open.").to_string());
         self.dialog(ui, FORM, vec![], None, &["Cancel", "Copy"]);
         ui.set_form_title(
@@ -272,6 +312,7 @@ impl Workspace {
             account,
             rules,
             names,
+            all: others,
         });
         Ok(None)
     }
@@ -297,6 +338,7 @@ impl Workspace {
             "account": pending.account,
             "rules": pending.rules,
             "names": pending.names,
+            "all": pending.all,
             "labels": labels,
             "turnOff": turn_off,
         })))

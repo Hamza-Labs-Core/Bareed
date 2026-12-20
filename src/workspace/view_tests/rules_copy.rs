@@ -370,3 +370,69 @@ fn a_right_click_copies_the_rule_under_the_pointer() {
     assert!(v.w.row_command(i, COPY, &v.ui).unwrap().is_none());
     assert_eq!(v.ui.get_form(), "");
 }
+
+#[test]
+fn a_script_with_several_blocks_is_counted_as_the_one_rule_it_is() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let script = "require \"imap4flags\";\nif header :contains \"subject\" \"a\" {\n    addflag \"\\\\Flagged\";\n}\nif header :contains \"subject\" \"b\" {\n    addflag \"\\\\Seen\";\n}\n";
+    v.w.server.cache.get_mut("a").unwrap().1["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "s1", "name": "Filters", "enabled": true, "script": script}));
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    // Eleven rules were picked; the script becomes two Bareed rules.
+    assert_eq!(v.ui.get_form_title(), "Copy 11 rules to Bareed rules?");
+    assert_eq!(
+        v.ui.get_form_message(),
+        "10 rules copy in full.\n1 rule copies in part, and its copy will be turned off.\n12 Bareed rules will be made.\nBareed rules run only while Bareed is open."
+    );
+}
+
+#[test]
+fn a_server_rule_whose_copy_was_turned_off_is_not_offered_to_be_turned_off() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let request = confirmed(&mut v);
+    copied(&mut v, request);
+    // The reader turns one of the copies off.
+    let copy = v
+        .store
+        .items("a", "Rules", "", 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.rule_source.contains("\"serverId\":\"r1\""))
+        .expect("the copy says which server rule it came from");
+    crate::jobs::execute(&v.store, "a", json!({"op":"toggle-rule","id":copy.id})).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    // Seven are on, on the server; one of them has no copy that is on.
+    assert_eq!(
+        v.ui.get_form_check_text(),
+        "Turn off the 6 server rules that copy in full"
+    );
+}
+
+#[test]
+fn a_rule_copied_alone_passes_over_the_mail_of_an_earlier_rule_that_stops() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    // The FedEx rule runs first on the server and stops the rules after it.
+    pick(&mut v, "@rules/a/r1");
+    v.command(COPY).unwrap();
+    let request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
+    assert_eq!(request["rules"].as_array().map(Vec::len), Some(1));
+    assert_eq!(request["all"].as_array().map(Vec::len), Some(10));
+    copied(&mut v, request);
+    let rules = v.store.rules("a").unwrap();
+    assert_eq!(rules.len(), 4);
+    assert_eq!(rules[3]["name"], "Messages from SpeedCubeShop");
+    assert_eq!(rules[3]["enabled"], true);
+    assert_eq!(
+        rules[3]["exceptions"],
+        json!([{"field": "sender", "op": "contains", "value": "CaseReply@fedex.com"}])
+    );
+}
