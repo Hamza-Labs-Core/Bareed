@@ -3183,9 +3183,14 @@ impl Workspace {
         // the session.
         let collapsed = std::mem::take(&mut self.server.collapsed);
         let page_size = self.server.view.page_size;
+        // The server rules lists last loaded stay too, with their list
+        // generations: Rules shows (and searches) them at once when it is
+        // opened again, and reloads only the missing or stale ones.
+        let lists = self.server.take_lists();
         self.server = Default::default();
         self.server.collapsed = collapsed;
         self.server.view.page_size = page_size;
+        self.server.restore_lists(lists);
         self.section = section.into();
         self.clear_list_view(ui);
         ui.set_search("".into());
@@ -3494,6 +3499,11 @@ impl Workspace {
         self.cursors.clear();
         if self.section == "Calendar" {
             self.invalidate_calendar_range(ui);
+        }
+        if self.section == "Rules" && !ui.get_search().trim().is_empty() {
+            // Rules search covers every account's server rules: load the
+            // lists that are missing or stale (the app sends what's queued).
+            self.queue_rule_auto_loads();
         }
         self.refresh(ui)
     }
@@ -12560,6 +12570,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod kit_shots;
     mod rules_copy;
+    mod rules_stale;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};
@@ -29552,8 +29563,12 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.run(Lane::List);
         assert!(v.w.server.collapsed.is_empty(), "{:?}", v.w.server.collapsed);
         assert!(!v.ui.get_rows().row_data(rule_index(&v, "@rules/a")).unwrap().rule_collapsed);
-        // Bareed's own rules list again; the server's load again from the server.
-        assert_eq!(v.w.entries.iter().filter(|e| !server::rule_source(e)).count(), 3);
+        // Bareed's three rules list again, and the server's ten were kept
+        // from before: they list at once, and being fresh, load nothing.
+        let listed: Vec<&str> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.id.as_str()).collect();
+        assert_eq!(listed.len(), 13, "{listed:?}");
+        assert_eq!(listed.iter().filter(|id| id.starts_with("@rules/a/")).count(), 10, "{listed:?}");
+        assert!(v.w.take_pending_server_rule_loads().is_empty(), "a fresh list isn't loaded again");
     }
     #[test]
     fn rules_a_thousand_fill_the_pane_and_never_the_side() {

@@ -358,6 +358,9 @@ impl Workspace {
         self.sync_rule_list(ui);
         let labels = self.copy_labels(&pending.account);
         ui.set_status(crate::i18n::tr("Copying the rules…").into());
+        if turn_off {
+            self.supersede_rule_lists(&pending.account);
+        }
         Ok(Some(json!({
             "op": "import-server-rules",
             "account": pending.account,
@@ -385,6 +388,8 @@ impl Workspace {
             Ok(v) => v,
             Err(e) => {
                 ui.set_status(crate::i18n::tr1("Couldn't copy the rules. {}", &e).into());
+                // The rules may have changed anyway: a list past fresh loads again.
+                self.queue_rule_load(account, false);
                 let _ = self.refresh(ui);
                 return;
             }
