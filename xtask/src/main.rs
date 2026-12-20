@@ -910,6 +910,57 @@ fn bundled_extras() -> Result<Vec<(String, String, String)>> {
             "MIT".into(),
             fs::read_to_string("assets/free-email-domains.LICENSE.txt")?,
         ),
+        // The fonts and data the attachment viewers' engines carry inside them.
+        (
+            "Carlito fonts (Nosos, nosos-text/fonts)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/viewers/Carlito-OFL.txt")?,
+        ),
+        (
+            "Caladea fonts (Nosos, nosos-text/fonts)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/viewers/Caladea-OFL.txt")?,
+        ),
+        (
+            "Liberation fonts (Nosos, nosos-text/fonts)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/viewers/Liberation-OFL.txt")?,
+        ),
+        (
+            "Noto Naskh Arabic font (Nosos, nosos-text/fonts)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/viewers/NotoNaskhArabic-OFL.txt")?,
+        ),
+        (
+            "Noto Emoji font (Nosos, nosos-text/fonts)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/viewers/NotoEmoji-OFL.txt")?,
+        ),
+        (
+            "Noto Sans Symbols 2 font (Nosos, nosos-text/fonts)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/viewers/NotoSansSymbols2-OFL.txt")?,
+        ),
+        (
+            "Preset shape data (Rosoom, rosoom-core/src/presets.xml)".into(),
+            "MIT".into(),
+            fs::read_to_string("assets/fonts/viewers/rosoom-preset-data-MIT.txt")?,
+        ),
+        (
+            "Foxit base PDF fonts (hayro-font, assets)".into(),
+            "BSD-3-Clause".into(),
+            fs::read_to_string("assets/fonts/viewers/hayro-foxit-fonts-LICENSE.txt")?,
+        ),
+        (
+            "Adobe CMap resources (hayro-cmap, assets/cmaps.brotli)".into(),
+            "BSD-3-Clause".into(),
+            fs::read_to_string("assets/fonts/viewers/hayro-adobe-cmaps-LICENSE.txt")?,
+        ),
+        (
+            "American English hyphenation patterns (hyphenation, patterns/hyph-en-us)".into(),
+            "hyph-en-us".into(),
+            fs::read_to_string("assets/fonts/viewers/hyph-en-us-LICENSE.txt")?,
+        ),
     ])
 }
 

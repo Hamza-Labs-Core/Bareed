@@ -100,7 +100,30 @@ export struct MailUnder { link:string, host:string, tip:string, text:bool }
 // A laid out message is one block with a page. Other blocks are plain
 // text or a picture, stacked.
 export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
-export struct Attachment { name: string, size: string, risky: bool }
+// viewable: Bareed can show it itself. menu: the actions its arrow lists.
+export struct Attachment { name: string, size: string, risky: bool, viewable: bool, menu: [string] }
+// A file shown inside Bareed, in the reading pane or in a window of its own.
+// state: "loading", "ready" or "failed". picture: the part of a sheet in
+// view; picture-width is also how wide every page is. ask: the address of a
+// link the reader clicked, until they say whether to open it, and ask-host
+// the site it goes to. continuous: the pages lie one under another and are
+// scrolled through; content-height is how tall they are together. jump
+// changes when the view should move to jump-y. text: the file's text can be
+// selected and searched; selected: some is; found: what the search says.
+export struct FileView {
+    open: bool, state: string, name: string, message: string, note: string,
+    picture: image, picture-width: length, picture-height: length,
+    grid: bool, page: int, pages: int, position: string, tabs: [string],
+    zoom: string, ask: string, ask-host: string, can-open: bool,
+    continuous: bool, content-height: length, jump: int, jump-y: length,
+    text: bool, selected: bool, found: string,
+}
+// One page in the column of pages: where it lies and its picture, which is
+// empty while the page is out of view.
+export struct FilePage { y: length, height: length, picture: image, label: string }
+// A stretch of text marked on the pages. x is from the pages' left edge.
+// kind: 0 selected, 1 found, 2 the found place the reader is at.
+export struct FileMark { x: length, y: length, width: length, height: length, kind: int }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
 
@@ -938,6 +961,279 @@ component MailCanvas inherits Rectangle {
 }
 export struct MaximizeBounds { x: length, y: length, width: length, height: length }
 
+// A file shown inside Bareed. Bareed draws the picture itself: nothing in
+// the file runs, and a link is only opened after the reader has seen its
+// whole address and said so.
+component FilePane inherits Rectangle {
+    in property <FileView> view;
+    in property <[FilePage]> leaves;
+    in property <[FileMark]> marks;
+    // In a window of its own, not in the reading pane.
+    in property <bool> windowed;
+    callback action(string);
+    callback tab(int);
+    callback scroll(length, length);
+    // A point of the pages: across from their left edge, down from the top of the first.
+    callback click(length, length);
+    // The reader drags from one such point to another to select text.
+    callback drag(length, length, length, length);
+    // How far down the pages the view starts, and how tall it is.
+    callback viewport(length, length);
+    callback find(string);
+    callback resized(length, length);
+    background: Colors.paper;
+    clip: true;
+    forward-focus: keys;
+    property <bool> finding;
+    property <int> jump: root.view.jump;
+    changed jump => {
+        pages.content-y = -max(0px, min(root.view.jump-y, pages.content-height - pages.visible-height));
+    }
+    property <string> shown-name: root.view.name;
+    changed shown-name => { root.close-find(); }
+    function show-find() {
+        if (root.view.text) {
+            root.finding = true;
+            find-input.focus();
+            find-input.select-all();
+        }
+    }
+    function close-find() {
+        if (root.finding) {
+            root.finding = false;
+            find-input.text = "";
+            root.find("");
+            keys.focus();
+        }
+    }
+    function page-by(dy: length) {
+        pages.content-y = max(min(0px, pages.visible-height - pages.content-height), min(0px, pages.content-y + dy));
+    }
+    // Clicks stay in the preview: the message under it takes none.
+    TouchArea { }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (root.view.ask != "") { root.action("link-cancel"); }
+                else if (root.finding) { root.close-find(); }
+                else { root.action("back"); }
+                return accept;
+            }
+            if (e.modifiers.control && (e.text == "+" || e.text == "=")) { root.action("zoom-in"); return accept; }
+            if (e.modifiers.control && e.text == "-") { root.action("zoom-out"); return accept; }
+            if (e.modifiers.control && e.text == "0") { root.action("fit"); return accept; }
+            if (e.modifiers.control && (e.text == "f" || e.text == "F")) { root.show-find(); return accept; }
+            if (e.modifiers.control && (e.text == "c" || e.text == "C")) {
+                if (root.view.selected) { root.action("copy-text"); return accept; }
+                return reject;
+            }
+            if (e.modifiers.control && (e.text == "p" || e.text == "P")) { root.action("print"); return accept; }
+            if (e.modifiers.control && (e.text == "s" || e.text == "S")) { root.action("save"); return accept; }
+            if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) { return reject; }
+            if (root.view.state != "ready") { return reject; }
+            if (root.view.grid) {
+                if (e.text == Key.PageDown) { root.scroll(0px, 48px - desk.height); return accept; }
+                if (e.text == Key.PageUp) { root.scroll(0px, desk.height - 48px); return accept; }
+                if (e.text == Key.Home) { root.action("first"); return accept; }
+                if (e.text == Key.End) { root.action("last"); return accept; }
+                if (e.text == Key.DownArrow) { root.scroll(0px, -48px); return accept; }
+                if (e.text == Key.UpArrow) { root.scroll(0px, 48px); return accept; }
+                if (e.text == Key.RightArrow) { root.scroll(-96px, 0px); return accept; }
+                if (e.text == Key.LeftArrow) { root.scroll(96px, 0px); return accept; }
+                return reject;
+            }
+            if (root.view.continuous) {
+                if (e.text == Key.PageDown) { root.page-by(48px - pages.visible-height); return accept; }
+                if (e.text == Key.PageUp) { root.page-by(pages.visible-height - 48px); return accept; }
+                if (e.text == Key.Home) { pages.content-y = 0px; return accept; }
+                if (e.text == Key.End) { pages.content-y = min(0px, pages.visible-height - pages.content-height); return accept; }
+            } else {
+                if (e.text == Key.PageDown) { root.action("next"); return accept; }
+                if (e.text == Key.PageUp) { root.action("prev"); return accept; }
+                if (e.text == Key.Home) { root.action("first"); return accept; }
+                if (e.text == Key.End) { root.action("last"); return accept; }
+            }
+            if (e.text == Key.DownArrow) { root.page-by(-48px); return accept; }
+            if (e.text == Key.UpArrow) { root.page-by(48px); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            spacing: 0px;
+            Rectangle { height: 44px; background: Colors.toolbar;
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height: 44px; padding-left: 8px; padding-right: 8px; spacing: 6px;
+                    if !root.windowed: Action { text: @tr("Back to message"); hint: @tr("Back to message"); height: 30px; trigger => { root.action("back"); } }
+                    Label { text: root.view.name; font-weight: 600; horizontal-stretch: 1; accessible-role: none; }
+                    if !root.windowed: Action { text: @tr("Open in a window"); hint: @tr("Show {} in a window of its own", root.view.name); height: 30px; trigger => { root.action("window"); } }
+                    Action { text: @tr("Save as…"); hint: @tr("Save {}", root.view.name); height: 30px; trigger => { root.action("save"); } }
+                    if root.view.can-open: Action { text: @tr("Open"); hint: @tr("Open {}", root.view.name); height: 30px; trigger => { root.action("open"); } }
+                }
+            }
+            Rectangle { height: 1px; background: Colors.edge; }
+            if root.view.state == "ready": Rectangle { height: 40px;
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; height: 40px; spacing: 6px;
+                    if root.view.pages > 1: Action { icon: Dir.rtl ? Icons.next : Icons.previous; hint: @tr("Previous page"); enabled: root.view.page > 0; height: 30px; width: 34px; trigger => { root.action("prev"); } }
+                    Label { text: root.view.position; horizontal-alignment: center; accessible-role: none; }
+                    if root.view.pages > 1: Action { icon: Dir.rtl ? Icons.previous : Icons.next; hint: @tr("Next page"); enabled: root.view.page + 1 < root.view.pages; height: 30px; width: 34px; trigger => { root.action("next"); } }
+                    Rectangle { width: 10px; }
+                    Action { text: "−"; hint: @tr("Zoom out"); height: 30px; width: 34px; min-btn-width: 34px; trigger => { root.action("zoom-out"); } }
+                    Label { text: root.view.zoom; horizontal-alignment: center; accessible-role: none; }
+                    Action { text: "+"; hint: @tr("Zoom in"); height: 30px; width: 34px; min-btn-width: 34px; trigger => { root.action("zoom-in"); } }
+                    Action { text: @tr("Fit width"); hint: @tr("Fit width"); height: 30px; trigger => { root.action("fit"); } }
+                    if root.view.text: Action { text: @tr("Find"); hint: @tr("Find in this file"); height: 30px; trigger => { root.show-find(); } }
+                    if root.view.selected: Action { text: @tr("Copy"); hint: @tr("Copy the selected text"); height: 30px; trigger => { root.action("copy-text"); } }
+                }
+            }
+            if root.view.state == "ready" && root.view.tabs.length > 1: Rectangle { height: 36px; clip: true;
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; height: 36px; padding-left: 8px; padding-right: 8px; spacing: 4px;
+                    for name[i] in root.view.tabs: Action { text: name; hint: name; checkable: true; checked: i == root.view.page; selected: i == root.view.page; height: 28px; trigger => { root.tab(i); } }
+                }
+            }
+            // Find: always there so that the keys can reach it, shown when asked for.
+            Rectangle { height: root.finding ? 40px : 0px; visible: root.finding; clip: true; background: Colors.toolbar;
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; height: 40px; spacing: 6px;
+                    find-input := LineEdit { width: 280px; height: 28px; horizontal-alignment: Dir.start;
+                        placeholder-text: @tr("Find in this file"); accessible-label: @tr("Find in this file");
+                        edited(text) => { root.find(text); }
+                        accepted(text) => { root.action("find-next"); }
+                    }
+                    Label { text: root.view.found; color: Colors.muted; horizontal-alignment: center; accessible-role: none; }
+                    Action { icon: Dir.rtl ? Icons.next : Icons.previous; hint: @tr("Previous result"); height: 30px; width: 34px; trigger => { root.action("find-prev"); } }
+                    Action { icon: Dir.rtl ? Icons.previous : Icons.next; hint: @tr("Next result"); height: 30px; width: 34px; trigger => { root.action("find-next"); } }
+                    Action { text: "✕"; hint: @tr("Close find"); height: 30px; width: 34px; min-btn-width: 34px; trigger => { root.close-find(); } }
+                }
+            }
+            if root.view.state == "ready" && root.view.note != "": Rectangle { height: 28px; background: Colors.toolbar;
+                Label { width: 100%; height: 100%; text: root.view.note; font-size: 12px; color: Colors.muted; horizontal-alignment: center; }
+            }
+            desk := Rectangle {
+                vertical-stretch: 1; clip: true;
+                // The paper lies on a desk a little darker than Bareed's own panes.
+                background: root.view.state == "ready" ? (Colors.dark ? #0f0e13 : #e7e5ec) : Colors.paper;
+                changed width => { root.resized(self.width, self.height); }
+                changed height => { root.resized(self.width, self.height); }
+                init => { root.resized(self.width, self.height); }
+                pages := ScrollView {
+                    width: 100%; height: 100%;
+                    visible: root.view.state == "ready" && !root.view.grid;
+                    // Where the pages' left edge is: centred, or at the start when they are wider than the pane.
+                    property <length> left: max(12px, (self.content-width - root.view.picture-width) / 2);
+                    content-width: max(self.visible-width, root.view.picture-width + 24px);
+                    content-height: max(self.visible-height, root.view.content-height);
+                    // A pane made anew starts at the top, whatever was shown before.
+                    init => { root.viewport(-self.content-y, self.visible-height); }
+                    changed content-y => { root.viewport(-self.content-y, self.visible-height); }
+                    changed visible-height => { root.viewport(-self.content-y, self.visible-height); }
+                    for leaf in root.leaves: Rectangle {
+                        x: pages.left; y: leaf.y; width: root.view.picture-width; height: leaf.height;
+                        background: white;
+                        Image {
+                            width: 100%; height: 100%;
+                            source: leaf.picture; image-fit: fill;
+                            accessible-label: leaf.label;
+                        }
+                    }
+                    for mark in root.marks: Rectangle {
+                        x: pages.left + mark.x; y: mark.y; width: mark.width; height: mark.height;
+                        background: mark.kind == 0 ? #2f7de14d : mark.kind == 2 ? #ff8a0099 : #ffd60066;
+                    }
+                    TouchArea {
+                        x: 0px; y: 0px; width: pages.content-width; height: pages.content-height;
+                        mouse-cursor: root.view.text ? text : default;
+                        property <bool> dragged;
+                        pointer-event(e) => {
+                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                self.dragged = false;
+                                keys.focus();
+                            }
+                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && !self.dragged) {
+                                root.click(self.mouse-x - pages.left, self.mouse-y);
+                            }
+                        }
+                        moved => {
+                            if (self.pressed && root.view.text && (self.dragged
+                                || abs(self.mouse-x - self.pressed-x) > 3px || abs(self.mouse-y - self.pressed-y) > 3px)) {
+                                self.dragged = true;
+                                root.drag(self.pressed-x - pages.left, self.pressed-y, self.mouse-x - pages.left, self.mouse-y);
+                            }
+                        }
+                    }
+                }
+                if root.view.state == "ready" && root.view.grid: Image {
+                    x: 0px; y: 0px; width: root.view.picture-width; height: root.view.picture-height;
+                    source: root.view.picture; image-fit: fill;
+                    accessible-label: root.view.position;
+                }
+                if root.view.state == "ready" && root.view.grid: TouchArea {
+                    scroll-event(e) => { root.scroll(e.delta-x, e.delta-y); return accept; }
+                }
+                if root.view.state == "loading": Label { width: 100%; height: 100%; text: @tr("Opening the file…"); color: Colors.muted; horizontal-alignment: center; }
+                if root.view.state == "failed": VerticalLayout { alignment: center; padding: 24px; spacing: 14px;
+                    Text { text: root.view.message; color: Colors.ink; font-size: 14px; wrap: word-wrap; horizontal-alignment: center; }
+                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; height: 32px; spacing: 8px;
+                        Action { primary: true; text: @tr("Save as…"); hint: @tr("Save {}", root.view.name); height: 30px; trigger => { root.action("save"); } }
+                        if root.view.can-open: Action { text: @tr("Open"); hint: @tr("Open {}", root.view.name); height: 30px; trigger => { root.action("open"); } }
+                    }
+                }
+            }
+            // A link the reader clicked: the site it goes to on a line of its
+            // own, then its whole address, and the question.
+            // The whole address can be read: it wraps, and a long one scrolls.
+            if root.view.ask != "": Rectangle { height: 112px; background: Colors.toolbar;
+                Rectangle { y: 0px; height: 1px; background: Colors.edge; }
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height: 112px; padding-left: 12px; padding-right: 12px; spacing: 8px;
+                    VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                        Label { text: @tr("This link goes to:"); font-size: 11px; color: Colors.muted; height: 16px; }
+                        Label { text: root.view.ask-host; font-weight: 700; font-size: 14px; height: 22px; }
+                        ask-scroll := Flickable {
+                            height: 48px;
+                            content-width: self.width; content-height: max(48px, ask-text.preferred-height);
+                            ask-text := Text { x: 0px; y: 0px; width: ask-scroll.width; height: self.preferred-height; text: root.view.ask; color: Colors.muted; font-size: 11.5px; wrap: char-wrap; horizontal-alignment: left; vertical-alignment: top; }
+                        }
+                    }
+                    Action { primary: true; text: @tr("Open link"); hint: @tr("Open link"); height: 30px; trigger => { root.action("link-open"); } }
+                    Action { text: @tr("Cancel"); hint: @tr("Cancel"); height: 30px; trigger => { root.action("link-cancel"); } }
+                }
+            }
+        }
+    }
+}
+
+// A file in a window of its own, beside Bareed's.
+export component FileWindow inherits Window {
+    in property <FileView> view;
+    in property <[FilePage]> leaves;
+    in property <[FileMark]> marks;
+    in-out property <bool> dark;
+    in-out property <bool> rtl;
+    callback action(string);
+    callback tab(int);
+    callback scroll(length, length);
+    callback click(length, length);
+    callback drag(length, length, length, length);
+    callback viewport(length, length);
+    callback find(string);
+    callback resized(length, length);
+    title: root.view.name;
+    preferred-width: 920px; preferred-height: 760px;
+    min-width: 420px; min-height: 320px;
+    background: Colors.paper;
+    default-font-family: BareedTheme.font;
+    changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed rtl => { Dir.rtl = rtl; }
+    init => { Colors.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; pane.focus(); }
+    pane := FilePane {
+        view: root.view; leaves: root.leaves; marks: root.marks; windowed: true;
+        action(name) => { root.action(name); }
+        tab(i) => { root.tab(i); }
+        scroll(dx, dy) => { root.scroll(dx, dy); }
+        click(x, y) => { root.click(x, y); }
+        drag(x, y, to-x, to-y) => { root.drag(x, y, to-x, to-y); }
+        viewport(top, height) => { root.viewport(top, height); }
+        find(text) => { root.find(text); }
+        resized(w, h) => { root.resized(w, h); }
+    }
+}
+
 export component Desktop inherits Window {
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
@@ -950,7 +1246,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open;
+    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1253,6 +1549,53 @@ export component Desktop inherits Window {
     in property <bool> text-next; in property <bool> text-previous;
     in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
     callback attachment(string, int);
+    // The file shown in place of the message, and what the reader does in it.
+    in property <FileView> file-view;
+    in property <[FilePage]> file-leaves;
+    in property <[FileMark]> file-marks;
+    callback file-action(string);
+    callback file-tab(int);
+    callback file-scroll(length, length);
+    callback file-click(length, length);
+    callback file-drag(length, length, length, length);
+    callback file-viewport(length, length);
+    callback file-find(string);
+    callback file-resized(length, length);
+    // The menu belongs to one file of one message: when the files change, it goes.
+    changed attachments => { root.file-menu-index = -1; }
+    // The menu of an attachment's arrow: whose it is, where, and the row the keys are on.
+    property <int> file-menu-index: -1;
+    property <int> file-menu-at;
+    property <length> file-menu-x;
+    property <length> file-menu-y;
+    property <bool> file-menu-open: root.file-menu-index >= 0 && root.file-menu-index < root.attachments.length
+        && root.form == "" && root.flyout.length == 0 && root.mail-menu.length == 0 && !root.cat-menu-open;
+    function file-menu-show(i: int, x: length, y: length) {
+        Tips.dismiss();
+        Modal.pending-restore = "";
+        root.flyout = [];
+        root.mail-menu = [];
+        root.cat-menu-open = false;
+        root.file-menu-at = 0;
+        root.file-menu-x = x;
+        root.file-menu-y = y;
+        root.file-menu-index = i;
+    }
+    function file-menu-close() { root.file-menu-index = -1; shortcuts.focus(); }
+    function file-menu-take(at: int) {
+        root.attachment(root.attachments[root.file-menu-index].menu[at], root.file-menu-index);
+        root.file-menu-close();
+    }
+    pure function file-caption(item: string) -> string {
+        return item == "Preview" ? @tr("Preview")
+            : item == "Open" ? @tr("Open")
+            : item == "Quick print" ? @tr("Quick print")
+            : item == "Print" ? @tr("Print…")
+            : item == "Save as" ? @tr("Save as…")
+            : item == "Save all" ? @tr("Save all attachments…")
+            : item == "Copy" ? @tr("Copy")
+            : item;
+    }
     in property <[Attachment]> form-files; in property <bool> form-attach;
     callback attach-files(); callback remove-file(int);
     in property <[string]> tools;
@@ -1747,7 +2090,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open;
+    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
@@ -3712,15 +4055,23 @@ export component Desktop inherits Window {
                                 }
                             }
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
-                                for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:Colors.list;
+                                for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:a.viewable && filehit.has-hover ? Colors.hover : Colors.list;
+                                    // As in Outlook: a click shows the file here, a double click opens it in its app.
+                                    filehit := TouchArea { enabled: a.viewable || !a.risky; mouse-cursor: a.viewable ? pointer : default;
+                                        clicked => { if (a.viewable) { root.attachment("Preview", i); } }
+                                        double-clicked => { if (!a.risky) { root.attachment("Open", i); } }
+                                    }
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px;padding-right: Dir.rtl ? 10px : 6px;spacing:8px;
                                         Rectangle {width:18px; Image {width:16px;height:16px;source:Icons.attach;colorize:Colors.muted;} }
                                         VerticalLayout {alignment:center;spacing:0px;horizontal-stretch:1;
                                             Label {text:a.name;font-weight:600;height:18px;}
-                                            Label {text:a.risky ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
+                                            Label {text:a.risky && !a.viewable ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
                                         }
+                                        if a.viewable: Action {text:@tr("Preview");hint:@tr("Show {} here", a.name);height:30px;trigger=>{root.attachment("Preview",i);}}
                                         if !a.risky: Action {text:@tr("Open");hint:@tr("Open {}", a.name);height:30px;trigger=>{root.attachment("Open",i);}}
                                         Action {text:@tr("Save");hint:@tr("Save {}", a.name);height:30px;trigger=>{root.attachment("Save",i);}}
+                                        if a.menu.length > 0: Action {icon:Icons.drop;chevron:true;hint:@tr("More actions for {}", a.name);height:30px;width:30px;
+                                            trigger=>{root.file-menu-show(i, Dir.rtl ? self.absolute-position.x : self.absolute-position.x + self.width - 250px, self.absolute-position.y + self.height + 2px);}}
                                     }
                                 }
                                 if root.attachment-download: InfoBar {
@@ -4337,6 +4688,23 @@ export component Desktop inherits Window {
                         }
                     }
                 }
+                // A file of the message, shown in its place until the reader goes back.
+                if root.file-view.open && root.mode != "Settings": FilePane {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 5px;
+                    view: root.file-view; leaves: root.file-leaves; marks: root.file-marks;
+                    init => { self.focus(); }
+                    action(name) => {
+                        if (name == "back" || name == "window") { shortcuts.focus(); }
+                        root.file-action(name);
+                    }
+                    tab(i) => { root.file-tab(i); }
+                    scroll(dx, dy) => { root.file-scroll(dx, dy); }
+                    click(x, y) => { root.file-click(x, y); }
+                    drag(x, y, to-x, to-y) => { root.file-drag(x, y, to-x, to-y); }
+                    viewport(top, height) => { root.file-viewport(top, height); }
+                    find(text) => { root.file-find(text); }
+                    resized(w, h) => { root.file-resized(w, h); }
+                }
             }
         }
         if root.profile-loaded && root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
@@ -4433,6 +4801,22 @@ export component Desktop inherits Window {
                 : (item == "Copy image" || item == "Save image as...") ? Icons.picture
                 : Icons.copy;
             trigger => { root.mail-menu-take(at); }
+        }
+    }
+    // The menu of an attachment's arrow: Outlook's six, in Outlook's order.
+    if root.file-menu-open: files := RibbonMenu {
+        anchor: root.file-menu-x; top: root.file-menu-y; menu-width: 250px;
+        title: @tr("Attachment actions"); count: root.attachments[root.file-menu-index].menu.length;
+        current <=> root.file-menu-at;
+        close => { root.file-menu-close(); }
+        activate(i) => { root.file-menu-take(i); }
+        for item[at] in root.attachments[root.file-menu-index].menu: MenuRow {
+            item-index: at; item-count: files.count;
+            rtl: root.rtl; active: files.current == at; hover => { files.current = at; }
+            text: root.file-caption(item);
+            icon: item == "Preview" ? Icons.details : item == "Open" ? Icons.attach : item == "Quick print" || item == "Print" ? Icons.print
+                : item == "Copy" ? Icons.copy : Icons.move-down;
+            trigger => { root.file-menu-take(at); }
         }
     }
     if root.category-menu-visible: cats := RibbonMenu {

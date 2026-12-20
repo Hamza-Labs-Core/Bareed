@@ -94,6 +94,24 @@ fn category_options(assigned: &[String], master: &[Category]) -> Vec<CategoryOpt
 pub fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(items)).into()
 }
+/// What an attachment's arrow lists: Outlook's six, in Outlook's order,
+/// without what Bareed does not do with this kind of file.
+pub fn file_menu(name: &str, risky: bool) -> Vec<SharedString> {
+    let viewable = crate::viewers::viewable(name);
+    [
+        ("Preview", viewable),
+        ("Open", !risky),
+        ("Quick print", viewable),
+        ("Print", viewable),
+        ("Save as", true),
+        ("Save all", true),
+        ("Copy", !risky),
+    ]
+        .into_iter()
+        .filter(|(_, offered)| *offered)
+        .map(|(item, _)| item.into())
+        .collect()
+}
 pub fn strings(items: &[&str]) -> ModelRc<SharedString> {
     model(items.iter().map(|s| (*s).into()).collect())
 }
@@ -8743,6 +8761,8 @@ impl Workspace {
                         label.into()
                     },
                     risky: a["risky"] == true,
+                    viewable: crate::viewers::viewable(&val(a, "/name")),
+                    menu: model(file_menu(&val(a, "/name"), a["risky"] == true)),
                 })
                 .collect(),
         ));
@@ -10564,6 +10584,30 @@ impl Workspace {
     pub fn attachment_name(&self, i: usize) -> Option<String> {
         self.selected["attachmentList"].get(i).map(|a| val(a, "/name"))
     }
+    /// File `i` of the selected message, for a preview that may outlast the selection.
+    pub fn attachment_source(&self, i: usize) -> Option<crate::viewer_pane::Source> {
+        if self.selected_id.is_empty() {
+            return None;
+        }
+        let file = self.selected["attachmentList"].get(i)?;
+        Some(crate::viewer_pane::Source {
+            account: self.current().id.clone(),
+            kind: self.kind().to_owned(),
+            id: self.selected_id.clone(),
+            file: val(file, "/id"),
+            name: crate::bidi::strip_bidi_controls(&val(file, "/name")),
+            can_open: file["risky"] != true,
+        })
+    }
+    /// Every file of the selected message.
+    pub fn attachment_sources(&self) -> Vec<crate::viewer_pane::Source> {
+        let count = self.selected["attachmentList"].as_array().map_or(0, Vec::len);
+        (0..count).filter_map(|i| self.attachment_source(i)).collect()
+    }
+    /// True while the reading pane shows this message.
+    pub fn shows_message(&self, account: &str, kind: &str, id: &str) -> bool {
+        self.selected_id == id && self.kind() == kind && self.current().id == account
+    }
     /// A job that opens or saves file `i` of the selected message.
     pub fn attachment_job(&self, i: usize, path: Option<String>) -> Option<Value> {
         if self.selected_id.is_empty() || self.attachment_name(i).is_none() {
@@ -10685,6 +10729,8 @@ impl Workspace {
                     name: f.name.as_str().into(),
                     size: if f.id == "original-eml" && f.size == 0 { "".into() } else { crate::attachments::size_label(f.size).into() },
                     risky: false,
+                    viewable: false,
+                    menu: Default::default(),
                 })
                 .collect(),
         ));

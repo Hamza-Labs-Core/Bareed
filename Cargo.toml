@@ -44,6 +44,22 @@ i-slint-common = { version = "=1.19.1", features = ["markdown"] }
 # keeps Snap Layouts.
 maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.5.0", default-features = false }
 raw-window-handle = "0.6"
+# The Maktab engines that draw attachments in the reading pane (src/viewers.rs):
+# only their GUI-free `core` and CPU `render` crates, never their Slint
+# components, clipboard or window code. Jadawel, Shara2e7 and Wathaeq are
+# pinned by release tag. Nosos and Rosoom are pinned at the revisions those
+# tags themselves pin (the engine crates there equal their latest tags), so
+# the build holds one copy of the text engine and its fonts, not three.
+nosos-core = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48" }
+nosos-render = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48" }
+jadawel-core = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.5", default-features = false }
+jadawel-render = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.5" }
+shara2e7-core = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.5" }
+shara2e7-render = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.5" }
+rosoom-core = { git = "https://github.com/Hamza-Labs-Core/Rosoom", rev = "e3e1b8b144ae9fb2852f483a906d4f8da0f2db30" }
+rosoom-render = { git = "https://github.com/Hamza-Labs-Core/Rosoom", rev = "e3e1b8b144ae9fb2852f483a906d4f8da0f2db30" }
+wathaeq-core = { git = "https://github.com/Hamza-Labs-Core/Wathaeq", tag = "v0.1.5", default-features = false }
+wathaeq-render = { git = "https://github.com/Hamza-Labs-Core/Wathaeq", tag = "v0.1.5", default-features = false }
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
