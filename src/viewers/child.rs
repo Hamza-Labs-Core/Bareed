@@ -626,6 +626,28 @@ fn font_folders() -> Vec<std::path::PathBuf> {
     folders
 }
 
+/// The calls for memory, locks and messages that programs share (System V),
+/// by their numbers in <sys/syscall.h>. The profile's rules for them refuse
+/// only what another program made; making a new one, which outlives the
+/// process, is refused by number.
+#[cfg(target_os = "macos")]
+pub(crate) const SHARED_CALLS: &[(&str, u32)] = &[
+    ("semsys", 251),
+    ("msgsys", 252),
+    ("shmsys", 253),
+    ("semctl", 254),
+    ("semget", 255),
+    ("semop", 256),
+    ("msgctl", 258),
+    ("msgget", 259),
+    ("msgsnd", 260),
+    ("msgrcv", 261),
+    ("shmat", 262),
+    ("shmctl", 263),
+    ("shmdt", 264),
+    ("shmget", 265),
+];
+
 /// Shuts this process in, for good: no network, no other program, and no
 /// file but the installed fonts, read only. The two pipes stay. False if
 /// the system would not do it; the process then ends without reading
@@ -649,6 +671,8 @@ fn shut_in() -> bool {
          (allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name \"kern.ostype\") (sysctl-name \"kern.osrelease\") \
          (sysctl-name \"kern.osversion\") (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.version\"))\n",
     );
+    let numbers: Vec<String> = SHARED_CALLS.iter().map(|(_, number)| number.to_string()).collect();
+    rules.push_str(&format!("(deny syscall-unix (syscall-number {}))\n", numbers.join(" ")));
     for folder in font_folders() {
         // A name that would end the rule early is left out.
         if let Some(folder) = folder.to_str().filter(|name| !name.contains(['"', '\\', '\n'])) {

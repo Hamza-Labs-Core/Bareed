@@ -1523,6 +1523,26 @@ fn what_an_engine_process_tries_works_where_nothing_stops_it() {
     }
 }
 
+/// The numbers the Mac's profile refuses by are this system's own.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_calls_refused_on_the_mac_are_the_ones_named() {
+    let sdk = std::process::Command::new("xcrun").arg("--show-sdk-path").output().unwrap();
+    let sdk = String::from_utf8(sdk.stdout).unwrap();
+    let header = std::fs::read_to_string(std::path::Path::new(sdk.trim()).join("usr/include/sys/syscall.h")).unwrap();
+    let defined: BTreeMap<&str, u32> = header
+        .lines()
+        .filter_map(|line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["#define", name, number, ..] => Some((name.strip_prefix("SYS_")?, number.parse().ok()?)),
+            _ => None,
+        })
+        .collect();
+    for (name, number) in child::SHARED_CALLS {
+        println!("SYS_{name}: refused as {number}, <sys/syscall.h> says {:?}", defined.get(name));
+        assert_eq!(defined.get(name), Some(number), "SYS_{name}");
+    }
+}
+
 #[test]
 fn an_engine_process_reaches_no_other_engine_process_and_nothing_shared() {
     reaches_nothing("fake");
