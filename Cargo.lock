@@ -4148,8 +4148,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.5"
-source = "git+https://github.com/Hamza-Labs-Core/Jadawel?tag=v0.1.5#f34681d3db2a599bed5fffe396d45d0ee129645b"
+version = "0.1.6"
+source = "git+https://github.com/Hamza-Labs-Core/Jadawel?tag=v0.1.6#d7cf2a95ea734ac1d9d3ae0723b4e6a016dc72cc"
 dependencies = [
  "chardetng",
  "chrono",
@@ -4162,11 +4162,11 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.5"
-source = "git+https://github.com/Hamza-Labs-Core/Jadawel?tag=v0.1.5#f34681d3db2a599bed5fffe396d45d0ee129645b"
+version = "0.1.6"
+source = "git+https://github.com/Hamza-Labs-Core/Jadawel?tag=v0.1.6#d7cf2a95ea734ac1d9d3ae0723b4e6a016dc72cc"
 dependencies = [
  "jadawel-core",
- "nosos-text 0.1.0",
+ "nosos-text",
  "tiny-skia 0.12.0",
  "tracing",
 ]
@@ -4950,7 +4950,7 @@ name = "nosos-core"
 version = "0.1.5"
 source = "git+https://github.com/Hamza-Labs-Core/Nosos?tag=v0.1.5#7c711e1824c8392f459d7e8879f23f80a1a4a063"
 dependencies = [
- "nosos-text 0.1.5",
+ "nosos-text",
  "quick-xml",
  "roxmltree",
  "zip",
@@ -4963,22 +4963,8 @@ source = "git+https://github.com/Hamza-Labs-Core/Nosos?tag=v0.1.5#7c711e1824c839
 dependencies = [
  "image",
  "nosos-core",
- "nosos-text 0.1.5",
+ "nosos-text",
  "tiny-skia 0.12.0",
-]
-
-[[package]]
-name = "nosos-text"
-version = "0.1.0"
-source = "git+https://github.com/Hamza-Labs-Core/Nosos?rev=746ede466bcee2179308d473bdcc7d0c04dffa48#746ede466bcee2179308d473bdcc7d0c04dffa48"
-dependencies = [
- "fontdb",
- "hyphenation",
- "rustybuzz",
- "unicode-bidi",
- "unicode-joining-type",
- "unicode-linebreak",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -6632,8 +6618,8 @@ dependencies = [
 
 [[package]]
 name = "rosoom-core"
-version = "0.1.0"
-source = "git+https://github.com/Hamza-Labs-Core/Rosoom?rev=e3e1b8b144ae9fb2852f483a906d4f8da0f2db30#e3e1b8b144ae9fb2852f483a906d4f8da0f2db30"
+version = "0.1.4"
+source = "git+https://github.com/Hamza-Labs-Core/Rosoom?tag=v0.1.4#affa2548c06dd881ce5977968ce704fc357b66d2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6649,11 +6635,11 @@ dependencies = [
 
 [[package]]
 name = "rosoom-render"
-version = "0.1.0"
-source = "git+https://github.com/Hamza-Labs-Core/Rosoom?rev=e3e1b8b144ae9fb2852f483a906d4f8da0f2db30#e3e1b8b144ae9fb2852f483a906d4f8da0f2db30"
+version = "0.1.4"
+source = "git+https://github.com/Hamza-Labs-Core/Rosoom?tag=v0.1.4#affa2548c06dd881ce5977968ce704fc357b66d2"
 dependencies = [
  "anyhow",
- "nosos-text 0.1.0",
+ "nosos-text",
  "resvg",
  "rosoom-core",
 ]
@@ -7120,13 +7106,13 @@ dependencies = [
 
 [[package]]
 name = "shara2e7-core"
-version = "0.1.5"
-source = "git+https://github.com/Hamza-Labs-Core/Shara2e7?tag=v0.1.5#1d06da77812796387ded308708447d3a0aeb16a1"
+version = "0.1.6"
+source = "git+https://github.com/Hamza-Labs-Core/Shara2e7?tag=v0.1.6#4fdc0927e90b3aa39143aed440ef1065e9b9b115"
 dependencies = [
  "anyhow",
  "image",
  "jpeg-decoder",
- "nosos-text 0.1.0",
+ "nosos-text",
  "png 0.18.1",
  "rosoom-core",
  "roxmltree",
@@ -7136,8 +7122,8 @@ dependencies = [
 
 [[package]]
 name = "shara2e7-render"
-version = "0.1.5"
-source = "git+https://github.com/Hamza-Labs-Core/Shara2e7?tag=v0.1.5#1d06da77812796387ded308708447d3a0aeb16a1"
+version = "0.1.6"
+source = "git+https://github.com/Hamza-Labs-Core/Shara2e7?tag=v0.1.6#4fdc0927e90b3aa39143aed440ef1065e9b9b115"
 dependencies = [
  "anyhow",
  "rosoom-render",
