@@ -5601,6 +5601,9 @@ msgstr "لا شيء مما تفعله متاح في قواعد بريد"
 msgid "Bareed couldn't read this script"
 msgstr "تعذّر على بريد قراءة هذا البرنامج"
 
+msgid "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject"
+msgstr "يطابق Gmail العبارة {} في الموضوع ككلمات كاملة، وقواعد بريد تطابقها في أي مكان من الموضوع"
+
 msgid "{} isn't available in Bareed rules"
 msgstr "{} غير متاح في قواعد بريد"
 

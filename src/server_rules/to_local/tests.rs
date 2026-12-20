@@ -346,8 +346,15 @@ fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
         ])
     );
     // Every word of a subject, or its quoted phrase.
+    // Gmail matches whole words and "contains" finds more, so the copy is
+    // made turned off and says so.
     let c = one(gmail(json!({"subject": "weekly report"}), read.clone()));
-    assert_eq!(c.fit, Fit::Full);
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["enabled"], false);
+    assert_eq!(
+        told(&c),
+        ["Gmail matches weekly report in the subject as whole words, and Bareed rules match it anywhere in the subject"]
+    );
     assert_eq!(c.rule["mode"], "all");
     assert_eq!(
         c.rule["conditions"],
@@ -357,6 +364,7 @@ fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
         ])
     );
     let c = one(gmail(json!({"subject": "\"weekly report\""}), read.clone()));
+    assert_eq!(c.fit, Fit::Partial);
     assert_eq!(
         c.rule["conditions"],
         json!([{"field": "subject", "op": "contains", "value": "weekly report"}])
@@ -667,6 +675,7 @@ fn gap_template_known(template: &str) -> bool {
         "always",
         "nothing",
         "unread",
+        "words",
         "unavailable",
     ]
     .iter()

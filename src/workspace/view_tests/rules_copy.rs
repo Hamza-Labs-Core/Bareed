@@ -24,7 +24,6 @@ fn copied(v: &mut View, request: Value) -> Value {
     let result = crate::jobs::execute(&v.store, "a", request).unwrap();
     v.w.finish_rule_copy("a", Ok(result.clone()), &v.ui);
     v.run(Lane::List);
-    v.run(Lane::Detail);
     result
 }
 

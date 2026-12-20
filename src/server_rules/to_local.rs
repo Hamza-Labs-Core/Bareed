@@ -99,13 +99,16 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
         ("always", _) => "It runs on every message, and Bareed rules need a condition",
         ("nothing", _) => "Nothing it does is available in Bareed rules",
         ("unread", _) => "Bareed couldn't read this script",
+        ("words", _) => {
+            "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject"
+        }
         (_, true) => "{} isn't available in Bareed rules",
         (_, false) => "Part of it isn't available in Bareed rules",
     }
 }
 /// Every sentence `gap_template` can give.
 #[cfg(test)]
-pub const GAP_TEMPLATES: [&str; 9] = [
+pub const GAP_TEMPLATES: [&str; 10] = [
     "The folder {} wasn't found on this account",
     "The folder it moves mail to wasn't found on this account",
     "{} can't be combined with the other conditions in Bareed rules",
@@ -113,6 +116,7 @@ pub const GAP_TEMPLATES: [&str; 9] = [
     "It runs on every message, and Bareed rules need a condition",
     "Nothing it does is available in Bareed rules",
     "Bareed couldn't read this script",
+    "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject",
     "{} isn't available in Bareed rules",
     "Part of it isn't available in Bareed rules",
 ];
@@ -577,7 +581,8 @@ fn gmail_addresses(v: &str, fields: &[&str]) -> Option<Vec<Value>> {
     (!out.is_empty()).then_some(out)
 }
 /// The words a Gmail Subject asks for: a quoted phrase as one, or every
-/// word. None when it uses a search operator.
+/// word. None when it uses a search operator. Gmail matches them as whole
+/// words, which Bareed rules can't.
 fn gmail_words(v: &str) -> Option<Vec<String>> {
     let s = v.trim();
     let quoted = s.len() > 1 && s.starts_with('"') && s.ends_with('"');
@@ -616,6 +621,9 @@ fn gmail(r: &Value, name: &str, cx: &Context) -> Copy {
     if !subject.trim().is_empty() {
         match gmail_words(&subject) {
             Some(words) => {
+                // Gmail matches whole words; "contains" also finds them
+                // inside longer words, so the copy waits for a look.
+                d.gaps.push(gap("words", "", "", subject.trim()));
                 for word in words {
                     d.groups.push((
                         vec![cond("subject", "contains", &word)],
