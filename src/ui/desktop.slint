@@ -1617,7 +1617,9 @@ export component Desktop inherits Window {
     // True only while the Categorize menu was opened from the Reader menu,
     // the one case where it keeps the Reader position instead of 80px.
     property <bool> cat-from-reader;
-    out property <int> overflow-count: menu-name == "More" ? max(0, ribbon-commands.length - ribbon-count) : 0;
+    // How many rows at the top of the More menu are spilled ribbon commands.
+    // Set when the menu opens, because commands that do not apply are left out.
+    in-out property <int> overflow-count;
     callback menu-search(string, int, bool) -> int;
     callback menu-character(string) -> bool;
     in property <bool> ribbon-purge;
@@ -1627,13 +1629,27 @@ export component Desktop inherits Window {
     in property <[string]> quick-steps;
     in property <[string]> ribbon-recents;
     in property <string> ribbon-snooze;
+    // Outlook's Home tab (Simplified ribbon), in its order and groups:
+    // New | Delete, Archive, Report, Sweep, Move to | Reply, Reply all, Forward
+    // | Read/Unread, Flag, Pin, Snooze, Categorize | Quick steps, Rules | Print.
+    // Every command stays in place; one that does not apply is disabled.
+    out property <[string]> ribbon-commands: ["Compose", "Trash", "Archive", "Report", "Sweep", "Move", "Reply", "Reply all", "Forward",
+        ribbon-unread ? "Mark read" : "Mark unread", "Toggle star", ribbon-pinned ? "Unpin" : "Pin",
+        ribbon-snooze == "" ? "Snooze" : ribbon-snooze, "Categorize", "Quick steps", "Rules", "Print", "Undo"];
     // Detail reads temporarily clear tools even though the list still has a selection.
-    out property <[string]> ribbon-commands: rows.length == 0 || (tools.length > 0 && tools[0] == "Compose") ? ["Compose", "New folder", "Undo"] :
-        ribbon-snooze == "" ?
-        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
-         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", "Print", "Undo"] :
-        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
-         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
+    property <bool> nothing-picked: rows.length == 0 || (tools.length > 0 && tools[0] == "Compose");
+    public pure function command-enabled(name: string) -> bool {
+        if (name == "Compose" || name == "Rules" || name == "Undo") { return true; }
+        if (nothing-picked) { return false; }
+        if (name == "Snooze") { return ribbon-snooze == "Snooze"; }
+        if (name == "Sweep") { return !ribbon-virtual; }
+        return true;
+    }
+    // The group a command starts, for the rule drawn before it.
+    public pure function group-start(name: string) -> bool {
+        return name == "Trash" || name == "Reply" || name == "Mark read" || name == "Mark unread"
+            || name == "Quick steps" || name == "Print";
+    }
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
     // Match the primary label metrics. Reserve its icon, gaps, padding and
@@ -1661,15 +1677,19 @@ export component Desktop inherits Window {
     m13 := RibbonMeasure { command: root.command-at(13); text: root.caption(self.command); prefix: m12.threshold; }
     m14 := RibbonMeasure { command: root.command-at(14); text: root.caption(self.command); prefix: m13.threshold; }
     m15 := RibbonMeasure { command: root.command-at(15); text: root.caption(self.command); prefix: m14.threshold; }
+    m16 := RibbonMeasure { command: root.command-at(16); text: root.caption(self.command); prefix: m15.threshold; }
+    m17 := RibbonMeasure { command: root.command-at(17); text: root.caption(self.command); prefix: m16.threshold; }
     out property <[length]> ribbon-thresholds: [
         m1.threshold, m2.threshold, m3.threshold, m4.threshold, m5.threshold, m6.threshold, m7.threshold, m8.threshold,
-        m9.threshold, m10.threshold, m11.threshold, m12.threshold, m13.threshold, m14.threshold, m15.threshold];
+        m9.threshold, m10.threshold, m11.threshold, m12.threshold, m13.threshold, m14.threshold, m15.threshold,
+        m16.threshold, m17.threshold];
     out property <int> ribbon-labels: min(ribbon-count,
         root.width < m1.threshold ? 1 : root.width < m2.threshold ? 2 : root.width < m3.threshold ? 3 :
         root.width < m4.threshold ? 4 : root.width < m5.threshold ? 5 : root.width < m6.threshold ? 6 :
         root.width < m7.threshold ? 7 : root.width < m8.threshold ? 8 : root.width < m9.threshold ? 9 :
         root.width < m10.threshold ? 10 : root.width < m11.threshold ? 11 : root.width < m12.threshold ? 12 :
-        root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 : 16);
+        root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 :
+        root.width < m16.threshold ? 16 : root.width < m17.threshold ? 17 : 18);
     in-out property <[string]> flyout;
     changed flyout => {
         if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
@@ -1698,7 +1718,7 @@ export component Desktop inherits Window {
         root.mail-menu = [];
         anchor = pos;
         menu-name = name;
-        if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
+        if (name == "Compose") { flyout = ["Compose", "New event", "New contact", "New task"]; }
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
         else if (name == "Rules filter") { flyout = ["Rules filter:All", "Rules filter:Enabled", "Rules filter:Disabled", "Rules filter:With problems"]; }
         else if (name == "Rules sort") { flyout = ["Rules sort:Run order", "Rules sort:Name", "Rules sort:Enabled state"]; }
@@ -1708,7 +1728,7 @@ export component Desktop inherits Window {
     }
     public function activate-menu-item(item: string) {
         if ((menu-name == "More" || menu-name == "Reader") && (item == "Toggle star" || item == "Snooze" || item == "Move"
-            || item == "Quick steps" || item == "Reply" || item == "Trash")) {
+            || item == "Quick steps" || item == "Forward" || item == "Report" || item == "Rules" || item == "Trash")) {
             root.open-menu(item, root.anchor);
         }
         else {
@@ -1722,6 +1742,16 @@ export component Desktop inherits Window {
     public pure function menu-label(item: string, i: int) -> string {
         if (i < menu-labels.length) { return menu-labels[i]; }
         if (menu-name == "Move" && item == "Move") { return @tr("Other folder..."); }
+        if (menu-name == "Compose") {
+            if (item == "Compose") { return @tr("Mail"); }
+            if (item == "New event") { return @tr("Event"); }
+            if (item == "New contact") { return @tr("Contact"); }
+            if (item == "New task") { return @tr("Task"); }
+        }
+        if (menu-name == "Rules") {
+            if (item == "Rules") { return @tr("Manage rules"); }
+            if (item == "Create rule from this message") { return @tr("Create rule"); }
+        }
         if (menu-name == "Snooze" && item == "Snooze") { return @tr("Custom..."); }
         if (item == "Mark read") { return @tr("Mark as read"); }
         if (item == "Mark unread") { return @tr("Mark as unread"); }
@@ -1749,15 +1779,17 @@ export component Desktop inherits Window {
         if (item == "Retry placing") { return Icons.refresh; }
         if (item == "New contact") { return Icons.people; }
         if (item == "New task") { return Icons.tasks; }
+        if (item == "Compose") { return Icons.compose; }
         if (item == "Create rule from this message") { return Icons.rules; }
         return Toolbar.lookup(item).icon;
     }
-    pure function menu-divider(item: string, i: int) -> bool {
+    public pure function menu-divider(item: string, i: int) -> bool {
         if (i == 0) { return false; }
         if (menu-name == "More" || menu-name == "Reader") {
             return i == overflow-count || (i > overflow-count && (item == "Move" || item == "Junk" || item == "Not junk"
                 || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Message details" || item == "Retry placing"));
         }
+        if (menu-name == "Compose" || menu-name == "Report") { return i == (menu-name == "Compose" ? 1 : 2); }
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
@@ -1787,6 +1819,8 @@ export component Desktop inherits Window {
         if (name == "Create rule from this message") { return @tr("Create rule from this message"); }
         if (name == "Sweep") { return @tr("Sweep"); }
         if (name == "Report phishing") { return @tr("Report phishing"); }
+        if (name == "Report") { return @tr("Report"); }
+        if (name == "Rules") { return @tr("Rules"); }
         if (name == "Junk") { return @tr("Report junk"); }
         if (name == "Not junk") { return @tr("Not junk"); }
         if (name == "Reply") { return @tr("Reply"); }
@@ -2485,8 +2519,7 @@ export component Desktop inherits Window {
                     if i < root.ribbon-count && name != "": FlexboxLayout {
                         flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                         if i > 0: Rectangle {
-                            property <bool> separator: name == "Trash" || name == "Move" || name == "Reply"
-                                || name == "Mark read" || name == "Mark unread" || name == "Print";
+                            property <bool> separator: root.group-start(name);
                             width: separator ? 11px : 4px;
                             if self.separator: Rectangle { width: 1px; height: 20px; background: Colors.edge; }
                         }
@@ -2502,15 +2535,17 @@ export component Desktop inherits Window {
                                 flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                                 main := Action {
                                     focus-id: name;
-                                    joined: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
+                                    joined: name == "Compose" || name == "Forward" || name == "Toggle star" || name == "Trash";
+                                    enabled: root.command-enabled(name);
                                     menu-indicator: Toolbar.dropdown(name);
                                     ribbon: true; primary: name == "Compose"; height: 32px; width: self.ribbon-width;
                                     text: i < root.ribbon-labels ? root.caption(name) : "";
                                     icon: Toolbar.lookup(name).icon;
-                                    tint: name == "Trash" || name == "Toggle star" || name == "Junk" || name == "Report phishing" ? (Colors.dark ? #ff9288 : #af2933)
-                                        : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
-                                        : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
-                                    hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
+                                    tint: name == "Trash" || name == "Toggle star" || name == "Report" ? (Colors.dark ? #ff9288 : #af2933)
+                                        : name == "Archive" ? (Colors.dark ? #74e0af : #10754a)
+                                        : name == "Reply" || name == "Reply all" || name == "Forward" || name == "Categorize" ? Colors.accent
+                                        : (Colors.dark ? #8acaff : #1261a4);
+                                    hint: name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
                                     trigger => {
                                         if (main.menu-indicator && name != "Categorize") { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                         else {
@@ -2524,7 +2559,7 @@ export component Desktop inherits Window {
                                     background: !unit.hot ? transparent : main.primary ? Colors.paper.transparentize(0.5) : Colors.edge;
                                 }
                                 arrow := Action {
-                                    visible: main.joined; joined: true; chevron: true;
+                                    visible: main.joined; joined: true; chevron: true; enabled: main.enabled;
                                     width: main.joined ? 15px : 0px; height: 32px; primary: main.primary;
                                     icon: Icons.drop; hint: @tr("{} options", root.caption(name));
                                     trigger => { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }

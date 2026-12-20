@@ -11279,9 +11279,18 @@ pub fn install_ribbon_menus(ui: &Desktop) {
                 sender_actions(&mut items, ui.get_ribbon_virtual());
                 strings(&items)
             }
-            "Reply" => {
-                let mut items = vec!["Reply", "Reply all", "Forward", "Forward as attachment"];
-                if ui.get_ribbon_meeting() { items.push("Reply with meeting"); }
+            // Outlook's Report button: junk or not junk, phishing, then the sender lists.
+            "Report" => {
+                let mut items = vec![if ui.get_ribbon_junk() { "Not junk" } else { "Junk" }, "Report phishing"];
+                sender_actions(&mut items, ui.get_ribbon_virtual());
+                strings(&items)
+            }
+            "Forward" => strings(&["Forward", "Forward as attachment"]),
+            "Rules" => {
+                let picked = ui.get_tools().row_count() > 0 && ui.get_tools().row_data(0).as_deref() != Some("Compose");
+                let mut items = vec![];
+                if picked && ui.get_can_create_rule() { items.push("Create rule from this message"); }
+                items.push("Rules");
                 strings(&items)
             }
             "Trash" => {
@@ -11339,9 +11348,12 @@ fn refresh_open_menu(ui: &Desktop) {
 }
 
 fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
+    // Spilled commands that do not apply are left out, as Outlook leaves them disabled.
     let mut commands: Vec<_> = if overflow {
-        ui.get_ribbon_commands().iter().skip(ui.get_ribbon_count() as usize).collect()
+        ui.get_ribbon_commands().iter().skip(ui.get_ribbon_count() as usize)
+            .filter(|name| ui.invoke_command_enabled(name.clone())).collect()
     } else { vec![] };
+    ui.set_overflow_count(commands.len() as i32);
     let mut items = vec![];
     if ui.get_tools().row_data(0).as_deref() == Some("Compose") {
         items.extend(["Junk email options…", "New event"]);
@@ -11355,6 +11367,7 @@ fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
             "Unsnooze" => items.push("Unsnooze"),
             _ => {}
         }
+        if ui.get_ribbon_meeting() { items.push("Reply with meeting"); }
         items.push("Move");
         match ui.get_ribbon_inbox_tab().as_str() {
             crate::focused::OTHER => items.extend(["Move to Focused", "Always move to Focused"]),
@@ -26802,14 +26815,15 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
-    fn ribbon_flyout_reply_includes_plain_reply() {
+    fn ribbon_flyout_forward_includes_plain_forward() {
         use slint::ComponentHandle;
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         v.ui.show().unwrap();
         v.ui.window().set_size(slint::PhysicalSize::new(520, 680));
         v.ui.invoke_open_menu("More".into(), 0.);
-        v.ui.invoke_activate_menu_item("Reply".into());
-        assert_eq!(v.ui.get_flyout().row_data(0).unwrap(), "Reply");
+        v.ui.invoke_activate_menu_item("Forward".into());
+        assert_eq!(v.ui.get_menu_name(), "Forward");
+        assert_eq!(v.ui.get_flyout().row_data(0).unwrap(), "Forward");
         v.ui.hide().unwrap();
     }
 
@@ -26909,7 +26923,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(pixel(102), pixel(166));
         assert_ne!(pixel(102), pixel(134));
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
-        assert_eq!(*calls.borrow(), ["New contact"]);
+        assert_eq!(*calls.borrow(), ["New event"]);
         ui.hide().unwrap();
     }
 
@@ -27138,7 +27152,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let log = typed.clone();
         ui.on_menu_search(move |text, index, _| { log.borrow_mut().push(text.to_string()); index });
         ui.show().unwrap();
-        ui.invoke_open_menu("Reply".into(), 100.);
+        ui.invoke_open_menu("Forward".into(), 100.);
         update_timers_and_animations();
         for text in [Key::LeftArrow.into(), Key::RightArrow.into(), Key::Backspace.into(),
             Key::PageUp.into(), Key::F1.into(), "\u{f7ff}".into(), "\u{1}".into(), "r".into(), "ر".into()] {
@@ -27220,7 +27234,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.w.sync_ribbon(ui);
         assert!(!has("Block sender") && has("Never block sender"));
 
-        ui.invoke_open_menu("Reply".into(), 100.);
+        ui.invoke_open_menu("More".into(), 100.);
         assert!(!has("Reply with meeting"));
         v.w.accounts[0].provider = "outlook".into();
         v.w.sync_ribbon(ui);
@@ -27541,8 +27555,11 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             "Message details", "View message source", "New folder", "Run on folder",
             "Create rule from this message"]);
         let compact = open(900);
-        assert_eq!(&compact[..2], ["Print", "Undo"]);
-        assert_eq!(&compact[2..], &inbox[1..]);
+        let spilled = ui.get_overflow_count() as usize;
+        assert!(spilled >= 2);
+        assert_eq!(&compact[..spilled], &ribbon_names(ui)[ui.get_ribbon_count() as usize..]);
+        let rest: Vec<_> = inbox.iter().filter(|item| !compact[..spilled].contains(item)).cloned().collect();
+        assert_eq!(&compact[spilled..], rest);
         v.w.accounts[0].folders.push(("Work".into(), "Work".into(), "".into(), false));
         v.w.folder = "Work".into();
         v.w.sync_ribbon(ui);
@@ -27590,7 +27607,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             ui.window().dispatch_event(WindowEvent::KeyReleased { text });
         };
-        for name in ["Quick steps","Move","Snooze","Toggle star","Reply","Trash"] {
+        for name in ["Quick steps","Move","Snooze","Toggle star","Forward","Report","Rules","Trash"] {
             ui.invoke_open_menu("More".into(), 0.);
             update_timers_and_animations();
             ui.invoke_activate_menu_item(name.into());
@@ -27696,13 +27713,15 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             }).max().unwrap();
             assert!(last < w - 12 && last > w - 90, "last ribbon pixel {last} at {w}");
         }
-        // Outside Inbox/Snoozed the same width now fits Undo as well.
+        // Outside Inbox/Snoozed, Snooze keeps its place, disabled, so nothing moves.
         let threshold = ui.get_ribbon_thresholds().row_data(0).unwrap();
+        let count = ui.get_ribbon_count();
         ui.set_ribbon_snooze("".into());
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
-        assert_eq!(&commands[13..], ["Print", "Undo"]);
-        assert_eq!(ui.get_ribbon_count(), 15);
-        assert_eq!(threshold - ui.get_ribbon_thresholds().row_data(0).unwrap(), 47.);
+        assert_eq!(&commands[12..], ["Snooze", "Categorize", "Quick steps", "Rules", "Print", "Undo"]);
+        assert!(!ui.invoke_command_enabled("Snooze".into()));
+        assert_eq!(ui.get_ribbon_count(), count);
+        assert_eq!(threshold, ui.get_ribbon_thresholds().row_data(0).unwrap());
         ui.set_tools(strings(&[]));
         ui.invoke_open_menu("More".into(), 0.);
         assert_eq!(ui.get_flyout().row_count(),0);
@@ -27768,14 +27787,14 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         ]);
         let check_loading = |ui: &Desktop| {
             assert_eq!(ui.get_tools().row_count(),0);
-            assert_eq!(ui.get_ribbon_commands().row_count(),16);
+            assert_eq!(ui.get_ribbon_commands().row_count(),18);
             ui.invoke_open_menu("More".into(),0.);
             assert_eq!(ui.get_flyout().row_count(),0);
         };
         v.w.pick(1,&v.ui).unwrap();
         check_loading(&v.ui);
         assert!(v.run(Lane::Detail));
-        assert_eq!(v.ui.get_ribbon_commands().row_count(),16);
+        assert_eq!(v.ui.get_ribbon_commands().row_count(),18);
         v.w.conversations = true;
         v.w.refresh(&v.ui).unwrap();
         assert!(v.run(Lane::List));
@@ -27786,7 +27805,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert!(v.run(Lane::List));
             check_loading(&v.ui);
             assert!(v.run(Lane::Detail));
-            assert_eq!(v.ui.get_ribbon_commands().row_count(),16);
+            assert_eq!(v.ui.get_ribbon_commands().row_count(),18);
         }
     }
 
@@ -27806,7 +27825,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             ui.set_ribbon_pinned(toggled);
             ui.set_ribbon_junk(toggled);
             let thresholds: Vec<_> = ui.get_ribbon_thresholds().iter().collect();
-            assert_eq!(thresholds.len(),15);
+            assert_eq!(thresholds.len(),17);
             for (index, threshold) in thresholds.iter().enumerate() {
                 let width = threshold.ceil() as u32 + 1;
                 ui.window().set_size(slint::PhysicalSize::new(width,680));
@@ -27855,9 +27874,8 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let ui = &v.ui;
         ui.show().unwrap();
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
-        assert_eq!(commands, ["Compose", "Trash", "Archive", "Sweep", "Move", "Junk", "Report phishing", "Reply", "Quick steps", "Mark read",
-                              "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 2240, 16, 16), ("medium", 1440, 16, 0), ("narrow", 870, 14, 1)] {
+        assert_eq!(commands, OUTLOOK_HOME);
+        for (size, width, count, labels) in [("wide", 2240, 18, 18), ("medium", 1440, 18, 0), ("narrow", 870, 14, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);
@@ -27887,6 +27905,230 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 }
             }
         }
+    }
+
+    /// Outlook's Home tab, Simplified ribbon: an unread, unflagged, unpinned
+    /// message picked in the Inbox.
+    const OUTLOOK_HOME: [&str; 18] = ["Compose", "Trash", "Archive", "Report", "Sweep", "Move", "Reply", "Reply all", "Forward",
+        "Mark read", "Toggle star", "Pin", "Snooze", "Categorize", "Quick steps", "Rules", "Print", "Undo"];
+
+    fn ribbon_names(ui: &Desktop) -> Vec<String> {
+        ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn ribbon_groups_follow_outlook_home_tab() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        assert_eq!(ribbon_names(ui), OUTLOOK_HOME);
+        let mut groups: Vec<Vec<String>> = vec![];
+        for name in ribbon_names(ui) {
+            if groups.is_empty() || ui.invoke_group_start(name.as_str().into()) { groups.push(vec![]); }
+            groups.last_mut().unwrap().push(name);
+        }
+        assert_eq!(groups, [
+            vec!["Compose"],
+            vec!["Trash", "Archive", "Report", "Sweep", "Move"],
+            vec!["Reply", "Reply all", "Forward"],
+            vec!["Mark read", "Toggle star", "Pin", "Snooze", "Categorize"],
+            vec!["Quick steps", "Rules"],
+            vec!["Print", "Undo"],
+        ]);
+        // The split buttons and the drop-down buttons, as in Outlook.
+        let split: Vec<_> = ribbon_names(ui).into_iter()
+            .filter(|n| matches!(n.as_str(), "Compose" | "Trash" | "Forward" | "Toggle star")).collect();
+        assert_eq!(split.len(), 4);
+        for name in ["Report", "Move", "Snooze", "Categorize", "Quick steps", "Rules"] {
+            assert!(ui.invoke_command_enabled(name.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn ribbon_dropdowns_match_outlook_menus() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let menu = |name: &str| {
+            ui.invoke_open_menu(name.into(), 0.);
+            let items: Vec<String> = ui.get_flyout().iter().map(|s| s.to_string()).collect();
+            let labels: Vec<String> = ui.get_flyout().iter().enumerate()
+                .map(|(i, s)| ui.invoke_menu_label(s, i as i32).to_string()).collect();
+            ui.set_flyout(ModelRc::default());
+            (items, labels)
+        };
+        let (items, labels) = menu("Compose");
+        assert_eq!(items, ["Compose", "New event", "New contact", "New task"]);
+        assert_eq!(labels, ["Mail", "Event", "Contact", "Task"]);
+        assert_eq!(menu("Trash").0[..2], ["Trash", "Ignore conversation"]);
+        assert_eq!(menu("Trash").1[..2], ["Delete", "Ignore conversation"]);
+        let (items, labels) = menu("Report");
+        assert_eq!(items, ["Junk", "Report phishing", "Block sender", "Never block sender", "Junk email options…"]);
+        assert_eq!(&labels[..2], ["Report junk", "Report phishing"]);
+        assert_eq!(menu("Forward"), (vec!["Forward".to_owned(), "Forward as attachment".to_owned()],
+            vec!["Forward".to_owned(), "Forward as attachment".to_owned()]));
+        let (items, labels) = menu("Move");
+        assert_eq!(items.last().unwrap(), "Move");
+        assert_eq!(labels.last().unwrap(), "Other folder...");
+        let (items, _) = menu("Toggle star");
+        assert_eq!(items, ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
+            "Flag no date", "Flag custom", "Mark complete", "Clear flag"]);
+        assert_eq!(menu("Snooze").0, ["Tomorrow 08:00", "Monday 08:00", "Snooze"]);
+        let (items, labels) = menu("Rules");
+        assert_eq!(items.last().unwrap(), "Rules");
+        assert_eq!(labels.last().unwrap(), "Manage rules");
+        assert_eq!(items.len() == 2, ui.get_can_create_rule());
+        // In the Junk folder the Report menu offers Not junk first.
+        ui.set_ribbon_junk(true);
+        assert_eq!(menu("Report").1[..2], ["Not junk", "Report phishing"]);
+        // Dividers split the menus into Outlook's sections.
+        ui.invoke_open_menu("Compose".into(), 0.);
+        assert!(ui.invoke_menu_divider("New event".into(), 1) && !ui.invoke_menu_divider("New contact".into(), 2));
+        ui.invoke_open_menu("Report".into(), 0.);
+        assert!(ui.invoke_menu_divider("Block sender".into(), 2) && !ui.invoke_menu_divider("Report phishing".into(), 1));
+        // Outlook's Reply with meeting has no ribbon button of its own.
+        ui.set_ribbon_meeting(true);
+        ui.invoke_open_menu("More".into(), 0.);
+        assert!(ui.get_flyout().iter().any(|s| s == "Reply with meeting"));
+    }
+
+    #[test]
+    fn ribbon_disables_what_does_not_apply_instead_of_hiding_it() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let enabled = |ui: &Desktop| -> Vec<String> {
+            ribbon_names(ui).into_iter().filter(|n| ui.invoke_command_enabled(n.as_str().into())).collect()
+        };
+        // A message picked in the Inbox: every command applies.
+        assert_eq!(enabled(&v.ui), ribbon_names(&v.ui));
+        // Nothing picked: the same buttons, but only New, Rules and Undo work.
+        let picked = ribbon_names(&v.ui);
+        sync_tools(&v.ui, &["Compose", "New folder", "Junk email options…"]);
+        assert_eq!(ribbon_names(&v.ui), picked);
+        assert_eq!(enabled(&v.ui), ["Compose", "Rules", "Undo"]);
+        // A detail read clears the tools without dimming the ribbon.
+        sync_tools(&v.ui, &[]);
+        assert_eq!(enabled(&v.ui), picked);
+        // An empty folder.
+        let empty = View::new(false, &[]);
+        assert_eq!(ribbon_names(&empty.ui).len(), OUTLOOK_HOME.len());
+        assert_eq!(enabled(&empty.ui), ["Compose", "Rules", "Undo"]);
+        // Outside the Inbox, Snooze stays in place but is disabled.
+        v.w.folder = "Archive".into();
+        v.w.sync_ribbon(&v.ui);
+        assert!(ribbon_names(&v.ui).contains(&"Snooze".to_owned()));
+        assert!(!v.ui.invoke_command_enabled("Snooze".into()));
+        // A virtual view cannot be swept.
+        v.w.folder = "@star".into();
+        v.w.sync_ribbon(&v.ui);
+        assert!(!v.ui.invoke_command_enabled("Sweep".into()));
+        assert!(v.ui.invoke_command_enabled("Report".into()));
+        // In the Snoozed folder the same slot is Unsnooze, enabled.
+        v.w.folder = "@snoozed".into();
+        v.w.sync_ribbon(&v.ui);
+        assert_eq!(ribbon_names(&v.ui)[12], "Unsnooze");
+        assert!(v.ui.invoke_command_enabled("Unsnooze".into()));
+    }
+
+    #[test]
+    fn ribbon_toggle_labels_flip_with_the_selection() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let captions = |ui: &Desktop| -> Vec<String> {
+            [9, 10, 11].iter().map(|&i| ui.invoke_caption(ribbon_names(ui)[i].as_str().into()).to_string()).collect()
+        };
+        ui.set_ribbon_unread(true);
+        ui.set_ribbon_flagged(false);
+        ui.set_ribbon_pinned(false);
+        assert_eq!(captions(ui), ["Read", "Flag", "Pin"]);
+        ui.set_ribbon_unread(false);
+        ui.set_ribbon_flagged(true);
+        ui.set_ribbon_pinned(true);
+        assert_eq!(&ribbon_names(ui)[9..12], ["Mark unread", "Toggle star", "Unpin"]);
+        assert_eq!(captions(ui), ["Unread", "Unflag", "Unpin"]);
+    }
+
+    #[test]
+    fn ribbon_tooltips_carry_outlook_shortcuts() {
+        use slint::ComponentHandle;
+        let v = View::new(false, &[]);
+        let toolbar = v.ui.global::<crate::Toolbar>();
+        let hint = |name: &str| toolbar.invoke_lookup(name.into()).hint.to_string();
+        assert_eq!(hint("Compose"), "New mail (Ctrl+N)");
+        assert_eq!(hint("Trash"), "Delete (Del)");
+        assert_eq!(hint("Archive"), "Archive (Backspace)");
+        assert_eq!(hint("Reply"), "Reply (Ctrl+R)");
+        assert_eq!(hint("Reply all"), "Reply all (Ctrl+Shift+R)");
+        assert_eq!(hint("Forward"), "Forward (Ctrl+F)");
+        assert_eq!(hint("Mark read"), "Mark read (Ctrl+Q)");
+        assert_eq!(hint("Mark unread"), "Mark unread (Ctrl+U)");
+        assert_eq!(hint("Toggle star"), "Flag or unflag (Insert)");
+        assert_eq!(hint("Move"), "Move (Ctrl+Shift+V)");
+        assert_eq!(hint("Print"), "Print (Ctrl+P)");
+        assert_eq!(hint("Undo"), "Undo (Ctrl+Z)");
+    }
+
+    #[test]
+    fn ribbon_collapses_from_the_right_into_more() {
+        use slint::ComponentHandle;
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.ui.show().unwrap();
+        let mut last = usize::MAX;
+        for width in [2240, 1200, 1000, 900, 800, 700, 600, 520] {
+            v.ui.window().set_size(slint::PhysicalSize::new(width, 680));
+            slint::platform::update_timers_and_animations();
+            let count = v.ui.get_ribbon_count() as usize;
+            assert!(count <= last, "{width}");
+            last = count;
+            // What does not fit spills, in order, to the top of More.
+            v.ui.invoke_open_menu("More".into(), 0.);
+            let more: Vec<String> = v.ui.get_flyout().iter().map(|s| s.to_string()).collect();
+            assert_eq!(v.ui.get_overflow_count() as usize, OUTLOOK_HOME.len() - count, "{width}");
+            assert_eq!(&more[..OUTLOOK_HOME.len() - count], &OUTLOOK_HOME[count..], "{width}");
+            v.ui.set_flyout(ModelRc::default());
+        }
+        assert!(last < 10, "the narrowest window keeps only the first groups");
+        // With nothing picked, More leaves out the spilled commands that do not apply.
+        sync_tools(&v.ui, &["Compose", "New folder", "Junk email options…"]);
+        v.ui.invoke_open_menu("More".into(), 0.);
+        let more: Vec<String> = v.ui.get_flyout().iter().map(|s| s.to_string()).collect();
+        let spilled = &more[..v.ui.get_overflow_count() as usize];
+        assert_eq!(spilled, ["Rules", "Undo"]);
+        v.w.refresh(&v.ui).unwrap();
+        v.ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_mirrors_in_arabic_and_reads_arabic_labels() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(2240, 680));
+        let x = |rtl: bool, label: &str| {
+            crate::i18n::apply_ui_lang(ui);
+            ui.set_rtl(rtl);
+            slint::platform::update_timers_and_animations();
+            ElementHandle::find_by_accessible_label(ui, label).find(|e| e.size().width > 0.0)
+                .unwrap_or_else(|| panic!("no {label}")).absolute_position().x
+        };
+        let report = crate::i18n::tr("Report junk or phishing");
+        let undo = format!("{} (Ctrl+Z)", crate::i18n::tr("Undo"));
+        let (ltr, rtl) = ((x(false, &report), x(false, &undo)), (x(true, &report), x(true, &undo)));
+        assert!(ltr.0 < ltr.1, "left to right {ltr:?}");
+        assert!(rtl.0 > rtl.1, "right to left {rtl:?} {ltr:?}");
+        // The new labels have Arabic text.
+        let ar = |name: &str| ui.invoke_caption(name.into()).to_string();
+        assert_eq!(ar("Report"), "إبلاغ");
+        assert_eq!(ar("Rules"), "القواعد");
+        ui.invoke_open_menu("Compose".into(), 0.);
+        let labels: Vec<String> = ui.get_flyout().iter().enumerate().map(|(i, s)| ui.invoke_menu_label(s, i as i32).to_string()).collect();
+        assert_eq!(labels, ["البريد", "حدث", "جهة اتصال", "مهمة"]);
+        ui.invoke_open_menu("Rules".into(), 0.);
+        let last = ui.get_flyout().row_count() - 1;
+        assert_eq!(ui.invoke_menu_label("Rules".into(), last as i32), "إدارة القواعد");
+        assert_eq!(report, "إبلاغ عن بريد عشوائي أو تصيّد");
+        assert_eq!(crate::i18n::tr("Create rule"), "إنشاء قاعدة");
+        ui.hide().unwrap();
     }
 
     #[test]
