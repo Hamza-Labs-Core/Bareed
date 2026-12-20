@@ -359,9 +359,10 @@ new_debug_unreachable 1.0.6 (MIT)
 nix 0.31.4 (MIT)
 nom 7.1.3 (MIT)
 nom 8.0.0 (MIT)
-nosos-core 0.1.0 (MPL-2.0)
-nosos-render 0.1.0 (MPL-2.0)
+nosos-core 0.1.5 (MPL-2.0)
+nosos-render 0.1.5 (MPL-2.0)
 nosos-text 0.1.0 (MPL-2.0)
+nosos-text 0.1.5 (MPL-2.0)
 notify-rust 4.19.0 (MIT OR Apache-2.0)
 num 0.4.3 (MIT OR Apache-2.0)
 num-bigint 0.4.8 (MIT OR Apache-2.0)
@@ -438,7 +439,7 @@ psl-types 2.0.11 (MIT/Apache-2.0)
 pulldown-cmark 0.13.6 (MIT)
 pxfm 0.2.1 (BSD-3-Clause OR Apache-2.0)
 quick-error 2.0.1 (MIT/Apache-2.0)
-quick-xml 0.38.4 (MIT)
+quick-xml 0.41.0 (MIT)
 quote 1.0.47 (MIT OR Apache-2.0)
 rand 0.10.5 (MIT OR Apache-2.0)
 rand_core 0.10.1 (MIT OR Apache-2.0)
@@ -18104,7 +18105,7 @@ LICENSE: the same text as nom 7.1.3 above.
 
 
 ================================================================
-nosos-core 0.1.0
+nosos-core 0.1.5
 License: MPL-2.0
 ================================================================
 
@@ -18114,7 +18115,7 @@ packages in this file, and the copyright notice is in its source repository.
 
 
 ================================================================
-nosos-render 0.1.0
+nosos-render 0.1.5
 License: MPL-2.0
 ================================================================
 
@@ -18125,6 +18126,16 @@ packages in this file, and the copyright notice is in its source repository.
 
 ================================================================
 nosos-text 0.1.0
+License: MPL-2.0
+================================================================
+
+The published package has no licence file. It is licensed MPL-2.0 as declared in
+its Cargo.toml; the standard text of each of those licences appears with other
+packages in this file, and the copyright notice is in its source repository.
+
+
+================================================================
+nosos-text 0.1.5
 License: MPL-2.0
 ================================================================
 
@@ -19627,7 +19638,7 @@ SOFTWARE.
 
 
 ================================================================
-quick-xml 0.38.4
+quick-xml 0.41.0
 License: MIT
 Source: https://github.com/tafia/quick-xml
 ================================================================
