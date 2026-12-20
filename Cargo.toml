@@ -52,8 +52,8 @@ raw-window-handle = "0.6"
 # the build holds one copy of the text engine and its fonts, not three.
 nosos-core = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48" }
 nosos-render = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48" }
-jadawel-core = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.4" }
-jadawel-render = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.4" }
+jadawel-core = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.5", default-features = false }
+jadawel-render = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.5" }
 shara2e7-core = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.5" }
 shara2e7-render = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.5" }
 rosoom-core = { git = "https://github.com/Hamza-Labs-Core/Rosoom", rev = "e3e1b8b144ae9fb2852f483a906d4f8da0f2db30" }
