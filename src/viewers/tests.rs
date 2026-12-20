@@ -993,10 +993,39 @@ fn child_entry() {
     if mode == "real" {
         child::run(Box::new(engines::open));
     }
-    child::run(Box::new(|_, name, _| {
+    child::run(Box::new(|_, name, bytes| {
         let (log, did) = mpsc::channel();
         std::mem::forget(did);
         match name {
+            // Tries what an engine process must not be able to do, and
+            // says which of it worked.
+            "probe.pdf" => {
+                let asked = String::from_utf8_lossy(&bytes).into_owned();
+                let mut lines = asked.lines();
+                let port: u16 = lines.next().and_then(|port| port.parse().ok()).unwrap_or(0);
+                let secret = std::path::PathBuf::from(lines.next().unwrap_or_default());
+                let server = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                let mut done = 0u64;
+                if std::net::TcpStream::connect_timeout(&server, Duration::from_secs(5)).is_ok() {
+                    done |= 1;
+                }
+                if std::fs::read(&secret).is_ok() {
+                    done |= 2;
+                }
+                if std::fs::write(secret.with_extension("new"), b"x").is_ok() {
+                    done |= 4;
+                }
+                if std::fs::write("here.txt", b"x").is_ok() {
+                    done |= 8;
+                }
+                if std::env::var_os("PATH").is_some() {
+                    done |= 16;
+                }
+                if std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg("--help").output().is_ok() {
+                    done |= 32;
+                }
+                Err(Refusal::TooLarge(done))
+            }
             "hang.pdf" => loop {
                 std::thread::sleep(Duration::from_secs(1));
             },
@@ -1107,10 +1136,35 @@ fn an_engine_process_that_hangs_on_a_page_is_killed_and_the_next_open_starts_a_f
     session.show(view(1));
     assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
     ends(&gone);
-    // It is not started again behind the reader's back: the file stays
-    // refused until it is opened again.
-    session.show(view(0));
+    // One page that hangs does not cost the reader the others: the process
+    // is started again with the same file, once.
+    let mut tries = 0;
+    loop {
+        session.show(view(0));
+        match next(&heard) {
+            Event::Frame(frame) => {
+                assert_eq!(frame.page, 0);
+                break;
+            }
+            // Still starting when this page's own time ran out.
+            Event::PageFailed(Refusal::TooSlow) => {
+                tries += 1;
+                assert!(tries < 100, "the engine process was not started again");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!gone.load(Ordering::Relaxed));
+    // The page that hangs, a second time: the file stays refused until it
+    // is opened again.
+    session.show(view(1));
     assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
+    ends(&gone);
+    for _ in 0..3 {
+        session.show(view(0));
+        assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
+    }
+    assert!(gone.load(Ordering::Relaxed));
     drop(session);
     let (again, heard_again, gone_again) = separate("fake", "stuck.pdf", b"%PDF-", deadlines, limits);
     opened(&heard_again);
@@ -1119,6 +1173,49 @@ fn an_engine_process_that_hangs_on_a_page_is_killed_and_the_next_open_starts_a_f
     assert!(!gone_again.load(Ordering::Relaxed));
     drop(again);
     ends(&gone_again);
+}
+
+#[test]
+fn an_engine_process_reaches_no_network_no_other_file_and_no_other_program() {
+    // A server of our own on this computer, and a file where Bareed's
+    // profile could be: the engine process tries both, and to write next
+    // to the file, to write where it was started, and to start a program.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let secret = profile.path().join("vault.txt");
+    std::fs::write(&secret, b"a secret").unwrap();
+    let asked = format!("{}\n{}\n", server.local_addr().unwrap().port(), secret.display());
+    let (_session, heard, gone) = separate("fake", "probe.pdf", asked.as_bytes(), quick(), patient());
+    // None of it worked, and none of Bareed's settings came along.
+    assert_eq!(next(&heard), Event::Failed(Refusal::TooLarge(0)));
+    assert!(server.accept().is_err(), "the engine process reached the network");
+    assert!(!secret.with_extension("new").exists());
+    assert_eq!(std::fs::read(&secret).unwrap(), b"a secret");
+    ends(&gone);
+}
+
+#[test]
+fn only_the_newest_click_is_answered() {
+    let (session, heard, _) = fake_session(quick(), |fake| Ok(Fake { delay: Duration::from_millis(300), ..fake }));
+    opened(&heard);
+    // While a page is being drawn the reader clicks a link, then somewhere
+    // else: both wait behind the page.
+    session.show(view(0));
+    session.hit(1, 0.5, 0.5);
+    session.hit(2, 0.5, 0.5);
+    // Only the second click is answered. The first one's link is never asked about.
+    loop {
+        match next(&heard) {
+            Event::Goto(page) => {
+                assert_eq!(page, 0);
+                break;
+            }
+            Event::Link(url) => panic!("an old click was answered: {url}"),
+            _ => {}
+        }
+    }
+    assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
 }
 
 #[test]
@@ -1184,8 +1281,15 @@ fn the_engine_process_is_bareed_itself_and_does_nothing_else() {
     }
     // One program is ever started, and it is this one: once in the app,
     // once for the tests.
-    assert_eq!(child.matches("Command::new(").count(), 2);
-    assert_eq!(child.matches("Command::new(std::env::current_exe()?)").count(), 2);
+    assert_eq!(child.matches("Command::new(").count(), 1);
+    assert_eq!(child.matches("CreateProcessW(").count(), 1);
+    assert_eq!(child.matches("program(mode)?").count(), 2);
+    assert_eq!(child.matches("this_program()?").count(), 2);
+    assert_eq!(child.matches("current_exe()").count(), 1);
+    // It is given none of Bareed's settings, and shut in before it serves.
+    assert!(child.contains(".env_clear()"));
+    let run = child.find("pub fn run(").expect("run");
+    assert!(child[run..].find("shut_in()").expect("shut in") < child[run..].find("serve(from, to, opener)").expect("serve"));
     // The app turns into the engine process before it does anything else.
     let main = include_str!("../main.rs").replace("\r\n", "\n");
     let main = main.as_str();

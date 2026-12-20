@@ -789,7 +789,10 @@ impl Surface {
     /// A click on the pages lets go of a selection. It follows nothing: a
     /// link under it is only asked about. True when a selection was let go.
     fn click(&mut self, x: f32, y: f32) -> bool {
-        let had = !self.selection.is_empty() || !self.selected.is_empty();
+        let had = !self.selection.is_empty() || !self.selected.is_empty() || !self.ask.is_empty();
+        // A link asked about by an earlier click is let go: the session
+        // answers only the newest click.
+        self.ask.clear();
         self.select_serial += 1;
         self.selection.clear();
         self.selected.clear();

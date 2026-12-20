@@ -779,6 +779,10 @@ mod sys {
         }
     }
 
+    /// How long GTK's loop may take to start showing the print dialog.
+    #[cfg(target_os = "linux")]
+    const DIALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
     /// A job for the default printer, through the print service, or for
     /// the printer picked in GTK's dialog.
     pub enum Job {
@@ -796,7 +800,8 @@ mod sys {
         /// GTK draws them as soon as the reader presses Print.
         #[cfg(target_os = "linux")]
         pub fn choose(title: &str) -> Result<Job, Fault> {
-            if !gtk::is_initialized() {
+            // Without GTK's own loop running nothing would ever show the dialog.
+            if !gtk::is_initialized() || !crate::unix::GTK_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Fault::NoDialog);
             }
             let kept = Kept::new().map_err(|_| Fault::Failed)?;
@@ -826,11 +831,26 @@ mod sys {
                 Job::Dialog { title, kept } => {
                     let kept = kept.take().filter(|kept| !kept.pages.is_empty()).ok_or(Fault::Failed)?;
                     let title = title.clone();
+                    if !crate::unix::GTK_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(Fault::Failed);
+                    }
                     let (tell, told) = std::sync::mpsc::channel();
                     gtk::glib::idle_add_once(move || {
-                        let _ = tell.send(dialog(&title, kept));
+                        // First that GTK took the job up, then how it ended.
+                        let _ = tell.send(None);
+                        let _ = tell.send(Some(dialog(&title, kept)));
                     });
-                    told.recv().map_err(|_| Fault::Failed)?
+                    // A loop that never takes it up is not waited on for
+                    // ever. Once the dialog is open the wait is the
+                    // reader's own, and ends with the dialog or with GTK.
+                    match told.recv_timeout(DIALOG_WAIT) {
+                        Ok(None) => {}
+                        _ => return Err(Fault::Failed),
+                    }
+                    match told.recv() {
+                        Ok(Some(done)) => done,
+                        _ => Err(Fault::Failed),
+                    }
                 }
             }
         }

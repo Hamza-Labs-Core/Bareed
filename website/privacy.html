@@ -28,6 +28,7 @@
 
 <h2>What stays on your computer</h2>
 <p>Messages, folders, rules, calendar events, contacts, tasks, account settings, passwords, Microsoft and Google sign-in tokens and Proton sessions are stored in your Bareed profile on your computer. Message content and credentials are encrypted, and the key is protected by your operating system: Windows Data Protection, the macOS Keychain or the Linux Secret Service. Removing an account in Bareed deletes its local copy and its stored sign-in. Uninstalling Bareed leaves your profile in place until you delete it.</p>
+<p>Attachments you preview are read and drawn on your computer, in a separate, locked-down process that has no network access. When you choose <em>Copy</em> on an attachment, Bareed writes a readable copy of that file to a private folder on your computer and puts it on the clipboard, where any app you paste into, and any app that reads the clipboard, can get it. Bareed keeps one such copy at a time, replaces it at the next Copy, and removes it when you remove the account it came from. Files you save, open in another app or print leave Bareed the same way: as readable files or pages outside your encrypted profile.</p>
 
 <h2>Who Bareed connects to</h2>
 <ul>

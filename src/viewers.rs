@@ -567,8 +567,11 @@ enum Msg {
     Find(String, u64),
     Close,
     Opened(Result<Facts, Refusal>),
+    /// The engine has started on this draw: its clock runs from now.
+    Begun(u64),
     Drawn(u64, Result<Frame, Refusal>),
-    Linked(Option<Target>),
+    /// What is at the point asked about, and which asking this answers.
+    Linked(u64, Option<Target>),
     Selected(Selection),
     Found(Found),
 }
@@ -582,7 +585,7 @@ enum Ask {
 /// What the engine thread is asked to do.
 enum Task {
     Draw(u64, View, Arc<AtomicBool>),
-    Hit(usize, f32, f32),
+    Hit(u64, usize, f32, f32),
     Text(Ask, Arc<AtomicBool>),
 }
 
@@ -760,6 +763,9 @@ impl Session {
             while let Ok(task) = from_session.recv() {
                 let answer = match task {
                     Task::Draw(id, view, cancel) => {
+                        if engine_tx.send(Msg::Begun(id)).is_err() {
+                            return;
+                        }
                         let drawn =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.draw(&view, &cancel)))
                                 .unwrap_or_else(|_| {
@@ -768,7 +774,8 @@ impl Session {
                                 });
                         Msg::Drawn(id, drawn)
                     }
-                    Task::Hit(page, x, y) => Msg::Linked(
+                    Task::Hit(id, page, x, y) => Msg::Linked(
+                        id,
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.link(page, x, y)))
                             .unwrap_or(None),
                     ),
@@ -835,7 +842,9 @@ impl Drop for Session {
 struct Draw {
     id: u64,
     cancel: Arc<AtomicBool>,
-    /// `None` once the draw ran out of time and was told to stop.
+    /// `None` until the engine starts on it, and again once it ran out of
+    /// time and was told to stop. Time spent waiting behind a search or a
+    /// selection is not the page's.
     deadline: Option<Instant>,
     /// A newer view took its place, or it ran out of time: its result is dropped.
     dropped: bool,
@@ -853,6 +862,9 @@ fn conduct(
     let mut pending: Option<View> = None;
     let mut drawing: Option<Draw> = None;
     let mut next_id = 0u64;
+    // The newest point asked about. An answer to an older one is dropped:
+    // the reader has clicked somewhere else since.
+    let mut asked = 0u64;
     // The text task the engine has, if any (and whether it is a search),
     // and the newest selection and search that wait behind it.
     let mut reading: Option<(bool, Arc<AtomicBool>)> = None;
@@ -929,11 +941,18 @@ fn conduct(
                 }
             }
             Msg::Hit(page, x, y) => {
+                asked += 1;
                 if opened && inside(x) && inside(y) {
-                    let _ = to_engine.send(Task::Hit(page, x, y));
+                    let _ = to_engine.send(Task::Hit(asked, page, x, y));
                 }
             }
-            Msg::Linked(target) => match target {
+            Msg::Begun(id) => {
+                if let Some(draw) = drawing.as_mut().filter(|draw| draw.id == id) {
+                    draw.deadline = Some(Instant::now() + deadlines.draw);
+                }
+            }
+            Msg::Linked(id, _) if id != asked => {}
+            Msg::Linked(_, target) => match target {
                 Some(Target::Url(url)) => {
                     if let Some(url) = safe_link(&url) {
                         sink(Event::Link(url));
@@ -971,7 +990,7 @@ fn conduct(
                     sink(Event::Failed(Refusal::Unreadable));
                     return;
                 }
-                drawing = Some(Draw { id: next_id, cancel, deadline: Some(Instant::now() + deadlines.draw), dropped: false });
+                drawing = Some(Draw { id: next_id, cancel, deadline: None, dropped: false });
             }
         }
         if opened && reading.is_none() {
@@ -1005,7 +1024,7 @@ fn own_process() -> Opener {
 /// [`PRINT_PAGES`] pictures or [`PRINT_TIMEOUT`]; the flag says pages were
 /// left out. Call it off the UI thread.
 pub fn print_pictures(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<(Vec<Frame>, bool), Refusal> {
-    print_pictures_with(own_process(), kind, name, bytes)
+    pictures_in(Some(engines_room()), own_process(), kind, name, bytes)
 }
 
 pub fn print_pictures_with(
@@ -1014,9 +1033,19 @@ pub fn print_pictures_with(
     name: &str,
     bytes: Vec<u8>,
 ) -> Result<(Vec<Frame>, bool), Refusal> {
+    pictures_in(None, opener, kind, name, bytes)
+}
+
+fn pictures_in(
+    room: Option<&'static Room>,
+    opener: Opener,
+    kind: Kind,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<(Vec<Frame>, bool), Refusal> {
     let pages = Arc::new(Mutex::new(Vec::new()));
     let kept = pages.clone();
-    let (_, left_out) = print_each_with(opener, kind, name, bytes, PRINT_PAGES, PRINT_TIMEOUT, move |frame| {
+    let (_, left_out) = print_in(room, opener, kind, name, bytes, PRINT_PAGES, PRINT_TIMEOUT, move |frame| {
         kept.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
         true
     })?;
@@ -1029,14 +1058,16 @@ pub fn print_pictures_with(
 /// whether to go on. Gives the number of pictures made and whether pages
 /// were left out: past the page limit or the time allowed, or because
 /// `each` stopped. Runs on a thread of its own with the room the engines
-/// need; call it off the UI thread.
+/// need; call it off the UI thread. The file takes room among the open
+/// files like one being shown, and is refused as [`Refusal::Busy`] if
+/// there is none.
 pub fn print_each(
     kind: Kind,
     name: &str,
     bytes: Vec<u8>,
     each: impl FnMut(Frame) -> bool + Send + 'static,
 ) -> Result<(usize, bool), Refusal> {
-    print_each_with(own_process(), kind, name, bytes, QUICK_PRINT_PAGES, QUICK_PRINT_TIMEOUT, each)
+    print_in(Some(engines_room()), own_process(), kind, name, bytes, QUICK_PRINT_PAGES, QUICK_PRINT_TIMEOUT, each)
 }
 
 /// Print threads that have not ended. One that is stuck in an engine is
@@ -1073,6 +1104,20 @@ pub fn print_each_with(
     bytes: Vec<u8>,
     limit: usize,
     budget: Duration,
+    each: impl FnMut(Frame) -> bool + Send + 'static,
+) -> Result<(usize, bool), Refusal> {
+    print_in(None, opener, kind, name, bytes, limit, budget, each)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_in(
+    room: Option<&'static Room>,
+    opener: Opener,
+    kind: Kind,
+    name: &str,
+    bytes: Vec<u8>,
+    limit: usize,
+    budget: Duration,
     mut each: impl FnMut(Frame) -> bool + Send + 'static,
 ) -> Result<(usize, bool), Refusal> {
     let name = name.to_owned();
@@ -1085,6 +1130,11 @@ pub fn print_each_with(
         .stack_size(8 << 20)
         .spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Declared before the engine, so given back after it has ended.
+                let _pass = match room {
+                    None => None,
+                    Some(room) => Some(room.enter(weight(bytes.len() as u64)).ok_or(Refusal::Busy)?),
+                };
                 let mut engine = opener(kind, &name, bytes)?;
                 paint_all(engine.as_mut(), &stop, limit, budget, &mut each)
             }))

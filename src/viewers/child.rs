@@ -1,6 +1,9 @@
 //! Every file is read and drawn in a process of its own: Bareed started a
-//! second time as `--viewer`, with nothing but two pipes. The file's bytes
-//! go down one pipe; pictures and a few facts come back up the other. A
+//! second time as `--viewer`, with nothing but two pipes of its own. The
+//! file's bytes go down one pipe; pictures and a few facts come back up the
+//! other. Before it reads a byte, that process is shut in: no network, no
+//! other program, none of Bareed's settings or open files, and no file but
+//! the fonts installed on the computer. A
 //! file that hangs or crashes its engine takes that process with it, never
 //! Bareed: the process is killed when it runs out of time, when it stops
 //! answering, and when the reader closes the file, and the next file opened
@@ -15,13 +18,14 @@ use super::{
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// What the engine process writes first. Anything before it is skipped.
-const HELLO: &[u8; 8] = b"\0BRDVW1\n";
+const HELLO: &[u8; 8] = b"\0BRDVW2\n";
 /// The longest message either side reads: a file or a picture, and a little.
 /// (A picture's bytes, four for each of [`MAX_PIXELS`], are fewer than a file's.)
 const MAX_MESSAGE: usize = MAX_BYTES as usize + (1 << 20);
@@ -31,12 +35,17 @@ pub const GRACE: Duration = Duration::from_secs(4);
 /// The most memory one engine process may use, where the system can hold it
 /// to that.
 pub const CHILD_MEMORY: u64 = 2 << 30;
-/// The most pages, names and boxes believed.
-const MAX_PAGES: usize = 1_000_000;
+/// The most pages of one file that are shown; the reader is told the rest
+/// are left out. And the most a file is believed to have at all.
+const MAX_PAGES: usize = 2_000;
+const MOST_PAGES: usize = 1_000_000;
+/// The most names and boxes believed.
 const MAX_TABS: usize = 10_000;
 const MAX_MARKS: usize = 100_000;
 /// Set for the engine process the tests start.
 pub const MODE: &str = "BAREED_VIEWER_MODE";
+/// Tells the engine process which two pipes are its own.
+pub const PIPES: &str = "BAREED_VIEWER_PIPES";
 
 const OPEN: u8 = 1;
 const DRAW: u8 = 2;
@@ -230,16 +239,17 @@ fn get_spot(input: &mut In) -> Option<Spot> {
 }
 
 fn put_facts(out: &mut Out, facts: &Facts) {
-    out.u64(facts.pages as u64);
+    let pages = facts.pages.min(MAX_PAGES);
+    out.u64(pages as u64);
     out.flag(facts.grid);
-    out.flag(facts.partial);
+    out.flag(facts.partial || facts.pages > MAX_PAGES);
     out.flag(facts.text);
     out.u32(facts.tabs.len().min(MAX_TABS) as u32);
     for tab in facts.tabs.iter().take(MAX_TABS) {
         out.bytes(tab.as_bytes());
     }
-    out.u32(facts.sizes.len().min(MAX_PAGES) as u32);
-    for (w, h) in facts.sizes.iter().take(MAX_PAGES) {
+    out.u32(facts.sizes.len().min(pages) as u32);
+    for (w, h) in facts.sizes.iter().take(pages) {
         out.f32(*w);
         out.f32(*h);
     }
@@ -255,11 +265,14 @@ fn clipped(text: &str, limit: usize) -> &str {
 }
 
 fn get_facts(input: &mut In) -> Option<Facts> {
-    let pages = input.size()?;
-    if pages > MAX_PAGES {
+    let said = input.size()?;
+    if said > MOST_PAGES {
         return None;
     }
+    // More pages than are shown: the first of them, and the reader is told.
+    let pages = said.min(MAX_PAGES);
     let (grid, partial, text) = (input.flag()?, input.flag()?, input.flag()?);
+    let partial = partial || said > MAX_PAGES;
     let count = input.u32()? as usize;
     if count > MAX_TABS {
         return None;
@@ -270,12 +283,15 @@ fn get_facts(input: &mut In) -> Option<Facts> {
     }
     let count = input.u32()? as usize;
     // Pages read one under another: a size for every page, or none.
-    if count > MAX_PAGES || (count != 0 && count != pages) {
+    if count != 0 && count != said {
         return None;
     }
-    let mut sizes = Vec::with_capacity(count);
-    for _ in 0..count {
-        sizes.push((input.f32()?, input.f32()?));
+    let mut sizes = Vec::with_capacity(count.min(pages));
+    for page in 0..count {
+        let size = (input.f32()?, input.f32()?);
+        if page < pages {
+            sizes.push(size);
+        }
     }
     Some(Facts { pages, tabs, grid, partial, sizes, text })
 }
@@ -484,11 +500,317 @@ fn answer(
     Some(out)
 }
 
-/// The engine process's whole life: serve Bareed over the two pipes it was
-/// started with, and end when Bareed closes them or goes away.
+/// The engine process's whole life: shut itself in, serve Bareed over the
+/// two pipes it was started with, and end when Bareed closes them or goes
+/// away. It is shut in before it reads a byte of any file.
 pub fn run(opener: Opener) -> ! {
-    serve(std::io::stdin().lock(), std::io::stdout(), opener);
+    quiet();
+    let Some((from, to)) = ends() else { std::process::exit(2) };
+    if !shut_in() {
+        std::process::exit(3)
+    }
+    watch_memory();
+    serve(from, to, opener);
     std::process::exit(0)
+}
+
+/// The two pipes Bareed made for this process, named in [`PIPES`]. No other
+/// file Bareed had open comes along: see `spawn`.
+fn ends() -> Option<(std::io::PipeReader, std::io::PipeWriter)> {
+    let named = std::env::var(PIPES).ok()?;
+    let (from, to) = named.split_once(',')?;
+    let (from, to) = (from.parse::<usize>().ok()?, to.parse::<usize>().ok()?);
+    #[cfg(unix)]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (from, to) = (libc::c_int::try_from(from).ok()?, libc::c_int::try_from(to).ok()?);
+        if from < 3 || to < 3 || from == to {
+            return None;
+        }
+        unsafe {
+            if libc::fcntl(from, libc::F_GETFD) == -1 || libc::fcntl(to, libc::F_GETFD) == -1 {
+                return None;
+            }
+            Some((OwnedFd::from_raw_fd(from).into(), OwnedFd::from_raw_fd(to).into()))
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        if from == 0 || to == 0 || from == to {
+            return None;
+        }
+        // Only these and the empty device were handed down: see `jail::start`.
+        unsafe {
+            Some((
+                OwnedHandle::from_raw_handle(from as *mut std::ffi::c_void).into(),
+                OwnedHandle::from_raw_handle(to as *mut std::ffi::c_void).into(),
+            ))
+        }
+    }
+}
+
+/// A crash in the engine process shows no window of its own: Bareed says
+/// the file could not be shown.
+fn quiet() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetErrorMode(mode: u32) -> u32;
+            fn WerSetFlags(flags: u32) -> i32;
+        }
+        // No box for a critical error, a fault or a missing file; and no
+        // "stopped working" window when the process ends itself at once.
+        unsafe {
+            SetErrorMode(0x0001 | 0x0002 | 0x8000);
+            WerSetFlags(0x20);
+        }
+    }
+}
+
+/// On a Mac nothing holds a process to an amount of memory from outside,
+/// so the engine process watches itself and ends past [`CHILD_MEMORY`].
+fn watch_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::thread::Builder::new().name("viewer-memory".into()).spawn(|| loop {
+            let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+            // The most memory it has held at once, in bytes.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut used) } == 0 && used.ru_maxrss as u64 > CHILD_MEMORY {
+                unsafe { libc::_exit(9) }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        });
+    }
+}
+
+/// The folders of fonts installed on this computer: the one thing an
+/// engine reads besides the file (text in an SVG drawing is set in them).
+#[cfg(unix)]
+fn font_folders() -> Vec<std::path::PathBuf> {
+    let mut folders: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    let (shared, own): (&[&str], &[&str]) = (
+        &["/System/Library/Fonts", "/System/Library/AssetsV2", "/Library/Fonts", "/Network/Library/Fonts"],
+        &["Library/Fonts"],
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (shared, own): (&[&str], &[&str]) = (
+        &["/usr/share/fonts", "/usr/local/share/fonts", "/etc/fonts", "/usr/share/fontconfig"],
+        &[".fonts", ".local/share/fonts", ".config/fontconfig"],
+    );
+    folders.extend(shared.iter().map(std::path::PathBuf::from));
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        folders.extend(own.iter().map(|folder| std::path::Path::new(&home).join(folder)));
+    }
+    folders
+}
+
+/// Shuts this process in, for good: no network, no other program, and no
+/// file but the installed fonts, read only. The two pipes stay. False if
+/// the system would not do it; the process then ends without reading
+/// anything.
+#[cfg(target_os = "macos")]
+fn shut_in() -> bool {
+    use std::ffi::{c_char, c_int, CString};
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
+    }
+    let mut rules = String::from("(version 1)\n(deny default)\n(allow signal (target self))\n(allow sysctl-read)\n");
+    for folder in font_folders() {
+        // A name that would end the rule early is left out.
+        if let Some(folder) = folder.to_str().filter(|name| !name.contains(['"', '\\', '\n'])) {
+            rules.push_str(&format!("(allow file-read* (subpath \"{folder}\"))\n"));
+        }
+    }
+    let Ok(rules) = CString::new(rules) else { return false };
+    let mut error = std::ptr::null_mut();
+    unsafe { sandbox_init(rules.as_ptr(), 0, &mut error) == 0 }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn shut_in() -> bool {
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) != 0 {
+            return false;
+        }
+        // Files first, by folder, where the system can; where it cannot,
+        // no file at all is opened.
+        let fenced = fence_files();
+        filter_calls(!fenced)
+    }
+}
+
+/// Landlock: every way of reaching a file is refused, but reading the
+/// font folders. False where the system has no Landlock.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn fence_files() -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const CREATE_RULESET: libc::c_long = 444;
+    const ADD_RULE: libc::c_long = 445;
+    const RESTRICT_SELF: libc::c_long = 446;
+    #[repr(C)]
+    struct Ruleset {
+        handled_access_fs: u64,
+    }
+    #[repr(C, packed)]
+    struct Beneath {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+    unsafe {
+        // Which rights this system knows: asked for by passing no rules.
+        let version = libc::syscall(CREATE_RULESET, std::ptr::null::<Ruleset>(), 0usize, 1u32);
+        if version < 1 {
+            return false;
+        }
+        // Run, write, read, list, remove and make of every kind; and where
+        // known: move between folders, cut short, and speak to a device.
+        let mut handled: u64 = 0x1fff;
+        for (since, right) in [(2, 1u64 << 13), (3, 1 << 14), (5, 1 << 15)] {
+            if version >= since {
+                handled |= right;
+            }
+        }
+        let rules = Ruleset { handled_access_fs: handled };
+        let set = libc::syscall(CREATE_RULESET, &raw const rules, size_of::<Ruleset>(), 0u32);
+        if set < 0 {
+            return false;
+        }
+        let set = set as libc::c_int;
+        for folder in font_folders() {
+            let Ok(name) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { continue };
+            let at = libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+            if at < 0 {
+                continue;
+            }
+            // Read a file, list a folder.
+            let rule = Beneath { allowed_access: (1 << 2) | (1 << 3), parent_fd: at };
+            libc::syscall(ADD_RULE, set, 1u32, &raw const rule, 0u32);
+            libc::close(at);
+        }
+        let done = libc::syscall(RESTRICT_SELF, set, 0u32) == 0;
+        libc::close(set);
+        done
+    }
+}
+
+/// Seccomp: the calls that reach the network, another program or another
+/// process are refused, and so is every call that changes a file's name or
+/// place. With `no_files`, opening a file is refused too.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn filter_calls(no_files: bool) -> bool {
+    const ALLOW: u32 = 0x7fff_0000;
+    const REFUSE: u32 = 0x0005_0000 | libc::EACCES as u32;
+    const END: u32 = 0x8000_0000;
+    #[cfg(target_arch = "x86_64")]
+    const MACHINE: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const MACHINE: u32 = 0xC000_00B7;
+    let load = |at: u32| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: at };
+    let give = |what: u32| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: what };
+    let same = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: 0x15, jt, jf, k };
+    // A call made the way another kind of machine makes it is not looked
+    // at: the process ends.
+    let mut program = vec![load(4), same(MACHINE, 1, 0), give(END), load(0)];
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The 32-bit numbering of the same calls.
+        program.push(libc::sock_filter { code: 0x35, jt: 0, jf: 1, k: 0x4000_0000 });
+        program.push(give(REFUSE));
+    }
+    // A signal only to this process itself, as a panic that aborts sends.
+    program.extend([
+        same(libc::SYS_tgkill as u32, 0, 4),
+        load(16),
+        same(unsafe { libc::getpid() } as u32, 1, 0),
+        give(REFUSE),
+        give(ALLOW),
+    ]);
+    let mut refused: Vec<libc::c_long> = vec![
+        // The network.
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept,
+        libc::SYS_accept4,
+        // Another program, another process, the kernel's own doors.
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        libc::SYS_ptrace,
+        libc::SYS_kill,
+        libc::SYS_tkill,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_setns,
+        libc::SYS_unshare,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+        libc::SYS_chroot,
+        libc::SYS_pivot_root,
+        // io_uring_setup, pidfd_open, pidfd_getfd: ways round this list.
+        425,
+        434,
+        438,
+        // A file's name, place and rights.
+        libc::SYS_unlinkat,
+        libc::SYS_renameat,
+        libc::SYS_renameat2,
+        libc::SYS_mkdirat,
+        libc::SYS_linkat,
+        libc::SYS_symlinkat,
+        libc::SYS_fchmodat,
+        libc::SYS_fchownat,
+        libc::SYS_truncate,
+        libc::SYS_mknodat,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    refused.extend([
+        libc::SYS_unlink,
+        libc::SYS_rename,
+        libc::SYS_mkdir,
+        libc::SYS_rmdir,
+        libc::SYS_link,
+        libc::SYS_symlink,
+        libc::SYS_chmod,
+        libc::SYS_chown,
+        libc::SYS_lchown,
+        libc::SYS_mknod,
+        libc::SYS_creat,
+    ]);
+    if no_files {
+        // openat, and openat2.
+        refused.extend([libc::SYS_openat, 437]);
+        #[cfg(target_arch = "x86_64")]
+        refused.push(libc::SYS_open);
+    }
+    for call in refused {
+        program.push(same(call as u32, 0, 1));
+        program.push(give(REFUSE));
+    }
+    program.push(give(ALLOW));
+    let filter = libc::sock_fprog { len: program.len() as libc::c_ushort, filter: program.as_mut_ptr() };
+    unsafe {
+        // For every thread of the process at once; the older way covers the
+        // threads started from here on, which is all of the engine's.
+        libc::syscall(libc::SYS_seccomp, 1u32, 1u32, &raw const filter) == 0
+            || libc::prctl(libc::PR_SET_SECCOMP, 2 as libc::c_ulong, &raw const filter) == 0
+    }
+}
+
+/// On Windows the process is shut in from outside, when it is started: see
+/// `jail::start`. Elsewhere Bareed's engines are not shipped.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+fn shut_in() -> bool {
+    true
 }
 
 /// How long the engine process may take over each thing asked of it. Past
@@ -530,11 +852,18 @@ impl Options {
 /// Opens every file in an engine process of its own.
 pub fn opener(options: Options) -> Opener {
     Box::new(move |kind, name, bytes| {
-        let pipes = spawn(options.mode).map_err(|error| {
-            tracing::warn!(kind = ?error.kind(), "the attachment viewer could not be started");
-            Refusal::Unreadable
-        })?;
-        Remote::open(pipes, options, kind, name, bytes)
+        let pipes = start(options.mode)?;
+        let limits = options.limits;
+        let (wire, facts) = connect(pipes, &options, kind, name, &bytes)?;
+        let again = Again { options: options.clone(), kind, name: name.to_owned(), bytes, left: std::cell::Cell::new(1) };
+        Ok(Box::new(Remote { wire: RefCell::new(wire), facts, limits, closed: options.closed, again: Some(again) }))
+    })
+}
+
+fn start(mode: &str) -> Result<Pipes, Refusal> {
+    spawn(mode).map_err(|error| {
+        tracing::warn!(kind = ?error.kind(), "the attachment viewer could not be started");
+        Refusal::Unreadable
     })
 }
 
@@ -542,107 +871,459 @@ pub fn opener(options: Options) -> Opener {
 pub struct Pipes {
     pub to: Box<dyn Write + Send>,
     pub from: Box<dyn Read + Send>,
-    pub child: Option<Child>,
-    #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    pub process: Option<Process>,
 }
 
 impl Pipes {
     /// Two ends with no process behind them.
     #[cfg(test)]
     pub fn of(to: impl Write + Send + 'static, from: impl Read + Send + 'static) -> Pipes {
-        Pipes {
-            to: Box::new(to),
-            from: Box::new(from),
-            child: None,
-            #[cfg(windows)]
-            job: None,
-        }
+        Pipes { to: Box::new(to), from: Box::new(from), process: None }
     }
 }
 
+/// The program an engine process is, what it is started with, and the few
+/// things it is told. It is this program again, and no other.
 #[cfg(not(test))]
-fn command(_mode: &str) -> std::io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
+fn program(_mode: &str) -> std::io::Result<(std::path::PathBuf, Vec<String>, Vec<(String, String)>)> {
     // The language, for the few words a saved message is shown with.
-    command.arg("--viewer").env("BAREED_LANG", crate::i18n::current_lang().code());
-    Ok(command)
+    Ok((this_program()?, vec!["--viewer".into()], vec![("BAREED_LANG".into(), crate::i18n::current_lang().code().into())]))
 }
 
 /// Under test the program is the test runner. It is started again to run
 /// the one test that turns into an engine process.
 #[cfg(test)]
-fn command(mode: &str) -> std::io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args(["viewers::tests::child_entry", "--exact", "--nocapture", "--test-threads=1"]).env(MODE, mode);
-    Ok(command)
+fn program(mode: &str) -> std::io::Result<(std::path::PathBuf, Vec<String>, Vec<(String, String)>)> {
+    let args = ["viewers::tests::child_entry", "--exact", "--nocapture", "--test-threads=1"];
+    Ok((this_program()?, args.map(String::from).to_vec(), vec![(MODE.into(), mode.into())]))
 }
 
-fn spawn(mode: &str) -> std::io::Result<Pipes> {
-    let mut command = command(mode)?;
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
+/// The program that is running now. On Linux that is the one in memory,
+/// also after an update has put a newer file in its place.
+fn this_program() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
     {
-        use std::os::windows::process::CommandExt;
-        // No console window.
-        command.creation_flags(0x0800_0000);
+        Ok("/proc/self/exe".into())
     }
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(not(target_os = "linux"))]
     {
-        use std::os::unix::process::CommandExt;
-        // Address space, not memory in use: fonts and files are mapped in,
-        // so the ceiling is well above what the process may really use.
-        let limit = libc::rlimit { rlim_cur: CHILD_MEMORY * 4, rlim_max: CHILD_MEMORY * 4 };
-        unsafe {
-            command.pre_exec(move || {
-                libc::setrlimit(libc::RLIMIT_AS, &limit);
-                Ok(())
-            });
+        std::env::current_exe()
+    }
+}
+
+/// An empty folder of its own for an engine process to start in. It is
+/// removed when the process has ended.
+fn cell() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix("bareed-viewer-").tempdir()
+}
+
+/// An engine process, and the folder it was started in.
+pub struct Process {
+    #[cfg(unix)]
+    child: Child,
+    #[cfg(windows)]
+    handle: std::os::windows::io::OwnedHandle,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    _cell: tempfile::TempDir,
+}
+
+impl Process {
+    /// Ends it now, and waits until it is gone.
+    fn end(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-    }
-    let mut child = command.spawn()?;
-    #[cfg(windows)]
-    let job = job(&child);
-    let (Some(to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(std::io::ErrorKind::BrokenPipe.into());
-    };
-    Ok(Pipes {
-        to: Box::new(to),
-        from: Box::new(from),
-        child: Some(child),
         #[cfg(windows)]
-        job,
-    })
+        jail::end(&self.handle);
+    }
 }
 
-/// Holds the engine process to [`CHILD_MEMORY`] and ends it with Bareed,
-/// however Bareed ends.
-#[cfg(windows)]
-fn job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::*;
+/// Starts an engine process with nothing of Bareed's but two pipes: none of
+/// its settings, none of its open files, and a folder of its own to be in.
+/// What it says on its ordinary output goes nowhere.
+#[cfg(unix)]
+fn spawn(mode: &str) -> std::io::Result<Pipes> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    // An end that would be mistaken for the ordinary input or output is
+    // given a number of its own.
+    fn high(end: OwnedFd) -> std::io::Result<OwnedFd> {
+        if end.as_raw_fd() >= 3 {
+            return Ok(end);
+        }
+        let raised = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if raised < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(raised) })
+    }
+    let (exe, args, told) = program(mode)?;
+    let cell = cell()?;
+    let (reads, to) = std::io::pipe()?;
+    let (from, writes) = std::io::pipe()?;
+    let (reads, writes) = (high(reads.into())?, high(writes.into())?);
+    let (r, w) = (reads.as_raw_fd(), writes.as_raw_fd());
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .env_clear()
+        .envs(told)
+        .env(PIPES, format!("{r},{w}"))
+        .current_dir(cell.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Where this person's own fonts are.
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
+    }
     unsafe {
-        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if raw.is_null() {
-            return None;
+        command.pre_exec(move || {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            {
+                // The memory of its own that it may write to; and, well
+                // above that, the addresses it may use at all: fonts and
+                // the program itself are mapped in, and every thread keeps
+                // addresses it never touches.
+                let memory = libc::rlimit { rlim_cur: CHILD_MEMORY, rlim_max: CHILD_MEMORY };
+                let addresses = libc::rlimit { rlim_cur: CHILD_MEMORY * 4, rlim_max: CHILD_MEMORY * 4 };
+                libc::setrlimit(libc::RLIMIT_DATA, &memory);
+                libc::setrlimit(libc::RLIMIT_AS, &addresses);
+            }
+            // The two ends stay open in the new program. Everything else
+            // Bareed has open is marked to close as the program starts,
+            // whoever opened it and however.
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let most = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 { limit.rlim_cur.min(65_536) } else { 1024 };
+            for other in 3..most as libc::c_int {
+                if other != r && other != w {
+                    libc::fcntl(other, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            if libc::fcntl(r, libc::F_SETFD, 0) == -1 || libc::fcntl(w, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    drop((reads, writes));
+    Ok(Pipes { to: Box::new(to), from: Box::new(from), process: Some(Process { child, _cell: cell }) })
+}
+
+#[cfg(windows)]
+fn spawn(mode: &str) -> std::io::Result<Pipes> {
+    let (exe, args, told) = program(mode)?;
+    let cell = cell()?;
+    let (reads, to) = std::io::pipe()?;
+    let (from, writes) = std::io::pipe()?;
+    let process = jail::start(&exe, &args, told, cell, reads.into(), writes.into())?;
+    Ok(Pipes { to: Box::new(to), from: Box::new(from), process: Some(process) })
+}
+
+/// Windows: the engine process is started inside an app container with no
+/// capabilities, which has no network, not even to this computer, and no
+/// file of this person's; and inside a job that holds it to
+/// [`CHILD_MEMORY`], lets it start nothing, and ends it with Bareed.
+#[cfg(windows)]
+mod jail {
+    use super::{Process, CHILD_MEMORY, PIPES};
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        FreeSid, ACL, DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+    };
+    use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW,
+    };
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn DeriveAppContainerSidFromAppContainerName(name: *const u16, sid: *mut PSID) -> i32;
+    }
+
+    /// The container every engine process is started in. Nothing is given
+    /// to it but leave to read Bareed's own program and the folder the
+    /// process starts in.
+    const CONTAINER: &str = "HamzaLabs.Bareed.AttachmentViewer";
+
+    fn wide(text: &OsStr) -> Vec<u16> {
+        text.encode_wide().chain([0]).collect()
+    }
+
+    struct Sid(PSID);
+
+    impl Drop for Sid {
+        fn drop(&mut self) {
+            unsafe {
+                FreeSid(self.0);
+            }
         }
-        let handle = OwnedHandle::from_raw_handle(raw);
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        info.ProcessMemoryLimit = CHILD_MEMORY as usize;
-        let set = SetInformationJobObject(
-            raw,
-            JobObjectExtendedLimitInformation,
-            (&raw const info).cast(),
-            size_of_val(&info) as u32,
-        );
-        if set == 0 || AssignProcessToJobObject(handle.as_raw_handle(), child.as_raw_handle()) == 0 {
-            tracing::warn!("the attachment viewer runs without its memory limit");
-            return None;
+    }
+
+    struct List(*mut c_void);
+
+    impl Drop for List {
+        fn drop(&mut self) {
+            unsafe { DeleteProcThreadAttributeList(self.0) }
         }
-        Some(handle)
+    }
+
+    /// Lets the container read, and nothing more, what is at `path`: for a
+    /// folder, also what is in it.
+    unsafe fn grant(path: &Path, sid: PSID, folder: bool) -> bool {
+        let name = wide(path.as_os_str());
+        let (mut list, mut descriptor) = (null_mut::<ACL>(), null_mut::<c_void>());
+        unsafe {
+            let read = GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut list,
+                null_mut(),
+                &mut descriptor,
+            );
+            if read != 0 {
+                return false;
+            }
+            let entry = EXPLICIT_ACCESS_W {
+                // Read and run.
+                grfAccessPermissions: 0xA000_0000,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: if folder { 3 } else { 0 },
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: sid.cast(),
+                },
+            };
+            let mut merged = null_mut::<ACL>();
+            let done = SetEntriesInAclW(1, &entry, list, &mut merged) == 0
+                && SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    merged,
+                    null(),
+                ) == 0;
+            if !merged.is_null() {
+                LocalFree(merged.cast());
+            }
+            LocalFree(descriptor);
+            done
+        }
+    }
+
+    /// Holds the process to its memory, lets it start no other, keeps it
+    /// from the clipboard and the desktop, and ends it with Bareed, however
+    /// Bareed ends.
+    unsafe fn job(process: &OwnedHandle) -> Option<OwnedHandle> {
+        unsafe {
+            let raw = CreateJobObjectW(null(), null());
+            if raw.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(raw);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            limits.ProcessMemoryLimit = CHILD_MEMORY as usize;
+            if SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            ) == 0
+            {
+                return None;
+            }
+            // Handles of other programs, the clipboard both ways, system
+            // settings, the display, global atoms, the desktop, signing out.
+            let screen = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: 0xFF };
+            SetInformationJobObject(raw, JobObjectBasicUIRestrictions, (&raw const screen).cast(), size_of_val(&screen) as u32);
+            if AssignProcessToJobObject(raw, process.as_raw_handle()) == 0 {
+                return None;
+            }
+            Some(job)
+        }
+    }
+
+    pub fn end(process: &OwnedHandle) {
+        unsafe {
+            TerminateProcess(process.as_raw_handle(), 1);
+            WaitForSingleObject(process.as_raw_handle(), 5000);
+        }
+    }
+
+    pub fn start(
+        exe: &Path,
+        args: &[String],
+        told: Vec<(String, String)>,
+        cell: tempfile::TempDir,
+        reads: OwnedHandle,
+        writes: OwnedHandle,
+    ) -> std::io::Result<Process> {
+        let failed = std::io::Error::last_os_error;
+        unsafe {
+            // The process is handed three things: its two ends, and the
+            // empty device for what it says on its ordinary output.
+            for end in [&reads, &writes] {
+                if SetHandleInformation(end.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                    return Err(failed());
+                }
+            }
+            let handed = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: null_mut(),
+                bInheritHandle: 1,
+            };
+            let nowhere = CreateFileW(wide(OsStr::new("NUL")).as_ptr(), 0xC000_0000, 3, &handed, 3, 0, null_mut());
+            if nowhere.is_null() || nowhere == INVALID_HANDLE_VALUE {
+                return Err(failed());
+            }
+            let nowhere = OwnedHandle::from_raw_handle(nowhere);
+
+            let mut sid: PSID = null_mut();
+            if DeriveAppContainerSidFromAppContainerName(wide(OsStr::new(CONTAINER)).as_ptr(), &mut sid) < 0 || sid.is_null() {
+                return Err(std::io::Error::other("no app container"));
+            }
+            let sid = Sid(sid);
+            // Bareed's own program, once; where Bareed may not change who
+            // reads it, every app container may already.
+            static PROGRAM: std::sync::Once = std::sync::Once::new();
+            PROGRAM.call_once(|| {
+                grant(exe, sid.0, false);
+            });
+            grant(cell.path(), sid.0, true);
+
+            let mut size = 0usize;
+            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size);
+            let mut room = vec![0usize; size / size_of::<usize>() + 1];
+            if InitializeProcThreadAttributeList(room.as_mut_ptr().cast(), 2, 0, &mut size) == 0 {
+                return Err(failed());
+            }
+            let list = List(room.as_mut_ptr().cast());
+            let container = SECURITY_CAPABILITIES {
+                AppContainerSid: sid.0,
+                Capabilities: null_mut(),
+                CapabilityCount: 0,
+                Reserved: 0,
+            };
+            let handles: [HANDLE; 3] = [reads.as_raw_handle(), writes.as_raw_handle(), nowhere.as_raw_handle()];
+            if UpdateProcThreadAttribute(
+                list.0,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&raw const container).cast(),
+                size_of::<SECURITY_CAPABILITIES>(),
+                null_mut(),
+                null(),
+            ) == 0
+                || UpdateProcThreadAttribute(
+                    list.0,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(&handles),
+                    null_mut(),
+                    null(),
+                ) == 0
+            {
+                return Err(failed());
+            }
+
+            let mut startup: STARTUPINFOEXW = std::mem::zeroed();
+            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = nowhere.as_raw_handle();
+            startup.StartupInfo.hStdOutput = nowhere.as_raw_handle();
+            startup.StartupInfo.hStdError = nowhere.as_raw_handle();
+            startup.lpAttributeList = list.0;
+
+            let mut line = OsString::from("\"");
+            line.push(exe);
+            line.push("\"");
+            for arg in args {
+                line.push(" ");
+                line.push(arg);
+            }
+            let mut line = wide(&line);
+
+            // Nothing of Bareed's own settings: where Windows is, what the
+            // process is told, and which ends are its own.
+            let mut told: Vec<(OsString, OsString)> = told.into_iter().map(|(name, value)| (name.into(), value.into())).collect();
+            if let Some(windows) = std::env::var_os("SystemRoot") {
+                told.push(("SystemRoot".into(), windows));
+            }
+            let ends = format!("{},{}", reads.as_raw_handle() as usize, writes.as_raw_handle() as usize);
+            told.push((PIPES.into(), ends.into()));
+            told.sort_by_key(|(name, _)| name.to_string_lossy().to_uppercase());
+            let mut block: Vec<u16> = Vec::new();
+            for (name, value) in &told {
+                block.extend(name.encode_wide());
+                block.push(b'=' as u16);
+                block.extend(value.encode_wide());
+                block.push(0);
+            }
+            block.push(0);
+
+            let mut made: PROCESS_INFORMATION = std::mem::zeroed();
+            if CreateProcessW(
+                wide(exe.as_os_str()).as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                block.as_ptr().cast(),
+                wide(cell.path().as_os_str()).as_ptr(),
+                &startup.StartupInfo,
+                &mut made,
+            ) == 0
+            {
+                return Err(failed());
+            }
+            let process = OwnedHandle::from_raw_handle(made.hProcess);
+            let thread = OwnedHandle::from_raw_handle(made.hThread);
+            // It has not run yet. Without its job it never does.
+            let Some(job) = job(&process) else {
+                end(&process);
+                return Err(std::io::Error::other("no job for the attachment viewer"));
+            };
+            ResumeThread(thread.as_raw_handle());
+            Ok(Process { handle: process, _job: job, _cell: cell })
+        }
     }
 }
 
@@ -681,9 +1362,7 @@ pub fn physical_memory() -> Option<u64> {
 struct Wire {
     to: Box<dyn Write + Send>,
     answers: mpsc::Receiver<Vec<u8>>,
-    child: Option<Child>,
-    #[cfg(windows)]
-    _job: Option<std::os::windows::io::OwnedHandle>,
+    process: Option<Process>,
     /// Why the process is gone, once it is.
     dead: Option<Refusal>,
     gone: Arc<AtomicBool>,
@@ -696,9 +1375,8 @@ impl Wire {
             self.dead = Some(why);
         }
         self.to = Box::new(std::io::sink());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut process) = self.process.take() {
+            process.end();
         }
         self.gone.store(true, Ordering::Relaxed);
     }
@@ -761,64 +1439,93 @@ impl Drop for Wire {
     }
 }
 
+/// What it takes to open the file once more, in a fresh engine process.
+struct Again {
+    options: Options,
+    kind: Kind,
+    name: String,
+    bytes: Vec<u8>,
+    /// How many more times that is done.
+    left: std::cell::Cell<u8>,
+}
+
 /// A file open in an engine process, seen from Bareed.
 pub struct Remote {
     wire: RefCell<Wire>,
     facts: Facts,
     limits: Limits,
     closed: Arc<AtomicBool>,
+    again: Option<Again>,
+}
+
+/// Sends the file down the pipes and waits to hear what it is.
+fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]) -> Result<(Wire, Facts), Refusal> {
+    let (tx, answers) = mpsc::channel();
+    let mut from = pipes.from;
+    let listening = std::thread::Builder::new().name("viewer-pipe".into()).spawn(move || {
+        if !greeted(&mut *from) {
+            return;
+        }
+        while let Some(message) = read_message(&mut *from) {
+            if tx.send(message).is_err() {
+                return;
+            }
+        }
+    });
+    let mut wire = Wire { to: pipes.to, answers, process: pipes.process, dead: None, gone: options.gone.clone() };
+    if listening.is_err() {
+        wire.kill(Refusal::Unreadable);
+        return Err(Refusal::Unreadable);
+    }
+    let mut request = Out::new(OPEN);
+    request.u8(kind_code(kind));
+    request.bytes(name.as_bytes());
+    request.bytes(bytes);
+    let answer = wire.ask(request, options.limits.open, None, &options.closed)?;
+    let mut input = In(&answer[1..]);
+    let facts = match input.flag() {
+        Some(true) => get_facts(&mut input),
+        Some(false) => return Err(get_refusal(&mut input).unwrap_or(Refusal::Unreadable)),
+        None => None,
+    };
+    let Some(facts) = facts else {
+        wire.kill(Refusal::Unreadable);
+        return Err(Refusal::Unreadable);
+    };
+    Ok((wire, facts))
 }
 
 impl Remote {
-    /// Sends the file down the pipes and waits to hear what it is.
+    /// A file opened over pipes that are already there.
     pub fn open(pipes: Pipes, options: Options, kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, Refusal> {
-        let (tx, answers) = mpsc::channel();
-        let mut from = pipes.from;
-        let listening = std::thread::Builder::new().name("viewer-pipe".into()).spawn(move || {
-            if !greeted(&mut *from) {
-                return;
-            }
-            while let Some(message) = read_message(&mut *from) {
-                if tx.send(message).is_err() {
-                    return;
-                }
-            }
-        });
-        let mut wire = Wire {
-            to: pipes.to,
-            answers,
-            child: pipes.child,
-            #[cfg(windows)]
-            _job: pipes.job,
-            dead: None,
-            gone: options.gone.clone(),
-        };
-        if listening.is_err() {
-            wire.kill(Refusal::Unreadable);
-            return Err(Refusal::Unreadable);
-        }
-        let mut request = Out::new(OPEN);
-        request.u8(kind_code(kind));
-        request.bytes(name.as_bytes());
-        request.bytes(&bytes);
-        drop(bytes);
         let limits = options.limits;
-        let answer = wire.ask(request, limits.open, None, &options.closed)?;
-        let mut input = In(&answer[1..]);
-        let facts = match input.flag() {
-            Some(true) => get_facts(&mut input),
-            Some(false) => return Err(get_refusal(&mut input).unwrap_or(Refusal::Unreadable)),
-            None => None,
-        };
-        let Some(facts) = facts else {
-            wire.kill(Refusal::Unreadable);
-            return Err(Refusal::Unreadable);
-        };
-        Ok(Box::new(Remote { wire: RefCell::new(wire), facts, limits, closed: options.closed }))
+        let (wire, facts) = connect(pipes, &options, kind, name, &bytes)?;
+        Ok(Box::new(Remote { wire: RefCell::new(wire), facts, limits, closed: options.closed, again: None }))
     }
 
     fn ask(&self, request: Out, limit: Duration, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, Refusal> {
+        self.revive();
         self.wire.borrow_mut().ask(request, limit, cancel, &self.closed)
+    }
+
+    /// A process that was ended for taking too long over one page is
+    /// started again, once, with the same file: the other pages can still
+    /// be read. A second time, the file stays refused.
+    fn revive(&self) {
+        let Some(again) = &self.again else { return };
+        if self.wire.borrow().dead != Some(Refusal::TooSlow) || again.left.get() == 0 || self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        again.left.set(again.left.get() - 1);
+        let Ok(pipes) = start(again.options.mode) else { return };
+        match connect(pipes, &again.options, again.kind, &again.name, &again.bytes) {
+            // The same file reads the same way twice.
+            Ok((wire, facts)) if facts == self.facts => {
+                *self.wire.borrow_mut() = wire;
+                again.options.gone.store(false, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
     /// An answer that is not what was asked for: the process is ended.
@@ -1140,6 +1847,21 @@ mod tests {
         // More pages than any file has.
         let endless: fn(&mut Out) = |out| put_facts(out, &Facts { pages: usize::MAX, ..Facts::default() });
         assert_eq!(opens(endless), Err(Refusal::Unreadable));
+        // More pages than Bareed shows: the first of them, and it says so.
+        let long: fn(&mut Out) = |out| {
+            out.u64(5000);
+            out.flag(false);
+            out.flag(false);
+            out.flag(false);
+            out.u32(0);
+            out.u32(5000);
+            for _ in 0..5000 {
+                out.f32(595.0);
+                out.f32(842.0);
+            }
+        };
+        let facts = opens(long).unwrap();
+        assert_eq!((facts.pages, facts.sizes.len(), facts.partial), (MAX_PAGES, MAX_PAGES, true));
         // Sizes for some pages and not others.
         let uneven: fn(&mut Out) = |out| put_facts(out, &Facts { pages: 3, sizes: vec![(1.0, 1.0)], ..Facts::default() });
         assert_eq!(opens(uneven), Err(Refusal::Unreadable));
