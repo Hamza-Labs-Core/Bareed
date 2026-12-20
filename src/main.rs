@@ -2788,12 +2788,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
         if !link_ui.upgrade().is_some_and(|ui| workspace_available(&ui)) { return; }
-        let url = url.to_string();
-        let lower = url.to_ascii_lowercase();
-        if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+        // Only a cleaned http, https or mailto: link reaches the system.
+        if let Some(url) = provider::net::link_allowed(&url) {
             // Starting a browser can take a moment; never on the UI thread.
             std::thread::spawn(move || {
-                let _ = provider::net::open_browser(&url);
+                let _ = provider::net::open_link(&url, provider::net::open_browser);
             });
         }
     });
