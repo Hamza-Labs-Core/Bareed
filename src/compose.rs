@@ -150,20 +150,20 @@ impl Editor {
             return Err("Select text to format first.".into());
         }
         let link = if style == "Link" {
+            // A typed space or quote is encoded, as in a message; then the
+            // same check as a click: a link that would not open is not written.
+            let typed = value.trim();
             Some(
-                url::Url::parse(value.trim())
-                    .ok()
-                    .filter(|u| {
-                        value.len() <= 2048
-                            && !value.chars().any(char::is_control)
-                            && matches!(u.scheme(), "http" | "https" | "mailto")
-                    })
+                (!typed.chars().any(char::is_control))
+                    .then(|| crate::rich::url(typed))
+                    .flatten()
+                    .and_then(|link| crate::provider::net::link_allowed(&link))
                     .ok_or("Enter an https://, http:// or mailto: link.")?,
             )
         } else {
             None
         };
-        let value = link.as_ref().map_or("", url::Url::as_str);
+        let value = link.as_deref().unwrap_or("");
         let mut next = Vec::new();
         let mut toggle = false;
         for s in &self.spans {
@@ -549,11 +549,19 @@ mod tests {
         e.format("Link", 2, 2, " HTTPS://EXAMPLE.TEST/a b ")
             .unwrap();
         assert_eq!(e.spans[0].value, "https://example.test/a%20b");
+        // A file a mailto: link names never rides along into the message.
+        let mut m = Editor::open("abcd", &Value::Null);
+        m.selected(0, 2);
+        m.selected(2, 2);
+        m.format("Link", 2, 2, "mailto:a@b.test?subject=hi&attach=C:/secret.txt").unwrap();
+        assert_eq!(m.spans[0].value, "mailto:a@b.test?subject=hi");
         for bad in [
             "http://exa\nmple.test",
             "file:///bad",
             "data:abc",
             "cid:abc",
+            "mailto:a@b.test?subject=x%0d%0aBcc:z@y.test",
+            "https://user:pw@a.test/",
         ] {
             assert!(e.format("Link", 0, 2, bad).is_err());
         }
