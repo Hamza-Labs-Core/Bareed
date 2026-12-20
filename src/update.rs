@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -187,13 +187,55 @@ thread_local! {
     static TEST_SOURCE: RefCell<Option<(String,VerifyingKey)>> = const { RefCell::new(None) };
 }
 
+/// A request that failed on the way to the server, not because of its answer.
+#[derive(Debug)]
+struct Offline(String);
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Offline {}
+
+/// Marks connection losses while reading, so they differ from disk errors.
+struct Network<R>(R);
+impl<R: Read> Read for Network<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::Interrupted => e,
+            kind => std::io::Error::new(kind, Offline(e.to_string())),
+        })
+    }
+}
+
+/// Why a check failed, and whether the network was the reason.
+struct Failure {
+    reason: String,
+    offline: bool,
+}
+impl From<Box<dyn std::error::Error>> for Failure {
+    fn from(e: Box<dyn std::error::Error>) -> Self {
+        let inner = e.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref());
+        Failure { offline: inner.is_some_and(|e| e.is::<Offline>()), reason: e.to_string() }
+    }
+}
+
 fn get(url: &str, seconds: u64) -> Result<impl Read> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(!cfg!(test) || !url.starts_with("http://127.0.0.1:"))
         .timeout_global(Some(Duration::from_secs(seconds)))
         .build()
         .into();
-    Ok(agent.get(url).call()?.into_body().into_reader())
+    let response = agent.get(url).call().map_err(|e| -> Box<dyn std::error::Error> {
+        match e {
+            ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed => std::io::Error::other(Offline(e.to_string())).into(),
+            e => e.into(),
+        }
+    })?;
+    Ok(Network(response.into_body().into_reader()))
 }
 fn check_from(current: &str, cache: &std::path::Path) -> Result<Option<Update>> {
     let mut data = vec![];
@@ -542,8 +584,36 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
 /// up to 15 minutes so clients spread their requests to the feed.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const RECHECK_JITTER: Duration = Duration::from_secs(15 * 60);
-/// No background check starts within 30 minutes of the last check.
+/// No background check starts within 30 minutes of the last check, except to
+/// retry one the network failed.
 const RECHECK_FLOOR: Duration = Duration::from_secs(30 * 60);
+/// How often to look whether a check is due. A timer alone would be late
+/// after sleep, which timers do not count on macOS and Linux.
+const RECHECK_TICK: Duration = Duration::from_secs(60);
+/// Retries after a network failure: 1, 2, 4, 8 and 16 minutes, then every 30.
+const RETRY_FIRST: Duration = Duration::from_secs(60);
+const RETRY_LONGEST: Duration = Duration::from_secs(30 * 60);
+
+/// Time since some fixed moment, counting time asleep. `Instant` stops during
+/// sleep on macOS and Linux; on Windows it does not.
+fn clock() -> Duration {
+    #[cfg(windows)]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        // Unlike on Linux, this one keeps counting while a Mac sleeps.
+        #[cfg(not(target_os = "linux"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(CLOCK, &mut time) };
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+}
 
 /// What the UI says about the updater when a background check is due.
 #[derive(Clone, Copy, Debug, Default)]
@@ -563,14 +633,44 @@ enum Skip {
     TooSoon,
 }
 
-/// Decides whether a background check may start. The clock is passed in.
+/// Decides when a background check is due and whether it may start. The
+/// clock is passed in.
 #[derive(Default)]
 struct Recheck {
-    last: Option<Instant>,
+    last: Option<Duration>,
+    next: Option<Duration>,
+    /// Checks the network failed since the last one that got an answer.
+    failures: u32,
+    /// The last look at the clock.
+    seen: Option<Duration>,
 }
 
 impl Recheck {
-    fn background(&mut self, now: Instant, gate: Gate) -> std::result::Result<(), Skip> {
+    /// Whether the next check is due. Called every RECHECK_TICK; a much
+    /// longer gap means the computer slept, so a retry no longer waits.
+    fn due(&mut self, now: Duration) -> bool {
+        let woke = self.seen.is_some_and(|seen| now.saturating_sub(seen) > RECHECK_TICK * 3);
+        self.seen = Some(now);
+        if woke && self.failures > 0 {
+            self.failures = 1;
+            self.next = Some(now);
+        }
+        self.next.is_some_and(|next| now >= next)
+    }
+
+    /// Plans the next check after one ended, or when Bareed starts.
+    fn plan(&mut self, now: Duration, offline: bool, sample: u64) {
+        let wait = if offline {
+            self.failures = self.failures.saturating_add(1);
+            retry_delay(self.failures)
+        } else {
+            self.failures = 0;
+            recheck_delay(sample)
+        };
+        self.next = Some(now + wait);
+    }
+
+    fn background(&mut self, now: Duration, gate: Gate) -> std::result::Result<(), Skip> {
         if !gate.installed {
             return Err(Skip::NotInstalled);
         }
@@ -583,9 +683,8 @@ impl Recheck {
         if gate.blocked {
             return Err(Skip::Blocked);
         }
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < RECHECK_FLOOR)
+        if self.failures == 0
+            && self.last.is_some_and(|last| now.saturating_sub(last) < RECHECK_FLOOR)
         {
             return Err(Skip::TooSoon);
         }
@@ -593,7 +692,7 @@ impl Recheck {
         Ok(())
     }
 
-    fn manual(&mut self, now: Instant) {
+    fn manual(&mut self, now: Duration) {
         self.last = Some(now);
     }
 }
@@ -602,6 +701,19 @@ impl Recheck {
 fn recheck_delay(sample: u64) -> Duration {
     let span = RECHECK_JITTER.as_secs() * 2 + 1;
     RECHECK_INTERVAL - RECHECK_JITTER + Duration::from_secs(sample % span)
+}
+
+/// The wait after `failures` checks in a row that the network failed.
+fn retry_delay(failures: u32) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(RETRY_LONGEST)
+}
+
+fn random() -> u64 {
+    let mut sample = [0u8; 8];
+    let _ = getrandom::fill(&mut sample);
+    u64::from_le_bytes(sample)
 }
 
 /// The status after a check. A failed background check keeps what was shown,
@@ -619,17 +731,74 @@ fn outcome(
     }
 }
 
+/// The check that is running. There is never more than one.
+struct Check {
+    /// Whether someone asked for it, at the start or while it ran.
+    manual: bool,
+    /// What it is doing, and the status to return to if it fails unasked.
+    state: StatusState,
+    previous: StatusState,
+}
+
 thread_local! {
     static RECHECK: RefCell<Recheck> = RefCell::new(Recheck::default());
+    static CHECK: RefCell<Option<Check>> = const { RefCell::new(None) };
+}
+
+/// Notes that a check starts and returns true, or joins the one that is
+/// already running. Only a check someone asked for shows as busy.
+fn begin(ui: &Desktop, manual: bool) -> bool {
+    let running = CHECK.with(|c| {
+        c.borrow_mut().as_mut().map(|check| {
+            check.manual |= manual;
+            check.state.clone()
+        })
+    });
+    let start = running.is_none();
+    if start {
+        let previous = LAST_STATUS.with(|s| s.borrow().clone());
+        let check = Check { manual, state: StatusState::Checking, previous };
+        CHECK.with(|c| *c.borrow_mut() = Some(check));
+    }
+    if manual {
+        RECHECK.with(|r| r.borrow_mut().manual(clock()));
+        ui.set_update_busy(true);
+        ui.set_available("".into());
+        set_status_state(ui, running.unwrap_or(StatusState::Checking));
+    }
+    start
+}
+
+fn downloading(ui: &Desktop) {
+    CHECK.with(|c| {
+        if let Some(check) = c.borrow_mut().as_mut() {
+            check.state = StatusState::Downloading;
+        }
+    });
+    set_status_state(ui, StatusState::Downloading);
+}
+
+fn end(ui: &Desktop, result: std::result::Result<Option<Ready>, Failure>) {
+    let Some(check) = CHECK.with(|c| c.borrow_mut().take()) else { return };
+    let offline = result.as_ref().is_err_and(|e| e.offline);
+    RECHECK.with(|r| r.borrow_mut().plan(clock(), offline, random()));
+    if check.manual {
+        ui.set_update_busy(false);
+    }
+    let result = result.map_err(|e| e.reason).map(|ready| {
+        ready.map(|ready| {
+            let version = ready.version.clone();
+            STAGED.with(|s| *s.borrow_mut() = Some(ready));
+            ui.set_available(version.clone().into());
+            version
+        })
+    });
+    set_status_state(ui, outcome(check.manual, check.previous, result));
 }
 
 fn check(ui: &Desktop, cache: PathBuf, manual: bool) {
-    let previous = LAST_STATUS.with(|s| s.borrow().clone());
-    ui.set_update_busy(true);
-    if manual {
-        RECHECK.with(|r| r.borrow_mut().manual(Instant::now()));
-        ui.set_available("".into());
-        set_status_state(ui, StatusState::Checking);
+    if !begin(ui, manual) {
+        return;
     }
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -639,23 +808,11 @@ fn check(ui: &Desktop, cache: PathBuf, manual: bool) {
             let Some(release) = check_from(CURRENT, &cache)? else {
                 return Ok(None);
             };
-            let _ =
-                weak.upgrade_in_event_loop(|ui| set_status_state(&ui, StatusState::Downloading));
+            let _ = weak.upgrade_in_event_loop(|ui| downloading(&ui));
             download(release, cache).map(Some)
         })()
-        .map_err(|e| e.to_string());
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            ui.set_update_busy(false);
-            let result = result.map(|ready| {
-                ready.map(|ready| {
-                    let version = ready.version.clone();
-                    STAGED.with(|s| *s.borrow_mut() = Some(ready));
-                    ui.set_available(version.clone().into());
-                    version
-                })
-            });
-            set_status_state(&ui, outcome(manual, previous, result));
-        });
+        .map_err(Failure::from);
+        let _ = weak.upgrade_in_event_loop(move |ui| end(&ui, result));
     });
 }
 
@@ -664,21 +821,22 @@ fn background_check(ui: &Desktop, cache: &std::path::Path) {
     let gate = Gate {
         installed: ui.get_updates_enabled(),
         staged: STAGED.with(|s| s.borrow().is_some()),
-        busy: ui.get_update_busy(),
+        busy: ui.get_update_busy() || CHECK.with(|c| c.borrow().is_some()),
         blocked: ui.get_update_blocked(),
     };
-    if RECHECK.with(|r| r.borrow_mut().background(Instant::now(), gate)).is_ok() {
+    if RECHECK.with(|r| r.borrow_mut().background(clock(), gate)).is_ok() {
         check(ui, cache.to_owned(), false);
     }
 }
 
+/// Keeps checking while Bareed runs. A check that is due but can't start yet
+/// gets its chance at the next look.
 fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
-    let mut sample = [0u8; 8];
-    let _ = getrandom::fill(&mut sample);
-    let delay = recheck_delay(u64::from_le_bytes(sample));
-    slint::Timer::single_shot(delay, move || {
+    slint::Timer::single_shot(RECHECK_TICK, move || {
         let Some(ui) = weak.upgrade() else { return };
-        background_check(&ui, &cache);
+        if RECHECK.with(|r| r.borrow_mut().due(clock())) {
+            background_check(&ui, &cache);
+        }
         schedule_recheck(weak, cache);
     });
 }
@@ -735,6 +893,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
             }
         });
     }
+    RECHECK.with(|r| r.borrow_mut().plan(clock(), false, random()));
     schedule_recheck(ui.as_weak(), cache);
 }
 
@@ -783,7 +942,7 @@ mod tests {
 
     #[test]
     fn background_checks_keep_thirty_minutes_apart() {
-        let start = Instant::now();
+        let start = clock();
         let mut recheck = Recheck::default();
         assert_eq!(recheck.background(start, ready()), Ok(()));
         let soon = start + RECHECK_FLOOR - Duration::from_secs(1);
@@ -799,7 +958,7 @@ mod tests {
 
     #[test]
     fn background_checks_skip_when_pointless() {
-        let now = Instant::now();
+        let now = clock();
         let cases = [
             (Gate { installed: false, ..ready() }, Skip::NotInstalled),
             (Gate { staged: true, ..ready() }, Skip::Staged),
@@ -812,6 +971,151 @@ mod tests {
             // A skipped check does not start the 30-minute floor.
             assert_eq!(recheck.background(now, ready()), Ok(()));
         }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn network_failures_retry_soon_then_back_off() {
+        let mut recheck = Recheck::default();
+        let mut now = clock();
+        assert_eq!(recheck.background(now, ready()), Ok(()));
+        for minutes in [1, 2, 4, 8, 16, 30, 30] {
+            recheck.plan(now, true, 0);
+            let wait = MINUTE * minutes;
+            // Looks at the clock as often as the timer does.
+            for passed in 0..minutes {
+                assert!(!recheck.due(now + MINUTE * passed), "{minutes}: {passed}");
+            }
+            now += wait;
+            assert!(recheck.due(now), "{minutes}");
+            assert_eq!(recheck.background(now, ready()), Ok(()));
+        }
+        assert_eq!(retry_delay(u32::MAX), RETRY_LONGEST);
+        // An answer ends the retries, and the usual wait and floor are back.
+        recheck.plan(now, false, 0);
+        assert!(!recheck.due(now + MINUTE));
+        assert_eq!(recheck.background(now + MINUTE, ready()), Err(Skip::TooSoon));
+        assert_eq!(recheck.next, Some(now + recheck_delay(0)));
+    }
+
+    #[test]
+    fn waking_from_sleep_checks_at_once_when_due() {
+        let start = clock();
+        // Asleep past the 4 hours: the first look after waking checks.
+        let mut recheck = Recheck::default();
+        recheck.plan(start, false, 0);
+        assert!(!recheck.due(start + MINUTE));
+        assert!(recheck.due(start + MINUTE * 8 * 60));
+        // A short sleep is not a reason to check by itself.
+        recheck.plan(start, false, 0);
+        recheck.due(start);
+        assert!(!recheck.due(start + MINUTE * 30));
+        // But it ends a long wait to retry, and the backoff starts over.
+        for _ in 0..6 {
+            recheck.plan(start, true, 0);
+        }
+        recheck.due(start);
+        assert!(!recheck.due(start + MINUTE));
+        let woke = start + MINUTE * 10;
+        assert!(recheck.due(woke));
+        assert_eq!(recheck.background(woke, ready()), Ok(()));
+        recheck.plan(woke, true, 0);
+        assert_eq!(recheck.next, Some(woke + MINUTE * 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_runs_and_counts_sleep() {
+        let before = clock();
+        std::thread::sleep(Duration::from_millis(20));
+        let passed = clock() - before;
+        assert!(passed >= Duration::from_millis(20) && passed < Duration::from_secs(30), "{passed:?}");
+        // Since boot, sleep included, is never less than time awake.
+        #[cfg(target_os = "linux")]
+        const AWAKE: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        #[cfg(target_os = "macos")]
+        const AWAKE: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(unsafe { libc::clock_gettime(AWAKE, &mut time) }, 0);
+        assert!(clock().as_secs() + 1 >= time.tv_sec as u64);
+    }
+
+    #[test]
+    fn only_network_failures_count_as_offline() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let answer = |response: &'static str| {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                socket.write_all(response.as_bytes()).unwrap();
+            })
+        };
+        let fetch = || -> Result<Vec<u8>> {
+            let mut data = vec![];
+            get(&url, 10)?.read_to_end(&mut data)?;
+            Ok(data)
+        };
+        let server = answer("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(!Failure::from(fetch().unwrap_err()).offline);
+        server.join().unwrap();
+        // Cut off in the middle of the answer.
+        let server = answer("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc");
+        let cut = Failure::from(fetch().unwrap_err());
+        assert!(cut.offline && !cut.reason.is_empty());
+        server.join().unwrap();
+        drop(listener);
+        assert!(Failure::from(fetch().unwrap_err()).offline);
+        // A full disk or a bad signature is not the network.
+        let disk = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(!Failure::from(Box::<dyn std::error::Error>::from(disk)).offline);
+        assert!(!Failure::from(Box::<dyn std::error::Error>::from("Release signature rejected")).offline);
+    }
+
+    #[test]
+    fn pressing_check_joins_a_background_check() {
+        let _serial = RESTART_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        bind(&ui, true, temp.path().to_owned(), false);
+        let status = |state: StatusState| assert_eq!(ui.get_update_status().as_str(), format_status(&state));
+        let fail = || Err(Failure { reason: "offline".into(), offline: true });
+        set_status_state(&ui, StatusState::Latest);
+
+        // In the background nothing is disabled, and a failure stays quiet.
+        assert!(begin(&ui, false));
+        assert!(!ui.get_update_busy());
+        status(StatusState::Latest);
+        assert!(!begin(&ui, false), "a second check started");
+        downloading(&ui);
+        assert!(!ui.get_update_busy());
+        end(&ui, fail());
+        status(StatusState::Latest);
+        RECHECK.with(|r| assert_eq!(r.borrow().failures, 1));
+
+        // Pressed while one runs: it shows that check's progress and result.
+        assert!(begin(&ui, false));
+        downloading(&ui);
+        ui.invoke_update(false);
+        assert!(ui.get_update_busy());
+        status(StatusState::Downloading);
+        assert!(CHECK.with(|c| c.borrow().as_ref().is_some_and(|c| c.manual)));
+        end(&ui, fail());
+        assert!(!ui.get_update_busy());
+        status(StatusState::Failed("offline".into()));
+
+        assert!(begin(&ui, false));
+        ui.invoke_update(false);
+        status(StatusState::Checking);
+        end(&ui, Ok(None));
+        assert!(!ui.get_update_busy() && CHECK.with(|c| c.borrow().is_none()));
+        status(StatusState::Latest);
+        RECHECK.with(|r| assert_eq!(r.borrow().failures, 0));
     }
 
     #[test]
