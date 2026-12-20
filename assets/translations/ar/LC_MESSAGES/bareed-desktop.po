@@ -6002,6 +6002,9 @@ msgstr "استغرق عرض هذا الملف وقتًا طويلًا جدًا."
 msgid "Part of this file is not shown here. Open or save it to see all of it."
 msgstr "جزء من هذا الملف غير معروض هنا. افتحه أو احفظه لرؤيته كاملًا."
 
+msgid "This file contains macros, which were not run."
+msgstr "يحتوي هذا الملف على وحدات ماكرو، ولم تُشغَّل."
+
 msgid "Slide {} of {}"
 msgstr "الشريحة {} من {}"
 

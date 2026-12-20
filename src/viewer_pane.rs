@@ -643,11 +643,14 @@ impl Surface {
         let image = Image::from_rgba8(pixels);
         self.stage = Stage::Ready;
         let partial = frame.partial || self.facts.as_ref().is_some_and(|f| f.partial);
-        self.note = if partial {
-            i18n::tr("Part of this file is not shown here. Open or save it to see all of it.").into()
-        } else {
-            String::new()
-        };
+        let mut notes: Vec<String> = Vec::new();
+        if viewers::has_macros(&self.source.name) {
+            notes.push(i18n::tr("This file contains macros, which were not run.").into());
+        }
+        if partial {
+            notes.push(i18n::tr("Part of this file is not shown here. Open or save it to see all of it.").into());
+        }
+        self.note = notes.join(" ");
         if self.continuous() {
             if frame.serial == self.serial {
                 self.inflight = None;

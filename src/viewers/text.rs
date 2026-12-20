@@ -26,6 +26,8 @@ pub enum Form {
     Web,
     Mail,
     Outlook,
+    /// Rich text (.rtf): its words and simple looks, nothing it embeds.
+    Rich,
 }
 
 impl Form {
@@ -35,6 +37,7 @@ impl Form {
             "html" | "htm" => Form::Web,
             "eml" => Form::Mail,
             "msg" => Form::Outlook,
+            "rtf" => Form::Rich,
             _ => return None,
         })
     }
@@ -203,6 +206,7 @@ pub fn open(name: &str, bytes: &[u8]) -> Result<(Document, bool), Refusal> {
         Form::Web => web(&mut out, &decode(bytes)),
         Form::Mail => mail(&mut out, bytes)?,
         Form::Outlook => outlook(&mut out, bytes)?,
+        Form::Rich => rich(&mut out, bytes),
     }
     Ok(out.finish())
 }
@@ -242,6 +246,243 @@ fn plain(out: &mut Writer, text: &str) {
         }
         out.text(line, &style);
         out.line();
+    }
+}
+
+/// Parts of a rich text file that are not its words: tables of fonts,
+/// colours and styles, facts about the file, pictures, objects and their
+/// data, and the hidden half of a field. Skipped whole.
+const HIDDEN: &[&str] = &[
+    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "objdata", "header", "headerl", "headerr", "headerf",
+    "footer", "footerl", "footerr", "footerf", "listtable", "listoverridetable", "rsidtbl", "generator", "themedata",
+    "colorschememapping", "datastore", "latentstyles", "xmlnstbl", "mmathPr", "fldinst", "filetbl", "revtbl",
+    "pgdsctbl", "bkmkstart", "bkmkend", "shpinst", "nonshppict", "xe", "tc", "txe", "private", "userprops", "operator",
+    "company", "template", "docvar", "background",
+];
+
+/// The deepest groups are nested in a rich text file before the rest is
+/// left out.
+const MAX_DEPTH: usize = 256;
+
+/// The words of a rich text file, with bold, italic and underline. Read
+/// once from start to end; nothing in it is run, fetched or opened.
+fn rich(out: &mut Writer, bytes: &[u8]) {
+    #[derive(Clone)]
+    struct Group {
+        style: Style,
+        hidden: bool,
+        /// Characters to skip after `\u`.
+        skip: usize,
+    }
+    let mut code: &'static encoding_rs::Encoding = encoding_rs::WINDOWS_1252;
+    let mut groups = vec![Group { style: Style::default(), hidden: false, skip: 1 }];
+    // Bytes written as `\'hh`, decoded together in the file's code page.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut words = String::new();
+    // Characters still to skip after a `\u`.
+    let mut skipping = 0usize;
+    // The group just opened, before its first word: `\*` or a hidden name
+    // there hides it.
+    let mut fresh = false;
+    let flush = |pending: &mut Vec<u8>, words: &mut String, code: &'static encoding_rs::Encoding| {
+        if !pending.is_empty() {
+            words.push_str(&code.decode_without_bom_handling(pending).0);
+            pending.clear();
+        }
+    };
+    let mut at = 0;
+    while at < bytes.len() && !out.partial {
+        let top = groups.last().cloned().unwrap_or(Group { style: Style::default(), hidden: false, skip: 1 });
+        match bytes[at] {
+            b'{' => {
+                flush(&mut pending, &mut words, code);
+                if !top.hidden {
+                    out.text(&words, &top.style);
+                }
+                words.clear();
+                if groups.len() >= MAX_DEPTH {
+                    out.partial = true;
+                    return;
+                }
+                groups.push(top);
+                fresh = true;
+                at += 1;
+            }
+            b'}' => {
+                flush(&mut pending, &mut words, code);
+                if !top.hidden {
+                    out.text(&words, &top.style);
+                }
+                words.clear();
+                groups.pop();
+                if groups.is_empty() {
+                    return;
+                }
+                fresh = false;
+                at += 1;
+            }
+            b'\\' => {
+                at += 1;
+                let Some(&next) = bytes.get(at) else { break };
+                if next == b'\'' {
+                    // A byte in the code page.
+                    let value = bytes.get(at + 1..at + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                    at += 3;
+                    fresh = false;
+                    if skipping > 0 {
+                        skipping -= 1;
+                    } else if let Some(value) = value {
+                        pending.push(value);
+                    }
+                    continue;
+                }
+                if !next.is_ascii_alphabetic() {
+                    // A character standing for itself, or a symbol.
+                    at += 1;
+                    let was_fresh = std::mem::replace(&mut fresh, false);
+                    if next == b'*' && was_fresh {
+                        if let Some(group) = groups.last_mut() {
+                            group.hidden = true;
+                        }
+                        continue;
+                    }
+                    flush(&mut pending, &mut words, code);
+                    if skipping > 0 {
+                        skipping -= 1;
+                        continue;
+                    }
+                    match next {
+                        b'\\' | b'{' | b'}' => words.push(next as char),
+                        b'~' => words.push('\u{a0}'),
+                        b'-' | b'_' => {}
+                        b'\n' | b'\r' => {
+                            if !top.hidden {
+                                out.text(&words, &top.style);
+                                out.line();
+                            }
+                            words.clear();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                let start = at;
+                while at < bytes.len() && bytes[at].is_ascii_alphabetic() && at - start < 32 {
+                    at += 1;
+                }
+                let word = std::str::from_utf8(&bytes[start..at]).unwrap_or_default();
+                let sign = if bytes.get(at) == Some(&b'-') {
+                    at += 1;
+                    -1i64
+                } else {
+                    1
+                };
+                let digits = at;
+                while at < bytes.len() && bytes[at].is_ascii_digit() && at - digits < 10 {
+                    at += 1;
+                }
+                let number = std::str::from_utf8(&bytes[digits..at]).ok().and_then(|n| n.parse::<i64>().ok()).map(|n| n * sign);
+                // One space ends a control word and is part of it.
+                if bytes.get(at) == Some(&b' ') {
+                    at += 1;
+                }
+                let was_fresh = std::mem::replace(&mut fresh, false);
+                if was_fresh && HIDDEN.contains(&word) {
+                    if let Some(group) = groups.last_mut() {
+                        group.hidden = true;
+                    }
+                    continue;
+                }
+                let on = number != Some(0);
+                match word {
+                    "ansicpg" => {
+                        if let Some(page) = number {
+                            if let Some(found) = encoding_rs::Encoding::for_label(format!("windows-{page}").as_bytes())
+                                .or_else(|| encoding_rs::Encoding::for_label(format!("cp{page}").as_bytes()))
+                            {
+                                code = found;
+                            }
+                        }
+                    }
+                    "uc" => {
+                        if let Some(group) = groups.last_mut() {
+                            group.skip = number.unwrap_or(1).clamp(0, 16) as usize;
+                        }
+                    }
+                    "u" => {
+                        flush(&mut pending, &mut words, code);
+                        if let Some(unit) = number {
+                            // A 16-bit value, written signed.
+                            let unit = (unit as i16) as u16 as u32;
+                            words.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                        }
+                        skipping = top.skip;
+                    }
+                    "par" | "line" | "sect" | "page" | "row" => {
+                        flush(&mut pending, &mut words, code);
+                        if !top.hidden {
+                            out.text(&words, &top.style);
+                            out.line();
+                        }
+                        words.clear();
+                    }
+                    "tab" | "cell" => {
+                        flush(&mut pending, &mut words, code);
+                        words.push('\t');
+                    }
+                    "b" | "i" | "ul" | "ulnone" | "strike" | "plain" => {
+                        flush(&mut pending, &mut words, code);
+                        if !top.hidden {
+                            out.text(&words, &top.style);
+                        }
+                        words.clear();
+                        if let Some(group) = groups.last_mut() {
+                            match word {
+                                "b" => group.style.bold = on,
+                                "i" => group.style.italic = on,
+                                "ul" => group.style.underline = on,
+                                "ulnone" => group.style.underline = false,
+                                "strike" => group.style.strike = on,
+                                _ => group.style = Style::default(),
+                            }
+                        }
+                    }
+                    "bin" => {
+                        // Raw bytes of something embedded: stepped over.
+                        at = at.saturating_add(number.unwrap_or(0).max(0) as usize).min(bytes.len());
+                    }
+                    _ => {}
+                }
+            }
+            b'\r' | b'\n' => at += 1,
+            byte => {
+                fresh = false;
+                at += 1;
+                if skipping > 0 {
+                    skipping -= 1;
+                    continue;
+                }
+                if byte.is_ascii() {
+                    flush(&mut pending, &mut words, code);
+                    words.push(byte as char);
+                } else {
+                    pending.push(byte);
+                }
+                // Long stretches of words go out as they come.
+                if words.len() > 4096 {
+                    if !top.hidden {
+                        out.text(&words, &top.style);
+                    }
+                    words.clear();
+                }
+            }
+        }
+    }
+    flush(&mut pending, &mut words, code);
+    if let Some(top) = groups.last() {
+        if !top.hidden {
+            out.text(&words, &top.style);
+        }
     }
 }
 

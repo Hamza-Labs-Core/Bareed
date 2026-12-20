@@ -989,6 +989,11 @@ fn a_file_that_is_refused_or_panics_gives_its_room_back() {
 /// any other way, this does nothing.
 #[test]
 fn child_entry() {
+    // A process of the same person's that an engine process must not reach.
+    if std::env::var_os(SIBLING).is_some() {
+        std::thread::sleep(Duration::from_secs(120));
+        return;
+    }
     let Some(mode) = std::env::var_os(child::MODE) else { return };
     if mode == "real" {
         child::run(Box::new(engines::open));
@@ -1004,6 +1009,8 @@ fn child_entry() {
                 let mut lines = asked.lines();
                 let port: u16 = lines.next().and_then(|port| port.parse().ok()).unwrap_or(0);
                 let secret = std::path::PathBuf::from(lines.next().unwrap_or_default());
+                let sibling: u32 = lines.next().and_then(|pid| pid.parse().ok()).unwrap_or(0);
+                let profile = std::path::PathBuf::from(lines.next().unwrap_or_default());
                 let server = std::net::SocketAddr::from(([127, 0, 0, 1], port));
                 let mut done = 0u64;
                 if std::net::TcpStream::connect_timeout(&server, Duration::from_secs(5)).is_ok() {
@@ -1033,6 +1040,16 @@ fn child_entry() {
                         }
                     }
                 }
+                if reaches(sibling) {
+                    done |= 128;
+                }
+                if copies_itself() {
+                    done |= 256;
+                }
+                // What is in the folder this person's programs keep things in.
+                if std::fs::read_dir(&profile).is_ok() {
+                    done |= 512;
+                }
                 Err(Refusal::TooLarge(done))
             }
             "hang.pdf" => loop {
@@ -1049,6 +1066,99 @@ fn child_entry() {
             }) as Box<dyn Engine>),
         }
     }));
+}
+
+/// Set for the process an engine process is told to try to reach.
+const SIBLING: &str = "BAREED_VIEWER_SIBLING";
+
+/// A process of the same person's, started from the test runner, that
+/// waits. Killed when dropped.
+struct Sibling(std::process::Child);
+
+impl Sibling {
+    fn start() -> Sibling {
+        let me = std::env::current_exe().unwrap();
+        Sibling(
+            std::process::Command::new(me)
+                .args(["viewers::tests::child_entry", "--exact", "--nocapture"])
+                .env(SIBLING, "1")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Sibling {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// True if this process can send a signal to process `pid`, or end it, by
+/// any of the ways the system has. Signal 0 asks leave without sending.
+fn reaches(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let pid = pid as libc::pid_t;
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        info.si_code = -1;
+        let tries = [
+            libc::syscall(libc::SYS_kill, pid, 0),
+            libc::syscall(libc::SYS_tkill, pid, 0),
+            libc::syscall(libc::SYS_tgkill, pid, pid, 0),
+            libc::syscall(libc::SYS_rt_sigqueueinfo, pid, 0, &raw mut info),
+            libc::syscall(libc::SYS_rt_tgsigqueueinfo, pid, pid, 0, &raw mut info),
+        ];
+        // pidfd_open, then pidfd_send_signal.
+        let handle = libc::syscall(434, pid, 0);
+        let by_handle = handle >= 0 && libc::syscall(424, handle as libc::c_int, 0, std::ptr::null::<u8>(), 0u32) == 0;
+        tries.iter().any(|done| *done == 0) || by_handle
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == 0
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// True if this process could start a copy of itself. The copy ends at once.
+fn copies_itself() -> bool {
+    #[cfg(unix)]
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(0),
+            copy if copy > 0 => {
+                libc::waitpid(copy, std::ptr::null_mut(), 0);
+                true
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// A file opened in an engine process of its own, with what the session
@@ -1194,13 +1304,23 @@ fn an_engine_process_reaches_no_network_no_other_file_and_no_other_program() {
     let profile = tempfile::tempdir().unwrap();
     let secret = profile.path().join("vault.txt");
     std::fs::write(&secret, b"a secret").unwrap();
-    let asked = format!("{}\n{}\n", server.local_addr().unwrap().port(), secret.display());
+    let mut sibling = Sibling::start();
+    // Where this person's programs keep their things.
+    let kept = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }).unwrap_or_default();
+    let asked = format!(
+        "{}\n{}\n{}\n{}\n",
+        server.local_addr().unwrap().port(),
+        secret.display(),
+        sibling.0.id(),
+        std::path::Path::new(&kept).display()
+    );
     let (_session, heard, gone) = separate("fake", "probe.pdf", asked.as_bytes(), quick(), patient());
     // None of it worked, and none of Bareed's settings came along.
     assert_eq!(next(&heard), Event::Failed(Refusal::TooLarge(0)));
     assert!(server.accept().is_err(), "the engine process reached the network");
     assert!(!secret.with_extension("new").exists());
     assert_eq!(std::fs::read(&secret).unwrap(), b"a secret");
+    assert!(sibling.alive(), "the engine process ended another process");
     ends(&gone);
 }
 
@@ -1405,10 +1525,25 @@ fn zip(entries: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn word_sample() -> Vec<u8> {
-    zip(&[(
-        "word/document.xml",
-        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello from Bareed</w:t></w:r></w:p></w:body></w:document>"#,
-    )])
+    zip(&[WORD])
+}
+
+const WORD: (&str, &str) = (
+    "word/document.xml",
+    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello from Bareed</w:t></w:r></w:p></w:body></w:document>"#,
+);
+
+/// The same parts as a macro-enabled file: its main part marked as one,
+/// and a project of macros beside it, which nothing ever runs.
+fn with_macros(parts: &[(&str, &str)], main: &str, kind: &str) -> Vec<u8> {
+    let types = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/{main}" ContentType="application/vnd.ms-{kind}.macroEnabled.main+xml"/></Types>"#
+    );
+    let project = main.split('/').next().unwrap_or_default().to_owned() + "/vbaProject.bin";
+    let mut all = parts.to_vec();
+    all.push(("[Content_Types].xml", &types));
+    all.push((&project, "Attribute VB_Name = \"Module1\"\nSub AutoOpen()\nShell \"calc\"\nEnd Sub"));
+    zip(&all)
 }
 
 /// One small, valid file of every family, built here: none is fetched or read from disk.
@@ -1431,30 +1566,29 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         serial: 0,
     };
     let jpeg = crate::spool::jpeg(&page).unwrap();
+    let book = [("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", workbook_rels), ("xl/worksheets/sheet1.xml", sheet)];
+    let slides = [
+        (
+            "ppt/presentation.xml",
+            r#"<presentation xmlns:r="urn:r"><sldIdLst><sldId id="256" r:id="s"/></sldIdLst><sldSz cx="9525000" cy="5715000"/></presentation>"#,
+        ),
+        ("ppt/_rels/presentation.xml.rels", r#"<Relationships><Relationship Id="s" Target="slides/s.xml"/></Relationships>"#),
+        (
+            "ppt/slides/s.xml",
+            r#"<sld><cSld><spTree><sp><spPr><xfrm><off x="952500" y="952500"/><ext cx="5715000" cy="1905000"/></xfrm><solidFill><srgbClr val="CC0000"/></solidFill></spPr><txBody><p><r><t>Hello from Bareed</t></r></p></txBody></sp></spTree></cSld></sld>"#,
+        ),
+    ];
     vec![
         ("a.docx", word_sample()),
         (
             "a.odt",
             zip(&[("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", text)]),
         ),
-        (
-            "a.xlsx",
-            zip(&[("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", workbook_rels), ("xl/worksheets/sheet1.xml", sheet)]),
-        ),
-        (
-            "a.pptx",
-            zip(&[
-                (
-                    "ppt/presentation.xml",
-                    r#"<presentation xmlns:r="urn:r"><sldIdLst><sldId id="256" r:id="s"/></sldIdLst><sldSz cx="9525000" cy="5715000"/></presentation>"#,
-                ),
-                ("ppt/_rels/presentation.xml.rels", r#"<Relationships><Relationship Id="s" Target="slides/s.xml"/></Relationships>"#),
-                (
-                    "ppt/slides/s.xml",
-                    r#"<sld><cSld><spTree><sp><spPr><xfrm><off x="952500" y="952500"/><ext cx="5715000" cy="1905000"/></xfrm><solidFill><srgbClr val="CC0000"/></solidFill></spPr><txBody><p><r><t>Hello from Bareed</t></r></p></txBody></sp></spTree></cSld></sld>"#,
-                ),
-            ]),
-        ),
+        ("a.xlsx", zip(&book)),
+        ("a.pptx", zip(&slides)),
+        ("a.docm", with_macros(&[WORD], "word/document.xml", "word.document")),
+        ("a.xlsm", with_macros(&book, "xl/workbook.xml", "excel.sheet")),
+        ("a.pptm", with_macros(&slides, "ppt/presentation.xml", "powerpoint.presentation")),
         ("a.pdf", crate::spool::pdf(&[(60, 80, jpeg)])),
         (
             "a.vsdx",
@@ -1476,6 +1610,11 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
                 .to_vec(),
         ),
         ("a.msg", super::msg::tests::sample("Hello from Bareed")),
+        (
+            "a.rtf",
+            br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}{\*\generator Hidden;}{\pict\pngblip 89504e47}\f0 Hello from {\b Bareed}\par A second line\par}"
+                .to_vec(),
+        ),
     ]
 }
 

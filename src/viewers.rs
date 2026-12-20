@@ -57,16 +57,21 @@ pub enum Kind {
     Text,
 }
 
-/// The extensions Bareed shows. Macro-enabled and legacy Office files are
+/// The extensions Bareed shows. A macro-enabled Office file is shown as
+/// the file it is without its macros, which are never run: Bareed has
+/// nothing that could run them. Legacy Office files (.doc, .xls, .ppt) are
 /// not here: they stay save-only.
 const EXTENSIONS: &[(&str, Kind)] = &[
     ("docx", Kind::Document),
+    ("docm", Kind::Document),
     ("odt", Kind::Document),
     ("xlsx", Kind::Sheet),
+    ("xlsm", Kind::Sheet),
     ("ods", Kind::Sheet),
     ("csv", Kind::Sheet),
     ("tsv", Kind::Sheet),
     ("pptx", Kind::Slides),
+    ("pptm", Kind::Slides),
     ("odp", Kind::Slides),
     ("pdf", Kind::Pdf),
     ("drawio", Kind::Drawing),
@@ -83,7 +88,36 @@ const EXTENSIONS: &[(&str, Kind)] = &[
     ("htm", Kind::Text),
     ("eml", Kind::Text),
     ("msg", Kind::Text),
+    ("rtf", Kind::Text),
 ];
+
+/// The extensions of Office files that may hold macros.
+const WITH_MACROS: &[&str] = &["docm", "xlsm", "pptm"];
+
+/// True for a file whose name says it may hold macros. Bareed shows such a
+/// file without them, and says so.
+pub fn has_macros(name: &str) -> bool {
+    WITH_MACROS.contains(&crate::attachments::extension(name).as_str())
+}
+
+/// The name an engine reads a file under: a macro-enabled Office file is
+/// read as the same file without macros.
+pub fn plain_name(name: &str) -> String {
+    let ext = crate::attachments::extension(name);
+    let plain = match ext.as_str() {
+        "docm" => "docx",
+        "xlsm" => "xlsx",
+        "pptm" => "pptx",
+        _ => return name.to_owned(),
+    };
+    // Only the extension changes; a name whose last letters are not the
+    // extension itself (it was made safe) is read under a plain one.
+    let dotted = format!(".{ext}");
+    match name.len().checked_sub(dotted.len()).filter(|&at| name.is_char_boundary(at)) {
+        Some(at) if name[at..].eq_ignore_ascii_case(&dotted) => format!("{}.{plain}", &name[..at]),
+        _ => format!("file.{plain}"),
+    }
+}
 
 impl Kind {
     /// The kind a file name promises, from its extension alone.
@@ -166,7 +200,8 @@ pub fn detect(name: &str, bytes: &[u8]) -> Result<Kind, Refusal> {
     let pdf = bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
     let agrees = match ext.as_str() {
         "pdf" => pdf,
-        "docx" | "xlsx" | "pptx" | "vsdx" | "odt" | "ods" | "odp" | "odg" => zip,
+        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" | "vsdx" | "odt" | "ods" | "odp" | "odg" => zip,
+        "rtf" => bytes.starts_with(b"{\\rtf"),
         "csv" | "tsv" | "txt" | "html" | "htm" | "eml" => !zip && !pdf && text_like(bytes),
         "msg" => msg::looks_like(bytes),
         "drawio" | "svg" => !zip && markup_like(bytes),

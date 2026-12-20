@@ -248,3 +248,41 @@ fn a_message_saved_by_outlook_shows_the_same() {
     assert_eq!(open("fake.msg", b"hello").err(), Some(Refusal::Unreadable));
     assert_eq!(open("old.msg", &outlook_file::compound(&[])).err(), Some(Refusal::Unreadable));
 }
+
+#[test]
+fn a_rich_text_file_is_its_words_and_simple_looks_and_nothing_it_embeds() {
+    let rich = br#"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fswiss Arial;}}{\colortbl;\red255\green0\blue0;}{\*\generator Secret Writer;}{\info{\author Hidden Person}}
+\pard\f0 Hello {\b bold} and {\i italic}\par
+{\pict\pngblip\picw10\pich10 89504e470d0a1a0a}{\object\objemb{\*\objdata 01050000}}{\field{\*\fldinst HYPERLINK ""https://example.test/""}{\fldrslt Shown link}}\par
+Caf\'e9 \u1605?\u1585?\u1581?\u1576?\u1575? \{braces\}\par
+}"#;
+    let (document, partial) = shown("letter.rtf", rich);
+    assert!(!partial);
+    assert_eq!(paragraphs(&document), ["Hello bold and italic", "Shown link", "Café مرحبا {braces}"]);
+    assert!(run_of(&document, "bold").format.bold);
+    assert!(run_of(&document, "italic").format.italic);
+    // Nothing from the tables, the facts about the file, the picture, the
+    // object or the hidden half of the field.
+    let all = paragraphs(&document).join("\n");
+    for hidden in ["Arial", "Secret", "Hidden", "89504e47", "01050000", "HYPERLINK", "example.test"] {
+        assert!(!all.contains(hidden), "{hidden} was shown");
+    }
+}
+
+#[test]
+fn rich_text_in_an_older_code_page_and_rich_text_that_never_ends_are_read_safely() {
+    // Arabic in Windows-1256.
+    let (arabic, _) = shown("old.rtf", br"{\rtf1\ansi\ansicpg1256 \'e3\'d1\'cd\'c8\'c7\par}");
+    assert_eq!(paragraphs(&arabic), ["مرحبا"]);
+    // Groups inside groups past any real file: the rest is left out.
+    let mut deep = b"{\\rtf1 ".to_vec();
+    deep.extend(std::iter::repeat_n(b'{', 100_000));
+    deep.extend_from_slice(b"deep");
+    let (_, partial) = shown("deep.rtf", &deep);
+    assert!(partial);
+    // Cut short, a raw block that claims more than there is, and a number
+    // with too many digits: read without a hang.
+    for broken in [&br"{\rtf1 Hello \'"[..], br"{\rtf1 A\bin99999999999 B}", br"{\rtf1 \u99999999999999999? C}"] {
+        let _ = shown("broken.rtf", broken);
+    }
+}

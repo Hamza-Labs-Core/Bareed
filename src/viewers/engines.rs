@@ -16,6 +16,9 @@ use std::time::Instant;
 
 /// Opens a file of a kind with its engine.
 pub fn open(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, Refusal> {
+    // Macros are not read, let alone run: the file is read as the same
+    // kind of file without them.
+    let name = &super::plain_name(name);
     Ok(match kind {
         Kind::Document => Box::new(Document::open(&bytes)?),
         Kind::Sheet => Box::new(Sheets::open(name, &bytes)?),

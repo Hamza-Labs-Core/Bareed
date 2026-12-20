@@ -653,6 +653,8 @@ unsafe fn fence_files() -> bool {
     #[repr(C)]
     struct Ruleset {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
     }
     #[repr(C, packed)]
     struct Beneath {
@@ -673,8 +675,12 @@ unsafe fn fence_files() -> bool {
                 handled |= right;
             }
         }
-        let rules = Ruleset { handled_access_fs: handled };
-        let set = libc::syscall(CREATE_RULESET, &raw const rules, size_of::<Ruleset>(), 0u32);
+        // From version 6: no signal to a process outside this one, and no
+        // socket that has a name but no file. Older systems are told only
+        // of what they know; the call filter refuses the signals there.
+        let (scoped, known) = if version >= 6 { (0b11, size_of::<Ruleset>()) } else { (0, size_of::<u64>()) };
+        let rules = Ruleset { handled_access_fs: handled, handled_access_net: 0, scoped };
+        let set = libc::syscall(CREATE_RULESET, &raw const rules, known, 0u32);
         if set < 0 {
             return false;
         }
@@ -698,11 +704,17 @@ unsafe fn fence_files() -> bool {
 
 /// Seccomp: the calls that reach the network, another program or another
 /// process are refused, and so is every call that changes a file's name or
-/// place. With `no_files`, opening a file is refused too.
+/// place. A new process is refused too: a call that starts one is let
+/// through only to start a thread of this process. With `no_files`,
+/// opening a file is refused too.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn filter_calls(no_files: bool) -> bool {
     const ALLOW: u32 = 0x7fff_0000;
     const REFUSE: u32 = 0x0005_0000 | libc::EACCES as u32;
+    // A call the system does not have, so that the caller uses the older
+    // one, which the filter can see into.
+    const ABSENT: u32 = 0x0005_0000 | libc::ENOSYS as u32;
+    const CLONE_THREAD: u32 = libc::CLONE_THREAD as u32;
     const END: u32 = 0x8000_0000;
     #[cfg(target_arch = "x86_64")]
     const MACHINE: u32 = 0xC000_003E;
@@ -711,6 +723,7 @@ unsafe fn filter_calls(no_files: bool) -> bool {
     let load = |at: u32| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: at };
     let give = |what: u32| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: what };
     let same = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: 0x15, jt, jf, k };
+    let has = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: 0x45, jt, jf, k };
     // A call made the way another kind of machine makes it is not looked
     // at: the process ends.
     let mut program = vec![load(4), same(MACHINE, 1, 0), give(END), load(0)];
@@ -728,6 +741,18 @@ unsafe fn filter_calls(no_files: bool) -> bool {
         give(REFUSE),
         give(ALLOW),
     ]);
+    // A thread of this process, and nothing else: no copy of it that would
+    // outlive it. clone3 hides what it starts behind a pointer, so it is
+    // said not to exist, and the threads library uses clone instead.
+    program.extend([
+        same(libc::SYS_clone as u32, 0, 4),
+        load(16),
+        has(CLONE_THREAD, 1, 0),
+        give(REFUSE),
+        give(ALLOW),
+        same(libc::SYS_clone3 as u32, 0, 1),
+        give(ABSENT),
+    ]);
     let mut refused: Vec<libc::c_long> = vec![
         // The network.
         libc::SYS_socket,
@@ -741,8 +766,15 @@ unsafe fn filter_calls(no_files: bool) -> bool {
         libc::SYS_execve,
         libc::SYS_execveat,
         libc::SYS_ptrace,
+        // Every signal to anything but this process: tgkill to itself is
+        // let through above.
         libc::SYS_kill,
         libc::SYS_tkill,
+        libc::SYS_tgkill,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        // pidfd_send_signal.
+        424,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_keyctl,
@@ -774,6 +806,9 @@ unsafe fn filter_calls(no_files: bool) -> bool {
     ];
     #[cfg(target_arch = "x86_64")]
     refused.extend([
+        // A copy of this process.
+        libc::SYS_fork,
+        libc::SYS_vfork,
         libc::SYS_unlink,
         libc::SYS_rename,
         libc::SYS_mkdir,
@@ -914,13 +949,41 @@ fn this_program() -> std::io::Result<std::path::PathBuf> {
 /// An empty folder of its own for an engine process to start in. It is
 /// removed when the process has ended.
 fn cell() -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new().prefix("bareed-viewer-").tempdir()
+    #[cfg(windows)]
+    {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(sweep);
+    }
+    tempfile::Builder::new().prefix(CELL).tempdir()
+}
+
+/// What the name of every such folder starts with.
+const CELL: &str = "bareed-viewer-";
+
+/// Folders left behind when Bareed was ended before it could remove them,
+/// each with the container's leave to read it: removed, once in every run,
+/// before the first engine process starts. One that an engine process of
+/// another Bareed is still in cannot be removed on Windows, and stays.
+#[cfg(windows)]
+fn sweep() {
+    let Ok(folders) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for folder in folders.flatten() {
+        let named = folder.file_name().to_str().is_some_and(|name| name.starts_with(CELL));
+        // A folder of that name, not a link to somewhere else.
+        if named && folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_dir_all(folder.path());
+        }
+    }
 }
 
 /// An engine process, and the folder it was started in.
 pub struct Process {
     #[cfg(unix)]
     child: Child,
+    /// Set, under its lock, once the process is being ended: the watch on
+    /// its memory stops, and never signals a number reused since.
+    #[cfg(target_os = "macos")]
+    ended: Arc<std::sync::Mutex<bool>>,
     #[cfg(windows)]
     handle: std::os::windows::io::OwnedHandle,
     #[cfg(windows)]
@@ -929,10 +992,20 @@ pub struct Process {
 }
 
 impl Process {
-    /// Ends it now, and waits until it is gone.
+    /// Ends it now, and anything it started, and waits until it is gone.
     fn end(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            *self.ended.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        }
         #[cfg(unix)]
         {
+            // It leads a group of its own: the whole group goes.
+            if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -975,13 +1048,25 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
         .current_dir(cell.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        // A group of its own, which `Process::end` ends as one.
+        .process_group(0);
+    #[cfg(target_os = "linux")]
+    let bareed = unsafe { libc::getpid() };
     // Where this person's own fonts are.
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
     }
     unsafe {
         command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                // It ends when Bareed does, also when Bareed is killed;
+                // and if Bareed is gone already, it does not start.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 || libc::getppid() != bareed {
+                    return Err(std::io::Error::other("Bareed is gone"));
+                }
+            }
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
             {
                 // The memory of its own that it may write to; and, well
@@ -1011,7 +1096,63 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
     }
     let child = command.spawn()?;
     drop((reads, writes));
-    Ok(Pipes { to: Box::new(to), from: Box::new(from), process: Some(Process { child, _cell: cell }) })
+    #[cfg(target_os = "macos")]
+    let ended = watch_from_outside(child.id());
+    Ok(Pipes {
+        to: Box::new(to),
+        from: Box::new(from),
+        process: Some(Process {
+            child,
+            #[cfg(target_os = "macos")]
+            ended,
+            _cell: cell,
+        }),
+    })
+}
+
+/// On a Mac nothing holds a process to an amount of memory, so Bareed
+/// watches the engine process's own footprint and kills it past
+/// [`CHILD_MEMORY`], whatever the process itself does. (The process also
+/// watches itself: see `watch_memory`.)
+#[cfg(target_os = "macos")]
+fn watch_from_outside(pid: u32) -> Arc<std::sync::Mutex<bool>> {
+    // rusage_info_v0, from <sys/resource.h>.
+    #[repr(C)]
+    struct Usage {
+        uuid: [u8; 16],
+        times: [u64; 6],
+        resident: u64,
+        footprint: u64,
+        start: u64,
+        exit: u64,
+    }
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut Usage) -> libc::c_int;
+    }
+    let ended = Arc::new(std::sync::Mutex::new(false));
+    let watched = ended.clone();
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return ended };
+    let _ = std::thread::Builder::new().name("viewer-memory".into()).spawn(move || loop {
+        {
+            let ended = watched.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *ended {
+                return;
+            }
+            let mut usage: Usage = unsafe { std::mem::zeroed() };
+            if unsafe { proc_pid_rusage(pid, 0, &mut usage) } != 0 {
+                return;
+            }
+            if usage.footprint > CHILD_MEMORY {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    });
+    ended
 }
 
 #[cfg(windows)]
@@ -1262,8 +1403,13 @@ mod jail {
             }
             // Handles of other programs, the clipboard both ways, system
             // settings, the display, global atoms, the desktop, signing out.
+            // Without them the process is not started.
             let screen = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: 0xFF };
-            SetInformationJobObject(raw, JobObjectBasicUIRestrictions, (&raw const screen).cast(), size_of_val(&screen) as u32);
+            if SetInformationJobObject(raw, JobObjectBasicUIRestrictions, (&raw const screen).cast(), size_of_val(&screen) as u32)
+                == 0
+            {
+                return None;
+            }
             if AssignProcessToJobObject(raw, process.as_raw_handle()) == 0 {
                 return None;
             }
@@ -1451,11 +1597,27 @@ pub fn physical_memory() -> Option<u64> {
     }
 }
 
+/// The engine process, where both Bareed's side and the thread that
+/// listens to it can end it.
+type Shared = Arc<std::sync::Mutex<Option<Process>>>;
+
+/// Ends the process in `process`, if it is still there.
+fn end_shared(process: &Shared) {
+    let taken = process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    if let Some(mut process) = taken {
+        process.end();
+    }
+}
+
 /// Bareed's end of the pipes.
 struct Wire {
     to: Box<dyn Write + Send>,
+    /// At most one answer waits here: one thing is asked at a time.
     answers: mpsc::Receiver<Vec<u8>>,
-    process: Option<Process>,
+    /// Set while an answer is awaited. Anything the process says at any
+    /// other time ends it.
+    awaiting: Arc<AtomicBool>,
+    process: Shared,
     /// Why the process is gone, once it is.
     dead: Option<Refusal>,
     gone: Arc<AtomicBool>,
@@ -1468,9 +1630,7 @@ impl Wire {
             self.dead = Some(why);
         }
         self.to = Box::new(std::io::sink());
-        if let Some(mut process) = self.process.take() {
-            process.end();
-        }
+        end_shared(&self.process);
         self.gone.store(true, Ordering::Relaxed);
     }
 
@@ -1489,6 +1649,7 @@ impl Wire {
             return Err(why);
         }
         let kind = request.0[4];
+        self.awaiting.store(true, Ordering::SeqCst);
         if request.send(&mut *self.to).is_err() {
             self.kill(Refusal::Unreadable);
             return Err(Refusal::Unreadable);
@@ -1553,19 +1714,30 @@ pub struct Remote {
 
 /// Sends the file down the pipes and waits to hear what it is.
 fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]) -> Result<(Wire, Facts), Refusal> {
-    let (tx, answers) = mpsc::channel();
+    let (tx, answers) = mpsc::sync_channel(1);
     let mut from = pipes.from;
+    // The file is asked for first.
+    let awaiting = Arc::new(AtomicBool::new(true));
+    let process: Shared = Arc::new(std::sync::Mutex::new(pipes.process));
+    let (expected, rogue, gone) = (awaiting.clone(), process.clone(), options.gone.clone());
     let listening = std::thread::Builder::new().name("viewer-pipe".into()).spawn(move || {
         if !greeted(&mut *from) {
             return;
         }
         while let Some(message) = read_message(&mut *from) {
+            // Nothing was asked: the process is ended, and nothing more of
+            // what it says is read or kept.
+            if !expected.swap(false, Ordering::SeqCst) {
+                end_shared(&rogue);
+                gone.store(true, Ordering::Relaxed);
+                return;
+            }
             if tx.send(message).is_err() {
                 return;
             }
         }
     });
-    let mut wire = Wire { to: pipes.to, answers, process: pipes.process, dead: None, gone: options.gone.clone() };
+    let mut wire = Wire { to: pipes.to, answers, awaiting, process, dead: None, gone: options.gone.clone() };
     if listening.is_err() {
         wire.kill(Refusal::Unreadable);
         return Err(Refusal::Unreadable);
@@ -1919,6 +2091,38 @@ mod tests {
             assert_eq!(engine.link(0, 0.5, 0.5), None);
             assert_eq!(engine.find("a", &cancel), (Vec::new(), false));
         }
+    }
+
+    #[test]
+    fn a_process_that_says_what_was_not_asked_is_ended_and_not_heard() {
+        let (said, count) = mpsc::channel();
+        let mut engine = against(quick(), move |(mut from, mut to)| {
+            to.write_all(HELLO).unwrap();
+            let _ = read_message(&mut *from);
+            let mut out = Out::new(OPEN);
+            out.flag(true);
+            put_facts(&mut out, &Tiny.facts());
+            out.send(&mut *to).unwrap();
+            // Then, unasked, pictures as large as a message may be, for as
+            // long as anyone reads them.
+            let mut sent = 0;
+            while sent < 1000 {
+                let mut out = Out::new(DRAW);
+                out.bytes(&vec![7u8; 1 << 20]);
+                if out.send(&mut *to).is_err() {
+                    break;
+                }
+                sent += 1;
+            }
+            said.send(sent).unwrap();
+        })
+        .unwrap();
+        // Bareed stopped reading at the first: what is left is what the
+        // pipe itself held.
+        let sent = count.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(sent <= 2, "{sent} unasked messages were read");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(engine.draw(&view(), &cancel), Err(Refusal::Unreadable));
     }
 
     #[test]
