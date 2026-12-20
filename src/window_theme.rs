@@ -145,7 +145,8 @@ pub fn apply(window: &slint::Window, dark: bool) {
 pub fn register_ui_font() -> bool {
     use std::sync::Arc;
     use slint::fontique_012::fontique;
-    static ALEXANDRIA: &[u8] = include_bytes!("../assets/fonts/Alexandria-UI.ttf");
+    // The kit's copy: the same file its `.slint` half imports.
+    static ALEXANDRIA: &[u8] = include_bytes!(concat!(env!("MAKTAB_KIT_UI_DIR"), "/fonts/Alexandria-UI.ttf"));
     let mut collection = slint::fontique_012::shared_collection();
     !collection.register_fonts(fontique::Blob::new(Arc::new(ALEXANDRIA)), None).is_empty()
 }

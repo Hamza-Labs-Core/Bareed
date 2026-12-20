@@ -1,42 +1,13 @@
-export global Colors {
-    in property <bool> dark;
-    // Panels, borders and text are kept clearly apart (WCAG AA or better for
-    // all text on every panel).
-    out property <color> paper: dark ? #17161c : #ffffff;
-    out property <color> rail: dark ? #3d3650 : #b9b0dd;
-    out property <color> sidebar: dark ? #211f28 : #eeecf2;
-    out property <color> list: dark ? #1b1a21 : #f7f6f9;
-    out property <color> toolbar: dark ? #2a2733 : #e7e4ee;
-    out property <color> ink: dark ? #f8f6fc : #0a090d;
-    out property <color> body: dark ? #e0dce8 : #2c2a31;
-    out property <color> muted: dark ? #c6c0d2 : #4f4b57;
-    out property <color> edge: dark ? #55505f : #bcb6c8;
-    out property <color> accent: dark ? #b3a2ff : #2a00e0;
-    out property <color> hover: dark ? #3c3647 : #d6cfe8;
-    out property <color> chip: dark ? #40366a : #ddd4ff;
-    out property <color> chip-ink: dark ? #ebe5ff : #22127a;
-    out property <color> chip-disabled: dark ? #aba2d2 : #5d5480;
-    // States: something failed, something needs the reader, all is well.
-    out property <color> danger: dark ? #ff9288 : #b42318;
-    out property <color> warning: dark ? #ffd27d : #8a5a00;
-    out property <color> success: dark ? #8ad7a0 : #1a7f37;
-}
-export global Modal {
-    in-out property <string> form;
-    out property <bool> open: form != "";
-    in-out property <string> opener;
-    in-out property <string> pending-restore;
-    in-out property <int> restore-seq;
-}
-export global Dir {
-    in-out property <bool> rtl;
-    out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-    out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
-    out property <FlexboxLayoutDirection> row: rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row;
-}
-export component Label inherits Text {
-    color: Colors.ink; font-size: 13px; vertical-alignment: center; horizontal-alignment: Dir.start; overflow: elide;
-}
+// Bareed's own widgets. The tokens, the button, the tooltip state and the
+// icons come from Maktab-Kit: `Colors` and `Dir` are the kit's `BareedTheme` under
+// the names Bareed has always used for its colours and its reading direction.
+//
+// The kit is imported as "@maktab_kit" (build.rs gives the path): the
+// `slint!` macro of the tests reads a library name as one Rust token, so the
+// name cannot have a hyphen.
+import { BareedTheme as Colors, BareedTheme as Dir, Modal, Label, Tips, ActionMetrics, Action, Icons } from "@maktab_kit/kit.slint";
+export { Colors, Dir, Modal, Label, Tips, Action }
+
 export struct Tool { icon: image, hint: string }
 
 export global Toolbar {
@@ -46,238 +17,84 @@ export global Toolbar {
             || name == "Junk" || name == "Not junk";
     }
     public pure function button-width(label-width: length, menu: bool, primary: bool) -> length {
-        return label-width == 0px ? 43px : 18px + 6px + label-width + (menu ? 16px : 0px) + (primary ? 18px : 12px);
+        return ActionMetrics.ribbon-width(label-width, menu, primary);
     }
     public pure function lookup(name: string) -> Tool {
-        if (name == "Server rules") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Open or refresh server rules") }; }
-        if (name == "Test rule") { return { icon: @image-url("icons/run.svg"), hint: @tr("Test rule") }; }
-        if (name == "Duplicate") { return { icon: @image-url("icons/new.svg"), hint: @tr("Duplicate") }; }
-        if (name == "Move up") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move up") }; }
-        if (name == "Move down") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move down") }; }
-        if (name == "Compose") { return { icon: @image-url("icons/compose.svg"), hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
-        if (name == "New folder") { return { icon: @image-url("icons/new-folder.svg"), hint: @tr("New folder") }; }
-        if (name == "Reply") { return { icon: Dir.rtl ? @image-url("icons/forward.svg") : @image-url("icons/reply.svg"), hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
-        if (name == "Reply all") { return { icon: Dir.rtl ? @image-url("icons/reply-all-rtl.svg") : @image-url("icons/reply-all.svg"), hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
-        if (name == "Forward") { return { icon: Dir.rtl ? @image-url("icons/reply.svg") : @image-url("icons/forward.svg"), hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
-        if (name == "Categorize") { return { icon: @image-url("icons/categorize.svg"), hint: @tr("Categorize") }; }
-        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: @tr("action" => "Archive") }; }
-        if (name == "Trash") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
-        if (name == "More") { return { icon: @image-url("icons/more.svg"), hint: @tr("More") }; }
-        if (name == "Accept") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Accept") }; }
-        if (name == "Tentative") { return { icon: @image-url("icons/tentative.svg"), hint: @tr("Tentative") }; }
-        if (name == "Decline") { return { icon: @image-url("icons/decline.svg"), hint: @tr("Decline") }; }
-        if (name == "Add account") { return { icon: @image-url("icons/add-account.svg"), hint: @tr("Add account") }; }
-        if (name == "Reconnect") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Sign in to this account again") }; }
-        if (name == "Enable directory photos") { return { icon: @image-url("icons/accounts.svg"), hint: @tr("Enable directory photos") }; }
-        if (name == "Aliases") { return { icon: @image-url("icons/people.svg"), hint: @tr("Aliases") }; }
-        if (name == "Signature") { return { icon: @image-url("icons/signature.svg"), hint: @tr("Signature") }; }
-        if (name == "Automatic replies") { return { icon: @image-url("icons/autoreply.svg"), hint: @tr("Automatic replies") }; }
-        if (name == "Remove account") { return { icon: @image-url("icons/remove-account.svg"), hint: @tr("Remove account") }; }
-        if (name == "New") { return { icon: @image-url("icons/new.svg"), hint: @tr("New") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
-        if (name == "Edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Edit") }; }
-        if (name == "Toggle") { return { icon: @image-url("icons/toggle.svg"), hint: @tr("Enable or disable rule") }; }
-        if (name == "Run on folder") { return { icon: @image-url("icons/run.svg"), hint: @tr("Run on folder") }; }
-        if (name == "Delete") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
-        if (name == "Edit time") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Edit time") }; }
-        if (name == "Cancel & edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Cancel & edit") }; }
-        if (name == "Send now") { return { icon: Dir.rtl ? @image-url("icons/sent-rtl.svg") : @image-url("icons/sent.svg"), hint: @tr("Send now") }; }
-        if (name == "Cancel send") { return { icon: @image-url("icons/cancel.svg"), hint: @tr("Cancel send") }; }
-        if (name == "Complete") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Complete") }; }
-        if (name == "New event") { return { icon: @image-url("icons/calendar.svg"), hint: @tr("New event") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
-        if (name == "Print") { return { icon: @image-url("icons/print.svg"), hint: @tr("Print") + (mac ? " (Cmd+P)" : " (Ctrl+P)") }; }
-        if (name == "Today") { return { icon: @image-url("icons/today.svg"), hint: @tr("Today") + " (T)" }; }
-        if (name == "Previous period") { return { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"), hint: @tr("Previous period") + " (PgUp)" }; }
-        if (name == "Next period") { return { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"), hint: @tr("Next period") + " (PgDn)" }; }
-        if (name == "Refresh") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Refresh") + (mac ? " (Cmd+K)" : " (F5)") }; }
-        if (name == "Threads") { return { icon: @image-url("icons/threads.svg"), hint: @tr("Threads") }; }
-        if (name == "List") { return { icon: @image-url("icons/list.svg"), hint: @tr("List") }; }
-        if (name == "Filter") { return { icon: @image-url("icons/filter.svg"), hint: @tr("Filter") }; }
-        if (name == "Focused") { return { icon: @image-url("icons/focused.svg"), hint: @tr("Focused") }; }
-        if (name == "All mail") { return { icon: @image-url("icons/mail.svg"), hint: @tr("All mail") }; }
-        if (name == "Move") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move") + (mac ? " (Cmd+Shift+M)" : " (Ctrl+Shift+V)") }; }
-        if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: @tr("Flag or unflag") + (mac ? " (Cmd+Shift+G)" : " (Insert)") }; }
-        if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
-        if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
-        if (name == "Pin" || name == "Unpin") { return { icon: @image-url("icons/pin.svg"), hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
-        if (name == "Undo") { return { icon: Dir.rtl ? @image-url("icons/undo-rtl.svg") : @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
-        if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: name == "Unsnooze" ? @tr("Unsnooze") : @tr("Snooze") }; }
-        if (name == "Quick steps") { return { icon: @image-url("icons/quick.svg"), hint: @tr("Quick steps") }; }
-        if (name == "Sweep") { return { icon: @image-url("icons/sweep.svg"), hint: @tr("Sweep") }; }
-        if (name == "Report phishing") { return { icon: @image-url("icons/phishing.svg"), hint: @tr("Report phishing") }; }
-        if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Junk") }; }
-        if (name == "Not junk") { return { icon: @image-url("icons/not-junk.svg"), hint: @tr("Not junk") }; }
-        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: @tr("Block sender") }; }
-        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email") }; }
-        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email options") }; }
-        if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: @tr("Bold") }; }
-        if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: @tr("Italic") }; }
-        if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: @tr("Underline") }; }
-        if (name == "Bullets") { return { icon: @image-url("icons/list.svg"), hint: @tr("Bullets") }; }
-        if (name == "Numbers") { return { icon: @image-url("icons/numbers.svg"), hint: @tr("Numbers") }; }
-        if (name == "Small") { return { icon: @image-url("icons/small.svg"), hint: @tr("Small") }; }
-        if (name == "Large") { return { icon: @image-url("icons/large.svg"), hint: @tr("Large") }; }
-        if (name == "Clear") { return { icon: @image-url("icons/clear.svg"), hint: @tr("Clear") }; }
-        if (name == "Link") { return { icon: @image-url("icons/link.svg"), hint: @tr("Link") }; }
-        if (name == "Insert picture") { return { icon: @image-url("icons/picture.svg"), hint: @tr("Insert picture") }; }
-        if (name == "Paste picture") { return { icon: @image-url("icons/paste.svg"), hint: @tr("Paste picture") }; }
-        return { icon: @image-url("icons/more.svg"), hint: "" };
+        if (name == "Server rules") { return { icon: Icons.refresh, hint: @tr("Open or refresh server rules") }; }
+        if (name == "Test rule") { return { icon: Icons.run, hint: @tr("Test rule") }; }
+        if (name == "Duplicate") { return { icon: Icons.new, hint: @tr("Duplicate") }; }
+        if (name == "Move up") { return { icon: Icons.move, hint: @tr("Move up") }; }
+        if (name == "Move down") { return { icon: Icons.move, hint: @tr("Move down") }; }
+        if (name == "Compose") { return { icon: Icons.compose, hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "New folder") { return { icon: Icons.new-folder, hint: @tr("New folder") }; }
+        if (name == "Reply") { return { icon: Dir.rtl ? Icons.forward : Icons.reply, hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
+        if (name == "Reply all") { return { icon: Dir.rtl ? Icons.reply-all-rtl : Icons.reply-all, hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
+        if (name == "Forward") { return { icon: Dir.rtl ? Icons.reply : Icons.forward, hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
+        if (name == "Categorize") { return { icon: Icons.categorize, hint: @tr("Categorize") }; }
+        if (name == "Archive") { return { icon: Icons.archive, hint: @tr("action" => "Archive") }; }
+        if (name == "Trash") { return { icon: Icons.delete, hint: @tr("Delete") + " (Del)" }; }
+        if (name == "More") { return { icon: Icons.more, hint: @tr("More") }; }
+        if (name == "Accept") { return { icon: Icons.accept, hint: @tr("Accept") }; }
+        if (name == "Tentative") { return { icon: Icons.tentative, hint: @tr("Tentative") }; }
+        if (name == "Decline") { return { icon: Icons.decline, hint: @tr("Decline") }; }
+        if (name == "Add account") { return { icon: Icons.add-account, hint: @tr("Add account") }; }
+        if (name == "Reconnect") { return { icon: Icons.refresh, hint: @tr("Sign in to this account again") }; }
+        if (name == "Enable directory photos") { return { icon: Icons.accounts, hint: @tr("Enable directory photos") }; }
+        if (name == "Aliases") { return { icon: Icons.people, hint: @tr("Aliases") }; }
+        if (name == "Signature") { return { icon: Icons.signature, hint: @tr("Signature") }; }
+        if (name == "Automatic replies") { return { icon: Icons.autoreply, hint: @tr("Automatic replies") }; }
+        if (name == "Remove account") { return { icon: Icons.remove-account, hint: @tr("Remove account") }; }
+        if (name == "New") { return { icon: Icons.new, hint: @tr("New") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Edit") { return { icon: Icons.edit, hint: @tr("Edit") }; }
+        if (name == "Toggle") { return { icon: Icons.toggle, hint: @tr("Enable or disable rule") }; }
+        if (name == "Run on folder") { return { icon: Icons.run, hint: @tr("Run on folder") }; }
+        if (name == "Delete") { return { icon: Icons.delete, hint: @tr("Delete") + " (Del)" }; }
+        if (name == "Edit time") { return { icon: Icons.clock, hint: @tr("Edit time") }; }
+        if (name == "Cancel & edit") { return { icon: Icons.edit, hint: @tr("Cancel & edit") }; }
+        if (name == "Send now") { return { icon: Dir.rtl ? Icons.sent-rtl : Icons.sent, hint: @tr("Send now") }; }
+        if (name == "Cancel send") { return { icon: Icons.cancel, hint: @tr("Cancel send") }; }
+        if (name == "Complete") { return { icon: Icons.accept, hint: @tr("Complete") }; }
+        if (name == "New event") { return { icon: Icons.calendar, hint: @tr("New event") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Print") { return { icon: Icons.print, hint: @tr("Print") + (mac ? " (Cmd+P)" : " (Ctrl+P)") }; }
+        if (name == "Today") { return { icon: Icons.today, hint: @tr("Today") + " (T)" }; }
+        if (name == "Previous period") { return { icon: Dir.rtl ? Icons.next : Icons.previous, hint: @tr("Previous period") + " (PgUp)" }; }
+        if (name == "Next period") { return { icon: Dir.rtl ? Icons.previous : Icons.next, hint: @tr("Next period") + " (PgDn)" }; }
+        if (name == "Refresh") { return { icon: Icons.refresh, hint: @tr("Refresh") + (mac ? " (Cmd+K)" : " (F5)") }; }
+        if (name == "Threads") { return { icon: Icons.threads, hint: @tr("Threads") }; }
+        if (name == "List") { return { icon: Icons.list, hint: @tr("List") }; }
+        if (name == "Filter") { return { icon: Icons.filter, hint: @tr("Filter") }; }
+        if (name == "Focused") { return { icon: Icons.focused, hint: @tr("Focused") }; }
+        if (name == "All mail") { return { icon: Icons.mail, hint: @tr("All mail") }; }
+        if (name == "Move") { return { icon: Icons.move, hint: @tr("Move") + (mac ? " (Cmd+Shift+M)" : " (Ctrl+Shift+V)") }; }
+        if (name == "Toggle star") { return { icon: Icons.flag, hint: @tr("Flag or unflag") + (mac ? " (Cmd+Shift+G)" : " (Insert)") }; }
+        if (name == "Mark read") { return { icon: Icons.read, hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
+        if (name == "Mark unread") { return { icon: Icons.unread, hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
+        if (name == "Pin" || name == "Unpin") { return { icon: Icons.pin, hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
+        if (name == "Undo") { return { icon: Dir.rtl ? Icons.undo-rtl : Icons.undo, hint: @tr("Undo") }; }
+        if (name == "Snooze" || name == "Unsnooze") { return { icon: Icons.clock, hint: name == "Unsnooze" ? @tr("Unsnooze") : @tr("Snooze") }; }
+        if (name == "Quick steps") { return { icon: Icons.quick, hint: @tr("Quick steps") }; }
+        if (name == "Sweep") { return { icon: Icons.sweep, hint: @tr("Sweep") }; }
+        if (name == "Report phishing") { return { icon: Icons.phishing, hint: @tr("Report phishing") }; }
+        if (name == "Junk") { return { icon: Icons.junk, hint: @tr("Junk") }; }
+        if (name == "Not junk") { return { icon: Icons.not-junk, hint: @tr("Not junk") }; }
+        if (name == "Block sender") { return { icon: Icons.block-sender, hint: @tr("Block sender") }; }
+        if (name == "Junk email") { return { icon: Icons.junk-options, hint: @tr("Junk email") }; }
+        if (name == "Junk email options…" || name == "Junk email options") { return { icon: Icons.junk-options, hint: @tr("Junk email options") }; }
+        if (name == "Bold") { return { icon: Icons.bold, hint: @tr("Bold") }; }
+        if (name == "Italic") { return { icon: Icons.italic, hint: @tr("Italic") }; }
+        if (name == "Underline") { return { icon: Icons.underline, hint: @tr("Underline") }; }
+        if (name == "Bullets") { return { icon: Icons.list, hint: @tr("Bullets") }; }
+        if (name == "Numbers") { return { icon: Icons.numbers, hint: @tr("Numbers") }; }
+        if (name == "Small") { return { icon: Icons.small, hint: @tr("Small") }; }
+        if (name == "Large") { return { icon: Icons.large, hint: @tr("Large") }; }
+        if (name == "Clear") { return { icon: Icons.clear, hint: @tr("Clear") }; }
+        if (name == "Link") { return { icon: Icons.link, hint: @tr("Link") }; }
+        if (name == "Insert picture") { return { icon: Icons.picture, hint: @tr("Insert picture") }; }
+        if (name == "Paste picture") { return { icon: Icons.paste, hint: @tr("Paste picture") }; }
+        return { icon: Icons.more, hint: "" };
     }
 }
 
-// A single overlay above all scroll views. A new request invalidates the old
-// owner's timer so a late leave event cannot hide the next control's tip.
-export global Tips {
-    in-out property <int> generation;
-    in-out property <string> message;
-    // Shown before the message and never cut short: the host a link leads to.
-    in-out property <string> lead;
-    in-out property <length> center;
-    in-out property <length> top;
-    in-out property <length> bottom;
-    // Who put the tip up: 1 the pointer over a link of a message, 2 the
-    // link the keyboard is on, 0 anything else or nobody. Each of the two
-    // takes away only a tip that is its own, whatever the tip says.
-    in-out property <int> owner;
-    // 0 = toolbar/control/other tip, 1 = list-row VerifiedBadge, 2 = reader VerifiedBadge.
-    // Set when scheduled (pending) as well as when shown so owner-scoped dismissal
-    // cancels pending timers and visible tooltips for that owner without clobbering others.
-    in-out property <int> badge-kind;
-    public function dismiss() { generation += 1; message = ""; lead = ""; owner = 0; badge-kind = 0; }
-    public function dismiss-non-badge() { if (badge-kind == 0) { dismiss(); } }
-    public function dismiss-except-badge(kind: int) { if (badge-kind != kind) { dismiss(); } }
-    public function dismiss-badge(kind: int) { if (badge-kind == kind) { dismiss(); } }
-}
-export component Action inherits Rectangle {
-    in property <string> text;
-    in property <image> icon;
-    in property <bool> primary;
-    in property <bool> selected;
-    in property <bool> round;
-    in property <bool> checkable;
-    in property <bool> checked;
-    in property <length> min-btn-width: 52px;
-    in property <string> hint: text;
-    in property <string> description;
-    callback trigger;
-    accessible-role: button; accessible-label: hint; accessible-description: root.description; accessible-checkable: root.checkable; accessible-checked: root.checked;
-    in property <bool> enabled: true;
-    accessible-enabled: enabled;
-    opacity: enabled ? 1 : 0.5;
-    accessible-action-default => { root.activate(true); }
-    preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
-    border-radius: round ? self.height/2 : 6px;
-    // Text buttons get an outline so they read as buttons; focus is a
-    // thicker accent ring.
-    border-color: root.enabled && keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
-    border-width: root.enabled && keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
-    in property <bool> native-hovered;
-    in property <bool> native-pressed;
-    background: joined ? transparent : primary ? (down ? Colors.accent.darker(0.18) : hovered ? Colors.accent.darker(0.09) : Colors.accent)
-        : down ? Colors.hover.darker(0.1) : hovered ? Colors.hover : selected ? Colors.paper : transparent;
-    horizontal-stretch: 0;
-    clip: true;
-    forward-focus: keys;
-    in property <bool> ribbon;
-    in property <bool> joined;
-    in property <bool> chevron;
-    out property <bool> hovered: root.enabled && (hit.has-hover || native-hovered);
-    out property <bool> down: root.enabled && (hit.pressed || native-pressed);
-    // Match the icon, label and optional dropdown glyph with 6px gaps.
-    out property <length> ribbon-width: Toolbar.button-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
-    in property <bool> menu-indicator;
-    in property <color> tint: Colors.ink;
-    if root.ribbon: FlexboxLayout {
-        flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; spacing: 6px;
-        Rectangle { width: 18px;
-            Image { source: root.icon; width: 18px; height: 18px;
-                colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
-        }
-        if root.text != "": Label { text: root.text; font-size: Dir.rtl ? 12px : 13px; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
-            font-weight: root.primary ? 600 : 400; }
-        if root.menu-indicator: Rectangle { width: 10px;
-            Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
-        }
-    }
-    txt := Label { visible: false; font-size: root.ribbon && Dir.rtl ? 12px : 13px; text: root.text; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
-    if !root.ribbon: HorizontalLayout {
-        padding-left: root.text == "" ? 0px : 8px;
-        padding-right: root.text == "" ? 0px : 8px;
-        Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
-    }
-    if !root.ribbon && root.icon.width > 0: Image {
-        width: root.chevron ? 10px : 17px; height: self.width; source: root.icon;
-        colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
-    in property <bool> show-tip: root.icon.width > 0;
-    property <int> request: -1;
-    function schedule() {
-        if (show-tip && hint != "" && !down) {
-            Tips.dismiss();
-            request = Tips.generation;
-        }
-    }
-    function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
-    changed hovered => { if (hovered) { schedule(); } else { cancel(); } }
-    changed native-pressed => { if (native-pressed) { Tips.dismiss(); } }
-    Timer {
-        interval: 500ms;
-        running: root.request == Tips.generation && Tips.message == "";
-        triggered => {
-            if (root.request == Tips.generation && (root.hovered || keys.has-focus)) {
-                Tips.center = root.absolute-position.x + root.width / 2;
-                Tips.top = root.absolute-position.y;
-                Tips.bottom = Tips.top + root.height;
-                Tips.message = root.hint;
-            }
-        }
-    }
-    in property <bool> modal: false;
-    in property <string> focus-id;
-    property <int> modal-restore: Modal.restore-seq;
-    changed modal-restore => {
-        if (!Modal.open && !root.modal && root.focus-id != "" && Modal.pending-restore == root.focus-id) {
-            keys.focus();
-            Modal.pending-restore = "";
-        }
-    }
-    function activate(focus-self: bool) {
-        if (!root.enabled) { return; }
-        Tips.dismiss();
-        if (focus-self && !root.preserve-focus) { keys.focus(); }
-        if (!root.modal && !Modal.open) {
-            Modal.opener = root.focus-id;
-            Modal.pending-restore = "";
-        }
-        root.trigger();
-    }
-    keys := FocusScope {
-        enabled: root.enabled && (root.modal || !Modal.open);
-        changed has-focus => {
-            if (self.has-focus && !root.hovered) { root.schedule(); }
-            else if (!self.has-focus) {
-                root.cancel();
-                if (!Modal.open && !root.modal && root.focus-id != "" && Modal.opener == root.focus-id) {
-                    Modal.opener = "";
-                }
-            }
-        }
-        key-pressed(e) => {
-            if (!root.enabled) { return reject; }
-            if (e.text == Key.Escape) { Tips.dismiss(); }
-            if (e.text == Key.Return || e.text == " ") {
-                root.activate(false);
-                return accept;
-            }
-            return reject;
-        }
-    }
-    in property <bool> preserve-focus;
-    hit := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
-        clicked => { root.activate(true); }
-    }
-}
 export component IconAction inherits Action {
     in property <string> command;
     focus-id: command;
@@ -361,7 +178,7 @@ component InfoLink inherits Rectangle {
 }
 export component InfoBar inherits Rectangle {
     in property <string> message;
-    in property <image> icon: @image-url("icons/info.svg");
+    in property <image> icon: Icons.info;
     in property <string> action1-text;
     // What the bar says and what its first action is called in its other
     // state, when it has two: room is kept for the longer of each, so the

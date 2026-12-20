@@ -632,6 +632,7 @@ dependencies = [
  "libc",
  "mail-builder",
  "mail-parser",
+ "maktab-kit",
  "notify-rust",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -4321,6 +4322,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
 dependencies = [
  "hashify",
+]
+
+[[package]]
+name = "maktab-kit"
+version = "0.5.0"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.5.0#579a64db0e09cc187afad6777a0120cce651f42d"
+dependencies = [
+ "slint",
 ]
 
 [[package]]

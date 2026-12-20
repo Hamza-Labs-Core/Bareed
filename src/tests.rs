@@ -15099,6 +15099,8 @@ mod toolbar {
     use std::time::Duration;
     slint::slint! {
         #[edition = "1.19"]
+        // The copy of Maktab-Kit that build.rs keeps for this macro.
+        #[library_path(maktab_kit) = "target/maktab-kit-ui"]
         import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/widgets.slint";
         export component Probe inherits Window {
             in property <bool> active;

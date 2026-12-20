@@ -12485,6 +12485,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 /// answered as its threads answer them, in the order a test picks.
 #[cfg(test)]
 mod view_tests {
+    mod kit_shots;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};
@@ -18726,7 +18727,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     }
     #[test]
     fn r7_screen_reader_default_action_uses_unified_activate_handler() {
-        let widgets = include_str!("ui/widgets.slint");
+        // The button is the kit's `Action`.
+        let widgets = include_str!(concat!(env!("MAKTAB_KIT_UI_DIR"), "/action.slint"));
         assert!(
             widgets.contains("accessible-action-default => { root.activate(true); }"),
             "screen-reader default action must call unified activate()"

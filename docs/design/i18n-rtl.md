@@ -226,7 +226,7 @@ Another builder is converting toolbars to icon buttons with tooltips on `t3/icon
     - `FallbackKey::new(Script::Arabic, None)` (guarantees Arabic, Persian, and Urdu glyphs always resolve on every OS even in English UI), and
     - `GenericFamily::SansSerif` / `GenericFamily::SystemUi` (fallback tail after native Latin fonts).
   - On `Desktop` in `desktop.slint`: set `default-font-family: root.rtl ? "Noto Sans Arabic" : "";`. In English mode, `default-font-family` stays `""` (native OS font, zero visual drift); in Arabic mode, Arabic text uses `Noto Sans Arabic` cleanly across all weights and falls back to OS fonts for Latin/CJK/emoji.
-  - **Superseded (v0.6.46):** the interface typeface is now **Alexandria** in both languages. `assets/fonts/Alexandria-UI.ttf` (SIL OFL 1.1, vertical metrics widened so Arabic dots and marks are not clipped; see `Alexandria-UI-NOTE.md`) is registered at startup and `Desktop` sets `default-font-family: "Alexandria";`. Noto Sans Arabic stays registered as the Arabic-script fallback. Mail bodies keep their own font handling.
+  - **Superseded (v0.6.46):** the interface typeface is now **Alexandria** in both languages. `Alexandria-UI.ttf` (since the move to Maktab-Kit it is the kit's `ui/fonts/Alexandria-UI.ttf`; SIL OFL 1.1, vertical metrics widened so Arabic dots and marks are not clipped; see `Alexandria-UI-NOTE.md`) is registered at startup and `Desktop` sets `default-font-family: "Alexandria";`. Noto Sans Arabic stays registered as the Arabic-script fallback. Mail bodies keep their own font handling.
 
 ---
 
