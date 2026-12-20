@@ -136,7 +136,7 @@ impl Store {
         let count = edits.len();
         if let Some(stack) = stack.as_mut() {
             if count > 0 || rule.is_some() {
-                UndoGroup { order, edits, rule }.record(stack);
+                UndoGroup { order, edits, rule, folder: None }.record(stack);
             }
         }
         Ok(count)

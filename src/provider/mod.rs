@@ -806,6 +806,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         // Outlook moves a deleted folder, with its contents,
                         // into Deleted Items; one already there goes for good.
                         "folder-delete" if data["permanent"] == true => {
+                            // Undo takes a new folder away only while nothing is in it.
+                            if data["ifEmpty"] == true {
+                                let f = g.req("GET", &path, &[("$select", "totalItemCount,childFolderCount")], None)?;
+                                if f["totalItemCount"].as_u64() != Some(0) || f["childFolderCount"].as_u64() != Some(0) {
+                                    return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+                                }
+                            }
                             g.req("DELETE", &path, &[], None)?;
                         }
                         "folder-delete" => {
@@ -820,13 +827,35 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 // Items deleted from Deleted Items wait in the recoverable
                 // items folder; recovering puts them back in Deleted Items.
+                // What can be recovered, newest first, for the user to pick.
+                "recover-list" => {
+                    let mut items = vec![];
+                    g.pages(
+                        "/me/mailFolders/recoverableitemsdeletions/messages",
+                        &[("$select", "id,subject,from,receivedDateTime"), ("$top", "100")],
+                        |m| {
+                            items.push(json!({"id":val(&m, "/id"),"subject":val(&m, "/subject"),
+                                "from":val(&m, "/from/emailAddress/name"),"address":val(&m, "/from/emailAddress/address"),
+                                "received":val(&m, "/receivedDateTime")}));
+                            Ok(())
+                        },
+                    )?;
+                    items.sort_by(|a, b| val(b, "/received").cmp(&val(a, "/received")));
+                    io.emit(&json!({"items":items}))
+                }
                 "recover-deleted" => {
+                    // Only the items picked, and only ones still recoverable.
+                    let picked: std::collections::HashSet<String> =
+                        data["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                     let mut ids = vec![];
                     g.pages(
                         "/me/mailFolders/recoverableitemsdeletions/messages",
                         &[("$select", "id"), ("$top", "100")],
                         |m| {
-                            ids.push(val(&m, "/id"));
+                            let id = val(&m, "/id");
+                            if picked.contains(&id) {
+                                ids.push(id);
+                            }
                             Ok(())
                         },
                     )?;
@@ -1078,7 +1107,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     imap::folder_command(&config, &mut c, &op, &data)?;
                     io.emit(&json!({"folders":imap::folders(&config, &mut c)?}))
                 }
-                "recover-deleted" => Err("Recovering deleted items needs a Microsoft account.".into()),
+                "recover-deleted" | "recover-list" => Err("Recovering deleted items needs a Microsoft account.".into()),
                 "folder" if !val(&data, "/parent").is_empty() => {
                     imap::folder_command(&config, &mut c, &op, &data)?;
                     io.emit(&json!({"folders":imap::folders(&config, &mut c)?}))

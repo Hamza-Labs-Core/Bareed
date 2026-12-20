@@ -48,7 +48,7 @@ fn menus_follow_outlooks_order_per_folder_type() {
     let own = menu(&mut v, "Projects");
     assert_eq!(
         ids(&own),
-        [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY, ADD_FAVORITE, SORT, PROPERTIES]
+        [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, CLEANUP, MOVE, COPY, ADD_FAVORITE, SORT, PROPERTIES]
     );
     assert!(own.iter().all(|m| m.enabled));
     // Groups as Outlook's: edit, contents, place, Favorites, Properties.
@@ -88,7 +88,7 @@ fn special_folders_and_views_are_dimmed_with_a_reason_never_hidden() {
     // Bareed's views are no folders of their own.
     for id in ["@star", "@draft", "@scheduled", "@snoozed"] {
         let m = menu(&mut v, id);
-        for cmd in [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY] {
+        for cmd in [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, CLEANUP, MOVE, COPY] {
             assert_eq!(find(&m, cmd).tip, "This is a view, not a folder of its own.", "{id} {cmd}");
         }
         assert!(m.iter().any(|a| a.enabled && (a.id == ADD_FAVORITE || a.id == REMOVE_FAVORITE)), "{id}");
@@ -137,21 +137,21 @@ fn commands_open_outlooks_dialogs_and_queue_the_provider_jobs() {
     assert!(v.w.submit("Create", &v.ui).is_err(), "a name is needed");
     v.w.fields[0].value = "Q1".into();
     let job = v.w.submit("Create", &v.ui).unwrap().unwrap();
-    assert_eq!(job, json!({"op":"folder","body":{"name":"Q1","parent":"Projects"}}));
+    assert_eq!(job, json!({"op":"folder","body":{"name":"Q1","parent":"Projects","undo":{}}}));
     // Rename: the folder's own name, under the same parent.
     run(&mut v, "Projects/2026", RENAME).unwrap();
     assert_eq!(v.ui.get_form(), RENAME_FORM);
     assert_eq!(v.w.fields[0].value, "2026");
     v.w.fields[0].value = "Year".into();
     let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
-    assert_eq!(job, json!({"op":"folder-rename","body":{"id":"Projects/2026","name":"Year"}}));
+    assert_eq!(job, json!({"op":"folder-rename","body":{"id":"Projects/2026","name":"Year","undo":{"name":"2026"}}}));
     // Delete folder confirms first; IMAP deletes for good.
     run(&mut v, "Clients", DELETE).unwrap();
     assert_eq!(v.ui.get_form(), DELETE_FORM);
     let status = crate::bidi::strip_bidi_controls(&v.ui.get_status());
     assert!(status.contains("permanently delete \"Clients\""), "{status}");
     let job = v.w.submit("Delete", &v.ui).unwrap().unwrap();
-    assert_eq!(job, json!({"op":"folder-delete","body":{"id":"Clients","permanent":true}}));
+    assert_eq!(job, json!({"op":"folder-delete","body":{"id":"Clients","permanent":true,"undo":{"parent":""}}}));
     // Move: never into itself or its own subfolders.
     run(&mut v, "Projects", MOVE).unwrap();
     assert_eq!(v.ui.get_form(), MOVE_FORM);
@@ -160,7 +160,7 @@ fn commands_open_outlooks_dialogs_and_queue_the_provider_jobs() {
     assert!(!choices.contains(&"Projects".to_owned()) && !choices.contains(&"Projects/2026".to_owned()));
     v.w.fields[0].value = "Clients".into();
     let job = v.w.submit("Move", &v.ui).unwrap().unwrap();
-    assert_eq!(job, json!({"op":"folder-move","body":{"id":"Projects","parent":"Clients"}}));
+    assert_eq!(job, json!({"op":"folder-move","body":{"id":"Projects","parent":"Clients","undo":{"parent":""}}}));
     // Copy folder may go to the top of the mailbox.
     run(&mut v, "Projects/2026", COPY).unwrap();
     assert_eq!(v.w.fields[0].choice_keys.row_data(0).unwrap(), "");
@@ -197,8 +197,20 @@ fn microsoft_deletes_into_deleted_items_and_recovers() {
     // A folder already in Deleted Items goes for good.
     run(&mut v, "Trash / Old", DELETE).unwrap();
     assert_eq!(v.w.submit("Delete", &v.ui).unwrap().unwrap()["body"]["permanent"], true);
-    run(&mut v, "Trash", RECOVER).unwrap();
-    assert_eq!(v.w.submit("Restore", &v.ui).unwrap().unwrap(), json!({"op":"recover-deleted"}));
+    // Recover lists what can come back first, then restores only what is picked.
+    let out = run(&mut v, "Trash", RECOVER).unwrap();
+    assert_eq!(out.job.unwrap(), json!({"op":"recover-list"}));
+    v.w.recover_choices(&json!({"items":[
+        {"id":"r1","subject":"New","from":"Bob","received":"2026-12-01T09:00:00Z"},
+        {"id":"r2","subject":"","address":"ann@x.test","received":"2026-11-01T09:00:00Z"}]}), &v.ui);
+    assert_eq!(v.ui.get_form(), RECOVER_FORM);
+    let labels: Vec<String> = v.w.fields.iter().map(|f| crate::bidi::strip_bidi_controls(&f.label)).collect();
+    assert_eq!(labels, ["New · Bob · 2026-12-01", "(No subject) · ann@x.test · 2026-11-01"]);
+    v.w.fields[0].value = v.w.fields[0].choices.row_data(1).unwrap();
+    assert_eq!(v.w.submit("Restore", &v.ui).unwrap().unwrap(), json!({"op":"recover-deleted","body":{"ids":["r2"]}}));
+    v.w.recover_choices(&json!({"items":[{"id":"r1","subject":"New","from":"Bob","received":"2026-12-01T09:00:00Z"}]}), &v.ui);
+    v.w.fields[0].value = v.w.fields[0].choices.row_data(1).unwrap();
+    assert_eq!(v.w.submit("Restore", &v.ui).unwrap_err().to_string(), "Pick at least one item to restore.");
 }
 
 #[test]
@@ -264,10 +276,10 @@ fn drops_move_folders_and_messages() {
     let mut v = pane();
     let (clients, projects, child, inbox) = (at(&v, "Clients"), at(&v, "Projects"), at(&v, "Projects/2026"), at(&v, "Inbox"));
     let out = v.w.drop_folder(&clients, &projects, &v.ui).unwrap();
-    assert_eq!(out.job.unwrap(), json!({"op":"folder-move","body":{"id":"Clients","parent":"Projects"}}));
+    assert_eq!(out.job.unwrap(), json!({"op":"folder-move","body":{"id":"Clients","parent":"Projects","undo":{"parent":""}}}));
     // To the top, by the account.
     let out = v.w.drop_folder(&child, "account", &v.ui).unwrap();
-    assert_eq!(out.job.unwrap(), json!({"op":"folder-move","body":{"id":"Projects/2026","parent":""}}));
+    assert_eq!(out.job.unwrap(), json!({"op":"folder-move","body":{"id":"Projects/2026","parent":"","undo":{"parent":"Projects"}}}));
     assert!(v.w.drop_folder(&projects, &child, &v.ui).unwrap_err().to_string().contains("inside itself"));
     assert!(v.w.drop_folder(&inbox, &projects, &v.ui).is_err(), "Inbox stays in place");
     // Already there: nothing.
@@ -449,6 +461,171 @@ fn sample_mailbox_folder_jobs_rename_move_copy_delete_and_mark_read() {
     assert_eq!(read["note"], "Marked 3 messages as read.");
     let props = run("folder-properties", json!({"folder":"Inbox"})).unwrap();
     assert_eq!(props["unread"], 0);
+}
+
+#[test]
+fn favorites_hold_folders_of_every_account_in_one_list() {
+    let _l = english();
+    let mut v = pane();
+    // A second mailbox with its own pinned folder.
+    let mut other = v.w.accounts[0].clone();
+    other.id = "b".into();
+    other.email = "two@example.com".into();
+    other.folder_unread.insert("Clients".into(), 4);
+    let mut config = v.store.config("a").unwrap();
+    config["id"] = json!("b");
+    config["email"] = json!("two@example.com");
+    v.store.save_config("b", &config).unwrap();
+    v.w.accounts.push(other);
+    v.w.favorite_folders.insert("b".into(), vec!["Clients".into()]);
+    v.w.refresh(&v.ui).unwrap();
+    let favorites: Vec<_> = v.ui.get_favorites().iter().collect();
+    let last = favorites.last().unwrap();
+    assert_eq!(crate::bidi::strip_bidi_controls(&last.name), "Clients · two@example.com");
+    assert_eq!(last.unread, 4);
+    assert!(favorites.iter().filter(|f| f.name.contains("two@example.com")).count() == 1);
+    // Its menu takes it out of Favorites, and the change is saved for that account.
+    let target = format!("favorite:{}", favorites.len() - 1);
+    assert_eq!(ids(&v.w.folder_context(&target)), [REMOVE_FAVORITE]);
+    let out = v.w.folder_command(REMOVE_FAVORITE, &v.ui).unwrap();
+    assert_eq!(out.save.as_deref(), Some(r#"favorite-folders:["b",[]]"#));
+    assert_eq!(v.ui.get_favorites().row_count(), favorites.len() - 1);
+    // Pinned again, a click opens that account at the folder.
+    v.w.favorite_folders.insert("b".into(), vec!["Clients".into()]);
+    v.w.favorite_folders.insert("a".into(), vec!["Inbox".into(), "Projects".into()]);
+    v.w.refresh(&v.ui).unwrap();
+    let favorites: Vec<_> = v.ui.get_favorites().iter().collect();
+    v.w.pick_favorite_folder(favorites.len() - 1, &v.ui).unwrap();
+    assert_eq!((v.w.current().id.as_str(), v.w.folder.as_str()), ("b", "Clients"));
+    // From there, the first account's favorites are the others.
+    let now: Vec<String> = v.ui.get_favorites().iter().map(|f| f.id.to_string()).collect();
+    assert_eq!(now.iter().filter(|id| id.starts_with("account:0:")).collect::<Vec<_>>(), ["account:0:Inbox", "account:0:Projects"]);
+}
+
+#[test]
+fn clean_up_moves_only_messages_quoted_whole_to_deleted_items_and_undo_brings_them_back() {
+    let _l = english();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "sample",
+        &json!({"id":"sample","provider":"sample","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"}]}),
+    )
+    .unwrap();
+    let put = |id: &str, at: &str, own: &str, parent: &str, body: &str, read: bool| {
+        let mut m = message("Lunch", "Ann", at, own, parent);
+        m["body"] = json!({"contentType":"html","content":body});
+        m["isRead"] = json!(read);
+        s.ingest("sample", id, m, &[]).unwrap();
+    };
+    put("m1", "2026-12-01T09:00:00Z", "<1@x>", "", "<p>Shall we have lunch at noon?</p>", true);
+    put("m2", "2026-12-01T10:00:00Z", "<2@x>", "<1@x>",
+        "<p>Yes, sounds good.</p><blockquote>On Monday Ann wrote:<br>&gt; Shall we have lunch at noon?</blockquote>", true);
+    // Quoted whole as well, but unread: Clean up never moves it.
+    put("m3", "2026-12-01T11:00:00Z", "<3@x>", "<2@x>", "<p>Yes, sounds good.</p>", false);
+    put("m4", "2026-12-01T12:00:00Z", "<4@x>", "<3@x>", "<p>Great. Yes, sounds good.</p>", true);
+    // A message nothing quotes stays.
+    put("m5", "2026-12-02T09:00:00Z", "<5@x>", "", "<p>Unrelated</p>", true);
+    let run = |op: &str, body: Value| crate::jobs::execute(&s, "sample", json!({"op":op,"body":body}));
+    let preview = run("cleanup-preview", json!({"folder":"Inbox"})).unwrap();
+    let ids: Vec<String> = preview["items"].as_array().unwrap().iter().map(|m| val(m, "/id")).collect();
+    assert_eq!(ids, ["m1"]);
+    assert_eq!(preview["note"], "1 message is quoted whole in a later reply. It goes to Deleted Items, not away.");
+    // Listing moves nothing.
+    assert_eq!(s.record("sample", "Mail", "m1").unwrap()["folder"], "Inbox");
+    // Only messages still redundant move, and only to Deleted Items.
+    let done = run("cleanup-folder", json!({"folder":"Inbox","ids":["m1","m3","m5"]})).unwrap();
+    assert_eq!(done["note"], "Moved 1 redundant message to Deleted Items.");
+    assert_eq!(done["undoable"], true);
+    for (id, folder) in [("m1", "Trash"), ("m2", "Inbox"), ("m3", "Inbox"), ("m4", "Inbox"), ("m5", "Inbox")] {
+        assert_eq!(s.record("sample", "Mail", id).unwrap()["folder"], folder, "{id}");
+    }
+    run("undo-mail", json!({})).unwrap();
+    assert_eq!(s.record("sample", "Mail", "m1").unwrap()["folder"], "Inbox");
+    assert!(run("cleanup-folder", json!({"folder":"Trash","ids":["m1"]})).is_err());
+}
+
+#[test]
+fn a_renamed_folder_keeps_its_mail_and_rules_and_undo_puts_folders_back() {
+    let _l = english();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "sample",
+        &json!({"id":"sample","provider":"sample","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"},
+            {"id":"Projects","name":"Projects","role":""},{"id":"Projects / 2026","name":"Projects / 2026","role":""}]}),
+    )
+    .unwrap();
+    let run = |op: &str, body: Value| crate::jobs::execute(&s, "sample", json!({"op":op,"body":body}));
+    let names = || -> Vec<String> {
+        s.config("sample").unwrap()["folders"].as_array().unwrap().iter().map(|f| val(f, "/id")).collect()
+    };
+    // Mail cached in the subfolder, as IMAP keeps it: by folder name and UID.
+    let old_remote = crate::provider::imap::remote_key("Projects / 2026", 7, 42);
+    let mut m = message("Budget", "Ann", "2026-12-09T09:00:00Z", "<b@x>", "");
+    m["folder"] = json!("Projects / 2026");
+    m["remote"] = json!(old_remote);
+    s.ingest("sample", "m1", m, &[]).unwrap();
+    s.bind_remote("sample", &old_remote, "m1").unwrap();
+    s.set_cursor("sample", "Projects / 2026", &json!({"validity":7,"uidNext":43})).unwrap();
+    let rule = json!({"name":"Budget","enabled":true,"conditions":[{"field":"subject","op":"contains","value":"Projects / 2026"}],
+        "actions":[{"type":"move","value":"Projects / 2026"}]});
+    run("rule", rule).unwrap();
+    let rule_target = || s.rules("sample").unwrap()[0]["actions"][0]["value"].clone();
+
+    // Rename: the mail moves along without downloading, and so does the rule.
+    let done = run("folder-rename", json!({"id":"Projects","name":"Work","undo":{"name":"Projects"}})).unwrap();
+    assert_eq!(done["undoable"], true);
+    assert_eq!(done["rulesUpdated"], 1);
+    assert_eq!(done["note"], "Updated 1 rule that names this folder.");
+    let kept = s.record("sample", "Mail", "m1").unwrap();
+    assert_eq!(kept["folder"], "Work / 2026");
+    let new_remote = crate::provider::imap::remote_key("Work / 2026", 7, 42);
+    assert_eq!(kept["remote"], new_remote.as_str());
+    assert_eq!(s.remote_id("sample", &new_remote).unwrap().as_deref(), Some("m1"));
+    assert_eq!(s.remote_id("sample", &old_remote).unwrap(), None);
+    assert_eq!(s.folder_message_ids("sample", "Work / 2026").unwrap(), ["m1"]);
+    let cursors = s.cursors("sample").unwrap();
+    assert_eq!(cursors["Work / 2026"]["uidNext"], 43, "{cursors}");
+    assert!(cursors["Projects / 2026"].is_null());
+    assert_eq!(rule_target(), "Work / 2026");
+    // The rule's condition text is not a folder: it stays.
+    assert_eq!(s.rules("sample").unwrap()[0]["conditions"][0]["value"], "Projects / 2026");
+
+    // Undo renames it back, and the mail and the rule follow again.
+    let undone = run("undo-mail", json!({})).unwrap();
+    assert_eq!(undone["folderUndone"], true);
+    assert!(names().contains(&"Projects / 2026".to_owned()) && !names().contains(&"Work".to_owned()));
+    assert_eq!(s.record("sample", "Mail", "m1").unwrap()["folder"], "Projects / 2026");
+    assert_eq!(rule_target(), "Projects / 2026");
+    assert!(run("undo-mail", json!({})).is_err(), "nothing more to undo");
+
+    // Move, then Undo: back under its old parent.
+    run("folder-move", json!({"id":"Projects / 2026","parent":"","undo":{"parent":"Projects"}})).unwrap();
+    assert!(names().contains(&"2026".to_owned()));
+    assert_eq!(s.record("sample", "Mail", "m1").unwrap()["folder"], "2026");
+    run("undo-mail", json!({})).unwrap();
+    assert!(names().contains(&"Projects / 2026".to_owned()) && !names().contains(&"2026".to_owned()));
+
+    // A new folder goes again on Undo while it is empty...
+    run("folder", json!({"name":"Q1","parent":"Projects","undo":{}})).unwrap();
+    assert!(names().contains(&"Projects / Q1".to_owned()));
+    run("undo-mail", json!({})).unwrap();
+    assert!(!names().contains(&"Projects / Q1".to_owned()));
+    // ...but never with mail in it.
+    run("folder", json!({"name":"Q2","parent":"Projects","undo":{}})).unwrap();
+    let mut m = message("Kept", "Bob", "2026-12-09T10:00:00Z", "<k@x>", "");
+    m["folder"] = json!("Projects / Q2");
+    s.ingest("sample", "m2", m, &[]).unwrap();
+    let refused = run("undo-mail", json!({})).unwrap_err().to_string();
+    assert_eq!(refused, "Mail is in this folder now, so it was kept.");
+    assert!(names().contains(&"Projects / Q2".to_owned()));
+    assert_eq!(s.record("sample", "Mail", "m2").unwrap()["folder"], "Projects / Q2");
+    // A folder deleted for good has no Undo.
+    let gone = run("folder-delete", json!({"id":"Projects / Q2","permanent":true,"undo":{"parent":"Projects"}})).unwrap();
+    assert!(gone["undoable"].is_null());
 }
 
 #[test]

@@ -363,7 +363,7 @@ impl WorkQueues {
             return self.sign_in.try_send(work).is_ok();
         }
         // Preserve click order even when provider workers finish out of order.
-        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "ignore-conversation" | "run-step")) {
+        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "selection" | "undo-mail" | "sweep" | "cleanup-folder" | "ignore-conversation" | "run-step")) {
             return self.toggles.try_send(work).is_ok();
         }
         if matches!(work.request["op"].as_str(), Some("message-source" | "message-details")) {
@@ -383,7 +383,7 @@ impl WorkQueues {
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
             Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing"
-                | "mark-folder-read" | "recover-deleted") => true,
+                | "mark-folder-read" | "recover-deleted" | "recover-list") => true,
             Some("folder-rename" | "folder-delete" | "folder-move" | "folder-copy") => provider != "local",
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
@@ -1295,6 +1295,12 @@ fn workers(
                             }
                             if !op.starts_with("categories-") {
                                 w.close_form(&ui);
+                            }
+                            if op == "recover-list" {
+                                w.recover_choices(&v, &ui);
+                            }
+                            if op == "cleanup-preview" {
+                                w.cleanup_choices(&v, &ui);
                             }
                             ui.set_show_undo(v["undoable"] == true);
                             let result = w.refresh(&ui);
@@ -3114,6 +3120,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         };
     }
     nav!(on_select_account, switch_account);
+    ui.on_pick_row({
+        let weak = ui.as_weak();
+        move |i, ctrl, shift| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.pick_with(i.max(0) as usize, ctrl, shift, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    })
+                }
+            }
+        }
+    });
     nav!(on_select_folder, pick_folder);
     nav!(on_select_favorite_folder, pick_favorite_folder);
     ui.on_toggle_favorite_folder({

@@ -18,7 +18,9 @@ fn graph() -> (String, Arc<Mutex<Vec<Request>>>) {
                 {"id":"del","displayName":"Deleted Items","childFolderCount":0},
                 {"id":"p","displayName":"Projects","childFolderCount":0}]}),
             ("GET", "/v1.0/me/mailFolders/recoverableitemsdeletions/messages") => {
-                json!({"value":[{"id":"gone-1"},{"id":"gone-2"}]})
+                json!({"value":[
+                    {"id":"gone-1","subject":"Old","receivedDateTime":"2026-11-01T09:00:00Z","from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}}},
+                    {"id":"gone-2","subject":"New","receivedDateTime":"2026-12-01T09:00:00Z","from":{"emailAddress":{"name":"Bob","address":"bob@x.test"}}}]})
             }
             _ => json!({}),
         };
@@ -62,13 +64,21 @@ fn graph_folder_commands_use_mail_folders() {
 }
 
 #[test]
-fn graph_recovers_deleted_items_into_deleted_items() {
+fn graph_recovers_the_picked_deleted_items_into_deleted_items() {
     let (url, log) = graph();
-    let (events, result) = run_with(json!({"op":"recover-deleted","config":outlook(&url, &url)}), &[]);
+    // The list to pick from, newest first.
+    let (events, result) = run_with(json!({"op":"recover-list","config":outlook(&url, &url)}), &[]);
     result.unwrap();
-    assert_eq!(events.last().unwrap()["recovered"], 2);
+    let items = events.last().unwrap()["items"].clone();
+    assert_eq!(items[0], json!({"id":"gone-2","subject":"New","from":"Bob","address":"bob@x.test","received":"2026-12-01T09:00:00Z"}));
+    assert_eq!(items[1]["id"], "gone-1");
+    assert!(writes(&log).is_empty(), "listing changes nothing");
+    // Only the picked item, and only one still recoverable, is restored.
+    let (events, result) = run_with(json!({"op":"recover-deleted","ids":["gone-2","made-up"],"config":outlook(&url, &url)}), &[]);
+    result.unwrap();
+    assert_eq!(events.last().unwrap()["recovered"], 1);
     let w = writes(&log);
-    assert_eq!(w.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["/v1.0/me/messages/gone-1/move", "/v1.0/me/messages/gone-2/move"]);
+    assert_eq!(w.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["/v1.0/me/messages/gone-2/move"]);
     assert!(w.iter().all(|r| r.2.contains("deleteditems")));
 }
 

@@ -880,6 +880,8 @@ struct UndoGroup {
     order: u64,
     edits: Vec<UndoEdit>,
     rule: Option<Value>,
+    /// A folder change: the folder job that undoes it.
+    folder: Option<Value>,
 }
 impl UndoGroup {
     fn record(self, stack: &mut std::collections::VecDeque<Self>) {
@@ -896,6 +898,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod folders;
 mod ribbon;
 
 pub struct Store {
@@ -5830,6 +5833,21 @@ impl Store {
         self.edit_mail(account, Some((folder, tag)), ids, action, None, undo_order())
     }
 
+    /// A toolbar command on several picked rows at once: each message
+    /// still in `folder` changes, as one change Undo puts back.
+    pub fn selection_action(&self, account: &str, folder: &str, ids: &[String], action: &Value) -> Result<(usize, bool)> {
+        if !matches!(
+            val(action, "/type").as_str(),
+            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "categorize" | "uncategorize"
+        ) {
+            return Err(crate::i18n::tr("This command works on one item at a time.").into());
+        }
+        if ids.is_empty() {
+            return Err(crate::i18n::tr("Select an item first.").into());
+        }
+        self.edit_mail(account, Some((folder, "")), ids, action, None, undo_order())
+    }
+
     fn history(&self, account: &str) -> MailHistory {
         self.mail_history.lock().unwrap_or_else(|e| e.into_inner())
             .entry(account.to_owned()).or_default().clone()
@@ -5894,7 +5912,8 @@ impl Store {
             }
             // The row's conversation may have been merged into another since;
             // locked, as `root` locks, so no merge moves it until this commits.
-            let target = conversation.map(|(_, tag)|
+            // An empty tag: rows the user picked, not one conversation.
+            let target = conversation.filter(|(_, tag)| !tag.is_empty()).map(|(_, tag)|
                 self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag)).transpose()?;
             let mut ctx = WriteBatchCtx::default();
             let mut covered = 0;
@@ -5904,6 +5923,11 @@ impl Store {
                 if action["type"] == "quick" && action["originalFolder"].is_string()
                     && old["folder"] != action["originalFolder"] {
                     return Err(crate::i18n::tr("The message has moved since the reply was started.").into());
+                }
+                if let Some((folder, "")) = conversation {
+                    if old["pendingPurge"].is_string() || old["folder"] != folder {
+                        continue;
+                    }
                 }
                 if let (Some((folder, _)), Some(tag)) = (conversation, &target) {
                     if old["pendingPurge"].is_string() || old["folder"] != folder || &self.group(&tx, account, id, old)? != tag {
@@ -5932,7 +5956,7 @@ impl Store {
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            UndoGroup { order, edits: changes, rule }.record(&mut stack);
+            UndoGroup { order, edits: changes, rule, folder: None }.record(&mut stack);
         }
         Ok((count, recorded))
     }

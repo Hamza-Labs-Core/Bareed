@@ -17,6 +17,7 @@ pub(crate) const RENAME: &str = "Rename";
 pub(crate) const DELETE: &str = "Delete folder";
 pub(crate) const EMPTY: &str = "Empty folder";
 pub(crate) const MARK_READ: &str = "Mark all as read";
+pub(crate) const CLEANUP: &str = "Clean up folder";
 pub(crate) const MOVE: &str = "Move";
 pub(crate) const COPY: &str = "Copy folder";
 pub(crate) const ADD_FAVORITE: &str = "Add to Favorites";
@@ -30,6 +31,12 @@ pub(crate) const NEW_FOLDER: &str = "Create new folder";
 pub(crate) const SORT_ALL: &str = "Sort folders A to Z";
 pub(crate) const ACCOUNT_SETTINGS: &str = "Account settings";
 
+/// How many recoverable items the Recover dialog lists, newest first.
+pub(crate) const RECOVER_SHOWN: usize = 50;
+
+/// Marks a menu opened on another account's favorite, by its place.
+const FOREIGN: &str = "\u{1}";
+
 /// The dialogs the folder commands open.
 pub(crate) const NEW_SUBFOLDER_FORM: &str = "Create new subfolder";
 pub(crate) const RENAME_FORM: &str = "Rename folder";
@@ -37,6 +44,7 @@ pub(crate) const DELETE_FORM: &str = "Delete folder";
 pub(crate) const MOVE_FORM: &str = "Move folder";
 pub(crate) const COPY_FORM: &str = "Copy folder";
 pub(crate) const RECOVER_FORM: &str = "Recover deleted items";
+pub(crate) const CLEANUP_FORM: &str = "Clean up folder";
 
 /// What a folder command leaves for the app to do besides a job: a setting
 /// to save off the UI thread, as `favorite-folders:` or `folder-sort:` with
@@ -217,6 +225,14 @@ impl Workspace {
         if !self.connected() || self.section == "Settings" {
             return vec![];
         }
+        // Another account's favorite: it can leave Favorites from here.
+        if let Some(i) = target.strip_prefix("favorite:").and_then(|i| i.parse::<usize>().ok()) {
+            let own = self.favorites_sidebar(&self.sidebar()).len();
+            if i >= own && i - own < self.foreign_favorites().len() {
+                self.folder_menu = Some(format!("{FOREIGN}{i}"));
+                return vec![item(REMOVE_FAVORITE, None)];
+            }
+        }
         let Some(id) = self.folder_target(target) else { return vec![] };
         let menu = if id.is_empty() { self.account_menu() } else { self.folder_menu_items(&id, target.starts_with("favorite:")) };
         if !menu.is_empty() {
@@ -275,6 +291,13 @@ impl Workspace {
             None
         };
         let mark = if view { view_reason() } else { None };
+        let cleanup = if view {
+            view_reason()
+        } else if f.role == "trash" {
+            Some(crate::i18n::tr("Deleted Items is not cleaned up.").to_owned())
+        } else {
+            None
+        };
         let has_children = !self.folder_descendants(id).is_empty();
         let sort_reason = if has_children { None } else { Some(crate::i18n::tr("This folder has no subfolders.").to_owned()) };
 
@@ -284,11 +307,12 @@ impl Workspace {
             item(DELETE, delete),
             item(EMPTY, empty),
             item(MARK_READ, mark),
+            item(CLEANUP, cleanup),
             item(MOVE, movable),
             item(COPY, copy),
         ];
         items[3].divider = true;
-        items[5].divider = true;
+        items[6].divider = true;
         let fav = self.favorite_flag(id);
         let mut favorite = item(if fav { REMOVE_FAVORITE } else { ADD_FAVORITE }, None);
         favorite.divider = true;
@@ -324,6 +348,16 @@ impl Workspace {
     /// Takes a command of the menu last built by [`Self::folder_context`].
     pub fn folder_command(&mut self, action: &str, ui: &Desktop) -> Result<FolderOutcome> {
         let Some(id) = self.folder_menu.take() else { return Ok(FolderOutcome::default()) };
+        if let Some(i) = id.strip_prefix(FOREIGN).and_then(|i| i.parse::<usize>().ok()) {
+            let mut out = FolderOutcome::default();
+            if action == REMOVE_FAVORITE {
+                out.save = self
+                    .remove_favorite_folder(i, ui)?
+                    .and_then(|pair| serde_json::to_string(&pair).ok())
+                    .map(|p| format!("favorite-folders:{p}"));
+            }
+            return Ok(out);
+        }
         let menu = if id.is_empty() { self.account_menu() } else { self.folder_menu_items(&id, true) };
         let Some(entry) = menu.iter().find(|m| m.id == action) else {
             tracing::debug!("Ignoring stale folder menu");
@@ -429,14 +463,16 @@ impl Workspace {
                 let to = if action == FAVORITE_UP { at.saturating_sub(1) } else { (at + 1).min(shown.len() - 1) };
                 out.save = self.reorder_favorite(&id, to, ui)?;
             }
+            // The items to pick from come first; see `recover_choices`.
             RECOVER => {
-                self.dialog(ui, RECOVER_FORM, vec![], None, &["Cancel", "Restore"]);
-                ui.set_status(
-                    crate::i18n::tr("Restore every item recently deleted from Deleted Items? They go back to Deleted Items.").into(),
-                );
+                out.job = Some(json!({"op":"recover-list"}));
             }
             PROPERTIES => {
                 out.job = Some(json!({"op":"folder-properties","body":{"folder":id}}));
+            }
+            // What would go is shown first; see `cleanup_choices`.
+            CLEANUP => {
+                out.job = Some(json!({"op":"cleanup-preview","body":{"folder":id}}));
             }
             _ => {}
         }
@@ -495,7 +531,7 @@ impl Workspace {
                 if name.is_empty() {
                     return Err(crate::i18n::tr("Name the folder.").into());
                 }
-                json!({"op":"folder","body":{"name":name,"parent":id}})
+                json!({"op":"folder","body":{"name":name,"parent":id,"undo":{}}})
             }
             RENAME_FORM if action == "Save" => {
                 let name = self.form_value(0).trim().to_owned();
@@ -506,11 +542,12 @@ impl Workspace {
                     self.close_form(ui);
                     return Ok(Some(None));
                 }
-                json!({"op":"folder-rename","body":{"id":id,"name":name}})
+                json!({"op":"folder-rename","body":{"id":id,"name":name,"undo":{"name":self.folder_leaf(&id)}}})
             }
             DELETE_FORM if action == "Delete" => {
                 let permanent = !self.delete_moves_to_trash(&id);
-                json!({"op":"folder-delete","body":{"id":id,"permanent":permanent}})
+                let parent = self.folder_parent(&id).unwrap_or_default();
+                json!({"op":"folder-delete","body":{"id":id,"permanent":permanent,"undo":{"parent":parent}}})
             }
             MOVE_FORM | COPY_FORM if matches!(action, "Move" | "Copy") => {
                 let picked = self.form_value(0);
@@ -519,15 +556,81 @@ impl Workspace {
                     return Err(crate::i18n::tr("Choose an available folder.").into());
                 }
                 let op = if form == MOVE_FORM { "folder-move" } else { "folder-copy" };
-                json!({"op":op,"body":{"id":id,"parent":picked}})
+                let mut job = json!({"op":op,"body":{"id":id,"parent":picked}});
+                if form == MOVE_FORM {
+                    job["body"]["undo"] = json!({"parent":self.folder_parent(&id).unwrap_or_default()});
+                }
+                job
             }
-            RECOVER_FORM if action == "Restore" => json!({"op":"recover-deleted"}),
-            NEW_SUBFOLDER_FORM | RENAME_FORM | DELETE_FORM | MOVE_FORM | COPY_FORM | RECOVER_FORM => {
+            RECOVER_FORM if action == "Restore" => {
+                let ids: Vec<&String> =
+                    self.recover_ids.iter().enumerate().filter(|(i, _)| self.form_value(*i) == "restore").map(|(_, id)| id).collect();
+                if ids.is_empty() {
+                    return Err(crate::i18n::tr("Pick at least one item to restore.").into());
+                }
+                json!({"op":"recover-deleted","body":{"ids":ids}})
+            }
+            CLEANUP_FORM if action == "Move to Deleted Items" => {
+                let ids: Vec<&String> =
+                    self.recover_ids.iter().enumerate().filter(|(i, _)| self.form_value(*i) == "move").map(|(_, id)| id).collect();
+                if ids.is_empty() {
+                    return Err(crate::i18n::tr("Pick at least one message to move.").into());
+                }
+                json!({"op":"cleanup-folder","body":{"folder":id,"ids":ids}})
+            }
+            NEW_SUBFOLDER_FORM | RENAME_FORM | DELETE_FORM | MOVE_FORM | COPY_FORM | RECOVER_FORM | CLEANUP_FORM => {
                 return Err(crate::i18n::tr("Confirm the action first.").into());
             }
             _ => return Ok(None),
         };
         Ok(Some(Some(job)))
+    }
+
+    /// Lists what Recover deleted items found, newest first, each to restore
+    /// or not, as Outlook's Recover Deleted Items window does.
+    pub fn recover_choices(&mut self, v: &Value, ui: &Desktop) {
+        let pairs = [
+            ("restore".to_owned(), crate::i18n::tr("Restore").to_owned()),
+            ("keep".to_owned(), crate::i18n::tr("Don't restore").to_owned()),
+        ];
+        self.pick_items(v, ui, RECOVER_FORM, &pairs, &["Cancel", "Restore"]);
+    }
+
+    /// Shows what Clean up folder would move to Deleted Items, each to move
+    /// or keep. Nothing moves until the user confirms.
+    pub fn cleanup_choices(&mut self, v: &Value, ui: &Desktop) {
+        let pairs = [
+            ("move".to_owned(), crate::i18n::tr("Move to Deleted Items").to_owned()),
+            ("keep".to_owned(), crate::i18n::tr("Keep").to_owned()),
+        ];
+        self.folder_action = val(v, "/folder");
+        self.pick_items(v, ui, CLEANUP_FORM, &pairs, &["Cancel", "Move to Deleted Items"]);
+    }
+
+    /// A dialog of messages, one choice each, for Recover and Clean up.
+    fn pick_items(&mut self, v: &Value, ui: &Desktop, form: &str, pairs: &[(String, String)], buttons: &[&str]) {
+        let items: Vec<&Value> = v["items"].as_array().into_iter().flatten().take(RECOVER_SHOWN).collect();
+        if items.is_empty() {
+            return;
+        }
+        let fields = items
+            .iter()
+            .map(|m| {
+                let subject = val(m, "/subject");
+                let subject = if subject.trim().is_empty() { crate::i18n::tr("(No subject)").to_owned() } else { subject };
+                let from = Some(val(m, "/from")).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| val(m, "/address"));
+                let day = val(m, "/received").chars().take(10).collect::<String>();
+                let label = crate::i18n::tr_fmt(
+                    "{} · {}",
+                    &[&crate::i18n::tr_fmt("{} · {}", &[&crate::bidi::safe_identity(&subject), &crate::bidi::safe_identity(&from)]), &day],
+                );
+                let mut f = choose_mapped(form, pairs);
+                f.label = label.into();
+                f
+            })
+            .collect();
+        self.recover_ids = items.iter().map(|m| val(m, "/id")).collect();
+        self.dialog(ui, form, fields, None, buttons);
     }
 
     /// Follows the folders through a finished folder command: Favorites, the
@@ -605,7 +708,8 @@ impl Workspace {
         if !dest.is_empty() && !self.folder_destinations(&id, true).iter().any(|(k, _)| *k == dest) {
             return Err(crate::i18n::tr("Choose an available folder.").into());
         }
-        out.job = Some(json!({"op":"folder-move","body":{"id":id,"parent":dest}}));
+        let parent = self.folder_parent(&id).unwrap_or_default();
+        out.job = Some(json!({"op":"folder-move","body":{"id":id,"parent":dest,"undo":{"parent":parent}}}));
         Ok(out)
     }
 

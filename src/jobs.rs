@@ -795,8 +795,11 @@ fn take_expected_account(config: &mut Value) -> Option<String> {
 }
 /// A folder of the folder pane created under another, renamed, deleted,
 /// moved or copied. The provider does it and lists the folders again. A
-/// folder whose ID went away (IMAP names are IDs) leaves no cached mail
-/// behind: the next sync reads it again under its new name.
+/// folder whose ID changed (IMAP names are IDs) takes its cached mail and
+/// its sync state along, so nothing is downloaded again, and every rule
+/// that names a renamed or moved folder, Bareed's or the server's, is
+/// pointed at it again. The change can be undone (`undo` in the body says
+/// how), but a folder made by Undo's own change can't be.
 fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value> {
     let config = s.config(account)?;
     let id = val(b, "/id");
@@ -806,18 +809,20 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     if matches!(op, "folder" | "folder-rename") && required(b, "/name")?.trim().is_empty() {
         return Err(crate::i18n::tr("Name the folder.").into());
     }
-    let before: Vec<String> = config["folders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|f| val(f, "/id"))
-        .collect();
+    // Undoing a new folder takes it away only while nothing is in it.
+    if b["ifEmpty"] == true && !s.folder_message_ids(account, &id)?.is_empty() {
+        return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+    }
+    let before_rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
+    let before: Vec<String> = before_rows.iter().map(|f| val(f, "/id")).collect();
     let rows = if config["provider"] == "sample" {
         sample_folders(&config, op, b)?
     } else {
         let mut req = json!({"op":op,"id":id,"name":b["name"],"parent":b["parent"]});
-        if b["permanent"] == true {
-            req["permanent"] = json!(true);
+        for flag in ["permanent", "ifEmpty"] {
+            if b[flag] == true {
+                req[flag] = json!(true);
+            }
         }
         call(s, &config, req)?["folders"].clone()
     };
@@ -831,15 +836,126 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         .map(|f| val(f, "/id"))
         .collect();
     let renamed = if matches!(op, "folder-rename" | "folder-move") { renamed_folders(&id, &before, &after) } else { Default::default() };
+    let names = folder_name_changes(&before_rows, &rows, &renamed);
     let (pins, sorted) = (s.favorite_folders(account)?, s.folder_sort(account)?);
     s.change_folders(account, Some(&rows), None)?;
     if !renamed.is_empty() {
         s.rename_folder_settings(account, pins, sorted, &renamed)?;
     }
+    for (old, new) in &renamed {
+        s.move_folder_cache(account, old, new)?;
+    }
     for gone in before.iter().filter(|f| !after.contains(*f)) {
         s.prune(account, gone, &Default::default())?;
     }
-    Ok(json!({"ok":true,"folders":rows,"renamed":renamed}))
+    let mut out = json!({"ok":true,"folders":rows,"renamed":renamed});
+    if matches!(op, "folder-rename" | "folder-move") {
+        let local = s.rename_rule_folders(account, &renamed)?;
+        let (server, failed) = server_rule_folders(s, &config, &names);
+        let mut note = String::new();
+        if local + server > 0 {
+            note = crate::i18n::tr_n("Updated {} rule that names this folder.", "Updated {} rules that name this folder.", (local + server) as i64);
+        }
+        if failed > 0 {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&crate::i18n::tr_n(
+                "{} server rule still names the old folder; check it in Rules.",
+                "{} server rules still name the old folder; check them in Rules.",
+                failed as i64,
+            ));
+        }
+        out["rulesUpdated"] = json!(local + server);
+        if !note.is_empty() {
+            out["note"] = json!(note);
+        }
+    }
+    if b["undoing"] != true {
+        if let Some(inverse) = folder_inverse(op, b, &before, &after, &renamed) {
+            s.record_folder_undo(account, inverse);
+            out["undoable"] = json!(true);
+        }
+    }
+    Ok(out)
+}
+/// The folder job that puts a folder change back, from what the pane
+/// knew before it (`undo`: the folder's parent and name then): a new
+/// folder goes again while empty, a renamed one takes its name back, a
+/// moved one or one deleted to Deleted Items goes back where it was. A
+/// folder deleted for good, or copied, has none.
+fn folder_inverse(
+    op: &str,
+    b: &Value,
+    before: &[String],
+    after: &std::collections::HashSet<String>,
+    renamed: &std::collections::HashMap<String, String>,
+) -> Option<Value> {
+    let undo = b.get("undo").filter(|u| u.is_object())?;
+    let id = val(b, "/id");
+    let now_id = renamed.get(&id).cloned().unwrap_or_else(|| id.clone());
+    let body = match op {
+        "folder" => {
+            let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
+            let [made] = fresh.as_slice() else { return None };
+            json!({"id":made,"permanent":true,"ifEmpty":true})
+        }
+        "folder-rename" => json!({"id":now_id,"name":undo["name"]}),
+        "folder-move" => json!({"id":now_id,"parent":undo["parent"]}),
+        "folder-delete" if b["permanent"] != true && after.contains(&id) => json!({"id":id,"parent":undo["parent"]}),
+        _ => return None,
+    };
+    let op = match op {
+        "folder" => "folder-delete",
+        "folder-delete" => "folder-move",
+        other => other,
+    };
+    Some(json!({"op":op,"body":body}))
+}
+/// The folders whose full name changed (old name to new), for rules
+/// that name folders by name: Sieve's `fileinto`.
+fn folder_name_changes(
+    before: &[Value],
+    after: &Value,
+    renamed: &std::collections::HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let now: std::collections::HashMap<String, String> =
+        after.as_array().into_iter().flatten().map(|f| (val(f, "/id"), val(f, "/name"))).collect();
+    let mut out = vec![];
+    for f in before {
+        let (id, name) = (val(f, "/id"), val(f, "/name"));
+        let to = renamed.get(&id).unwrap_or(&id);
+        if let Some(new) = now.get(to).filter(|n| **n != name && !name.is_empty()) {
+            out.push((name, new.clone()));
+        }
+    }
+    out
+}
+/// Points the server's Sieve rules (IMAP's ManageSieve, Proton's filters)
+/// that file into a renamed folder at its new name. Microsoft and Gmail
+/// rules name folders by ID, which stays. Returns how many rules changed
+/// and how many could not be.
+fn server_rule_folders(s: &Store, config: &Value, names: &[(String, String)]) -> (usize, usize) {
+    if names.is_empty() || !matches!(config["provider"].as_str(), Some("imap" | "proton-native")) {
+        return (0, 0);
+    }
+    let Ok(list) = call(s, config, json!({"op":"server-rules","change":{"kind":"list"}})) else { return (0, 0) };
+    let (mut done, mut failed) = (0, 0);
+    for rule in list["rules"].as_array().into_iter().flatten() {
+        let (field, script) = match (rule["script"].as_str(), rule["Sieve"].as_str()) {
+            (Some(x), _) => ("script", x),
+            (None, Some(x)) => ("Sieve", x),
+            _ => continue,
+        };
+        let Some(new) = crate::server_rules::rename_fileinto(script, names) else { continue };
+        let mut patch = json!({});
+        patch[field] = json!(new);
+        match call(s, config, json!({"op":"server-rules","change":{"kind":"update","before":rule,"patch":patch}})) {
+            Ok(v) if v["notApplied"] != true && v["outcomeUnknown"] != true && v["conflict"] != true && v["unsupported"] != true => done += 1,
+            _ => failed += 1,
+        }
+    }
+    (done, failed)
 }
 /// The new IDs of folder `id` and the folders under it, where the folder's
 /// name is its ID (IMAP): the one folder that is new, and the same endings
@@ -3802,6 +3918,31 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let recorded = s.run_quick_step(account, &id, b)?;
             return Ok(json!({"ok":true,"undoable":recorded}));
         }
+        // Clean up folder: first what would go, then the picked ones to
+        // Deleted Items, as one change Undo puts back.
+        "cleanup-preview" => {
+            let folder = required(b, "/folder")?;
+            let items = s.redundant_messages(account, &folder)?;
+            let note = if items.is_empty() {
+                crate::i18n::tr("Nothing to clean up: every message here has text no later reply quotes.").to_owned()
+            } else {
+                crate::i18n::tr_n(
+                    "{} message is quoted whole in a later reply. It goes to Deleted Items, not away.",
+                    "{} messages are quoted whole in later replies. They go to Deleted Items, not away.",
+                    items.len() as i64,
+                )
+            };
+            return Ok(json!({"ok":true,"folder":folder,"items":items,"note":note}));
+        }
+        "cleanup-folder" => {
+            let ids: Vec<String> = b["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            let count = s.clean_up(account, &required(b, "/folder")?, &ids)?;
+            return Ok(json!({"ok":true,"undoable":count > 0,"note":crate::i18n::tr_n(
+                "Moved {} redundant message to Deleted Items.",
+                "Moved {} redundant messages to Deleted Items.",
+                count as i64,
+            )}));
+        }
         "sweep" => {
             let count = s.sweep(account, b, false, now.timestamp_micros())?;
             return Ok(json!({"ok":true,"undoable":count > 0 || b["always"] == true,
@@ -4031,7 +4172,20 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if result["reported"] != true { return Err(crate::i18n::tr("Microsoft did not confirm the report.").into()); }
             return Ok(result);
         }
-        "undo-mail" => return Ok(json!({"ok":true, "messages":s.undo_mail(account)?})),
+        "undo-mail" => {
+            // The last change was a folder's: its own folder job puts it back.
+            if let Some(inverse) = s.take_folder_undo(account) {
+                let mut body = inverse["body"].clone();
+                body["undoing"] = json!(true);
+                let mut out = folder_change(s, account, &val(&inverse, "/op"), &body)?;
+                out["folderUndone"] = json!(true);
+                if !out["note"].is_string() {
+                    out["note"] = json!(crate::i18n::tr("Folder change undone."));
+                }
+                return Ok(out);
+            }
+            return Ok(json!({"ok":true, "messages":s.undo_mail(account)?}));
+        }
         "mail" => {
             // Use the same transactional provider queue, without replacing the
             // last user-initiated action in Undo.
@@ -4169,6 +4323,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             return Ok(json!({"ok":true,"status":note,"path":path.to_string_lossy()}));
         }
         // One change to the messages of a conversation the user saw in one folder.
+        "selection" => {
+            let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+            let (covered, recorded) = s.selection_action(account, &required(b, "/folder")?, &ids, &b["action"])?;
+            let mut result = json!({"messages":covered, "undoable":recorded,
+                "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", covered as i64)});
+            if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
+            return Ok(result);
+        }
         "conversation" => {
             let ids: Vec<String> = b["messages"]
                 .as_array()
@@ -4245,6 +4407,15 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 let result = call(s, &config, json!({"op":"folder","name":name}))?;
                 s.change_folders(account, Some(&result["folders"]), None)?;
             }
+            if b["undo"].is_object() {
+                let before: Vec<String> = config["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
+                let after: std::collections::HashSet<String> =
+                    s.config(account)?["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
+                if let Some(inverse) = folder_inverse("folder", b, &before, &after, &Default::default()) {
+                    s.record_folder_undo(account, inverse);
+                    return Ok(json!({"ok":true,"undoable":true}));
+                }
+            }
         }
         "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
             return folder_change(s, account, &op, b);
@@ -4281,12 +4452,33 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             return Ok(json!({"ok":true,"note":note,"total":total,"unread":unread,"size":size}));
         }
-        "recover-deleted" => {
+        "recover-list" | "recover-deleted" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {
                 return Err(crate::i18n::tr("Recovering deleted items needs a Microsoft account.").into());
             }
-            let result = call(s, &config, json!({"op":"recover-deleted"}))?;
+            if op == "recover-list" {
+                let listed = call(s, &config, json!({"op":"recover-list"}))?;
+                let count = listed["items"].as_array().map_or(0, Vec::len);
+                let note = match count {
+                    0 => crate::i18n::tr("Nothing to recover: no items were deleted from Deleted Items recently.").to_owned(),
+                    n if n > crate::workspace::folders::RECOVER_SHOWN => crate::i18n::tr_fmt(
+                        "The newest {} of {} recoverable items. Pick the ones to put back in Deleted Items.",
+                        &[&crate::workspace::folders::RECOVER_SHOWN, &n],
+                    ),
+                    n => crate::i18n::tr_n(
+                        "{} item can be recovered. Pick it to put it back in Deleted Items.",
+                        "{} items can be recovered. Pick the ones to put back in Deleted Items.",
+                        n as i64,
+                    ),
+                };
+                return Ok(json!({"ok":true,"items":listed["items"],"note":note}));
+            }
+            let ids = b["ids"].as_array().cloned().unwrap_or_default();
+            if ids.is_empty() {
+                return Err(crate::i18n::tr("Pick at least one item to restore.").into());
+            }
+            let result = call(s, &config, json!({"op":"recover-deleted","ids":ids}))?;
             let count = result["recovered"].as_i64().unwrap_or(0);
             let _ = sync(s, account, now);
             return Ok(json!({"ok":true,"note":crate::i18n::tr_n(

@@ -831,6 +831,11 @@ pub struct Workspace {
     folder_menu: Option<String>,
     /// The folder a folder dialog acts on.
     folder_action: String,
+    /// The items Recover deleted items lists, in the dialog's order.
+    recover_ids: Vec<String>,
+    /// List rows picked with Ctrl or Shift besides the one shown, by ID
+    /// and whether the row is a conversation's message.
+    extra_rows: Vec<(String, bool)>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -997,6 +1002,8 @@ impl Workspace {
             folder_sort: Default::default(),
             folder_menu: None,
             folder_action: String::new(),
+            recover_ids: vec![],
+            extra_rows: vec![],
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -3154,6 +3161,8 @@ impl Workspace {
     /// switching tabs, views, or sections never leaves stale rows or actions on
     /// screen while the fresh `List` read is in flight.
     fn clear_list_view(&mut self, ui: &Desktop) {
+        self.extra_rows.clear();
+        ui.set_row_multi(ModelRc::default());
         self.open_intent = None;
         self.auto_read_keep = None;
         self.auto_read_pending = None;
@@ -3466,8 +3475,32 @@ impl Workspace {
     }
 
     /// Opens the `i`-th folder from the Outlook-style Favorites list.
+    /// The other accounts' Favorites, after this account's, as in Outlook's
+    /// one Favorites list for every account: the account's place and the
+    /// folder, for each folder the user pinned there.
+    pub(crate) fn foreign_favorites(&self) -> Vec<(usize, (String, String, String))> {
+        let mut out = vec![];
+        for (j, acc) in self.accounts.iter().enumerate() {
+            let Some(ids) = self.favorite_folders.get(&acc.id).filter(|_| j != self.account) else { continue };
+            for id in ids.iter().filter(|id| !id.starts_with('@')) {
+                if let Some(f) = acc.folders.iter().find(|f| &f.0 == id && !f.3) {
+                    out.push((j, (f.0.clone(), f.1.clone(), f.2.clone())));
+                }
+            }
+        }
+        out
+    }
+
     pub fn pick_favorite_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let folders = self.sidebar();
+        let own = self.favorites_sidebar(&folders).len();
+        if let Some((j, f)) = i.checked_sub(own).and_then(|k| self.foreign_favorites().get(k).cloned()) {
+            // A favorite of another account opens that account at the folder.
+            tracing::debug!("Opening a favorite of another mailbox");
+            self.account = j;
+            self.folder = f.0;
+            return self.navigate("Mail", ui);
+        }
         if let Some(f) = self.favorites_sidebar(&folders).get(i) {
             self.folder = f.0.clone();
             self.navigate(
@@ -3515,7 +3548,15 @@ impl Workspace {
         let folders = self.sidebar();
         let favs = self.favorites_sidebar(&folders);
         let Some(target) = favs.get(i) else {
-            return Ok(None);
+            let Some((j, f)) = i.checked_sub(favs.len()).and_then(|k| self.foreign_favorites().get(k).cloned()) else {
+                return Ok(None);
+            };
+            let account_id = self.accounts[j].id.clone();
+            let ids = self.favorite_folders.entry(account_id.clone()).or_default();
+            ids.retain(|id| *id != f.0);
+            let ids = ids.clone();
+            self.refresh(ui)?;
+            return Ok(Some((account_id, ids)));
         };
         let mut fav_ids = self.favorite_ids(&folders);
         fav_ids.retain(|id| id != &target.0);
@@ -3613,7 +3654,19 @@ impl Workspace {
             ui.set_folders(model(nav.collect()));
         }
         let favorites = self.favorites_sidebar(&folders);
-        let fav_nav = favorites.iter().map(to_nav);
+        let foreign: Vec<Nav> = self
+            .foreign_favorites()
+            .into_iter()
+            .map(|(j, f)| {
+                let acc = &self.accounts[j];
+                let mut n = to_nav(&f);
+                n.id = format!("account:{j}:{}", f.0).into();
+                n.name = crate::i18n::tr_fmt("{} · {}", &[&n.name, &crate::bidi::safe_address(&acc.email)]).into();
+                n.unread = acc.folder_unread.get(&f.0).copied().unwrap_or(0).min(i32::MAX as u64) as i32;
+                n
+            })
+            .collect();
+        let fav_nav = favorites.iter().map(to_nav).chain(foreign);
         if !ui.get_favorites().iter().eq(fav_nav.clone()) {
             ui.set_favorites(model(fav_nav.collect()));
         }
@@ -5144,6 +5197,10 @@ impl Workspace {
     /// A click on a list row. A conversation's row also shows or hides its
     /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        if !self.extra_rows.is_empty() {
+            self.extra_rows.clear();
+            self.sync_multi(ui);
+        }
         let Some(row) = self.entries.get(i).cloned() else {
             return self.open_row(i, ui);
         };
@@ -5508,6 +5565,7 @@ impl Workspace {
     // Account and list state can change while the reading pane stays identical.
     fn sync_ribbon(&self, ui: &Desktop) {
         if self.section != "Mail" { return; }
+        self.sync_multi(ui);
         ui.set_can_create_rule(self.rules_supported());
         let target = self.list_target();
         ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
@@ -7956,7 +8014,7 @@ impl Workspace {
                 }
                 return Ok(None);
             }
-            "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0)}}))),
+            "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0),"undo":{}}}))),
             "Delete selected item?" => {
                 let (kind, target) = self.delete_target.clone().ok_or(crate::i18n::tr("Select an item first."))?;
                 return Ok(Some(
@@ -8957,6 +9015,10 @@ impl Workspace {
             })));
         }
         ui.set_reading_chips(detail_chips(&assigned, &master));
+        // Several rows picked: the category goes on (or off) all of them.
+        if let Some(target) = self.list_target().filter(|t| t.selection) {
+            return Ok(Some(target.job(&self.folder, json!({"type":if add {"categorize"} else {"uncategorize"},"value":name}))));
+        }
         Ok(Some(json!({
             "op":"mail",
             "id":id,
@@ -10818,7 +10880,64 @@ impl Workspace {
         Ok(request)
     }
     fn list_target(&self) -> Option<ListTarget> {
-        list_target(&self.section, &self.entries, &self.row_id, self.row_child, &self.selected_id, &self.selected)
+        let mut target = list_target(&self.section, &self.entries, &self.row_id, self.row_child, &self.selected_id, &self.selected)?;
+        if self.section != "Mail" {
+            return Some(target);
+        }
+        // Rows picked with Ctrl or Shift go along, each with all its messages.
+        let mut extra = false;
+        for (id, child) in &self.extra_rows {
+            let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) else { continue };
+            let ids = if !row.child && row.count > 1 && !row.members.is_empty() { row.members.clone() } else { vec![row.id.clone()] };
+            for m in ids {
+                if !target.messages.contains(&m) {
+                    target.messages.push(m);
+                    extra = true;
+                }
+            }
+            target.unread |= row.unread;
+            target.flagged &= row.flagged;
+        }
+        if extra {
+            target.selection = true;
+            target.conversation.clear();
+        }
+        Some(target)
+    }
+    /// Ctrl or Shift and a click on a list row, as in Outlook: Ctrl adds the
+    /// row to the picked ones or takes it out, Shift picks every row from
+    /// the one shown to it. A plain click picks one row again.
+    pub fn pick_with(&mut self, i: usize, ctrl: bool, shift: bool, ui: &Desktop) -> Result<()> {
+        if self.section != "Mail" || (!ctrl && !shift) || self.picked_row().is_none() {
+            return self.pick(i, ui);
+        }
+        let Some(row) = self.entries.get(i) else { return Ok(()) };
+        let key = (row.id.clone(), row.child);
+        let anchor = self.picked_row().unwrap_or(i);
+        if shift {
+            self.extra_rows = (anchor.min(i)..=anchor.max(i))
+                .filter(|j| *j != anchor)
+                .map(|j| (self.entries[j].id.clone(), self.entries[j].child))
+                .collect();
+        } else if i != anchor {
+            if let Some(at) = self.extra_rows.iter().position(|r| *r == key) {
+                self.extra_rows.remove(at);
+            } else {
+                self.extra_rows.push(key);
+            }
+        }
+        self.sync_multi(ui);
+        self.sync_ribbon(ui);
+        let n = self.extra_rows.len() + 1;
+        ui.set_status(if n > 1 { crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64) } else { String::new() }.into());
+        Ok(())
+    }
+    /// Marks the rows picked besides the one shown.
+    fn sync_multi(&self, ui: &Desktop) {
+        let flags: Vec<bool> = self.entries.iter().map(|e| self.extra_rows.iter().any(|(id, c)| *id == e.id && *c == e.child)).collect();
+        if !ui.get_row_multi().iter().eq(flags.iter().copied()) {
+            ui.set_row_multi(model(flags));
+        }
     }
     fn clear_thread(&mut self, ui: &Desktop) {
         self.thread.clear();
@@ -11286,6 +11405,8 @@ pub fn install_ribbon_menus(ui: &Desktop) {
             let slot = ribbon_slot(&name);
             let mut names: Vec<String> = ui.get_ribbon_hidden().iter().filter(|h| h != slot).map(Into::into).collect();
             if !pin { names.push(slot.into()); }
+            // One button always stays.
+            if names.len() >= ui.get_ribbon_all().row_count() { return; }
             names.join(",")
         };
         set_ribbon_hidden(&ui, &hidden);
@@ -11326,9 +11447,8 @@ pub fn install_ribbon_menus(ui: &Desktop) {
             }
             "Forward" => strings(&["Forward", "Forward as attachment"]),
             // The menu of the right button on a ribbon button, and Customize.
-            "Ribbon button" if ui.get_ribbon_target() == "Compose" => strings(&["Customize ribbon"]),
             "Ribbon button" => strings(&["Unpin from ribbon", "Customize ribbon"]),
-            "Customize ribbon" => model(ui.get_ribbon_all().iter().skip(1).chain(["Reset ribbon".into()]).collect()),
+            "Customize ribbon" => model(ui.get_ribbon_all().iter().chain(["Reset ribbon".into()]).collect()),
             "Rules" => {
                 let picked = ui.get_tools().row_count() > 0 && ui.get_tools().row_data(0).as_deref() != Some("Compose");
                 let mut items = vec![];
@@ -11356,12 +11476,12 @@ fn ribbon_slot(name: &str) -> &str {
     }
 }
 /// Shows the ribbon without the commands in `hidden`, a comma-separated list
-/// of slots. Names this version does not know are dropped, and New mail, the
-/// ribbon's anchor, always stays.
+/// of slots. Names this version does not know are dropped. New mail can go
+/// too: Ctrl+N still writes one, and More lists it first.
 pub(crate) fn set_ribbon_hidden(ui: &Desktop, hidden: &str) {
     let slots = ui.get_ribbon_all();
     let names = hidden.split(',')
-        .filter(|h| *h != "Compose" && slots.iter().any(|name| ribbon_slot(&name) == *h))
+        .filter(|h| slots.iter().any(|name| ribbon_slot(&name) == *h))
         .map(Into::into).collect();
     ui.set_ribbon_hidden(model(names));
 }
@@ -11887,10 +12007,14 @@ struct ListTarget {
     messages: Vec<String>,
     unread: bool,
     flagged: bool,
+    /// Several rows picked with Ctrl or Shift: every message of them.
+    selection: bool,
 }
 impl ListTarget {
     fn job(&self, folder: &str, change: Value) -> Value {
-        if self.conversation.is_empty() {
+        if self.selection {
+            json!({"op":"selection","body":{"folder":folder,"messages":self.messages,"action":change}})
+        } else if self.conversation.is_empty() {
             json!({"op":"mail","id":self.messages[0],"body":change})
         } else {
             json!({"op":"conversation","body":{"folder":folder,"conversation":self.conversation,"messages":self.messages,"action":change}})
@@ -11922,6 +12046,7 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
             messages: row.members.clone(),
             unread: row.unread,
             flagged: row.flagged || (shown_flag && row.members.iter().any(|m| m == shown_id)),
+            selection: false,
         });
     }
     let current = row.id == shown_id && shown.is_object();
@@ -11930,6 +12055,7 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
         messages: vec![row.id.clone()],
         unread: if current { shown["isRead"] != true } else { row.unread },
         flagged: if current { shown_flag } else { row.flagged },
+        selection: false,
     })
 }
 /// Builds the print job for the current Mail or Drafts selection:
@@ -13155,6 +13281,7 @@ mod view_tests {
     mod rules_copy;
     mod rules_link;
     mod rules_stale;
+    mod selection;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};
@@ -28255,13 +28382,22 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(ui.get_overflow_count(), 1);
         ui.invoke_activate_menu_item("Archive".into());
         assert_eq!(ran.borrow().len(), 2);
-        // New mail stays; its menu only opens Customize.
+        // New mail can be unpinned as well; More then lists it first.
         update_timers_and_animations();
-        assert_eq!(right("New mail (Ctrl+N)"), ["Customize ribbon"]);
+        assert_eq!(right("New mail (Ctrl+N)"), ["Unpin from ribbon", "Customize ribbon"]);
+        ui.invoke_activate_menu_item("Unpin from ribbon".into());
+        assert!(!ribbon_names(ui).contains(&"Compose".to_owned()));
+        assert_eq!(ribbon_hidden(ui), "Archive,Compose");
+        ui.invoke_open_menu("More".into(), 0.);
+        assert_eq!(ui.get_flyout().iter().take(2).map(|s| s.to_string()).collect::<Vec<_>>(), ["Compose", "Archive"]);
+        ui.set_flyout(ModelRc::default());
+        ui.invoke_ribbon_pin("Compose".into(), true);
+        update_timers_and_animations();
+        assert_eq!(right("New mail (Ctrl+N)"), ["Unpin from ribbon", "Customize ribbon"]);
         ui.invoke_activate_menu_item("Customize ribbon".into());
         let list: Vec<_> = ui.get_flyout().iter().map(|s| s.to_string()).collect();
-        assert_eq!(list[..17], OUTLOOK_HOME[1..]);
-        assert_eq!(list[17..], ["Reset ribbon"]);
+        assert_eq!(list[..18], OUTLOOK_HOME[..]);
+        assert_eq!(list[18..], ["Reset ribbon"]);
         // The list stays open while buttons are pinned and unpinned, and a
         // toggle is one button whatever it reads.
         ui.invoke_activate_menu_item("Archive".into());
@@ -28273,9 +28409,15 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         ui.invoke_activate_menu_item("Reset ribbon".into());
         assert_eq!(ribbon_names(ui).len(), OUTLOOK_HOME.len());
         assert_eq!(ribbon_hidden(ui), "");
-        // A saved list: unknown names and New mail are dropped.
+        // A saved list: unknown names are dropped, New mail is kept.
         set_ribbon_hidden(ui, "Compose,Print,Gone");
-        assert_eq!(ribbon_hidden(ui), "Print");
+        assert_eq!(ribbon_hidden(ui), "Compose,Print");
+        // One button always stays.
+        set_ribbon_hidden(ui, "");
+        for name in OUTLOOK_HOME {
+            ui.invoke_ribbon_pin(name.into(), false);
+        }
+        assert_eq!(ribbon_names(ui).len(), 1);
         ui.hide().unwrap();
     }
 

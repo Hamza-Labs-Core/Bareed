@@ -2487,6 +2487,10 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
                 .filter(|f| !delim.is_empty() && f.2.starts_with(&format!("{id}{delim}")))
                 .map(|f| f.2.clone())
                 .collect();
+            // Undo takes a new folder away only while nothing is in it.
+            if data["ifEmpty"] == true && (!under.is_empty() || c.select(&id, true)?.exists != Some(0)) {
+                return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+            }
             // The deepest first: a server may refuse a folder with children.
             under.sort_by_key(|n| std::cmp::Reverse(n.len()));
             for name in under {
