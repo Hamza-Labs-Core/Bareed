@@ -67,8 +67,43 @@ pub(super) struct State {
     /// new load, Refresh or reconnect starts a new one; a reply to a list of
     /// an older generation changes nothing.
     list_gen: HashMap<String, u64>,
+    /// Added to the clock that dates rules lists, so tests can age a list
+    /// without waiting.
+    clock_offset: std::time::Duration,
 }
-/// How long a fetched server rules list is shown without fetching it again.
+/// What `State::take_lists` keeps: the lists, their generations and the
+/// test clock.
+pub(super) type KeptLists = (
+    HashMap<String, (std::time::Instant, Value)>,
+    HashMap<String, u64>,
+    std::time::Duration,
+);
+impl State {
+    /// The server rules lists, to keep across leaving Rules. An account
+    /// whose server state is in doubt (a change still running, rules
+    /// unconfirmed, filtering maybe off) loses its list: Rules loads it
+    /// again rather than show what may be wrong.
+    pub(super) fn take_lists(&mut self) -> KeptLists {
+        let mut cache = std::mem::take(&mut self.cache);
+        cache.retain(|id, _| {
+            !self.in_flight_op.contains_key(id)
+                && !self.filtering_off_warning.contains_key(id)
+                && !self.unconfirmed_rules.iter().any(|(acc, _)| acc == id)
+        });
+        (
+            cache,
+            std::mem::take(&mut self.list_gen),
+            self.clock_offset,
+        )
+    }
+    pub(super) fn restore_lists(&mut self, (cache, list_gen, clock_offset): KeptLists) {
+        self.cache = cache;
+        self.list_gen = list_gen;
+        self.clock_offset = clock_offset;
+    }
+}
+/// How long a fetched server rules list counts as fresh. Past that, Rules
+/// still shows it and searches it, and loads it again in the background.
 const RULES_FRESH_SECS: u64 = 300;
 fn tr(_ui: &Desktop, key: &str) -> String {
     crate::i18n::tr_str(key)
@@ -219,10 +254,12 @@ impl Workspace {
         supported(self.current())
     }
     pub(super) fn rule_sections(&mut self, rows: &mut Vec<Entry>, ui: &Desktop) {
-        self.server.cache.retain(|id, (at, _)| {
-            at.elapsed().as_secs() < RULES_FRESH_SECS && self.accounts.iter().any(|a| &a.id == id)
-        });
+        // A list is kept however old it is: a stale one shows (and is
+        // searched) while a newer one loads. Only a removed account's goes.
         let accounts = &self.accounts;
+        self.server
+            .cache
+            .retain(|id, _| accounts.iter().any(|a| &a.id == id));
         // Search rules finds server rules too, by name, state or what they do.
         let query = crate::search::normalize(ui.get_search().as_str());
         self.server
@@ -274,6 +311,10 @@ impl Workspace {
                     .iter()
                     .any(|r| r["account"] == a.id.as_str());
             let failed = self.server.last_errors.get(&a.id);
+            // A list already shown stays while a newer one loads: its rows
+            // keep their place, and the count says it's updating.
+            let updating = loading && data["rules"].is_array();
+            let loading = loading && !updating;
             let no_toggle = data["capabilities"]["toggle"] == false;
             let single_active = data["capabilities"]["singleActive"] == true;
             let active_name = data["rules"]
@@ -434,7 +475,12 @@ impl Workspace {
                 })
             }
             if let Some(all) = data["rules"].as_array() {
-                rows[head].meta = rule_count(rows[head].count, all.len(), !query.is_empty());
+                let count = rule_count(rows[head].count, all.len(), !query.is_empty());
+                rows[head].meta = if updating {
+                    crate::i18n::tr_fmt("{} · Updating…", &[&count])
+                } else {
+                    count
+                };
             }
         }
     }
@@ -630,11 +676,27 @@ impl Workspace {
         sync_tools(ui, &tools);
         Ok(())
     }
+    /// The time rules lists are dated by.
+    fn rules_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.server.clock_offset
+    }
+    /// Keeps `data` as `account`'s latest rules list, dated now.
+    fn cache_rules(&mut self, account: &str, data: Value) {
+        let now = self.rules_now();
+        self.server.cache.insert(account.into(), (now, data));
+    }
+    /// A list younger than `RULES_FRESH_SECS`: no need to load it again.
+    /// An older one is still shown; its age only decides when to reload.
     fn rule_cache_fresh(&self, account: &str) -> bool {
-        self.server
-            .cache
-            .get(account)
-            .is_some_and(|(at, _)| at.elapsed().as_secs() < RULES_FRESH_SECS)
+        let now = self.rules_now();
+        self.server.cache.get(account).is_some_and(|(at, _)| {
+            now.saturating_duration_since(*at).as_secs() < RULES_FRESH_SECS
+        })
+    }
+    /// Moves the rules clock on by `by`, as if that much time had passed.
+    #[cfg(test)]
+    pub(super) fn advance_rules_clock(&mut self, by: std::time::Duration) {
+        self.server.clock_offset += by;
     }
     /// Queues a background list of `account`'s server rules for the app to
     /// send, unless one is already queued or running, or (without `force`)
@@ -686,8 +748,10 @@ impl Workspace {
     fn stale_list(&self, account: &str, list_gen: Option<u64>) -> bool {
         list_gen.is_some_and(|g| g < self.current_list_gen(account))
     }
-    /// Entering Rules loads every supported account whose rules aren't
-    /// fresh. An account whose last load failed waits for Refresh or Reconnect.
+    /// Entering Rules or searching rules loads, in the background, every
+    /// supported account whose rules are missing or stale, so a search
+    /// covers every account. An account whose last load failed waits for
+    /// Refresh or Reconnect.
     pub(super) fn queue_rule_auto_loads(&mut self) {
         let ids: Vec<String> = self
             .accounts
@@ -1247,11 +1311,14 @@ impl Workspace {
     pub(super) fn expire_server_cache(&mut self, account: &str, remove: bool) {
         if remove {
             self.server.cache.remove(account);
-        } else if let Some((at, _)) = self.server.cache.get_mut(account) {
-            if let Some(old) = at.checked_sub(std::time::Duration::from_secs(305)) {
-                *at = old;
-            } else {
-                self.server.cache.remove(account);
+        } else if self.server.cache.contains_key(account) {
+            // Ages this account's list past fresh; the others keep their age.
+            let by = std::time::Duration::from_secs(RULES_FRESH_SECS + 5);
+            self.advance_rules_clock(by);
+            for (id, (at, _)) in self.server.cache.iter_mut() {
+                if id != account {
+                    *at += by;
+                }
             }
         }
     }
@@ -1681,9 +1748,7 @@ impl Workspace {
             if listed && same_context {
                 self.row_id = format!("{}/{created}", header(account));
             }
-            self.server
-                .cache
-                .insert(account.into(), (std::time::Instant::now(), data));
+            self.cache_rules(account, data);
             self.repair_deleted_rule_selection(account);
         }
         if self
@@ -2508,9 +2573,7 @@ impl Workspace {
                     .find(|r| enabled(r) && rid(r) != deact_id)
                     .map(label);
                 let orig_still_active = orig.as_ref().is_some_and(enabled);
-                self.server
-                    .cache
-                    .insert(account.into(), (std::time::Instant::now(), data));
+                self.cache_rules(account, data);
                 if orig_still_active {
                     self.server.filtering_off_warning.remove(account);
                     editor::ReenableState::StillActive {
@@ -2577,9 +2640,7 @@ impl Workspace {
         let was_created = data["created"] == true || created_id.is_some();
         if is_bg || !same_context {
             if data["rules"].is_array() {
-                self.server
-                    .cache
-                    .insert(account.into(), (std::time::Instant::now(), data));
+                self.cache_rules(account, data);
                 if self.reconcile_pending_create(account, op_ref, ui) {
                     return None;
                 }
@@ -2591,9 +2652,7 @@ impl Workspace {
                     }
                 }
             } else if data["unsupported"] == true {
-                self.server
-                    .cache
-                    .insert(account.into(), (std::time::Instant::now(), data));
+                self.cache_rules(account, data);
                 if self.section == "Rules" && ui.get_form().is_empty() {
                     let _ = self.refresh(ui);
                 }
@@ -2608,9 +2667,7 @@ impl Workspace {
         }
         let conflict = data["conflict"] == true;
         if conflict && self.show_rule_conflict(account, &data, ui) {
-            self.server
-                .cache
-                .insert(account.into(), (std::time::Instant::now(), data));
+            self.cache_rules(account, data);
             return None;
         }
         if conflict {
@@ -2624,9 +2681,7 @@ impl Workspace {
                         .find(|r| enabled(r) && rid(r) != target_id)
                         .map(label)
                 });
-                self.server
-                    .cache
-                    .insert(account.into(), (std::time::Instant::now(), data));
+                self.cache_rules(account, data);
                 let _ = self.refresh(ui);
                 if let (Some(target), Some(other)) = (target, other_active) {
                     if !enabled(&target)
@@ -2670,9 +2725,7 @@ impl Workspace {
                     if pending_editor.is_some() {
                         // Server confirmed create, but the immediate reload list was stale and omitted
                         // the new rule: keep Save locked in confirmed pending-appearance state.
-                        self.server
-                            .cache
-                            .insert(account.into(), (std::time::Instant::now(), data));
+                        self.cache_rules(account, data);
                         self.enter_confirmed_create_pending_appearance(created_id, ui);
                         return None;
                     }
@@ -2692,9 +2745,7 @@ impl Workspace {
                 }
             }
         }
-        self.server
-            .cache
-            .insert(account.into(), (std::time::Instant::now(), data));
+        self.cache_rules(account, data);
         if let Some(new_id) = created_in_list {
             self.row_id = format!("{}/{new_id}", header(account));
         }

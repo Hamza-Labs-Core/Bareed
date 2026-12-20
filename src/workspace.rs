@@ -3157,9 +3157,14 @@ impl Workspace {
         // the session.
         let collapsed = std::mem::take(&mut self.server.collapsed);
         let page_size = self.server.view.page_size;
+        // The server rules lists last loaded stay too, with their list
+        // generations: Rules shows (and searches) them at once when it is
+        // opened again, and reloads only the missing or stale ones.
+        let lists = self.server.take_lists();
         self.server = Default::default();
         self.server.collapsed = collapsed;
         self.server.view.page_size = page_size;
+        self.server.restore_lists(lists);
         self.section = section.into();
         self.clear_list_view(ui);
         ui.set_search("".into());
@@ -3468,6 +3473,11 @@ impl Workspace {
         self.cursors.clear();
         if self.section == "Calendar" {
             self.invalidate_calendar_range(ui);
+        }
+        if self.section == "Rules" && !ui.get_search().trim().is_empty() {
+            // Rules search covers every account's server rules: load the
+            // lists that are missing or stale (the app sends what's queued).
+            self.queue_rule_auto_loads();
         }
         self.refresh(ui)
     }
@@ -12508,6 +12518,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod kit_shots;
     mod rules_copy;
+    mod rules_stale;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};

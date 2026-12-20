@@ -5238,6 +5238,9 @@ msgstr "سجّل الدخول إلى هذا الحساب مجددًا"
 msgid "Loading…"
 msgstr "جارٍ التحميل…"
 
+msgid "{} · Updating…"
+msgstr "{} · جارٍ التحديث…"
+
 msgid "Loading server rules…"
 msgstr "جارٍ تحميل قواعد الخادم…"
 
