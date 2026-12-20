@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -538,6 +538,151 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
     }
 }
 
+/// Like Office, a running Bareed keeps checking: every 4 hours, give or take
+/// up to 15 minutes so clients spread their requests to the feed.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+const RECHECK_JITTER: Duration = Duration::from_secs(15 * 60);
+/// No background check starts within 30 minutes of the last check.
+const RECHECK_FLOOR: Duration = Duration::from_secs(30 * 60);
+
+/// What the UI says about the updater when a background check is due.
+#[derive(Clone, Copy, Debug, Default)]
+struct Gate {
+    installed: bool,
+    staged: bool,
+    busy: bool,
+    blocked: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Skip {
+    NotInstalled,
+    Staged,
+    Busy,
+    Blocked,
+    TooSoon,
+}
+
+/// Decides whether a background check may start. The clock is passed in.
+#[derive(Default)]
+struct Recheck {
+    last: Option<Instant>,
+}
+
+impl Recheck {
+    fn background(&mut self, now: Instant, gate: Gate) -> std::result::Result<(), Skip> {
+        if !gate.installed {
+            return Err(Skip::NotInstalled);
+        }
+        if gate.staged {
+            return Err(Skip::Staged);
+        }
+        if gate.busy {
+            return Err(Skip::Busy);
+        }
+        if gate.blocked {
+            return Err(Skip::Blocked);
+        }
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < RECHECK_FLOOR)
+        {
+            return Err(Skip::TooSoon);
+        }
+        self.last = Some(now);
+        Ok(())
+    }
+
+    fn manual(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+}
+
+/// The wait before the next background check, from a random `sample`.
+fn recheck_delay(sample: u64) -> Duration {
+    let span = RECHECK_JITTER.as_secs() * 2 + 1;
+    RECHECK_INTERVAL - RECHECK_JITTER + Duration::from_secs(sample % span)
+}
+
+/// The status after a check. A failed background check keeps what was shown,
+/// so only "Check for updates" reports a failure.
+fn outcome(
+    manual: bool,
+    previous: StatusState,
+    result: std::result::Result<Option<String>, String>,
+) -> StatusState {
+    match result {
+        Err(e) if manual => StatusState::Failed(e),
+        Err(_) => previous,
+        Ok(Some(version)) => StatusState::Available(version),
+        Ok(None) => StatusState::Latest,
+    }
+}
+
+thread_local! {
+    static RECHECK: RefCell<Recheck> = RefCell::new(Recheck::default());
+}
+
+fn check(ui: &Desktop, cache: PathBuf, manual: bool) {
+    let previous = LAST_STATUS.with(|s| s.borrow().clone());
+    ui.set_update_busy(true);
+    if manual {
+        RECHECK.with(|r| r.borrow_mut().manual(Instant::now()));
+        ui.set_available("".into());
+        set_status_state(ui, StatusState::Checking);
+    }
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        clean(&cache);
+        let result = (|| -> Result<Option<Ready>> {
+            let Some(release) = check_from(CURRENT, &cache)? else {
+                return Ok(None);
+            };
+            let _ =
+                weak.upgrade_in_event_loop(|ui| set_status_state(&ui, StatusState::Downloading));
+            download(release, cache).map(Some)
+        })()
+        .map_err(|e| e.to_string());
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_update_busy(false);
+            let result = result.map(|ready| {
+                ready.map(|ready| {
+                    let version = ready.version.clone();
+                    STAGED.with(|s| *s.borrow_mut() = Some(ready));
+                    ui.set_available(version.clone().into());
+                    version
+                })
+            });
+            set_status_state(&ui, outcome(manual, previous, result));
+        });
+    });
+}
+
+/// Starts a background check unless one would be pointless or too soon.
+fn background_check(ui: &Desktop, cache: &std::path::Path) {
+    let gate = Gate {
+        installed: ui.get_updates_enabled(),
+        staged: STAGED.with(|s| s.borrow().is_some()),
+        busy: ui.get_update_busy(),
+        blocked: ui.get_update_blocked(),
+    };
+    if RECHECK.with(|r| r.borrow_mut().background(Instant::now(), gate)).is_ok() {
+        check(ui, cache.to_owned(), false);
+    }
+}
+
+fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
+    let mut sample = [0u8; 8];
+    let _ = getrandom::fill(&mut sample);
+    let delay = recheck_delay(u64::from_le_bytes(sample));
+    slint::Timer::single_shot(delay, move || {
+        let Some(ui) = weak.upgrade() else { return };
+        background_check(&ui, &cache);
+        schedule_recheck(weak, cache);
+    });
+}
+
 pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
     ui.set_release_version(CURRENT.into());
     ui.set_updates_enabled(installed);
@@ -546,6 +691,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
     }
     let cache = profile.join("updates");
     let weak = ui.as_weak();
+    let manual_cache = cache.clone();
     ui.on_update(move |install| {
         let Some(ui) = weak.upgrade() else { return };
         if ui.get_update_busy() {
@@ -567,40 +713,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
             );
             return;
         }
-        ui.set_update_busy(true);
-        ui.set_available("".into());
-        set_status_state(&ui, StatusState::Checking);
-        let weak = weak.clone();
-        let cache = cache.clone();
-        std::thread::spawn(move || {
-            #[cfg(windows)]
-            if installed {
-                clean(&cache);
-            }
-            let result = (|| -> Result<Option<Ready>> {
-                let Some(release) = check_from(CURRENT, &cache)? else {
-                    return Ok(None);
-                };
-                let _ = weak
-                    .upgrade_in_event_loop(|ui| set_status_state(&ui, StatusState::Downloading));
-                download(release, cache).map(Some)
-            })()
-            .map_err(|e| e.to_string());
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_update_busy(false);
-                let state = match result {
-                    Err(e) => StatusState::Failed(e),
-                    Ok(Some(ready)) => {
-                        let version = ready.version.clone();
-                        STAGED.with(|s| *s.borrow_mut() = Some(ready));
-                        ui.set_available(version.clone().into());
-                        StatusState::Available(version)
-                    }
-                    Ok(None) => StatusState::Latest,
-                };
-                set_status_state(&ui, state);
-            });
-        });
+        check(&ui, manual_cache.clone(), true);
     });
     if failed {
         ui.set_update_blocked(true);
@@ -613,14 +726,16 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
                 .map(StatusState::Failed)
                 .unwrap_or(StatusState::RelaunchFailed),
         );
-    } else if installed {
+    } else {
         let weak = ui.as_weak();
+        let cache = cache.clone();
         slint::Timer::single_shot(Duration::from_secs(5), move || {
-            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_available().is_empty()) {
-                ui.invoke_update(false)
+            if let Some(ui) = weak.upgrade() {
+                background_check(&ui, &cache);
             }
         });
     }
+    schedule_recheck(ui.as_weak(), cache);
 }
 
 #[cfg(windows)]
@@ -648,6 +763,70 @@ fn clean(cache: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ready() -> Gate {
+        Gate { installed: true, ..Gate::default() }
+    }
+
+    #[test]
+    fn recheck_waits_four_hours_give_or_take_fifteen_minutes() {
+        let low = Duration::from_secs(4 * 3600 - 15 * 60);
+        let high = Duration::from_secs(4 * 3600 + 15 * 60);
+        assert_eq!(recheck_delay(0), low);
+        assert_eq!(recheck_delay(30 * 60), high);
+        assert_eq!(recheck_delay(15 * 60), RECHECK_INTERVAL);
+        for sample in [1, 7, 899, 1801, 12_345, u64::MAX / 3, u64::MAX] {
+            let delay = recheck_delay(sample);
+            assert!((low..=high).contains(&delay), "{sample}: {delay:?}");
+        }
+    }
+
+    #[test]
+    fn background_checks_keep_thirty_minutes_apart() {
+        let start = Instant::now();
+        let mut recheck = Recheck::default();
+        assert_eq!(recheck.background(start, ready()), Ok(()));
+        let soon = start + RECHECK_FLOOR - Duration::from_secs(1);
+        assert_eq!(recheck.background(soon, ready()), Err(Skip::TooSoon));
+        assert_eq!(recheck.background(start + RECHECK_FLOOR, ready()), Ok(()));
+        // A manual check also counts as the last check.
+        let manual = start + Duration::from_secs(3 * 3600);
+        recheck.manual(manual);
+        let woke = manual + Duration::from_secs(60);
+        assert_eq!(recheck.background(woke, ready()), Err(Skip::TooSoon));
+        assert_eq!(recheck.background(manual + RECHECK_FLOOR, ready()), Ok(()));
+    }
+
+    #[test]
+    fn background_checks_skip_when_pointless() {
+        let now = Instant::now();
+        let cases = [
+            (Gate { installed: false, ..ready() }, Skip::NotInstalled),
+            (Gate { staged: true, ..ready() }, Skip::Staged),
+            (Gate { busy: true, ..ready() }, Skip::Busy),
+            (Gate { blocked: true, ..ready() }, Skip::Blocked),
+        ];
+        for (gate, skip) in cases {
+            let mut recheck = Recheck::default();
+            assert_eq!(recheck.background(now, gate), Err(skip));
+            // A skipped check does not start the 30-minute floor.
+            assert_eq!(recheck.background(now, ready()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn failed_background_check_keeps_the_last_good_state() {
+        let available = StatusState::Available("9.9.9".into());
+        for previous in [available.clone(), StatusState::Latest, StatusState::Idle] {
+            assert_eq!(outcome(false, previous.clone(), Err("offline".into())), previous);
+        }
+        assert_eq!(
+            outcome(true, StatusState::Latest, Err("offline".into())),
+            StatusState::Failed("offline".into())
+        );
+        assert_eq!(outcome(false, StatusState::Latest, Ok(Some("9.9.9".into()))), available);
+        assert_eq!(outcome(false, StatusState::Idle, Ok(None)), StatusState::Latest);
+    }
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
     static RESTART_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
