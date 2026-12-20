@@ -16137,3 +16137,203 @@ fn verified_bimi_people_slot_serves_stale_logo_and_never_leaks_to_unsigned_mail(
         assert!(loader.get_cached_for_policy("a1", "Acme News", "news@acme.test", &card).is_none());
     }
 }
+
+/// Turning sender logos ON while a lookup (started while they were off) is still running:
+/// the fresh request is not deduplicated behind it, the logo appears without waiting for
+/// any cache to age, and the old "no logo" answer neither caches nor replaces it.
+#[test]
+fn verified_bimi_avatar_turning_logos_on_with_lookup_in_flight_shows_logo() {
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (calls_ref, release_ref, entered_ref) = (calls.clone(), release.clone(), entered.clone());
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| {
+        if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+            // First lookup: logos are off; it answers "no logo" only after the toggle.
+            {
+                let (m, cv) = &*entered_ref;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*release_ref;
+            let mut go = m.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+            return None;
+        }
+        Some(logo.clone())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store
+        .save_config("plain-on", &json!({"id":"plain-on","provider":"imap","email":"me@x.test"}))
+        .unwrap();
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+    let req = AvatarRequest {
+        account: "plain-on".into(),
+        name: "Acme".into(),
+        address: "news@acme.test".into(),
+        policy: AvatarPolicy::trusted_surface(),
+    };
+    loader.set_visible("plain-on", std::slice::from_ref(&req));
+    {
+        let (m, cv) = &*entered;
+        let mut inside = m.lock().unwrap();
+        while !*inside {
+            inside = cv.wait_timeout(inside, Duration::from_secs(5)).unwrap().0;
+        }
+    }
+    // "Show sender logos" turned on: caches dropped, visible slots requested again.
+    loader.drop_brand_logos();
+    loader.set_visible("plain-on", std::slice::from_ref(&req));
+    let dl = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < dl && !delivered.lock().unwrap().contains(&AvatarSource::BrandLogo) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[AvatarSource::BrandLogo],
+        "the fresh request must run beside the old one and show the logo, and the old answer must not replace it"
+    );
+    assert_eq!(
+        loader.get_cached("plain-on", "Acme", "news@acme.test").map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "no aging needed: the logo is cached right away"
+    );
+}
+
+/// A same-tenant Outlook sender still awaiting directory consent gets a non-cacheable skip;
+/// the brand logo is still kept in memory for its re-check time, so a revoked logo is
+/// replaced once instead of lingering.
+#[test]
+fn verified_bimi_avatar_consent_held_sender_logo_is_replaced_once_when_gone() {
+    let server = MockServer::start(move |_, _, _| BinaryReply::not_found());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "consent-held";
+    let mut cfg = r3_work_outlook_cfg(acct, &server.url);
+    cfg["directoryConsentMissing"] = json!(true);
+    store.save_config(acct, &cfg).unwrap();
+    let logo = decode_photo(&solid_png(64, 64, [245, 200, 30])).unwrap();
+    let present = Arc::new(AtomicBool::new(true));
+    let present_ref = present.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| present_ref.load(Ordering::SeqCst).then(|| logo.clone()));
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+    let req = AvatarRequest {
+        account: acct.into(),
+        name: "Colleague".into(),
+        address: "sender@example.test".into(),
+        policy: AvatarPolicy {
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship: AuthorshipVerdict::Signed,
+        },
+    };
+    loader.set_visible(acct, std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(delivered.lock().unwrap().as_slice(), &[AvatarSource::BrandLogo]);
+    assert_eq!(
+        loader.get_cached(acct, "Colleague", "sender@example.test").map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "a brand logo from a non-cacheable skip is still kept for its re-check time"
+    );
+    assert_eq!(server.count(), 0, "consent-held lookups make no remote call");
+
+    present.store(false, Ordering::SeqCst);
+    loader.age_mem_for_test(BRAND_LOGO_TTL_SECS + 5);
+    loader.set_visible(acct, std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[AvatarSource::BrandLogo, AvatarSource::Initials],
+        "the gone logo is replaced once"
+    );
+}
+
+/// A network failure during a re-check keeps the logo on screen and delivers nothing new.
+#[test]
+fn verified_bimi_avatar_network_failure_keeps_logo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "carddav-dead";
+    // A CardDAV server that refuses connections.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/dav/", dead.local_addr().unwrap());
+    drop(dead);
+    store
+        .save_config(
+            acct,
+            &json!({"id": acct, "provider": "imap", "email": "me@x.test", "carddavUrl": dead_url}),
+        )
+        .unwrap();
+    let addr = "news@acme.test";
+    let now = chrono::Utc::now().timestamp();
+    // A fresh "no contact photo" answer on disk: the first lookup needs no network.
+    let rev = store.avatar_purge_rev(acct).unwrap();
+    assert!(store
+        .put_cached_avatar_if_rev(acct, addr, &AvatarCacheEntry::no_photo(now, false), rev)
+        .unwrap());
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        Some(logo.clone())
+    });
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store.clone(), true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+    let req = AvatarRequest {
+        account: acct.into(),
+        name: "Acme".into(),
+        address: addr.into(),
+        policy: AvatarPolicy::trusted_surface(),
+    };
+    loader.set_visible(acct, std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(delivered.lock().unwrap().as_slice(), &[AvatarSource::BrandLogo]);
+
+    // The "no contact photo" answer has expired, so the re-check asks the dead server.
+    let rev = store.avatar_purge_rev(acct).unwrap();
+    assert!(store
+        .put_cached_avatar_if_rev(
+            acct,
+            addr,
+            &AvatarCacheEntry::no_photo(now - CACHE_TTL_SECS - 60, false),
+            rev
+        )
+        .unwrap());
+    loader.age_mem_for_test(BRAND_LOGO_TTL_SECS + 5);
+    loader.set_visible(acct, std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(10)));
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[AvatarSource::BrandLogo],
+        "a failed re-check delivers nothing new"
+    );
+    assert_eq!(
+        loader.get_cached(acct, "Acme", addr).map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "the logo stays on screen through a network failure"
+    );
+}

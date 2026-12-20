@@ -11950,6 +11950,101 @@ mod tests {
         assert_eq!(worker.verified_domain_logo_png("news@acme.example"), None);
     }
 
+    /// A remembered "no verified logo" answer is forgotten as soon as a worker stores a new
+    /// result for that domain.
+    #[test]
+    fn verified_domain_logo_miss_is_cleared_when_worker_stores_a_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store.publish_show_sender_logos(true);
+        let ca = TestCaFixture::new("MissClearMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-miss";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-ok",
+                serde_json::json!({
+                    "id": "m-ok", "folder": "INBOX", "subject": "Hello",
+                    "from": { "emailAddress": { "name": "Acme", "address": "hi@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!("v=BIMI1; l=https://cdn.acme.example/l.svg; a={}", server.url("/vmc.pem")),
+            86400,
+        );
+        let worker = Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            server,
+            anchors,
+            Arc::new(|_, _| {}),
+        );
+        worker.set_enabled(true);
+        let key = "acme.example|default|org".to_owned();
+
+        assert_eq!(worker.verified_domain_logo_png("hi@acme.example"), None);
+        assert!(
+            worker.domain_logo_misses.lock().unwrap().get(&key).is_some(),
+            "the miss is remembered"
+        );
+
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-ok".into(),
+            folder: "INBOX".into(),
+            folder_name: String::new(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "hi@acme.example".into(),
+        }]);
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < dl && worker.domain_cache.lock().unwrap().get(&key).is_none() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            worker.domain_cache.lock().unwrap().get(&key).is_some(),
+            "the worker stored a result for the domain"
+        );
+        assert!(
+            worker.domain_logo_misses.lock().unwrap().get(&key).is_none(),
+            "storing a result must forget the remembered miss"
+        );
+    }
+
     #[test]
     fn tdd_r4_14_verified_logo_for_contract() {
         let tmp = tempfile::tempdir().unwrap();

@@ -1288,9 +1288,10 @@ struct LoaderState {
     brand_epoch: u64,
     mem_cache: HashMap<(String, String), MemEntry>,
     mem_order: VecDeque<(String, String)>,
-    /// Active workers keyed by `(account, address, job_gen, purge_ver, policy_rev)` so
-    /// disabling/re-enabling, purging an account, or changing policy never drops fresh fetches.
-    in_flight: HashSet<(String, String, u64, u64, u64)>,
+    /// Active workers keyed by `(account, address, job_gen, purge_ver, policy_rev, brand_epoch)`
+    /// so disabling/re-enabling, purging an account, changing policy, or toggling sender logos
+    /// never drops fresh fetches behind a superseded one.
+    in_flight: HashSet<(String, String, u64, u64, u64, u64)>,
     pending: VecDeque<PendingJob>,
     pending_set: HashSet<(String, String)>,
     purged_accounts: HashMap<String, u64>,
@@ -1525,19 +1526,20 @@ impl AvatarLoader {
                                         continue;
                                     }
                                     let pv = st.purged_accounts.get(&job.account).copied().unwrap_or(0);
+                                    let brand_epoch = st.brand_epoch;
                                     let flight_key = (
                                         job.account.clone(),
                                         job.address.clone(),
                                         job.gen,
                                         pv,
                                         job.policy_rev,
+                                        brand_epoch,
                                     );
                                     if !st.in_flight.insert(flight_key) {
                                         continue;
                                     }
                                     let atom = st.purge_atom(&job.account);
                                     st.active_workers += 1;
-                                    let brand_epoch = st.brand_epoch;
                                     break (job, pv, atom, pol_atom, brand_epoch);
                                 }
                             }
@@ -1581,6 +1583,7 @@ impl AvatarLoader {
                             job_gen,
                             purge_ver,
                             job_pol_rev,
+                            job_brand_epoch,
                         ));
                         let cur_pv = st.purged_accounts.get(&job.account).copied().unwrap_or(0);
                         let cur_pol_rev = st
@@ -1593,13 +1596,11 @@ impl AvatarLoader {
                             && st.gen == job_gen
                             && cur_pv == purge_ver
                             && cur_pol_rev == job_pol_rev;
-                        // A brand logo looked up before "Show sender logos" changed is dropped.
-                        let stale_brand = st.brand_epoch != job_brand_epoch
-                            && matches!(
-                                &outcome,
-                                FetchOutcome::Photo { avatar, .. } | FetchOutcome::Skipped { avatar, .. }
-                                    if avatar.source == AvatarSource::BrandLogo
-                            );
+                        // Any answer looked up before "Show sender logos" changed is dropped (neither
+                        // cached nor shown): a logo found while turning them off, or a "no logo"
+                        // found while turning them on. The request made after the toggle runs
+                        // alongside it (the in-flight key carries the epoch) and decides.
+                        let stale_epoch = st.brand_epoch != job_brand_epoch;
                         // The brand logo this address showed before the re-check, if any.
                         let prev_brand = st
                             .mem_cache
@@ -1612,7 +1613,7 @@ impl AvatarLoader {
                                 && prev_brand.is_some()
                                 && avatar.photo == prev_brand
                         };
-                        if still_valid && stale_brand {
+                        if still_valid && stale_epoch {
                             None
                         } else if still_valid {
                             match outcome {
@@ -1673,7 +1674,10 @@ impl AvatarLoader {
                                 FetchOutcome::Skipped { avatar, cacheable } => {
                                     if avatar.photo.is_some() {
                                         let same = unchanged(&avatar);
-                                        if cacheable {
+                                        // Brand logos are cached (for their short re-check time) even
+                                        // when the skip itself is not cacheable, e.g. a same-tenant
+                                        // sender awaiting directory consent, so replace-once applies.
+                                        if cacheable || avatar.source == AvatarSource::BrandLogo {
                                             st.insert_mem(
                                                 key,
                                                 MemEntry::new(
@@ -1689,9 +1693,10 @@ impl AvatarLoader {
                                         // Policy denied this address: emit initials replacement so
                                         // the UI never retains a previously displayed photo.
                                         Some((avatar, now, job_pol_rev, false))
-                                    } else if cacheable && prev_brand.is_some() {
-                                        // The re-check definitively found no logo any more (expired,
-                                        // revoked, or setting off): replace the stale logo once.
+                                    } else if prev_brand.is_some() {
+                                        // The re-check, run under an allowing policy and the current
+                                        // setting, found no logo any more (expired, revoked, or the
+                                        // sender is now picture-blocked): replace the stale logo once.
                                         st.mem_cache.remove(&key);
                                         st.mem_order.retain(|k| k != &key);
                                         Some((avatar, now, job_pol_rev, true))
@@ -2017,10 +2022,14 @@ impl AvatarLoader {
                     st.touch_mem(&key);
                     continue;
                 }
-                if st
-                    .in_flight
-                    .contains(&(account.to_owned(), norm.clone(), gen, cur_pv, policy_rev))
-                {
+                if st.in_flight.contains(&(
+                    account.to_owned(),
+                    norm.clone(),
+                    gen,
+                    cur_pv,
+                    policy_rev,
+                    st.brand_epoch,
+                )) {
                     continue;
                 }
                 if st.pending_set.contains(&key) {
