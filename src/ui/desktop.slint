@@ -2794,7 +2794,7 @@ export component Desktop inherits Window {
                                         }
                                         clicked=>{
                                             if (root.drag-ended) { root.drag-ended = false; }
-                                            else { root.kb-nav = false; root.folder-at = 1 + i; fkeys.focus(); root.select-favorite-folder(i); }
+                                            else { root.kb-nav = false; root.folder-at = 1 + i; shortcuts.focus(); root.select-favorite-folder(i); }
                                         }
                                     }
                                 }
@@ -2843,7 +2843,7 @@ export component Desktop inherits Window {
                                     }
                                     clicked=>{
                                         if (root.drag-ended) { root.drag-ended = false; }
-                                        else { root.kb-nav = false; root.folder-at = frow.at; fkeys.focus(); root.select-folder(i); }
+                                        else { root.kb-nav = false; root.folder-at = frow.at; shortcuts.focus(); root.select-folder(i); }
                                     }
                                 }
                             }

@@ -353,6 +353,16 @@ fn right_click_menu_key_and_shift_f10_open_the_folder_menu() {
         press_keys(&v, &[Key::DownArrow.into(), Key::F2.into()]);
         let next = at(&v, "Projects/2026");
         assert_eq!(*keys.borrow(), [format!("{projects} F2"), format!("{projects} Delete"), format!("{next} F2")]);
+        // A left click opens the folder and gives the keys back to the message
+        // list, so Delete there never asks to delete the folder.
+        let button = PointerEventButton::Left;
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        update_timers_and_animations();
+        press_keys(&v, &[Key::Delete.into()]);
+        press_keys(&v, &[Key::F2.into()]);
+        assert_eq!(keys.borrow().len(), 3, "{:?}", keys.borrow());
         v.ui.hide().unwrap();
     }
 }

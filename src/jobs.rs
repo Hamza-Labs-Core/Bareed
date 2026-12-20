@@ -914,7 +914,7 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
             }
             rows.push(json!({"id":base,"name":base,"role":""}));
         }
-        _ => return Err("Unknown folder operation.".into()),
+        _ => return Err(crate::i18n::tr("Unknown operation.").into()),
     }
     Ok(Value::Array(rows))
 }
