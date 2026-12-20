@@ -50,9 +50,9 @@ pub(super) struct State {
     pub(super) copied: Option<String>,
     /// The rule whose versions are listed, while their form is open.
     pub(super) versions: Option<Value>,
-    /// The copy to keep, of two copies of a server rule, while its
-    /// confirmation is open.
-    pub(super) keep_copy: Option<String>,
+    /// The copy to keep, of two copies of a server rule, and the other
+    /// copy its confirmation names, while that is open.
+    pub(super) keep_copy: Option<(String, String)>,
     /// Rule sources (Bareed rules, or an account's server rules) folded
     /// shut, by their row's ID. Kept while Bareed runs.
     pub(super) collapsed: std::collections::HashSet<String>,
