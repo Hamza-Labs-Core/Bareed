@@ -487,7 +487,8 @@ mod tests {
         for &b in data {
             push_bits(&mut bits, u32::from(b), 8);
         }
-        push_bits(&mut bits, 0, 4.min(34 * 8 - bits.len()));
+        let term = 4.min(34 * 8 - bits.len());
+        push_bits(&mut bits, 0, term);
         while bits.len() % 8 != 0 {
             bits.push(0);
         }

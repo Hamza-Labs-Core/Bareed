@@ -7371,6 +7371,7 @@ fn r5_02_late_warn_verdict_without_picture_layout_shows_banner_and_keeps_body_bl
             decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
             detail: None,
             authorship: crate::pictures::Authorship::Failed,
+            tracking_picture: false,
         },
         reconciled,
     );
@@ -8543,6 +8544,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
                 decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
                 detail: None,
                 authorship: crate::pictures::Authorship::Failed,
+                tracking_picture: false,
             },
             serde_json::Map::new(),
         );
@@ -8993,6 +8995,7 @@ fn r6_04_compose_reconciles_late_signed_and_warn_verdicts_on_source_message() {
             decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
             detail: None,
             authorship: crate::pictures::Authorship::Failed,
+            tracking_picture: false,
         },
         serde_json::Map::new(),
     );
@@ -9992,6 +9995,7 @@ fn r7_05_pending_source_address_stays_held_when_retyped_or_moved_until_verdict()
             decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
             detail: None,
             authorship: crate::pictures::Authorship::Failed,
+            tracking_picture: false,
         },
         serde_json::Map::new(),
     );

@@ -3848,6 +3848,7 @@ impl Workspace {
             calendars: month.calendars.clone(),
             mini_anchor: self.mini_anchor,
             mini_event_days,
+            held_invites: month.held_invites.clone(),
         });
         self.month = Some(month);
         self.draw_calendar(ui);

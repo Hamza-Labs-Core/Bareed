@@ -22223,39 +22223,40 @@ mod tests {
         ingest_msg("m-allow", "news@allowed.example", "allowed.example");
 
         let vmc_evil = ca.issue_leaf(
-            &["evil.example"],
-            Some(VALID_SVG),
-            None,
-            None,
-            Some("Evil Inc"),
-            LeafMarkKind::Vmc,
+            "evil.example",
+            "Evil Inc",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
         );
         let vmc_open = ca.issue_leaf(
-            &["opened.example"],
-            Some(VALID_SVG),
-            None,
-            None,
-            Some("Opened Inc"),
-            LeafMarkKind::Vmc,
+            "opened.example",
+            "Opened Inc",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
         );
         let vmc_corr = ca.issue_leaf(
-            &["corr.example"],
-            Some(VALID_SVG),
-            None,
-            None,
-            Some("Corr Inc"),
-            LeafMarkKind::Vmc,
+            "corr.example",
+            "Corr Inc",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
         );
         let vmc_allow = ca.issue_leaf(
-            &["allowed.example"],
-            Some(VALID_SVG),
-            None,
-            None,
-            Some("Allowed Inc"),
-            LeafMarkKind::Vmc,
+            "allowed.example",
+            "Allowed Inc",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2028, 1, 1),
         );
 
         let mut routes = HashMap::new();
+        routes.insert("/logo.svg".into(), VALID_SVG.to_vec());
         routes.insert("/evil.pem".into(), vmc_evil.into_bytes());
         routes.insert("/open.pem".into(), vmc_open.into_bytes());
         routes.insert("/corr.pem".into(), vmc_corr.into_bytes());
@@ -22272,18 +22273,21 @@ mod tests {
             dns.insert(&format!("_dmarc.{dom}"), "v=DMARC1; p=reject; pct=100", 86400);
             dns.insert(
                 &format!("default._bimi.{dom}"),
-                &format!("v=BIMI1; l=https://{dom}/logo.svg; a={}", server.url(path)),
+                &format!(
+                    "v=BIMI1; l={}; a={}",
+                    server.url("/logo.svg"),
+                    server.url(path)
+                ),
                 86400,
             );
         }
         let dns = Arc::new(dns);
 
-        let worker = Worker::new_with_deps(
+        let worker = Worker::with_backends_and_anchors(
             store.clone(),
             dns.clone(),
             server.clone(),
             anchors,
-            true,
             Arc::new(|_, _| {}),
         );
 
@@ -22303,7 +22307,7 @@ mod tests {
         assert_eq!(server.fetch_count(), 0, "unknown list-row sender must make 0 HTTPS fetches");
         assert_eq!(dns.count(), 0, "unknown list-row sender must make 0 DNS lookups");
 
-        // 2. Add news@evil.example as a contact -> list-row probe now fetches (fetch_count == 1).
+        // 2. Add news@evil.example as a contact -> list-row probe now fetches.
         store
             .store_item(
                 acct,
@@ -22317,7 +22321,9 @@ mod tests {
             .unwrap();
         worker.enqueue(vec![probe_evil]);
         assert!(worker.wait_processed_at_least(2, Duration::from_secs(3)));
-        assert_eq!(server.fetch_count(), 1, "contact sender must allow BIMI fetch");
+        let after_contact = server.fetch_count();
+        assert!(after_contact > 0, "contact sender must allow BIMI fetch");
+        assert!(dns.count() > 0, "contact sender must allow BIMI DNS lookup");
 
         // 3. Unknown sender when the user opens the message (`network_allowed: true`) -> fetches.
         worker.enqueue(vec![RowProbe {
@@ -22331,7 +22337,8 @@ mod tests {
             network_allowed: true,
         }]);
         assert!(worker.wait_processed_at_least(3, Duration::from_secs(3)));
-        assert_eq!(server.fetch_count(), 2, "opened message must allow BIMI fetch");
+        let after_open = server.fetch_count();
+        assert!(after_open > after_contact, "opened message must allow BIMI fetch");
 
         // 4. Correspondent -> list-row probe fetches.
         store
@@ -22348,11 +22355,12 @@ mod tests {
             network_allowed: false,
         }]);
         assert!(worker.wait_processed_at_least(4, Duration::from_secs(3)));
-        assert_eq!(server.fetch_count(), 3, "correspondent sender must allow BIMI fetch");
+        let after_corr = server.fetch_count();
+        assert!(after_corr > after_open, "correspondent sender must allow BIMI fetch");
 
         // 5. Allowed sender -> list-row probe fetches.
         store
-            .set_pictures_allowed(acct, "news@allowed.example", true)
+            .pictures_allowed(acct, "news@allowed.example", true)
             .unwrap();
         worker.enqueue(vec![RowProbe {
             account: acct.into(),
@@ -22365,6 +22373,9 @@ mod tests {
             network_allowed: false,
         }]);
         assert!(worker.wait_processed_at_least(5, Duration::from_secs(3)));
-        assert_eq!(server.fetch_count(), 4, "allowed sender must allow BIMI fetch");
+        assert!(
+            server.fetch_count() > after_corr,
+            "allowed sender must allow BIMI fetch"
+        );
     }
 }

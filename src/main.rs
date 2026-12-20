@@ -2563,7 +2563,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 if !workspace_available(&ui) { return; }
                 let id = event_id.to_string();
                 let resp = response.to_string();
-                let req = with_state(|w| w.held_invite_rsvp_request(&id, &resp));
+                let mut req = None;
+                with_state(|w| req = w.held_invite_rsvp_request(&id, &resp));
                 if let Some((account, request)) = req {
                     if !background(&account, request) {
                         ui.set_status(i18n::tr("Busy. Try again in a moment.").into());

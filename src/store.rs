@@ -7195,22 +7195,6 @@ impl Store {
         }
         !self.is_known_organizer(account, &organizer)
     }
-    /// Unanswered invitations from unknown organizers held out of calendar views (SEC-21).
-    pub fn held_unknown_invites(&self, account: &str) -> Result<Vec<crate::calendar::HeldInvite>> {
-        let hidden = self.hidden_calendars(account)?;
-        let mut held = Vec::new();
-        for row in self.rows(key(&["record", account, "calendar"])) {
-            let v = self.unpack(&row?.1)?;
-            if hidden.contains(&val(&v, "/calendarId")) {
-                continue;
-            }
-            if self.is_held_unknown_invite(account, &v) {
-                held.push(crate::calendar::HeldInvite::from_event(&v));
-            }
-        }
-        held.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
-        Ok(held)
-    }
     pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden=self.hidden_calendars(account)?;
@@ -7228,7 +7212,7 @@ impl Store {
             visible.push(Ok(v));
         }
         held_invites.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
-        let mut month=crate::calendar::month(date,query,visible)?;
+        let mut month=crate::calendar::month(date,query,visible.into_iter())?;
         month.calendars=self.calendars(account)?.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
         month.held_invites = held_invites;
         Ok(month)
@@ -7262,7 +7246,7 @@ impl Store {
             visible.push(Ok(v));
         }
         held_invites.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
-        let mut range = crate::calendar::range(start, end, mini_anchor, query, visible)?;
+        let mut range = crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
         range.calendars = self
             .calendars(account)?
             .iter()
@@ -17842,7 +17826,7 @@ mod folder_checks {
             .note_correspondents(acct, &["written@vendor.test".into()])
             .unwrap();
         store
-            .set_pictures_allowed(acct, "allowed@service.test", true)
+            .pictures_allowed(acct, "allowed@service.test", true)
             .unwrap();
 
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
@@ -17997,5 +17981,32 @@ mod folder_checks {
         assert!(!c_range.mini_event_days.contains(&day), "held invite must not add mini-month dot/count");
         assert_eq!(c_range.held_invites.len(), 1);
         assert!(store.reminders(consumer).unwrap().is_empty());
+    }
+
+    /// SEC-16: Picture proxy and "ask before loading pictures from unknown senders"
+    /// settings default to off and round-trip across store restarts (encrypted).
+    #[test]
+    fn sec16_picture_privacy_settings_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path()).unwrap();
+            assert!(!store.ask_pictures_unknown_senders().unwrap());
+            assert_eq!(store.picture_proxy().unwrap(), "");
+            assert!(store.set_picture_proxy("ftp://proxy.local:21").is_err());
+
+            store.set_ask_pictures_unknown_senders(true).unwrap();
+            let norm = store.set_picture_proxy("socks5://127.0.0.1:9050").unwrap();
+            assert_eq!(norm, "socks5h://127.0.0.1:9050");
+        }
+        {
+            let store = Store::open(dir.path()).unwrap();
+            assert!(store.ask_pictures_unknown_senders().unwrap());
+            assert_eq!(store.picture_proxy().unwrap(), "socks5h://127.0.0.1:9050");
+            assert_eq!(store.set_picture_proxy("").unwrap(), "");
+            store.set_ask_pictures_unknown_senders(false).unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        assert!(!store.ask_pictures_unknown_senders().unwrap());
+        assert_eq!(store.picture_proxy().unwrap(), "");
     }
 }

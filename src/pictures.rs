@@ -1899,7 +1899,7 @@ impl OwnTenant {
     }
 
     /// Whether `identity` is one of this organization's own domains.
-    fn owns(&self, identity: &str) -> bool {
+    pub(crate) fn owns(&self, identity: &str) -> bool {
         self.domains.iter().any(|d| d == identity)
             || (self.consumer && is_microsoft_consumer_domain(identity))
     }
@@ -12280,21 +12280,16 @@ mod authorship_published {
 
         // 3. Loopback recording HTTP CONNECT proxy: request arrives at the proxy as
         //    `CONNECT t.test:443` and never attempts a direct connection.
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let proxy_thread = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let mut buf = [0u8; 1024];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let first_line = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-                let _ = tx.send(first_line);
+                let mut first_line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut first_line);
+                let _ = tx.send(first_line.trim_end_matches(['\r', '\n']).to_owned());
                 let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
             }
         });
