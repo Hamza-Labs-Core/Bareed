@@ -8819,6 +8819,21 @@ impl Workspace {
         self.entries = entries;
     }
     #[cfg(test)]
+    pub fn test_resolve_ui_avatar(
+        &self,
+        name: &str,
+        address: &str,
+        policy: &avatar::AvatarPolicy,
+    ) -> ResolvedAvatar {
+        let acct = self.current().id.clone();
+        self.resolve_ui_avatar(&acct, name, address, policy)
+    }
+    #[cfg(test)]
+    pub fn set_test_people(&mut self, entries: Vec<Entry>) {
+        self.section = "People".into();
+        self.entries = entries;
+    }
+    #[cfg(test)]
     pub fn set_test_folder(&mut self, folder: &str) {
         self.folder = folder.to_owned();
     }

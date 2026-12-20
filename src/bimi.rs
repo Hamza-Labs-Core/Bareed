@@ -3789,6 +3789,11 @@ pub struct Worker {
     /// keys that produced them, so `evict_corrupt` deletes persisted RocksDB
     /// `bimi_cache` entries even after `domain_cache` has evicted them.
     digest_cache_keys: Arc<Mutex<BoundedMap<[u8; 32], Vec<String>>>>,
+    /// Per-domain "no verified logo" answers of [`Worker::verified_domain_logo_png`]
+    /// (cache key -> re-check time), so avatar lookups do not re-read and decrypt the
+    /// stored cache for every visible contact. Cleared when the setting toggles or a
+    /// worker stores a new result for that domain.
+    domain_logo_misses: Arc<Mutex<BoundedMap<String, i64>>>,
     /// Monotonic generation bumped ONLY on invalidation / toggle / cancellation
     /// (not per delivery), so out-of-order batches within the same generation
     /// are all applied while stale post-invalidation batches are dropped.
@@ -3851,6 +3856,7 @@ impl Worker {
         let domain_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let undecodable_digests = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let digest_cache_keys = Arc::new(Mutex::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
+        let domain_logo_misses = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let invalidation_gen = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3873,6 +3879,7 @@ impl Worker {
             let domain_cache = domain_cache.clone();
             let undecodable_digests = undecodable_digests.clone();
             let digest_cache_keys = digest_cache_keys.clone();
+            let domain_logo_misses = domain_logo_misses.clone();
             let invalidation_gen = invalidation_gen.clone();
             let enabled = enabled.clone();
             let shutdown = shutdown.clone();
@@ -3893,6 +3900,7 @@ impl Worker {
                     domain_cache,
                     undecodable_digests,
                     digest_cache_keys,
+                    domain_logo_misses,
                     invalidation_gen,
                     enabled,
                     shutdown,
@@ -3912,6 +3920,7 @@ impl Worker {
             domain_cache,
             undecodable_digests,
             digest_cache_keys,
+            domain_logo_misses,
             invalidation_gen,
             enabled,
             shutdown,
@@ -4200,11 +4209,29 @@ impl Worker {
             .ok()
             .and_then(|mut dc| dc.get(&cache_key).cloned())
             .filter(|r| r.expires_at > now);
-        let resolved = match mem {
-            Some(r) => r,
-            None => load_cached(&self.store, &cache_key, now)?,
+        let png = match mem {
+            Some(r) => verified_logo_png(&r, now)?,
+            None => {
+                let memo_miss = self
+                    .domain_logo_misses
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.get(&cache_key).copied())
+                    .is_some_and(|until| until > now);
+                if memo_miss {
+                    return None;
+                }
+                match load_cached(&self.store, &cache_key, now).and_then(|r| verified_logo_png(&r, now)) {
+                    Some(png) => png,
+                    None => {
+                        if let Ok(mut m) = self.domain_logo_misses.lock() {
+                            m.insert(cache_key, now.saturating_add(crate::avatar::BRAND_LOGO_TTL_SECS));
+                        }
+                        return None;
+                    }
+                }
+            }
         };
-        let png = verified_logo_png(&resolved, now)?;
         let digest = png_digest(&png);
         let is_bad = self
             .undecodable_digests
@@ -4217,6 +4244,9 @@ impl Worker {
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Release);
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut misses) = self.domain_logo_misses.lock() {
+            misses.clear();
+        }
         if !on {
             {
                 let (lock, _) = &*self.queue;
@@ -4551,6 +4581,7 @@ impl Worker {
         domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
         undecodable_digests: Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
         digest_cache_keys: Arc<Mutex<BoundedMap<[u8; 32], Vec<String>>>>,
+        domain_logo_misses: Arc<Mutex<BoundedMap<String, i64>>>,
         invalidation_gen: Arc<AtomicU64>,
         enabled: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -4805,6 +4836,9 @@ impl Worker {
                 }
                 if let Ok(mut dc) = domain_cache.lock() {
                     dc.insert(target.cache_key.clone(), resolved.clone());
+                }
+                if let Ok(mut misses) = domain_logo_misses.lock() {
+                    misses.remove(&target.cache_key);
                 }
             }
 
@@ -11885,6 +11919,25 @@ mod tests {
         assert_eq!(worker.verified_domain_logo_png("hi@disk.example"), Some(png.clone()));
         save_cached(&store, "diskcmc.example|default|org", &entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
         assert_eq!(worker.verified_domain_logo_png("hi@diskcmc.example"), None);
+
+        // A miss is remembered per domain: no stored-cache re-read until it expires, the
+        // setting toggles, or a fresh result lands in memory.
+        assert_eq!(worker.verified_domain_logo_png("hi@late.example"), None);
+        save_cached(&store, "late.example|default|org", &entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@late.example"),
+            None,
+            "a remembered miss skips the stored cache"
+        );
+        put("late.example|default|org", entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        assert!(worker.verified_domain_logo_png("hi@late.example").is_some(), "memory is checked first");
+        assert_eq!(worker.verified_domain_logo_png("hi@late2.example"), None);
+        save_cached(&store, "late2.example|default|org", &entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        worker.set_enabled(true);
+        assert!(
+            worker.verified_domain_logo_png("hi@late2.example").is_some(),
+            "toggling the setting forgets remembered misses"
+        );
 
         // "Show sender logos" off hides it.
         store.publish_show_sender_logos(false);

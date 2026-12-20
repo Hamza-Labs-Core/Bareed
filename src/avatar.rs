@@ -34,9 +34,11 @@ pub const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// Short in-memory backoff after a transient network/5xx failure (never 7 days).
 pub const TRANSIENT_BACKOFF_SECS: i64 = 60;
 /// How long a BIMI brand logo (or a "no photo" answer reached while a brand-logo hook is
-/// wired) is trusted in memory before the BIMI caches are asked again. Far shorter than
+/// wired) counts as fresh before the BIMI caches are asked again. Far shorter than
 /// [`CACHE_TTL_SECS`] so an expired or revoked mark, or a logo that only became known after
 /// a message from that domain was checked, shows up within the hour instead of a week.
+/// A stale brand logo keeps being shown while it is re-checked (serve-stale-while-revalidate),
+/// and is replaced only when the re-check comes back different.
 pub const BRAND_LOGO_TTL_SECS: i64 = 60 * 60;
 /// Maximum concurrent background avatar fetches.
 pub const MAX_CONCURRENCY: usize = 4;
@@ -1028,9 +1030,10 @@ pub fn resolve_avatar(
                 trace_avatar(account, &norm, "cache-hit=no-photo");
                 let brand = brand_or_initials();
                 if brand.photo.is_some() {
+                    // The logo was looked up just now; the no-photo entry's age is not its age.
                     return Ok(FetchOutcome::Photo {
                         avatar: brand,
-                        fetched_at: cached.fetched_at,
+                        fetched_at: now,
                     });
                 }
                 return Ok(FetchOutcome::NoPhoto {
@@ -1236,10 +1239,35 @@ pub fn resolve_avatar(
 
 #[derive(Clone)]
 struct MemEntry {
+    /// After this the entry is re-checked on the next visible request.
     expires_at: i64,
+    /// Until this the entry is still shown while it is re-checked. Equal to `expires_at`
+    /// except for brand logos, which are served stale so a re-check never flashes initials.
+    serve_until: i64,
     source: AvatarSource,
     photo: Option<DecodedAvatar>,
     transient_backoff: bool,
+}
+
+impl MemEntry {
+    fn new(expires_at: i64, now: i64, source: AvatarSource, photo: Option<DecodedAvatar>) -> Self {
+        let serve_until = if source == AvatarSource::BrandLogo && photo.is_some() {
+            expires_at.max(now.saturating_add(CACHE_TTL_SECS))
+        } else {
+            expires_at
+        };
+        Self {
+            expires_at,
+            serve_until,
+            source,
+            photo,
+            transient_backoff: false,
+        }
+    }
+
+    fn is_brand_logo(&self) -> bool {
+        self.source == AvatarSource::BrandLogo && self.photo.is_some() && !self.transient_backoff
+    }
 }
 
 struct PendingJob {
@@ -1255,6 +1283,9 @@ struct LoaderState {
     enabled: bool,
     shutdown: bool,
     gen: u64,
+    /// Bumped by [`AvatarLoader::drop_brand_logos`]; a brand logo looked up under an older
+    /// epoch (e.g. while "Show sender logos" was being turned off) is never cached or shown.
+    brand_epoch: u64,
     mem_cache: HashMap<(String, String), MemEntry>,
     mem_order: VecDeque<(String, String)>,
     /// Active workers keyed by `(account, address, job_gen, purge_ver, policy_rev)` so
@@ -1446,6 +1477,7 @@ impl AvatarLoader {
                 enabled,
                 shutdown: false,
                 gen: 0,
+                brand_epoch: 0,
                 mem_cache: HashMap::new(),
                 mem_order: VecDeque::new(),
                 in_flight: HashSet::new(),
@@ -1474,7 +1506,7 @@ impl AvatarLoader {
             std::thread::spawn(move || {
                 let _hold = store.holders.hold(crate::holders::Holder::AvatarLoader);
                 loop {
-                    let (job, purge_ver, purge_atom, policy_atom) = {
+                    let (job, purge_ver, purge_atom, policy_atom, job_brand_epoch) = {
                         let (lock, cv) = &*shared;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
@@ -1505,7 +1537,8 @@ impl AvatarLoader {
                                     }
                                     let atom = st.purge_atom(&job.account);
                                     st.active_workers += 1;
-                                    break (job, pv, atom, pol_atom);
+                                    let brand_epoch = st.brand_epoch;
+                                    break (job, pv, atom, pol_atom, brand_epoch);
                                 }
                             }
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -1560,29 +1593,51 @@ impl AvatarLoader {
                             && st.gen == job_gen
                             && cur_pv == purge_ver
                             && cur_pol_rev == job_pol_rev;
-                        if still_valid {
+                        // A brand logo looked up before "Show sender logos" changed is dropped.
+                        let stale_brand = st.brand_epoch != job_brand_epoch
+                            && matches!(
+                                &outcome,
+                                FetchOutcome::Photo { avatar, .. } | FetchOutcome::Skipped { avatar, .. }
+                                    if avatar.source == AvatarSource::BrandLogo
+                            );
+                        // The brand logo this address showed before the re-check, if any.
+                        let prev_brand = st
+                            .mem_cache
+                            .get(&key)
+                            .filter(|e| e.is_brand_logo())
+                            .and_then(|e| e.photo.clone());
+                        // A re-check that finds the same logo refreshes the entry quietly.
+                        let unchanged = |avatar: &ResolvedAvatar| {
+                            avatar.source == AvatarSource::BrandLogo
+                                && prev_brand.is_some()
+                                && avatar.photo == prev_brand
+                        };
+                        if still_valid && stale_brand {
+                            None
+                        } else if still_valid {
                             match outcome {
                                 FetchOutcome::Photo { avatar, fetched_at } => {
+                                    let same = unchanged(&avatar);
                                     st.insert_mem(
                                         key,
-                                        MemEntry {
-                                            expires_at: mem_expiry(avatar.source, fetched_at, now, has_brand_hook),
-                                            source: avatar.source,
-                                            photo: avatar.photo.clone(),
-                                            transient_backoff: false,
-                                        },
+                                        MemEntry::new(
+                                            mem_expiry(avatar.source, fetched_at, now, has_brand_hook),
+                                            now,
+                                            avatar.source,
+                                            avatar.photo.clone(),
+                                        ),
                                     );
-                                    Some((avatar, fetched_at, job_pol_rev, false))
+                                    (!same).then_some((avatar, fetched_at, job_pol_rev, false))
                                 }
                                 FetchOutcome::NoPhoto { fetched_at } => {
                                     st.insert_mem(
                                         key,
-                                        MemEntry {
-                                            expires_at: mem_expiry(AvatarSource::Initials, fetched_at, now, has_brand_hook),
-                                            source: AvatarSource::Initials,
-                                            photo: None,
-                                            transient_backoff: false,
-                                        },
+                                        MemEntry::new(
+                                            mem_expiry(AvatarSource::Initials, fetched_at, now, has_brand_hook),
+                                            now,
+                                            AvatarSource::Initials,
+                                            None,
+                                        ),
                                     );
                                     Some((
                                         ResolvedAvatar::initials_only(&job.name, &job.address),
@@ -1592,36 +1647,54 @@ impl AvatarLoader {
                                     ))
                                 }
                                 FetchOutcome::TransientError => {
-                                    // Short backoff in memory; NEVER 7 days, NEVER disk-cached.
-                                    st.insert_mem(
-                                        key,
-                                        MemEntry {
-                                            expires_at: now.saturating_add(TRANSIENT_BACKOFF_SECS),
-                                            source: AvatarSource::Initials,
-                                            photo: None,
-                                            transient_backoff: true,
-                                        },
-                                    );
+                                    let kept_brand = match st.mem_cache.get_mut(&key) {
+                                        Some(e) if e.is_brand_logo() => {
+                                            // Keep showing the brand logo; try again after the backoff.
+                                            e.expires_at = now.saturating_add(TRANSIENT_BACKOFF_SECS);
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                    if !kept_brand {
+                                        // Short backoff in memory; NEVER 7 days, NEVER disk-cached.
+                                        st.insert_mem(
+                                            key,
+                                            MemEntry {
+                                                expires_at: now.saturating_add(TRANSIENT_BACKOFF_SECS),
+                                                serve_until: now.saturating_add(TRANSIENT_BACKOFF_SECS),
+                                                source: AvatarSource::Initials,
+                                                photo: None,
+                                                transient_backoff: true,
+                                            },
+                                        );
+                                    }
                                     None
                                 }
                                 FetchOutcome::Skipped { avatar, cacheable } => {
                                     if avatar.photo.is_some() {
+                                        let same = unchanged(&avatar);
                                         if cacheable {
                                             st.insert_mem(
                                                 key,
-                                                MemEntry {
-                                                    expires_at: mem_expiry(avatar.source, now, now, has_brand_hook),
-                                                    source: avatar.source,
-                                                    photo: avatar.photo.clone(),
-                                                    transient_backoff: false,
-                                                },
+                                                MemEntry::new(
+                                                    mem_expiry(avatar.source, now, now, has_brand_hook),
+                                                    now,
+                                                    avatar.source,
+                                                    avatar.photo.clone(),
+                                                ),
                                             );
                                         }
-                                        Some((avatar, now, job_pol_rev, false))
+                                        (!same).then_some((avatar, now, job_pol_rev, false))
                                     } else if !job.policy.allows_photo() {
                                         // Policy denied this address: emit initials replacement so
                                         // the UI never retains a previously displayed photo.
                                         Some((avatar, now, job_pol_rev, false))
+                                    } else if cacheable && prev_brand.is_some() {
+                                        // The re-check definitively found no logo any more (expired,
+                                        // revoked, or setting off): replace the stale logo once.
+                                        st.mem_cache.remove(&key);
+                                        st.mem_order.retain(|k| k != &key);
+                                        Some((avatar, now, job_pol_rev, true))
                                     } else {
                                         None
                                     }
@@ -1725,12 +1798,12 @@ impl AvatarLoader {
         cv.notify_all();
     }
 
-    /// Purges all cached and pending avatar entries for a removed or refreshed account,
-    /// and bumps the persisted RocksDB purge revision so concurrent fetches cannot commit stale cache.
     /// Forgets every in-memory BIMI brand logo and every "no photo" answer, so the next
-    /// visible request re-resolves them against the current sender-logo setting.
+    /// visible request re-resolves them against the current sender-logo setting. Lookups
+    /// already running are fenced off by the brand epoch: their brand logos are dropped.
     pub fn drop_brand_logos(&self) {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.brand_epoch = st.brand_epoch.wrapping_add(1);
         let LoaderState { mem_cache, mem_order, .. } = &mut *st;
         mem_cache.retain(|_, e| {
             e.transient_backoff || !matches!(e.source, AvatarSource::BrandLogo | AvatarSource::Initials)
@@ -1738,6 +1811,8 @@ impl AvatarLoader {
         mem_order.retain(|k| mem_cache.contains_key(k));
     }
 
+    /// Purges all cached and pending avatar entries for a removed or refreshed account,
+    /// and bumps the persisted RocksDB purge revision so concurrent fetches cannot commit stale cache.
     pub fn purge_account(&self, account: &str) {
         let _ = self.store.bump_avatar_purge_rev(account);
         let (lock, cv) = &*self.shared;
@@ -1779,7 +1854,8 @@ impl AvatarLoader {
         let key = (account.to_owned(), norm);
         let (source, photo) = {
             let entry = st.mem_cache.get(&key)?;
-            if entry.transient_backoff || now >= entry.expires_at {
+            // A stale brand logo stays on screen while `set_visible` re-checks it.
+            if entry.transient_backoff || now >= entry.serve_until {
                 return None;
             }
             (entry.source, entry.photo.clone())
@@ -1789,6 +1865,16 @@ impl AvatarLoader {
             Some(photo) => ResolvedAvatar::with_photo(source, photo, name, address),
             None => ResolvedAvatar::initials_only(name, address),
         })
+    }
+
+    /// Moves every in-memory entry `secs` into the past (tests of expiry and staleness).
+    #[cfg(test)]
+    pub fn age_mem_for_test(&self, secs: i64) {
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        for e in st.mem_cache.values_mut() {
+            e.expires_at -= secs;
+            e.serve_until -= secs;
+        }
     }
 
     #[cfg(test)]
@@ -2041,15 +2127,22 @@ impl WorkspaceAvatarCache {
     pub fn get(&self, account: &str, norm_addr: &str, now: i64) -> Option<ResolvedAvatar> {
         let key = (account.to_owned(), normalize_email(norm_addr));
         let (fetched_at, av) = self.entries.get(&key)?;
-        let ttl = if av.source == AvatarSource::BrandLogo {
-            BRAND_LOGO_TTL_SECS
-        } else {
-            CACHE_TTL_SECS
-        };
-        if now.saturating_sub(*fetched_at) >= ttl {
+        // Same rule as the loader: a brand logo past `BRAND_LOGO_TTL_SECS` is stale but still
+        // shown; the loader re-checks it on the next visible request and only a changed
+        // answer (a `NoPhoto` with `evict_cache`, or a new logo) replaces it here.
+        if now.saturating_sub(*fetched_at) >= CACHE_TTL_SECS {
             return None;
         }
         Some(av.clone())
+    }
+
+    /// Whether the cached avatar is a brand logo due for its re-check.
+    #[cfg(test)]
+    pub fn is_stale_brand_logo(&self, account: &str, norm_addr: &str, now: i64) -> bool {
+        let key = (account.to_owned(), normalize_email(norm_addr));
+        self.entries.get(&key).is_some_and(|(fetched_at, av)| {
+            av.source == AvatarSource::BrandLogo && now.saturating_sub(*fetched_at) >= BRAND_LOGO_TTL_SECS
+        })
     }
 
     /// Forgets every BIMI brand logo (e.g. when "Show sender logos" is turned off).

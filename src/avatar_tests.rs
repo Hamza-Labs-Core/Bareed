@@ -15743,11 +15743,12 @@ fn verified_bimi_avatar_no_swap_until_ready_then_swaps_once() {
         loader.get_cached_at("plain-ready", "Acme", "news@acme.test", now).map(|a| a.source),
         Some(AvatarSource::BrandLogo)
     );
-    assert!(
+    assert_eq!(
         loader
             .get_cached_at("plain-ready", "Acme", "news@acme.test", now + BRAND_LOGO_TTL_SECS + 5)
-            .is_none(),
-        "a brand logo is re-checked within the hour, not kept for a week"
+            .map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "past its re-check time a brand logo is still shown (stale) while it is re-checked"
     );
     loader.drop_brand_logos();
     assert!(
@@ -15777,7 +15778,14 @@ fn verified_bimi_avatar_no_swap_until_ready_then_swaps_once() {
         t,
         ResolvedAvatar::with_photo(AvatarSource::ContactPhoto, photo, "Nadia", "nadia@acme.test"),
     );
-    assert!(cache.get("a", "news@acme.test", t + BRAND_LOGO_TTL_SECS + 1).is_none());
+    assert_eq!(
+        cache.get("a", "news@acme.test", t + BRAND_LOGO_TTL_SECS + 1).map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "the workspace cache serves a stale brand logo too"
+    );
+    assert!(cache.is_stale_brand_logo("a", "news@acme.test", t + BRAND_LOGO_TTL_SECS + 1));
+    assert!(!cache.is_stale_brand_logo("a", "news@acme.test", t + 5));
+    assert!(!cache.is_stale_brand_logo("a", "nadia@acme.test", t + BRAND_LOGO_TTL_SECS + 1));
     assert!(cache.get("a", "nadia@acme.test", t + BRAND_LOGO_TTL_SECS + 1).is_some());
     cache.drop_brand_logos();
     assert!(cache.get("a", "news@acme.test", t).is_none());
@@ -15865,4 +15873,267 @@ fn verified_bimi_mail_row_keeps_per_message_logo_and_contact_photo_wins() {
         row.has_avatar_photo,
         "the contact photo takes the slot (the list draws it ahead of the per-message logo)"
     );
+}
+
+/// Serve-stale-while-revalidate: past its re-check time a brand logo stays on screen, the
+/// re-check is queued, an unchanged answer is not delivered again (no logo -> logo churn),
+/// and only a definitive "no logo any more" replaces it, once.
+#[test]
+fn verified_bimi_avatar_stale_logo_is_served_while_rechecked() {
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let present = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (present_ref, calls_ref) = (present.clone(), calls.clone());
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        present_ref.load(Ordering::SeqCst).then(|| logo.clone())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store
+        .save_config("plain-stale", &json!({"id":"plain-stale","provider":"imap","email":"me@x.test"}))
+        .unwrap();
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+    let req = AvatarRequest {
+        account: "plain-stale".into(),
+        name: "Acme".into(),
+        address: "news@acme.test".into(),
+        policy: AvatarPolicy::trusted_surface(),
+    };
+    loader.set_visible("plain-stale", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(delivered.lock().unwrap().as_slice(), &[AvatarSource::BrandLogo]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // An hour and a bit later: still shown, and the next visible request re-checks it.
+    loader.age_mem_for_test(BRAND_LOGO_TTL_SECS + 5);
+    assert_eq!(
+        loader.get_cached("plain-stale", "Acme", "news@acme.test").map(|a| a.source),
+        Some(AvatarSource::BrandLogo),
+        "a stale brand logo must stay on screen, never flash to initials"
+    );
+    loader.set_visible("plain-stale", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the stale logo must be re-checked");
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[AvatarSource::BrandLogo],
+        "an unchanged re-check must not be delivered again"
+    );
+    assert_eq!(
+        loader.get_cached("plain-stale", "Acme", "news@acme.test").map(|a| a.source),
+        Some(AvatarSource::BrandLogo)
+    );
+
+    // The mark expired or was revoked: the next re-check replaces the logo once.
+    present.store(false, Ordering::SeqCst);
+    loader.age_mem_for_test(BRAND_LOGO_TTL_SECS + 5);
+    loader.set_visible("plain-stale", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[AvatarSource::BrandLogo, AvatarSource::Initials],
+        "a logo that is gone is replaced by initials exactly once"
+    );
+    assert!(
+        !matches!(
+            loader.get_cached("plain-stale", "Acme", "news@acme.test"),
+            Some(a) if a.source == AvatarSource::BrandLogo
+        ),
+        "the gone logo must not be served any more"
+    );
+}
+
+/// A lookup already running when "Show sender logos" is turned off never caches or shows
+/// the brand logo it finds.
+#[test]
+fn verified_bimi_avatar_lookup_in_flight_when_logos_turned_off_is_dropped() {
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (entered_ref, release_ref) = (entered.clone(), release.clone());
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| {
+        {
+            let (m, cv) = &*entered_ref;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (m, cv) = &*release_ref;
+        let mut go = m.lock().unwrap();
+        while !*go {
+            go = cv.wait(go).unwrap();
+        }
+        Some(logo.clone())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store
+        .save_config("plain-race", &json!({"id":"plain-race","provider":"imap","email":"me@x.test"}))
+        .unwrap();
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+    loader.set_visible(
+        "plain-race",
+        &[AvatarRequest {
+            account: "plain-race".into(),
+            name: "Acme".into(),
+            address: "news@acme.test".into(),
+            policy: AvatarPolicy::trusted_surface(),
+        }],
+    );
+    {
+        let (m, cv) = &*entered;
+        let mut inside = m.lock().unwrap();
+        while !*inside {
+            inside = cv.wait_timeout(inside, Duration::from_secs(5)).unwrap().0;
+        }
+    }
+    // "Show sender logos" turned off while the lookup is inside the hook.
+    loader.drop_brand_logos();
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        !delivered.lock().unwrap().contains(&AvatarSource::BrandLogo),
+        "a brand logo found under the old setting must not be shown; got {:?}",
+        *delivered.lock().unwrap()
+    );
+    assert!(
+        loader.get_cached("plain-race", "Acme", "news@acme.test").is_none(),
+        "nor cached"
+    );
+}
+
+/// A directory photo outranks the verified logo, which is not even looked up.
+#[test]
+fn verified_bimi_avatar_directory_photo_beats_logo() {
+    let dir_png = solid_png(64, 64, [20, 110, 235]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-dir"}]})),
+        ("GET", "/v1.0/users/u-dir/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "dir-vs-logo";
+    store.save_config(acct, &r3_work_outlook_cfg(acct, &server.url)).unwrap();
+    let logo = decode_photo(&solid_png(64, 64, [245, 200, 30])).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        Some(logo.clone())
+    });
+    let policy = AvatarPolicy {
+        folder: "inbox".into(),
+        folder_role: "inbox".into(),
+        suspicious: false,
+        pictures_allowed: true,
+        authorship: AuthorshipVerdict::Signed,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let out = resolve_avatar(&store, acct, "Colleague", "sender@example.test", now, &policy, Some(&hook), &|| false)
+        .unwrap()
+        .into_resolved("Colleague", "sender@example.test");
+    assert_eq!(out.source, AvatarSource::DirectoryPhoto, "the directory photo outranks the logo");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the logo is not looked up when a photo exists");
+}
+
+/// People-section Workspace: past the re-check time the slot still resolves to the brand
+/// logo and a re-check is queued; the same address on an unsigned or failed-auth thread
+/// card never gets the logo cached for the contact.
+#[test]
+fn verified_bimi_people_slot_serves_stale_logo_and_never_leaks_to_unsigned_mail() {
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+            ))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store
+        .save_config("a1", &json!({"id":"a1","provider":"imap","email":"me@gmail.com"}))
+        .unwrap();
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let hook_logo = logo.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, _, policy| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        policy.allows_photo().then(|| hook_logo.clone())
+    });
+    let loader = Arc::new(AvatarLoader::with_brand_logo(store, true, Some(hook), |_, _, _, _| {}));
+
+    let ui = crate::Desktop::new().unwrap();
+    let acct = crate::store::Account {
+        id: "a1".into(),
+        email: "me@gmail.com".into(),
+        provider: "imap".into(),
+        folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+        ..Default::default()
+    };
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![acct]).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    w.set_test_people(vec![crate::store::Entry {
+        id: "p1".into(),
+        title: "Acme News".into(),
+        subtitle: "news@acme.test".into(),
+        address: "news@acme.test".into(),
+        ..Default::default()
+    }]);
+
+    // A logo shown an hour and more ago, now due for its re-check.
+    let now = chrono::Utc::now().timestamp();
+    let shown = ResolvedAvatar::with_photo(AvatarSource::BrandLogo, logo, "Acme News", "news@acme.test");
+    w.apply_avatar_with_ts("a1", "news@acme.test", shown, now - BRAND_LOGO_TTL_SECS - 60, false, &ui);
+    let trusted = AvatarPolicy::trusted_surface();
+    assert_eq!(
+        w.test_resolve_ui_avatar("Acme News", "news@acme.test", &trusted).source,
+        AvatarSource::BrandLogo,
+        "past its re-check time the People slot still shows the logo"
+    );
+    w.request_visible_avatars();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "a re-check of the stale logo is queued and runs");
+    assert_eq!(
+        w.test_resolve_ui_avatar("Acme News", "news@acme.test", &trusted).source,
+        AvatarSource::BrandLogo
+    );
+
+    // The same address on an unsigned or failed-auth thread card never gets that logo.
+    for authorship in [
+        AuthorshipVerdict::Failed,
+        AuthorshipVerdict::PathOnly,
+        AuthorshipVerdict::Unknown,
+        AuthorshipVerdict::ForeignTenant,
+    ] {
+        let card = AvatarPolicy {
+            folder: "INBOX".into(),
+            folder_role: "inbox".into(),
+            suspicious: false,
+            pictures_allowed: true,
+            authorship,
+        };
+        let av = w.test_resolve_ui_avatar("Acme News", "news@acme.test", &card);
+        assert_eq!(av.source, AvatarSource::Initials, "{authorship:?} card must not show the logo");
+        assert!(av.photo.is_none());
+        assert!(loader.get_cached_for_policy("a1", "Acme News", "news@acme.test", &card).is_none());
+    }
 }
