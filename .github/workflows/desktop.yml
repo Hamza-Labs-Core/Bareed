@@ -144,9 +144,9 @@ jobs:
           # The app as the setup embeds it, not just the copy next to it.
           $embedded = Join-Path $env:RUNNER_TEMP 'payload'
           New-Item -ItemType Directory -Force $embedded | Out-Null
-          tar -xzf dist/windows-x64.tgz -C $embedded app/Bareed.exe
+          tar -xzf dist/windows-x64.tgz -C $embedded app/Bareed.exe app/BareedUninstall.exe
           if ($LASTEXITCODE) { throw 'Could not read the setup payload' }
-          ./packaging/simplysign.ps1 verify (Join-Path $embedded 'app\Bareed.exe') $setup[0].FullName
+          ./packaging/simplysign.ps1 verify (Join-Path $embedded 'app\Bareed.exe') (Join-Path $embedded 'app\BareedUninstall.exe') $setup[0].FullName
       - name: Close SimplySign
         if: always() && env.SIGN == 'true'
         shell: pwsh
@@ -230,6 +230,9 @@ jobs:
           $env:BAREED_TEST_SETUP = $setup[0].FullName
           $env:BAREED_TEST_DESKTOP = (Resolve-Path target/release/bareed-desktop.exe).Path
           $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
+          # Keep every test install's Settings > Apps entry under a throwaway key.
+          $testKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"
+          $env:BAREED_TEST_REGISTRY_ROOT = "HKCU\$testKey"
           foreach ($case in 'legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-failure','upgrade','downgrade','fast','locked') {
             & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
           }
@@ -252,6 +255,7 @@ jobs:
             cargo test --release --locked -j 2 --features installer --bin bareed-setup -- interrupted_update_relaunches_managed_desktop --exact --nocapture
             if ($LASTEXITCODE) { throw 'Interrupted setup integration failed' }
           } finally {
+            Remove-Item -LiteralPath "HKCU:\$testKey" -Recurse -Force -ErrorAction SilentlyContinue
             Get-Process -Name Bareed -ErrorAction SilentlyContinue | Where-Object {
               $_.Path -and $_.Path.StartsWith("$homeDir\", [StringComparison]::OrdinalIgnoreCase)
             } | ForEach-Object { [void]$_.CloseMainWindow() }

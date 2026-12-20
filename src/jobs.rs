@@ -3728,10 +3728,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 return Ok(json!({"message": crate::i18n::tr1("Opened {}.", &safe_name)}));
             }
             let path = std::path::PathBuf::from(required(&req, "/path")?);
-            let (_, bytes) = crate::attachments::decode(file)?;
-            crate::attachments::write(&path, &bytes)?;
+            let (name, bytes) = crate::attachments::decode(file)?;
+            if let Some(why) = crate::attachments::unsafe_to_save(&name) {
+                return Err(why.into());
+            }
+            let marked = crate::attachments::write(&path, &bytes)?;
             let shown_path = crate::bidi::isolate_ltr(&path.display().to_string());
-            return Ok(json!({"message": crate::i18n::tr1("Saved {}.", &shown_path)}));
+            let mut saved = crate::i18n::tr1("Saved {}.", &shown_path);
+            if !marked {
+                saved = format!("{saved} {}", crate::attachments::unmarked_note());
+            }
+            return Ok(json!({"message": saved}));
         }
         "due" => {
             let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
