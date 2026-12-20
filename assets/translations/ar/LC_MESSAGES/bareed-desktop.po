@@ -6310,3 +6310,9 @@ msgstr[2] "تُخطّي إرسالا قاعدة."
 msgstr[3] "تُخطّيت {} إرسالات قواعد."
 msgstr[4] "تُخطّي {} إرسال قاعدة."
 msgstr[5] "تُخطّي {} إرسال قاعدة."
+
+msgid "Automatic rule send stopped: server certificate problem. Check Drafts and your account settings. {}"
+msgstr "توقّف الإرسال التلقائي للقاعدة: مشكلة في شهادة الخادم. تحقّق من المسودّات وإعدادات حسابك. {}"
+
+msgid "Scheduled delivery stopped: server certificate problem. Check Drafts and your account settings. {}"
+msgstr "توقّف الإرسال المجدول: مشكلة في شهادة الخادم. تحقّق من المسودّات وإعدادات حسابك. {}"

@@ -5316,7 +5316,15 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             if status != "ok" {
-                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));
+                return Ok(json!({
+                    "error": result["error"],
+                    "draftId": id,
+                    "revision": revision,
+                    "retry": status == "retry",
+                    "permanent": status == "permanent",
+                    "certificate": result["certificate"] == true,
+                    "uncertain": status == "uncertain",
+                }));
             }
             return Ok(json!({"ok":true,"id":id,"revision":revision,"notice":result["notice"]}));
         }
@@ -5930,7 +5938,11 @@ pub(crate) fn execute_rule_sends(
                 Ok(res) if res["error"].is_null() => {
                     report.sent += 1;
                 }
-                Ok(res) if res["permanent"] == true && fallback_raw.is_some() => {
+                Ok(res)
+                    if res["permanent"] == true
+                        && res["certificate"] != true
+                        && fallback_raw.is_some() =>
+                {
                     // SMTP rejected Resent-* with foreign From:; fall back cleanly to forward-as-attachment,
                     // counting the fallback send against the per-rule and global rate limits.
                     let (raw_bytes, targets) = fallback_raw.take().unwrap();
@@ -7012,6 +7024,83 @@ Contract terms.\r\n";
             "Bcc must never leak in the fallback attachment: {last_sent}"
         );
         assert!(s.due("imap-fb", "outbox", i64::MAX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn untrusted_smtp_certificate_stops_rule_send_without_retrying_or_fallback() {
+        use crate::provider::fixtures::{cert, imap, smtp, SmtpState};
+        use crate::reminders::Clock;
+        use std::sync::{Arc, Mutex};
+
+        let cert = cert();
+        let smtp_state = Arc::new(Mutex::new(SmtpState::default()));
+        let smtp_port = smtp(cert.server.clone(), smtp_state.clone());
+        let imap_port = imap(cert.server.clone(), Default::default());
+        // Production public-CA path (no testPinnedTls): the server's self-signed
+        // certificate must be rejected and surfaced for user action, never retried silently.
+        let config = json!({
+            "id": "imap-bad-tls",
+            "provider": "imap",
+            "email": "me@imap.example",
+            "username": "local",
+            "password": "fixture",
+            "imapHost": "127.0.0.1",
+            "imapPort": imap_port,
+            "imapTls": "STARTTLS",
+            "smtpHost": "127.0.0.1",
+            "smtpPort": smtp_port.to_string(),
+            "smtpTls": "STARTTLS",
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config("imap-bad-tls", &config).unwrap();
+
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let wire_msg = b"From: partner@firm.test\r\nTo: me@imap.example\r\nSubject: Contract\r\n\r\nBody.\r\n";
+        let resent_raw = crate::rules::build_resent_raw(
+            wire_msg,
+            "me@imap.example",
+            &["legal@work.test".to_owned()],
+            t0,
+        )
+        .unwrap();
+        let orig = json!({"id": "orig-tls", "subject": "Contract", "body": {"content": "Body."}});
+        let mut draft = crate::rules::build_redirect_resent_draft(
+            &resent_raw,
+            &orig,
+            &["legal@work.test".to_owned()],
+            "r-tls",
+            "Redirect contracts",
+            t0.timestamp(),
+        );
+        draft["sendAt"] = json!(t0.timestamp() + 60);
+        let stored = s.store_item("imap-bad-tls", "drafts", draft, false).unwrap();
+        let draft_id = val(&stored, "/id");
+
+        let notice = Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(120)).unwrap();
+        let text = val(&notice, "/notice");
+        assert!(
+            text.contains("server certificate problem"),
+            "certificate failure must surface a visible action-needed notice: {text}"
+        );
+        assert!(
+            !text.contains("will retry") && !text.contains("delayed"),
+            "certificate failure must not be classified as a silent retry: {text}"
+        );
+        assert!(
+            s.due("imap-bad-tls", "outbox", i64::MAX).unwrap().is_empty(),
+            "draft must be removed from outbox instead of retrying forever"
+        );
+        let saved_draft = s.record("imap-bad-tls", "drafts", &draft_id).unwrap();
+        assert!(
+            val(&saved_draft, "/deliveryNote").contains("certificate"),
+            "draft in Drafts must record the certificate error: {saved_draft}"
+        );
+        assert_eq!(
+            smtp_state.lock().unwrap().submissions,
+            0,
+            "certificate error must not trigger attachment fallback or submit mail"
+        );
     }
 }
 

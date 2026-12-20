@@ -218,7 +218,12 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
     let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
     let notice = if d["ruleSend"] == true {
         if let Some(error) = result["error"].as_str() {
-            if result["permanent"] == true
+            if result["certificate"] == true {
+                crate::i18n::tr1(
+                    "Automatic rule send stopped: server certificate problem. Check Drafts and your account settings. {}",
+                    &error,
+                )
+            } else if result["permanent"] == true
                 && d["ruleAction"] == "redirect"
                 && d["rawMime"].is_string()
             {
@@ -230,7 +235,12 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
                     }
                     jobs::RedirectFallbackOutcome::Failed(fb) => {
                         let err = val(&fb, "/error");
-                        if fb["permanent"] == true {
+                        if fb["certificate"] == true {
+                            crate::i18n::tr1(
+                                "Automatic rule send stopped: server certificate problem. Check Drafts and your account settings. {}",
+                                &err,
+                            )
+                        } else if fb["permanent"] == true {
                             crate::i18n::tr1("Automatic rule send rejected. Check Drafts. {}", &err)
                         } else if fb["retry"] == true {
                             crate::i18n::tr1("Automatic rule send delayed. Bareed will retry. {}", &err)
@@ -255,7 +265,12 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
             return Ok(None);
         }
     } else if let Some(error) = result["error"].as_str() {
-        if result["permanent"] == true {
+        if result["certificate"] == true {
+            crate::i18n::tr1(
+                "Scheduled delivery stopped: server certificate problem. Check Drafts and your account settings. {}",
+                &error,
+            )
+        } else if result["permanent"] == true {
             crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
         } else if result["retry"] == true {
             crate::i18n::tr1("Scheduled delivery delayed. Bareed will retry. {}", &error)
