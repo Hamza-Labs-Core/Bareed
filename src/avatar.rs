@@ -3,7 +3,8 @@
 //!    CardDAV/vCard `PHOTO`, or Google People API when Contacts OAuth scope is already granted).
 //! 2. `DirectoryPhoto` — Microsoft 365 work/school same-tenant directory (incremental `User.ReadBasic.All`
 //!    consent, resolved by `mail`/`proxyAddresses` to user ID, then `/users/{id}/photos/96x96/$value`).
-//! 3. `BrandLogo` — reserved slot for BIMI brand logos (merged from `t3/sender-logos`).
+//! 3. `BrandLogo` — the sender domain's *verified* BIMI logo (VMC, clean CRL), read only from
+//!    the BIMI caches through [`bimi_brand_logo_lookup`]; never fetched by the avatar loader.
 //! 4. `Initials` — deterministic coloured initials fallback.
 
 use crate::{
@@ -32,6 +33,11 @@ pub const AVATAR_PX: u32 = 96;
 pub const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// Short in-memory backoff after a transient network/5xx failure (never 7 days).
 pub const TRANSIENT_BACKOFF_SECS: i64 = 60;
+/// How long a BIMI brand logo (or a "no photo" answer reached while a brand-logo hook is
+/// wired) is trusted in memory before the BIMI caches are asked again. Far shorter than
+/// [`CACHE_TTL_SECS`] so an expired or revoked mark, or a logo that only became known after
+/// a message from that domain was checked, shows up within the hour instead of a week.
+pub const BRAND_LOGO_TTL_SECS: i64 = 60 * 60;
 /// Maximum concurrent background avatar fetches.
 pub const MAX_CONCURRENCY: usize = 4;
 /// Maximum queued visible/recently-visible fetches.
@@ -55,15 +61,39 @@ pub enum AvatarSource {
     Initials = 4,
 }
 
-/// Extension hook allowing the BIMI branch (`t3/sender-logos`) to plug brand logos
-/// into priority slot #3 (`AvatarSource::BrandLogo`) without altering contact/directory logic.
 /// Optional brand-logo lookup hook (tier 3, between organisation directory photo and initials).
 /// Receives `(account, normalized_address, policy)` so the implementation can enforce
 /// picture policy and `AuthorshipVerdict::Signed` before returning any brand logo.
-/// Left unwired (`None`) until `t3/sender-logos` merges and exports its per-message
-/// gated `verified_logo_for(...)` entry point.
+/// Production wires [`bimi_brand_logo_lookup`]; it runs only on loader worker threads.
 pub type BrandLogoLookup =
     Arc<dyn Fn(&str, &str, &AvatarPolicy) -> Option<DecodedAvatar> + Send + Sync>;
+
+/// The production tier-3 hook: the sender domain's verified BIMI logo, read from the BIMI
+/// worker's existing per-domain caches only ([`crate::bimi::Worker::verified_domain_logo_png`]),
+/// so it never fetches and honours "Show sender logos". The hook is only reached after
+/// [`resolve_avatar`] has passed the contact-photo setting, authorship, and picture-policy
+/// gates, and found no contact or directory photo.
+pub fn bimi_brand_logo_lookup(worker: Arc<crate::bimi::Worker>) -> BrandLogoLookup {
+    Arc::new(move |_account, address, policy| {
+        if !policy.allows_photo() {
+            return None;
+        }
+        let png = worker.verified_domain_logo_png(address)?;
+        decode_photo(&png).ok()
+    })
+}
+
+/// In-memory expiry for a loader result: brand logos, and "no photo" answers that a later
+/// brand logo could replace, are re-checked after [`BRAND_LOGO_TTL_SECS`].
+fn mem_expiry(source: AvatarSource, fetched_at: i64, now: i64, brand_hook: bool) -> i64 {
+    let full = fetched_at.saturating_add(CACHE_TTL_SECS);
+    let recheck = source == AvatarSource::BrandLogo || (source == AvatarSource::Initials && brand_hook);
+    if recheck {
+        full.min(now.saturating_add(BRAND_LOGO_TTL_SECS))
+    } else {
+        full
+    }
+}
 
 /// Picture-policy context passed with an avatar request so junk, suspicious, unverified,
 /// and blocked-picture senders never trigger remote photo fetches or show cached photos.
@@ -239,6 +269,21 @@ impl ResolvedAvatar {
             initials: initials(name, address),
             bg,
             fg,
+        }
+    }
+
+    /// The same avatar without a BIMI brand logo. Mail list rows and the Mail reading header
+    /// get their verified logo from the per-message BIMI pipeline instead, which sits between
+    /// the contact photo and initials there, so a domain logo arriving through the avatar
+    /// loader never swaps that slot a second time.
+    pub fn without_brand_logo(self) -> Self {
+        if self.source != AvatarSource::BrandLogo {
+            return self;
+        }
+        Self {
+            source: AvatarSource::Initials,
+            photo: None,
+            ..self
         }
     }
 
@@ -1423,6 +1468,7 @@ impl AvatarLoader {
             let store = store.clone();
             let on_ready = on_ready.clone();
             let brand_logo = brand_logo.clone();
+            let has_brand_hook = brand_logo.is_some();
             let enabled_flag = enabled_flag.clone();
             let gen_flag = gen_flag.clone();
             std::thread::spawn(move || {
@@ -1520,7 +1566,7 @@ impl AvatarLoader {
                                     st.insert_mem(
                                         key,
                                         MemEntry {
-                                            expires_at: fetched_at.saturating_add(CACHE_TTL_SECS),
+                                            expires_at: mem_expiry(avatar.source, fetched_at, now, has_brand_hook),
                                             source: avatar.source,
                                             photo: avatar.photo.clone(),
                                             transient_backoff: false,
@@ -1532,7 +1578,7 @@ impl AvatarLoader {
                                     st.insert_mem(
                                         key,
                                         MemEntry {
-                                            expires_at: fetched_at.saturating_add(CACHE_TTL_SECS),
+                                            expires_at: mem_expiry(AvatarSource::Initials, fetched_at, now, has_brand_hook),
                                             source: AvatarSource::Initials,
                                             photo: None,
                                             transient_backoff: false,
@@ -1564,7 +1610,7 @@ impl AvatarLoader {
                                             st.insert_mem(
                                                 key,
                                                 MemEntry {
-                                                    expires_at: now.saturating_add(CACHE_TTL_SECS),
+                                                    expires_at: mem_expiry(avatar.source, now, now, has_brand_hook),
                                                     source: avatar.source,
                                                     photo: avatar.photo.clone(),
                                                     transient_backoff: false,
@@ -1681,6 +1727,17 @@ impl AvatarLoader {
 
     /// Purges all cached and pending avatar entries for a removed or refreshed account,
     /// and bumps the persisted RocksDB purge revision so concurrent fetches cannot commit stale cache.
+    /// Forgets every in-memory BIMI brand logo and every "no photo" answer, so the next
+    /// visible request re-resolves them against the current sender-logo setting.
+    pub fn drop_brand_logos(&self) {
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let LoaderState { mem_cache, mem_order, .. } = &mut *st;
+        mem_cache.retain(|_, e| {
+            e.transient_backoff || !matches!(e.source, AvatarSource::BrandLogo | AvatarSource::Initials)
+        });
+        mem_order.retain(|k| mem_cache.contains_key(k));
+    }
+
     pub fn purge_account(&self, account: &str) {
         let _ = self.store.bump_avatar_purge_rev(account);
         let (lock, cv) = &*self.shared;
@@ -1984,10 +2041,22 @@ impl WorkspaceAvatarCache {
     pub fn get(&self, account: &str, norm_addr: &str, now: i64) -> Option<ResolvedAvatar> {
         let key = (account.to_owned(), normalize_email(norm_addr));
         let (fetched_at, av) = self.entries.get(&key)?;
-        if now.saturating_sub(*fetched_at) >= CACHE_TTL_SECS {
+        let ttl = if av.source == AvatarSource::BrandLogo {
+            BRAND_LOGO_TTL_SECS
+        } else {
+            CACHE_TTL_SECS
+        };
+        if now.saturating_sub(*fetched_at) >= ttl {
             return None;
         }
         Some(av.clone())
+    }
+
+    /// Forgets every BIMI brand logo (e.g. when "Show sender logos" is turned off).
+    pub fn drop_brand_logos(&mut self) {
+        self.entries.retain(|_, (_, av)| av.source != AvatarSource::BrandLogo);
+        let entries = &self.entries;
+        self.order.retain(|k| entries.contains_key(k));
     }
 
     pub fn insert(&mut self, account: &str, norm_addr: &str, fetched_at: i64, resolved: ResolvedAvatar) {

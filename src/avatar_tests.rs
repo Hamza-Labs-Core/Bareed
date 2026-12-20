@@ -6381,8 +6381,8 @@ fn r4_04_late_ui_callback_dropped_on_policy_tightening_and_reverts_to_initials()
 }
 
 /// Round-4 #5 / Round-5 #11: `AvatarLoader::with_brand_logo_stamped` exposes a
-/// policy-gated tier-3 `BrandLogoLookup` slot (unwired in production until `t3/sender-logos`
-/// exports its gated `verified_logo_for(...)`), requires `Signed` + clean policy, and is
+/// policy-gated tier-3 `BrandLogoLookup` slot (production wires `bimi_brand_logo_lookup`),
+/// requires `Signed` + clean policy, and is
 /// NEVER invoked on blocked/unverified/held/disabled/cancelled paths.
 #[test]
 fn r4_05_brand_logo_production_lookup_requires_signed_and_skips_when_blocked() {
@@ -15640,4 +15640,229 @@ fn r16_02_late_contact_photo_pick_a11y_checks_and_disabled_action_keys() {
         assert_eq!(save_b_with_photo["body"]["photoPng"], json!(b_png_b64));
         w.close_form(&ui);
     }
+}
+
+// =========================================================================
+// Verified BIMI logos as contact avatars
+// =========================================================================
+
+/// Priority: the user's own contact photo, then the verified BIMI logo, then initials.
+#[test]
+fn verified_bimi_avatar_priority_contact_photo_then_logo_then_initials() {
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config("plain", &json!({"id":"plain","provider":"imap","email":"me@x.test"}))
+        .unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(solid_png(64, 64, [220, 30, 30]));
+    store
+        .save_item(
+            "plain",
+            "people",
+            json!({
+                "id": "c-nadia",
+                "displayName": "Nadia",
+                "emailAddresses": [{"address": "nadia@acme.test"}],
+                "photoPng": b64
+            }),
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, addr, _| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        addr.ends_with("@acme.test").then(|| logo.clone())
+    });
+    let now = 1_700_000_000;
+
+    let contact = fetch_avatar_with_brand(&store, "plain", "Nadia", "nadia@acme.test", now, Some(&hook)).unwrap();
+    assert_eq!(
+        contact.source,
+        AvatarSource::ContactPhoto,
+        "the user's own contact photo beats the brand logo"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a contact photo must not even ask for the brand logo");
+
+    let brand = fetch_avatar_with_brand(&store, "plain", "Acme News", "news@acme.test", now, Some(&hook)).unwrap();
+    assert_eq!(brand.source, AvatarSource::BrandLogo, "with no contact photo the verified logo wins");
+    assert!(brand.photo.is_some());
+
+    let plain = fetch_avatar_with_brand(&store, "plain", "Sam Other", "sam@other.test", now, Some(&hook)).unwrap();
+    assert_eq!(plain.source, AvatarSource::Initials, "with no photo and no logo, initials remain");
+    assert!(plain.photo.is_none());
+    assert_eq!(plain.initials, "SO");
+}
+
+/// The avatar slot keeps what it shows until the logo is ready, then swaps exactly once;
+/// brand logos and the "no photo" answers they could replace are re-checked within the hour.
+#[test]
+fn verified_bimi_avatar_no_swap_until_ready_then_swaps_once() {
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_ref = ready.clone();
+    let hook: BrandLogoLookup = Arc::new(move |_, _, _| ready_ref.load(Ordering::SeqCst).then(|| logo.clone()));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store
+        .save_config("plain-ready", &json!({"id":"plain-ready","provider":"imap","email":"me@x.test"}))
+        .unwrap();
+    let delivered: Arc<Mutex<Vec<AvatarSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let del_ref = delivered.clone();
+    let loader = AvatarLoader::with_brand_logo(store, true, Some(hook), move |_, _, av, _| {
+        del_ref.lock().unwrap().push(av.source);
+    });
+    let req = AvatarRequest {
+        account: "plain-ready".into(),
+        name: "Acme".into(),
+        address: "news@acme.test".into(),
+        policy: AvatarPolicy::trusted_surface(),
+    };
+
+    loader.set_visible("plain-ready", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        delivered.lock().unwrap().is_empty(),
+        "no logo yet: nothing is delivered, so the slot keeps its current avatar; got {:?}",
+        *delivered.lock().unwrap()
+    );
+
+    ready.store(true, Ordering::SeqCst);
+    loader.set_visible("plain-ready", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    loader.set_visible("plain-ready", std::slice::from_ref(&req));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        &[AvatarSource::BrandLogo],
+        "once ready the logo is delivered exactly once, already decoded"
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(
+        loader.get_cached_at("plain-ready", "Acme", "news@acme.test", now).map(|a| a.source),
+        Some(AvatarSource::BrandLogo)
+    );
+    assert!(
+        loader
+            .get_cached_at("plain-ready", "Acme", "news@acme.test", now + BRAND_LOGO_TTL_SECS + 5)
+            .is_none(),
+        "a brand logo is re-checked within the hour, not kept for a week"
+    );
+    loader.drop_brand_logos();
+    assert!(
+        loader.get_cached_at("plain-ready", "Acme", "news@acme.test", now).is_none(),
+        "turning sender logos off forgets brand logos"
+    );
+
+    // Expiry rules behind that.
+    let t = 1_700_000_000;
+    assert_eq!(mem_expiry(AvatarSource::ContactPhoto, t, t, true), t + CACHE_TTL_SECS);
+    assert_eq!(mem_expiry(AvatarSource::BrandLogo, t, t, true), t + BRAND_LOGO_TTL_SECS);
+    assert_eq!(mem_expiry(AvatarSource::Initials, t, t, true), t + BRAND_LOGO_TTL_SECS);
+    assert_eq!(mem_expiry(AvatarSource::Initials, t, t, false), t + CACHE_TTL_SECS);
+
+    let mut cache = WorkspaceAvatarCache::default();
+    let logo2 = decode_photo(&solid_png(64, 64, [10, 10, 200])).unwrap();
+    let photo = decode_photo(&solid_png(64, 64, [200, 10, 10])).unwrap();
+    cache.insert(
+        "a",
+        "news@acme.test",
+        t,
+        ResolvedAvatar::with_photo(AvatarSource::BrandLogo, logo2, "Acme", "news@acme.test"),
+    );
+    cache.insert(
+        "a",
+        "nadia@acme.test",
+        t,
+        ResolvedAvatar::with_photo(AvatarSource::ContactPhoto, photo, "Nadia", "nadia@acme.test"),
+    );
+    assert!(cache.get("a", "news@acme.test", t + BRAND_LOGO_TTL_SECS + 1).is_none());
+    assert!(cache.get("a", "nadia@acme.test", t + BRAND_LOGO_TTL_SECS + 1).is_some());
+    cache.drop_brand_logos();
+    assert!(cache.get("a", "news@acme.test", t).is_none());
+    assert_eq!(cache.len(), 1);
+}
+
+/// Mail rows and the Mail reading header take their verified logo from the per-message BIMI
+/// pipeline: a domain brand logo leaves those slots alone (no second swap), while a contact
+/// photo still takes the slot ahead of the per-message logo.
+#[test]
+fn verified_bimi_mail_row_keeps_per_message_logo_and_contact_photo_wins() {
+    use slint::Model;
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+            ))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+
+    let logo = decode_photo(&solid_png(64, 64, [240, 200, 20])).unwrap();
+    let photo = decode_photo(&solid_png(64, 64, [220, 30, 30])).unwrap();
+    let brand = ResolvedAvatar::with_photo(AvatarSource::BrandLogo, logo.clone(), "Acme", "news@acme.test");
+    let dropped = brand.clone().without_brand_logo();
+    assert_eq!(dropped.source, AvatarSource::Initials);
+    assert!(dropped.photo.is_none());
+    assert_eq!(dropped.initials, brand.initials);
+    let contact = ResolvedAvatar::with_photo(AvatarSource::ContactPhoto, photo, "Acme", "news@acme.test");
+    assert_eq!(contact.clone().without_brand_logo().source, AvatarSource::ContactPhoto);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let ui = crate::Desktop::new().unwrap();
+    ui.set_show_sender_logos(true);
+    let acct = crate::store::Account {
+        id: "a1".into(),
+        email: "me@gmail.com".into(),
+        provider: "imap".into(),
+        folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
+        ..Default::default()
+    };
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), vec![acct]).unwrap();
+    w.set_avatars(Arc::new(AvatarLoader::new(store, true, |_, _, _, _| {})), true, &ui);
+    let rm = std::rc::Rc::new(slint::VecModel::from(vec![crate::Row {
+        title: "Invoice".into(),
+        subtitle: "Acme".into(),
+        logo: logo.to_slint_image(),
+        has_logo: true,
+        verified: true,
+        verified_org: "Acme Corp".into(),
+        show_avatar: true,
+        ..Default::default()
+    }]));
+    w.seed_test_bimi_rows(
+        vec![crate::store::Entry {
+            id: "row-1".into(),
+            title: "Invoice".into(),
+            subtitle: "Acme".into(),
+            sender_name: "Acme".into(),
+            address: "news@acme.test".into(),
+            folder: "INBOX".into(),
+            verdict_known: true,
+            authorship: AuthorshipVerdict::Signed,
+            ..Default::default()
+        }],
+        rm.clone(),
+        &ui,
+    );
+
+    w.apply_avatar("a1", "news@acme.test", brand, &ui);
+    let row = rm.row_data(0).unwrap();
+    assert!(row.has_logo, "the per-message verified logo stays");
+    assert!(
+        !row.has_avatar_photo,
+        "a domain brand logo must not take a Mail row slot that shows the per-message logo"
+    );
+
+    w.apply_avatar("a1", "news@acme.test", contact, &ui);
+    let row = rm.row_data(0).unwrap();
+    assert!(
+        row.has_avatar_photo,
+        "the contact photo takes the slot (the list draws it ahead of the per-message logo)"
+    );
 }

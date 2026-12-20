@@ -3201,6 +3201,15 @@ fn load_cached(store: &Store, cache_key: &str, now_secs: i64) -> Option<Resolved
     }
 }
 
+/// The verified-only rule for avatar slots: logo bytes only for a fresh `Ok`
+/// result whose mark earned the checkmark (`verified`, a VMC with a clean CRL).
+fn verified_logo_png(resolved: &ResolvedBimi, now_secs: i64) -> Option<Vec<u8>> {
+    if resolved.status != BimiStatus::Ok || !resolved.verified || resolved.expires_at <= now_secs {
+        return None;
+    }
+    resolved.rgba_png.clone().filter(|png| !png.is_empty())
+}
+
 fn save_cached(store: &Store, cache_key: &str, entry: &ResolvedBimi) {
     if entry.status == BimiStatus::Transient {
         return;
@@ -4159,6 +4168,50 @@ impl Worker {
         }
         let png = cached.rgba_png.as_deref()?;
         decode_png_to_slint_image(png)
+    }
+
+    /// Per-domain verified logo for message-less avatar slots (People, compose
+    /// recipients), read ONLY from the existing BIMI caches: the in-memory
+    /// `domain_cache` first, then the encrypted stored `bimi_cache`. Never
+    /// performs DNS or HTTPS, so it never fetches anything the sender-logo and
+    /// picture settings have not already allowed.
+    ///
+    /// Returns PNG bytes only for a fresh `status == Ok` entry whose mark is
+    /// *verified* (VMC with a clean CRL, the checkmark tier). Certified-only
+    /// (CMC) or unknown-revocation marks, negative, transient, expired, and
+    /// known-undecodable entries all return `None`. Uses the default selector
+    /// keys `org|default|org` / `org|default|sub`, matching
+    /// [`evaluate_eligibility`] for mail from that domain.
+    pub fn verified_domain_logo_png(&self, sender_address: &str) -> Option<Vec<u8>> {
+        if !self.enabled.load(Ordering::Acquire) || !self.store.show_sender_logos().unwrap_or(false) {
+            return None;
+        }
+        let from_domain = extract_sender_domain(sender_address)?;
+        let org_domain = organizational_domain(&from_domain)?;
+        let cache_key = if from_domain != org_domain {
+            format!("{org_domain}|default|sub")
+        } else {
+            format!("{org_domain}|default|org")
+        };
+        let now = now_unix_secs();
+        let mem = self
+            .domain_cache
+            .lock()
+            .ok()
+            .and_then(|mut dc| dc.get(&cache_key).cloned())
+            .filter(|r| r.expires_at > now);
+        let resolved = match mem {
+            Some(r) => r,
+            None => load_cached(&self.store, &cache_key, now)?,
+        };
+        let png = verified_logo_png(&resolved, now)?;
+        let digest = png_digest(&png);
+        let is_bad = self
+            .undecodable_digests
+            .lock()
+            .ok()
+            .is_some_and(|mut ud| ud.get(&digest).is_some());
+        (!is_bad).then_some(png)
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -11772,6 +11825,76 @@ mod tests {
         );
         let unique_ids = br##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><rect id="bg" width="64" height="64" fill="#d92b2b"/><circle id="fg" cx="32" cy="32" r="10" fill="#ffffff"/></svg>"##;
         assert!(sanitize_svg_tiny_ps(unique_ids).is_ok(), "unique SVG ids must remain allowed");
+    }
+
+    /// Avatar slots without a message (People, compose recipients) get a sender domain's
+    /// logo only when its mark is verified (VMC, clean CRL), only from the existing caches,
+    /// and only while "Show sender logos" is on.
+    #[test]
+    fn verified_domain_logo_is_verified_only_cache_only_and_gated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store.publish_show_sender_logos(true);
+        let worker = Worker::new(store.clone(), Arc::new(|_, _| {}));
+        worker.set_enabled(true);
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        let entry = |status: BimiStatus, verified: bool, kind: MarkKind, expires_at: i64| ResolvedBimi {
+            status,
+            rgba_png: Some(png.clone()),
+            verified,
+            mark_kind: kind,
+            verified_org: "Acme Corp".into(),
+            expires_at,
+        };
+        let put = |key: &str, e: ResolvedBimi| {
+            worker.domain_cache.lock().unwrap().insert(key.to_owned(), e);
+        };
+        put("acme.example|default|org", entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        put("cmc.example|default|org", entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
+        put("gone.example|default|org", entry(BimiStatus::Ok, true, MarkKind::Vmc, now - 1));
+        put("none.example|default|org", entry(BimiStatus::None, true, MarkKind::Vmc, now + 3600));
+        put("acme.example|default|sub", entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
+
+        assert_eq!(
+            worker.verified_domain_logo_png("News@ACME.example"),
+            Some(png.clone()),
+            "a verified (VMC) domain logo must reach the avatar slot"
+        );
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@cmc.example"),
+            None,
+            "certified-only (CMC) marks are not verified"
+        );
+        assert_eq!(worker.verified_domain_logo_png("hi@gone.example"), None, "an expired entry must not show");
+        assert_eq!(worker.verified_domain_logo_png("hi@none.example"), None, "a negative entry must not show");
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@mail.acme.example"),
+            None,
+            "subdomain mail uses its own `|sub` entry, which here is not verified"
+        );
+        assert_eq!(worker.verified_domain_logo_png("not-an-address"), None);
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@unknown.example"),
+            None,
+            "no cached entry means no logo and no fetch"
+        );
+
+        // The encrypted stored cache is used when memory no longer holds the domain.
+        save_cached(&store, "disk.example|default|org", &entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        assert_eq!(worker.verified_domain_logo_png("hi@disk.example"), Some(png.clone()));
+        save_cached(&store, "diskcmc.example|default|org", &entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
+        assert_eq!(worker.verified_domain_logo_png("hi@diskcmc.example"), None);
+
+        // "Show sender logos" off hides it.
+        store.publish_show_sender_logos(false);
+        assert_eq!(worker.verified_domain_logo_png("news@acme.example"), None);
+        store.publish_show_sender_logos(true);
+        assert!(worker.verified_domain_logo_png("news@acme.example").is_some());
+
+        // Bytes known not to decode never reach an avatar.
+        worker.undecodable_digests.lock().unwrap().insert(png_digest(&png), ());
+        assert_eq!(worker.verified_domain_logo_png("news@acme.example"), None);
     }
 
     #[test]
