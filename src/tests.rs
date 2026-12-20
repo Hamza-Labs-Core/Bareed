@@ -1563,6 +1563,18 @@ fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     assert_eq!(crate::attachments::summary(&m3["attachments"])[0]["risky"], true);
     let err = jobs::execute(&s, &id, json!({"op":"open-attachment","kind":"Mail","id":"m3","file":exe})).unwrap_err();
     assert!(err.to_string().contains("won't open"), "{err}");
+    // A shortcut or library file is never saved, under its own name or another.
+    let mut leaky = mail("Library");
+    leaky["attachments"] = json!([{"name":"x.library-ms","contentType":"application/octet-stream","contentBytes":"TVo="}]);
+    s.ingest(&id, "m4", leaky, &[]).unwrap();
+    let library = crate::attachments::summary(&s.record(&id, "Mail", "m4").unwrap()["attachments"])[0]["id"].clone();
+    for (message, file, name) in [("m4", &library, "x.library-ms"), ("m4", &library, "x.txt"), ("m1", &json!(invoice), "invoice.lnk")] {
+        let target = tmp.path().join(name);
+        let err = jobs::execute(&s, &id, json!({"op":"save-attachment","kind":"Mail","id":message,"file":file,
+            "path":target.to_string_lossy()})).unwrap_err();
+        assert!(err.to_string().contains("won't save"), "{err}");
+        assert!(!target.exists());
+    }
     // A file id from another message, or a stale one, is not found here.
     let err = jobs::execute(&s, &id, json!({"op":"save-attachment","kind":"Mail","id":"m3","file":invoice,"path":"x"})).unwrap_err();
     assert!(err.to_string().contains("no longer in the message"), "{err}");

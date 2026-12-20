@@ -365,6 +365,73 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// The keys a mailto: link may carry to the new message. Anything else,
+/// such as `attach`, is dropped: a link in a mail must never pick a file.
+const MAILTO_KEYS: &[&str] = &["to", "cc", "bcc", "subject", "body", "in-reply-to"];
+
+/// The link Bareed hands to the system for `raw`, a link the user clicked
+/// or typed, or None if it must not be opened. Only http and https links
+/// with a host and no password, and mailto: links, pass. The result is the
+/// parsed, percent-encoded form, so the system never sees quotes, spaces or
+/// anything else the browser's command line could read as an argument.
+/// A mailto: link keeps only the keys in `MAILTO_KEYS`, and no line break
+/// may start a new header in any of them except the body.
+pub fn link_allowed(raw: &str) -> Option<String> {
+    const REFUSED: &[char] = &['"', '<', '>', '\\', '^', '`', '{', '}', '|'];
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || REFUSED.contains(&c) || crate::bidi::is_bidi_control(c)
+        })
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    let decoded = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    let link = match url.scheme() {
+        "http" | "https" => {
+            if url.host_str().is_none_or(str::is_empty) || !url.username().is_empty() || url.password().is_some() {
+                return None;
+            }
+            url.as_str().to_owned()
+        }
+        "mailto" => {
+            let to = url.path();
+            if decoded(to).contains(['\r', '\n']) {
+                return None;
+            }
+            let mut kept = Vec::new();
+            for pair in url.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                let key = decoded(key).to_ascii_lowercase();
+                if !MAILTO_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                if key != "body" && decoded(value).contains(['\r', '\n']) {
+                    return None;
+                }
+                kept.push(pair);
+            }
+            let mut link = format!("mailto:{to}");
+            if !kept.is_empty() {
+                link.push('?');
+                link.push_str(&kept.join("&"));
+            }
+            link
+        }
+        _ => return None,
+    };
+    (link.len() <= 2048).then_some(link)
+}
+
+/// Opens a link from a message or the compose form with `open` (the
+/// browser or mail app), after `link_allowed` cleans it. Nothing else may
+/// hand a link from mail to the system.
+pub fn open_link(raw: &str, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    let link = link_allowed(raw).ok_or_else(|| crate::i18n::tr("Bareed didn't open this link. It opens only safe web and email addresses."))?;
+    open(&link)
+}
+
 /// Opens a web page in the user's browser.
 pub fn open_browser(url: &str) -> Result<()> {
     #[cfg(windows)]
@@ -418,7 +485,46 @@ pub fn open_browser(url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_certificate_error, is_public, CertificateError};
+    use super::{is_certificate_error, is_public, link_allowed, open_link, CertificateError};
+
+    #[test]
+    fn only_clean_web_and_mail_links_reach_the_system() {
+        let long = format!("https://a.test/{}", "x".repeat(2048));
+        for bad in [
+            "", "file:///C:/x", "//host/share", r"\\host\share", r"http://\\host\s", "ms-msdt:/id x",
+            r"search-ms:query=a&crumb=location:\\h\s", "javascript:alert(1)", "data:text/html,x", r"C:\x.bin",
+            "https://a.test/\" --flag=x", "https://a.test/a b", "https://a.test/\r\nx", "https://a.test/\u{202E}x",
+            "https://a.test/`x`", "https://a.test/{x}", "https://a.test/a|b", "https://a.test/a^b", "https://a.test/<x>",
+            "https://user:pw@a.test/", "https://user@a.test/", "https://", "--version", "https", &long,
+            "mailto:a@b.test?subject=x%0d%0aBcc:z@y.test", "mailto:a@b.test%0aBcc:z@y.test", "mailto:a@b.test?cc=x%0Ay",
+        ] {
+            assert_eq!(link_allowed(bad), None, "{bad:?}");
+            assert!(open_link(bad, |_| panic!("opened")).is_err(), "{bad:?}");
+        }
+        for (raw, clean) in [
+            ("https://example.com/a%20b?q=%221%22", "https://example.com/a%20b?q=%221%22"),
+            ("HTTPS://EXAMPLE.com", "https://example.com/"),
+            ("http://b\u{fc}cher.example/\u{e9}", "http://xn--bcher-kva.example/%C3%A9"),
+            ("http://[::1]:8080/x#y", "http://[::1]:8080/x#y"),
+            ("mailto:a@b.test?subject=hi", "mailto:a@b.test?subject=hi"),
+            ("mailto:a@b.test?body=one%0D%0Atwo&CC=c@d.test", "mailto:a@b.test?body=one%0D%0Atwo&CC=c@d.test"),
+            // Keys that name a file or a header of the sender's choosing are dropped.
+            ("mailto:a@b.test?attach=C:/secret.txt", "mailto:a@b.test"),
+            ("mailto:a@b.test?%61ttachment=/etc/passwd&subject=hi&X-Y=1", "mailto:a@b.test?subject=hi"),
+        ] {
+            let mut opened = None;
+            open_link(raw, |url| {
+                opened = Some(url.to_owned());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(opened.as_deref(), Some(clean), "{raw:?}");
+            assert_eq!(link_allowed(clean).as_deref(), Some(clean), "cleaning twice changes nothing");
+        }
+        // As a message's link arrives: encoded once by the sanitiser, then cleaned.
+        let link = crate::rich::url("https://example.com/a b?q=\"1\"").unwrap();
+        assert_eq!(link_allowed(&link).as_deref(), Some("https://example.com/a%20b?q=%221%22"));
+    }
     #[test]
     fn only_public_addresses_pass() {
         for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "2001:db8::1"] {
