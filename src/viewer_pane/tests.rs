@@ -358,7 +358,8 @@ fn a_removed_accounts_copy_is_taken_off_the_clipboard_and_no_other() {
     assert_eq!(copy_of("a"), Some(path));
     assert_eq!(copy_of("a"), None);
     // The check that the clipboard still holds that file, and the clearing, are in close_account.
-    let source = include_str!("../viewer_pane.rs");
+    // Read with one kind of line ending: a Windows checkout has the other.
+    let source = include_str!("../viewer_pane.rs").replace("\r\n", "\n");
     let start = source.find("pub(crate) fn close_account(").unwrap();
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
     assert!(body.contains("copy_of(account)") && body.contains("files.contains(&path)") && body.contains("clipboard.clear()"));
