@@ -29511,8 +29511,12 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.run(Lane::List);
         assert!(v.w.server.collapsed.is_empty(), "{:?}", v.w.server.collapsed);
         assert!(!v.ui.get_rows().row_data(rule_index(&v, "@rules/a")).unwrap().rule_collapsed);
-        // Bareed's own rules list again; the server's load again from the server.
-        assert_eq!(v.w.entries.iter().filter(|e| !server::rule_source(e)).count(), 3);
+        // Bareed's three rules list again, and the server's ten were kept
+        // from before: they list at once, and being fresh, load nothing.
+        let listed: Vec<&str> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.id.as_str()).collect();
+        assert_eq!(listed.len(), 13, "{listed:?}");
+        assert_eq!(listed.iter().filter(|id| id.starts_with("@rules/a/")).count(), 10, "{listed:?}");
+        assert!(v.w.take_pending_server_rule_loads().is_empty(), "a fresh list isn't loaded again");
     }
     #[test]
     fn rules_a_thousand_fill_the_pane_and_never_the_side() {
