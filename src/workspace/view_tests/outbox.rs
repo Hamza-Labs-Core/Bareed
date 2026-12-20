@@ -75,6 +75,35 @@ fn closing_with_mail_in_the_outbox_asks_first() {
 }
 
 #[test]
+fn closing_while_the_open_message_is_being_sent_warns_once() {
+    let _lang = english();
+    let mut v = parity_view();
+    v.command("Compose").unwrap();
+    assert!(!v.w.warn_exit_while_sending(0, &v.ui), "nothing is being sent");
+    assert!(v.w.warn_exit_while_sending(1, &v.ui));
+    assert!(v.ui.get_status().contains("still sending this message"), "{}", v.ui.get_status());
+    assert_eq!(v.ui.get_form().as_str(), "Compose", "the message stays open");
+    assert!(!v.w.warn_exit_while_sending(1, &v.ui), "closing again goes ahead");
+    v.w.close_form(&v.ui);
+    v.command("Compose").unwrap();
+    assert!(v.w.warn_exit_while_sending(1, &v.ui), "another message warns again");
+}
+
+#[test]
+fn removing_an_account_says_how_much_waiting_mail_goes_with_it() {
+    let _lang = english();
+    let mut v = parity_view();
+    v.w.section = "Accounts".into();
+    v.w.picked_account = "a".into();
+    v.command("Remove account").unwrap();
+    assert!(!v.ui.get_status().contains("Outbox"));
+    v.w.close_form(&v.ui);
+    v.w.accounts[0].outbox_count = 2;
+    v.command("Remove account").unwrap();
+    assert!(v.ui.get_status().contains("2 messages in the Outbox will be deleted without being sent."), "{}", v.ui.get_status());
+}
+
+#[test]
 fn sender_name_setting_saves_name_and_reply_to() {
     let _lang = english();
     let mut v = parity_view();
@@ -114,6 +143,8 @@ fn outbox_strings_are_in_arabic() {
         "Exit Bareed?",
         "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
         "This message may have been sent. Check Sent, then choose Edit to send it again.",
+        "Message sent, but saving a Sent copy failed. {}",
+        "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.",
     ] {
         let shown = crate::i18n::tr_str(key);
         assert_ne!(shown, key, "{key} has no Arabic translation");

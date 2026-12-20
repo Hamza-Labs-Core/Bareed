@@ -5061,3 +5061,19 @@ fn graph_sends_the_account_reply_to_and_leaves_the_name_to_microsoft() {
     let second: Value = serde_json::from_str(&reqs[1].body).unwrap();
     assert!(second["message"].get("replyTo").is_none());
 }
+
+/// The system's own answer to a name that can't be looked up, on every web
+/// connection: nothing was sent, and it may work later.
+#[test]
+fn a_failed_name_lookup_is_known_to_have_sent_nothing() {
+    const GONE: &str = "http://no-such-host.invalid";
+    let raw = net::http(10, false).get(GONE).call().unwrap_err();
+    assert!(matches!(raw, ureq::Error::HostNotFound), "{raw:?}");
+    assert!(net::never_sent(&raw) && transient(&raw) && unreachable(&raw));
+    let sent = graph::Graph::new("live", &test_env(GONE)).send(&json!({"to":"a@x.test","subject":"Hi","body":"b"})).unwrap_err();
+    assert!(!sent.is::<Uncertain>() && unreachable(sent.as_ref()), "{sent}");
+    let renewal = oauth::exchange(&test_env(GONE), &format!("{GONE}/token"), "Google", "expired", &[("a", "b")]).unwrap_err();
+    assert!(unreachable(renewal.as_ref()), "{renewal}");
+    // A busy server answered: wait, but the connection is there.
+    assert!(!unreachable(&smtp::Deferred("451".into())) && !unreachable(&graph::Status(503, String::new())));
+}

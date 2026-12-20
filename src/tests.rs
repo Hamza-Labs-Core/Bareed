@@ -19161,14 +19161,13 @@ fn closing_mid_send_never_sends_twice() {
         smtp.lock().unwrap().stall_after_data = None;
 
         let again = Store::open(&copy).unwrap();
-        let kind = if first { "drafts" } else { "waiting" };
-        let rows = again.items("box", kind, "", 0, &|| false).unwrap();
+        let rows = again.items("box", "waiting", "", 0, &|| false).unwrap();
         assert_eq!(rows.len(), 1, "first={first}: the message is still there to check");
         let draft = again.record("box", "drafts", &rows[0].id).unwrap();
         assert!(val(&draft, "/deliveryNote").contains("May have been sent"), "{draft}");
         assert!(draft["delivery"].is_null() && draft["deliveryNeverSent"].is_null());
         assert!(!crate::timed::outbox_waiting(&draft));
-        assert_eq!(again.outbox_count("box"), usize::from(!first));
+        assert_eq!((again.outbox_count("box"), again.sending_count("box")), (1, 0));
         assert!(again.due("box", "outbox", i64::MAX).unwrap().is_empty(), "nothing is queued to go again");
         assert_eq!(again.wake_outbox("box", at(10).timestamp()).unwrap(), 0);
         Clock::mail_due(&again, "box", at(100_000)).unwrap();
@@ -19250,4 +19249,273 @@ fn reconnecting_keeps_the_sender_identity() {
     s.connect_account(config.clone()).unwrap();
     let kept = s.config(&id).unwrap();
     assert_eq!((val(&kept, "/displayName"), val(&kept, "/replyTo")), ("Ann".into(), "team@box.example".into()));
+}
+
+/// No connection, as the system reports it: the server's name can't be looked
+/// up. A first send waits in the Outbox, and so does a retry, for each kind of
+/// mailbox that sends over the web or has to renew its sign-in first.
+#[test]
+fn a_failed_name_lookup_waits_in_the_outbox_for_every_provider() {
+    use crate::reminders::Clock;
+    const GONE: &str = "http://no-such-host.invalid";
+    let soon = chrono::Utc::now().timestamp() + 3600;
+    for (name, config) in [
+        ("outlook", json!({"provider":"outlook","email":"me@outlook.test","homeId":"u.a",
+            "folders":[{"id":"inbox","name":"Inbox","role":"inbox"}],
+            "oauth":{"accessToken":"t","refreshToken":"r","expiresAt":soon},
+            "testEnv":{"graph":format!("{GONE}/v1.0"),"authority":GONE}})),
+        ("outlook with a sign-in to renew", json!({"provider":"outlook","email":"me@outlook.test","homeId":"u.a","clientId":"00000000-0000-0000-0000-000000000001",
+            "folders":[{"id":"inbox","name":"Inbox","role":"inbox"}],
+            "oauth":{"accessToken":"t","refreshToken":"r","expiresAt":1},
+            "testEnv":{"graph":format!("{GONE}/v1.0"),"authority":GONE}})),
+        ("proton", json!({"provider":"proton-native","email":"t@x.test","homeId":"user",
+            "testEnv":{"proton":GONE},"oauth":{"uid":"uid","accessToken":"old","refreshToken":"first","keyPass":"abc"}})),
+        ("gmail with a sign-in to renew", json!({"provider":"imap","google":true,"username":"user@example.test","email":"user@example.test",
+            "imapHost":"127.0.0.1","imapPort":1,"imapTls":"STARTTLS","smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS",
+            "oauth":{"accessToken":"old","refreshToken":"refresh","expiresAt":1},"testEnv":{"authority":GONE}})),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let mut config = config;
+        config["id"] = json!("box");
+        s.save_config("box", &config).unwrap();
+        let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Off","body":"b"}}), at(0)).unwrap();
+        assert_eq!(r["queued"], true, "{name}: {r}");
+        let id = val(&r, "/id");
+        assert!(crate::timed::outbox_waiting(&s.record("box", "drafts", &id).unwrap()), "{name}");
+        let notice = Clock::mail_due(&s, "box", at(61)).unwrap();
+        assert!(notice["notice"].is_null(), "{name}: {notice}");
+        let again = s.record("box", "drafts", &id).unwrap();
+        assert!(crate::timed::outbox_waiting(&again), "{name} stopped for good while only offline: {again}");
+        assert_eq!(again["attempt"], 2, "{name}");
+    }
+}
+
+/// Incoming mail works while sending doesn't: syncs must not cut the growing
+/// pauses short. Once the connection was really gone, the first sync that
+/// works again makes waiting mail due at once.
+#[test]
+fn only_a_returning_connection_cuts_the_retry_pause_short() {
+    use crate::{provider::fixtures, reminders::Clock};
+    let cert = fixtures::cert();
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
+    let sync = |t: i64| jobs::run_at(&s, "box", json!({"op":"sync"}), at(t));
+    sync(0).unwrap();
+    let id = send_offline(&s, "Blocked");
+    let retry = || s.record("box", "drafts", &id).unwrap()["retryAt"].as_i64().unwrap();
+    assert_eq!(retry(), at(60).timestamp());
+    sync(5).unwrap();
+    assert_eq!(retry(), at(60).timestamp(), "a sync that works is not a returning connection");
+    Clock::mail_due(&s, "box", at(60)).unwrap();
+    let paused = retry();
+    assert_eq!(paused, at(60).timestamp() + 120);
+    sync(70).unwrap();
+    assert_eq!(retry(), paused);
+    // Now the connection goes, and comes back.
+    config["imapPort"] = json!(closed_port());
+    s.save_config("box", &config).unwrap();
+    assert!(sync(80).is_err());
+    assert_eq!(retry(), paused);
+    config["imapPort"] = json!(imap_port);
+    s.save_config("box", &config).unwrap();
+    sync(90).unwrap();
+    assert_eq!(retry(), at(90).timestamp());
+}
+
+/// Scheduled mail that came due offline stays in Scheduled and goes as soon
+/// as the connection returns, not an hour later.
+#[test]
+fn scheduled_mail_due_offline_goes_when_the_connection_returns() {
+    use crate::{provider::fixtures, reminders::Clock};
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), closed_port(), &cert.pem);
+    let send = |subject: &str, t: i64| val(&jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":subject,"body":"b","sendAt":at(t).timestamp()}}), at(0)).unwrap(), "/id");
+    let due = send("Due", 100);
+    let later = send("Later", 9000);
+    let mut t = 100;
+    for _ in 0..5 {
+        Clock::mail_due(&s, "box", at(t)).unwrap();
+        t = s.record("box", "drafts", &due).unwrap()["retryAt"].as_i64().unwrap() - at(0).timestamp();
+    }
+    assert!(t > 1900, "the pause has grown: {t}");
+    assert_eq!(s.items("box", "scheduled", "", 0, &|| false).unwrap().len(), 2);
+    reconnect_smtp(&s, &mut config, smtp_port);
+    config["imapPort"] = json!(imap_port);
+    s.save_config("box", &config).unwrap();
+    jobs::run_at(&s, "box", json!({"op":"sync"}), at(1200)).unwrap();
+    Clock::mail_due(&s, "box", at(1200)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+    assert!(s.record("box", "drafts", &due).is_err(), "sent");
+    assert!(s.record("box", "drafts", &later).is_ok(), "its time hasn't come");
+    Clock::mail_due(&s, "box", at(5000)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+}
+
+/// Closed while still signing in to the server: the message never left, so it
+/// waits in the Outbox and goes by itself, once.
+#[test]
+fn closing_before_the_message_left_sends_it_later_once() {
+    use crate::{provider::fixtures, reminders::Clock};
+    let cert = fixtures::cert();
+    let stalled = Arc::new(std::sync::Mutex::new(fixtures::SmtpState {
+        stall_at_mail: Some(std::time::Duration::from_secs(6)), reject_data: true, ..Default::default()
+    }));
+    let stalled_port = fixtures::smtp(cert.server.clone(), stalled.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let copy = image.path().join("profile");
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, stalled_port, imap_port, &cert.pem);
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| {
+            jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Early","body":"Hello"}}), at(5)).unwrap();
+        });
+        let started = std::time::Instant::now();
+        while stalled.lock().unwrap().envelope.is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // What the close warning counts.
+        assert_eq!((s.sending_count("box"), s.outbox_count("box"), s.unsent_count("box")), (1, 0, 1));
+        crash_image(tmp.path(), &copy);
+        assert!(!sending.is_finished());
+        sending.join().unwrap();
+    });
+    assert_eq!((s.sending_count("box"), s.unsent_count("box")), (0, 0));
+
+    let again = Store::open(&copy).unwrap();
+    let rows = again.items("box", "waiting", "", 0, &|| false).unwrap();
+    assert_eq!(rows.len(), 1);
+    let draft = again.record("box", "drafts", &rows[0].id).unwrap();
+    assert!(crate::timed::outbox_waiting(&draft), "{draft}");
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    reconnect_smtp(&again, &mut config, smtp_port);
+    let due = chrono::DateTime::from_timestamp(draft["retryAt"].as_i64().unwrap(), 0).unwrap();
+    for _ in 0..2 {
+        Clock::mail_due(&again, "box", due).unwrap();
+    }
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+    assert_eq!(again.unsent_count("box"), 0);
+}
+
+/// An ordinary send from an IMAP mailbox leaves one copy in Sent: Bareed's, or
+/// the server's if it saves its own. When saving it fails, the message still
+/// counts as sent.
+#[test]
+fn an_immediate_imap_send_leaves_one_sent_copy() {
+    use crate::{provider::fixtures, reminders::Clock};
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for (case, state) in [
+        ("plain", fixtures::ImapState::default()),
+        ("server saved it", fixtures::ImapState { sent_copies: vec![40], ..Default::default() }),
+        ("server saves it late", fixtures::ImapState { late_sent_copy: true, ..Default::default() }),
+        ("saving fails", fixtures::ImapState { drop_at_append: true, ..Default::default() }),
+        ("search unreadable", fixtures::ImapState { odd_search: true, ..Default::default() }),
+    ] {
+        let before = smtp.lock().unwrap().submissions;
+        let imap = Arc::new(std::sync::Mutex::new(state));
+        let imap_port = fixtures::imap(cert.server.clone(), imap.clone());
+        let mut config = outbox_mailbox(&s, smtp_port, imap_port, &cert.pem);
+        config["folders"] = json!([{"id":"Sent Mail","name":"Sent Mail","role":"sent"}]);
+        s.save_config("box", &config).unwrap();
+        let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":case,"body":"Hello"}}), at(0)).unwrap();
+        assert_eq!(r["ok"], true, "{case}: {r}");
+        let failed = val(&r, "/notice").contains("saving a Sent copy failed");
+        assert_eq!(failed, case == "saving fails", "{case}: {r}");
+        assert!(s.record("box", "drafts", &val(&r, "/id")).is_err(), "{case}: settled as sent");
+        assert_eq!(s.unsent_count("box"), 0, "{case}");
+        Clock::mail_due(&s, "box", at(100_000)).unwrap();
+        assert_eq!(smtp.lock().unwrap().submissions, before + 1, "{case}: sent once");
+        let state = imap.lock().unwrap();
+        match case {
+            "plain" | "search unreadable" => {
+                assert_eq!(state.appends, 1, "{case}");
+                assert_eq!(state.appended, smtp.lock().unwrap().message, "{case}: the copy is what was sent");
+            }
+            "server saved it" => assert_eq!(state.appends, 0, "{case}"),
+            "server saves it late" => assert_eq!((state.appends, state.sent_copies.clone()), (1, vec![40]), "Bareed's copy is taken back"),
+            _ => assert_eq!(state.appends, 0, "{case}"),
+        }
+    }
+}
+
+/// The connection drops while Outlook files upload, so the draft on the server
+/// can't be removed. The next try removes it before sending, and once sent
+/// nothing is left behind.
+#[test]
+fn a_leftover_outlook_draft_is_removed_on_the_next_try() {
+    use crate::{provider::fixtures::http, reminders::Clock};
+    use base64::Engine;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let drafts = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<String>::new()));
+    let base = Arc::new(std::sync::Mutex::new(String::new()));
+    let (d, m, left, b) = (down.clone(), made.clone(), drafts.clone(), base.clone());
+    let (url, log) = http(move |r| {
+        let down = d.load(Ordering::Relaxed);
+        let path = r.path.split('?').next().unwrap();
+        let id = path.strip_prefix("/v1.0/me/messages/").unwrap_or("").split('/').next().unwrap().to_owned();
+        match (r.method.as_str(), path) {
+            ("POST", "/v1.0/me/messages") => {
+                let id = format!("d{}", m.fetch_add(1, Ordering::Relaxed) + 1);
+                left.lock().unwrap().insert(id.clone());
+                (201, json!({"id":id}).to_string())
+            }
+            (_, p) if down && p.starts_with("/v1.0/me/messages/") => (0, String::new()),
+            ("POST", p) if p.ends_with("/createUploadSession") => (201, json!({"uploadUrl":format!("{}/upload", b.lock().unwrap())}).to_string()),
+            ("PUT", "/upload") => {
+                let head = r.headers.to_lowercase();
+                let range = head.split("content-range: bytes ").nth(1).unwrap().split("\r\n").next().unwrap().to_owned();
+                let (span, total) = range.split_once('/').unwrap();
+                let end: u64 = span.split_once('-').unwrap().1.parse().unwrap();
+                if end + 1 < total.trim().parse().unwrap() {
+                    (200, json!({"nextExpectedRanges":[format!("{}-", end + 1)]}).to_string())
+                } else {
+                    (201, "{}".into())
+                }
+            }
+            ("POST", p) if p.ends_with("/send") => {
+                left.lock().unwrap().remove(&id);
+                (202, String::new())
+            }
+            ("GET", _) if left.lock().unwrap().contains(&id) => (200, json!({"isDraft":true}).to_string()),
+            ("DELETE", _) if left.lock().unwrap().remove(&id) => (204, String::new()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("box", &json!({"id":"box","provider":"outlook","email":"me@outlook.test","homeId":"u.a",
+        "folders":[{"id":"inbox","name":"Inbox","role":"inbox"}],
+        "oauth":{"accessToken":"t","refreshToken":"r","expiresAt":chrono::Utc::now().timestamp()+3600},
+        "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}})).unwrap();
+    let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 5 << 20]);
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Big","body":"b",
+        "attachments":[{"name":"v.mp4","contentType":"video/mp4","contentBytes":big}]}}), at(0)).unwrap();
+    assert_eq!(r["queued"], true, "{r}");
+    let id = val(&r, "/id");
+    assert_eq!(s.record("box", "drafts", &id).unwrap()["serverDrafts"], json!(["d1"]));
+    assert_eq!(drafts.lock().unwrap().len(), 1);
+    down.store(false, Ordering::Relaxed);
+    Clock::mail_due(&s, "box", at(61)).unwrap();
+    assert!(s.record("box", "drafts", &id).is_err(), "sent");
+    assert!(drafts.lock().unwrap().is_empty(), "nothing left on the server");
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r| r.path.ends_with("/send")).count(), 1);
+    assert!(!log.iter().any(|r| r.method == "DELETE" && r.path.contains("/d2")), "the message itself is left alone");
 }
