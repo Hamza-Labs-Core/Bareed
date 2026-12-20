@@ -293,6 +293,11 @@ pub fn rule_line(v: &Value) -> String {
 pub fn rule_drift_label(v: &Value) -> Option<&'static str> {
     match v["source"]["drift"].as_str()? {
         "changed" => Some(crate::i18n::tr("Server rule changed")),
+        // The rule is still on the server when the listing gave what it
+        // is now: only the part this copy was made from is gone.
+        "deleted" if v["source"]["server"].as_str().is_some_and(|s| !s.is_empty()) => {
+            Some(crate::i18n::tr("Server rule part removed"))
+        }
         "deleted" => Some(crate::i18n::tr("Server rule deleted")),
         "duplicate" => Some(crate::i18n::tr("Two copies of this server rule")),
         _ => None,
@@ -755,6 +760,10 @@ impl Signal {
     }
 }
 thread_local! {
+    /// What happens in the store just before a rule is read to be changed,
+    /// once: a test's stand-in for a change saved in the meantime.
+    #[cfg(test)]
+    pub(crate) static BEFORE_RULE_CHANGE: std::cell::RefCell<Option<Box<dyn FnOnce(&Store)>>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static BEFORE_MAIL_LOCK: std::cell::RefCell<Option<(Vec<u8>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
@@ -10951,6 +10960,130 @@ impl Store {
         }
         self.save_item(account, "RuleVersions", json!({"id": id, "versions": versions}))?;
         Ok(())
+    }
+    /// Changes Bareed rule `id` and the versions kept beside it in one step:
+    /// `change` is handed the rule as it is stored at that moment, with its
+    /// versions as `history`, and answers whether what it made of it is to
+    /// be stored. Nothing saved in between is lost: the rule is held from
+    /// the read to the write. Answers the rule as stored, or None when there
+    /// is no such rule or `change` left it alone.
+    pub fn change_rule(
+        &self,
+        account: &str,
+        id: &str,
+        mut change: impl FnMut(&mut Value) -> Result<bool>,
+    ) -> Result<Option<Value>> {
+        #[cfg(test)]
+        {
+            let meanwhile = BEFORE_RULE_CHANGE.with(|c| c.borrow_mut().take());
+            if let Some(meanwhile) = meanwhile {
+                meanwhile(self);
+            }
+        }
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "Rules", id);
+            let vk = Self::record_key(account, "RuleVersions", id);
+            let Some(raw) = tx.get_for_update(&k, true)? else {
+                return Ok(None);
+            };
+            let mut rule = self.unpack(&raw)?;
+            let kept = match tx.get_for_update(&vk, true)? {
+                Some(raw) => self.unpack(&raw)?["versions"].take(),
+                None => Value::Null,
+            };
+            rule["id"] = json!(id);
+            if let Some(o) = rule.as_object_mut() {
+                o.remove("history");
+                if kept.as_array().is_some_and(|kept| !kept.is_empty()) {
+                    o.insert("history".into(), kept);
+                }
+            }
+            if !change(&mut rule)? {
+                return Ok(None);
+            }
+            rule["id"] = json!(id);
+            let stored = rule.clone();
+            let versions = rule
+                .as_object_mut()
+                .and_then(|o| o.remove("history"))
+                .filter(|kept| kept.as_array().is_some_and(|kept| !kept.is_empty()));
+            tx.put(k, self.pack(&rule))?;
+            match versions {
+                Some(kept) => tx.put(vk, self.pack(&json!({"id": id, "versions": kept})))?,
+                None => tx.delete(vk)?,
+            }
+            self.commit(tx)?;
+            self.changed("Rules");
+            Ok(Some(stored))
+        })
+    }
+    /// Keeps Bareed rule `id` and removes rule `other`, with its versions,
+    /// in one step. Both rules are held, in the order of their keys, from
+    /// the read to the write: `choose` is handed `id` as it is stored and
+    /// `other` if it is still there, with all the account's rules, changes the one to keep, and answers
+    /// whether the other is to go. Neither changes when it says no or
+    /// fails, so the two can never both end up gone.
+    pub fn keep_one_rule(
+        &self,
+        account: &str,
+        id: &str,
+        other: &str,
+        mut choose: impl FnMut(&mut Value, Option<&Value>, &[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "Rules", id);
+            let ok = Self::record_key(account, "Rules", other);
+            // Hold every rule of the account, in key order, not just the
+            // two: what `choose` reads of the others (say, that another
+            // copy still has a part) must still be true when this commits,
+            // or two keeps at once could each delete the other's last copy.
+            let mut keys = BTreeSet::new();
+            for row in self.rows(key(&["record", account, "Rules"])) {
+                keys.insert(row?.0.into_vec());
+            }
+            keys.insert(k.clone());
+            keys.insert(ok.clone());
+            let mut held = Vec::with_capacity(keys.len());
+            for key in keys {
+                let value = tx.get_for_update(&key, true)?;
+                held.push((key, value));
+            }
+            let raw = held.iter().find(|(key, _)| *key == k).and_then(|(_, v)| v.clone());
+            let other_raw = held.iter().find(|(key, _)| *key == ok).and_then(|(_, v)| v.clone());
+            let Some(raw) = raw else {
+                return Err(crate::i18n::tr("This item is no longer available.").into());
+            };
+            let mut rule = self.unpack(&raw)?;
+            rule["id"] = json!(id);
+            let mut twin = None;
+            if let Some(raw) = other_raw {
+                let mut stored = self.unpack(&raw)?;
+                stored["id"] = json!(other);
+                twin = Some(stored);
+            }
+            // The account's rules as they are with all of them held, so
+            // what is decided of the one that goes holds when it goes.
+            let all = held
+                .iter()
+                .filter_map(|(_, v)| v.as_ref())
+                .map(|v| self.unpack(v))
+                .collect::<Result<Vec<_>>>()?;
+            if !choose(&mut rule, twin.as_ref(), &all)? {
+                return Ok(false);
+            }
+            rule["id"] = json!(id);
+            if let Some(o) = rule.as_object_mut() {
+                o.remove("history");
+            }
+            tx.put(k, self.pack(&rule))?;
+            tx.delete(ok)?;
+            tx.delete(Self::record_key(account, "RuleVersions", other))?;
+            self.commit(tx)?;
+            self.changed("Rules");
+            Ok(true)
+        })
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))

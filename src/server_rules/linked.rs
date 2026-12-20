@@ -99,6 +99,10 @@ pub struct Flag {
     /// The other copy of the same part of the server rule, for one of two:
     /// the one rule Keep this copy deletes.
     pub twin: Option<String>,
+    /// The twin is the only copy that is as a part of the server rule is
+    /// now: it is never deleted to keep this one, so Keep this copy is not
+    /// offered here.
+    pub only: bool,
 }
 /// The copies among `rules` (the Bareed rules of `account`, in their order)
 /// that need a look, given what the server lists now.
@@ -133,6 +137,7 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 to,
                 server: server.to_owned(),
                 twin: twin.map(|t| val(&rules[t], "/id")),
+                only: false,
             })
         };
         let Some(current) = listed.iter().find(|(id, _)| id == sid).map(|(_, f)| f) else {
@@ -162,7 +167,9 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
             }
         }
         // A copy kept as it is holds the part it was kept against, so no
-        // other copy is taken for a copy of that part.
+        // other copy is taken for a copy of that part. Only that part:
+        // when another copy has it, the kept copy holds none, and takes
+        // no part from a copy that is behind.
         let mut stale: Vec<usize> = vec![];
         for i in rest {
             if rules[i]["source"]["kept"] != sign.as_str() {
@@ -170,53 +177,204 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 continue;
             }
             let kept_as = rules[i]["source"]["keptAs"].as_str().unwrap_or_default();
-            let part = (0..current.len())
-                .find(|&k| claimed[k].is_none() && current[k] == kept_as)
-                .or_else(|| (0..current.len()).find(|&k| claimed[k].is_none()));
+            let part = (0..current.len()).find(|&k| claimed[k].is_none() && current[k] == kept_as);
             if let Some(k) = part {
                 claimed[k] = Some(i);
             }
         }
-        let mut free = (0..current.len()).filter(|&k| claimed[k].is_none());
-        let mut left: Vec<usize> = vec![];
+        // The part a copy's name says it was made from, in a rule of
+        // several parts ("Script (2)"): `k` is not that copy's part when
+        // its name says another.
+        let stated = |i: usize| match current.len() {
+            0 | 1 => None,
+            _ => stated_part(&made_as(&rules[i])),
+        };
+        let placed = |i: usize, k: usize| stated(i).is_none_or(|n| n == k + 1);
+        let paired = |pairs: &[(usize, usize)], i: usize| pairs.iter().any(|&(a, b)| a == i || b == i);
+        // In a rule of several parts the names say where each part stood
+        // when it was copied ("Script (2)"), and 0.6.49 named the copies
+        // it made beside others by where the parts stood then. Once parts
+        // have moved, two copies under one name may be copies of
+        // different parts, so names pair nothing in this rule: when a copy
+        // that is as its part is now holds another part than its name
+        // says, or when a copy made beside another has no copy it could
+        // have been made beside.
+        let moved = (0..current.len()).any(|k| {
+            claimed[k].is_some_and(|u| {
+                !has_gap(&rules[u], "earlier") && stated(u).is_some_and(|n| n != k + 1)
+            })
+        });
+        let alone = current.len() > 1
+            && claimed.iter().flatten().any(|&u| {
+                has_gap(&rules[u], "earlier")
+                    && !paired(&pairs, u)
+                    && !stale.iter().any(|&i| made_beside(&rules[i], &rules[u]))
+            });
+        let by_names = !moved && !alone;
+        // A copy that is behind, beside the copy 0.6.49 made of the same
+        // part as it is now ("... (updated)"): the two are two copies of
+        // that part. Only that copy: the parts of one script share its ID,
+        // and a copy of another part is no copy of this one.
+        let mut behind: Vec<usize> = vec![];
         for i in stale {
-            match free.next() {
-                Some(k) => {
-                    found[i] = flag(i, Drift::Changed, Some(current[k].clone()), &sign, None)
-                }
-                None => left.push(i),
+            let beside = (0..current.len()).find_map(|k| {
+                claimed[k].filter(|&u| {
+                    by_names
+                        && u != i
+                        && !paired(&pairs, u)
+                        && made_beside(&rules[i], &rules[u])
+                        && placed(i, k)
+                })
+            });
+            match beside {
+                Some(u) => pairs.push((i, u)),
+                None => behind.push(i),
             }
         }
-        // The copies 0.6.49 made beside earlier ones, each with the earlier
-        // copy it was made beside.
-        let updated: Vec<usize> = group
-            .iter()
-            .copied()
-            .filter(|&i| {
-                has_gap(&rules[i], "earlier")
-                    && claimed.contains(&Some(i))
-                    && !pairs.iter().any(|&(a, b)| a == i || b == i)
-            })
-            .collect();
-        let mut updated = updated.into_iter();
-        for i in left {
-            match updated.next() {
-                Some(u) => pairs.push((i, u)),
+        // The parts no copy has yet go to the copies still behind: first
+        // to one that was kept against that part, then to one whose name
+        // says that part, then in the rules' order.
+        let mut open: Vec<usize> = (0..current.len()).filter(|&k| claimed[k].is_none()).collect();
+        let mut offered: Vec<(usize, usize)> = vec![];
+        for by_name in [false, true] {
+            let mut at = 0;
+            while at < open.len() {
+                let k = open[at];
+                let who = behind.iter().position(|&i| match by_name {
+                    false => rules[i]["source"]["keptAs"] == current[k].as_str(),
+                    true => by_names && stated(i) == Some(k + 1),
+                });
+                match who {
+                    Some(who) => {
+                        offered.push((behind.remove(who), k));
+                        open.remove(at);
+                    }
+                    None => at += 1,
+                }
+            }
+        }
+        while !open.is_empty() && !behind.is_empty() {
+            offered.push((behind.remove(0), open.remove(0)));
+        }
+        for &(i, k) in &offered {
+            found[i] = flag(i, Drift::Changed, Some(current[k].clone()), &sign, None);
+        }
+        // A copy with no part left. The rule may have changed once more
+        // since 0.6.49 copied it again: the copy made before and the one
+        // made beside it are both behind now, and one of them was offered
+        // the part. They are still two copies of it. Any other copy's part
+        // is no longer in the rule.
+        for i in behind {
+            let beside = offered
+                .iter()
+                .position(|&(t, k)| by_names && made_beside(&rules[i], &rules[t]) && placed(i, k));
+            match beside {
+                Some(at) => {
+                    let (first, _) = offered.remove(at);
+                    found[first] = None;
+                    pairs.push((first, i));
+                }
                 None => found[i] = flag(i, Drift::Deleted, None, &sign, None),
             }
         }
+        // Whether `go` is the only copy that is as a part of the rule is
+        // now: keeping another copy must not delete it.
+        let only = |go: usize| {
+            let print = fingerprint(&rules[go]);
+            current.iter().any(|part| part.as_str() == print)
+                && !group
+                    .iter()
+                    .any(|&j| j != go && fingerprint(&rules[j]) == print)
+        };
         for (a, b) in pairs {
             if found[a].is_none() {
                 found[a] = flag(a, Drift::Duplicate, None, &sign, Some(b));
+                if let Some(f) = found[a].as_mut() {
+                    f.only = only(b);
+                }
             }
             found[b] = flag(b, Drift::Duplicate, None, &sign, Some(a));
+            if let Some(f) = found[b].as_mut() {
+                f.only = only(a);
+            }
         }
     }
     found.into_iter().flatten().collect()
 }
+/// Whether deleting copy `go` to keep copy `keep` would leave a part of
+/// their server rule without the one copy that is as that part is now.
+/// `listed` holds the parts the rule had when it was last listed, as the
+/// listing wrote them with `keep` (see `signature`), and `rules` the Bareed
+/// rules there are. With no listing to go by, nothing is known to be safe.
+pub fn only_copy_of_a_part(keep: &Value, go: &Value, rules: &[Value]) -> bool {
+    let listed = keep["source"]["server"].as_str().unwrap_or_default();
+    let parts: Vec<&str> = listed.split(',').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    let print = fingerprint(go);
+    if !parts.contains(&print) {
+        return false;
+    }
+    let same_rule = |r: &Value| {
+        server_id(r) == server_id(go) && r["source"]["account"] == go["source"]["account"]
+    };
+    fingerprint(keep) != print
+        && !rules
+            .iter()
+            .any(|r| r["id"] != go["id"] && r["id"] != keep["id"] && same_rule(r) && fingerprint(r) == print)
+}
+/// `name` without the mark 0.6.49 put after the name of a copy it made
+/// beside an earlier one ("... (updated)"), in whatever language Bareed
+/// spoke then.
+fn without_mark(name: &str) -> &str {
+    crate::i18n::tr_every("{} (updated)")
+        .iter()
+        .find_map(|said| name.strip_suffix(said.replace("{}", "").as_str()))
+        .map(str::trim_end)
+        .filter(|plain| !plain.is_empty())
+        .unwrap_or(name)
+}
+/// The name `rule` was made under: the one it was given as a copy where it
+/// says, else the name it had in the first version it keeps from before
+/// versions said what made them, else the name it has. Without 0.6.49's
+/// "(updated)" mark.
+fn made_as(rule: &Value) -> String {
+    let said = rule["source"]["name"].as_str().or_else(|| {
+        history(rule)
+            .iter()
+            .find(|v| v["by"] == "copy" || v["by"].is_null())
+            .and_then(|v| v["rule"]["name"].as_str())
+    });
+    let name = said.unwrap_or_else(|| rule["name"].as_str().unwrap_or_default());
+    without_mark(name.trim()).to_owned()
+}
+/// The part of its rule a copy's name says it was made from: 2 for
+/// "Script (2)", as copying names the parts of a rule of several.
+fn stated_part(name: &str) -> Option<usize> {
+    let (_, n) = name.strip_suffix(')')?.rsplit_once(" (")?;
+    n.parse().ok().filter(|&n| n > 0)
+}
+/// Whether copies `a` and `b` were made under the same name.
+pub fn same_given_name(a: &Value, b: &Value) -> bool {
+    let name = made_as(a);
+    !name.is_empty() && name == made_as(b)
+}
+/// Whether one of the copies `a` and `b` is the copy 0.6.49 made beside the
+/// other ("... (updated)"): exactly one of them says an earlier copy is
+/// still there, and the two were made under the same name. What an earlier
+/// listing said of them (`twin`) is no proof: it is this very judgement,
+/// made before. Two copies of different parts of one script are not that,
+/// though they share the script's ID.
+pub fn made_beside(a: &Value, b: &Value) -> bool {
+    has_gap(a, "earlier") != has_gap(b, "earlier") && same_given_name(a, b)
+}
 /// What a listing writes with a copy and a version leaves out: how the copy
 /// stood with its server rule when the rules were last listed.
-const TOLD: [&str; 4] = ["drift", "server", "to", "twin"];
+const TOLD: [&str; 6] = ["drift", "server", "to", "twin", "paired", "twinOnly"];
+/// How copies are paired as two copies of one part, as a listing writes it
+/// beside `twin`: Keep this copy trusts no pairing made another way.
+pub const PAIRING: u64 = 2;
 /// `rule` as a version keeps it: without its ID, its versions and what the
 /// last listing said of it.
 fn snapshot(rule: &Value) -> Value {
@@ -362,6 +520,14 @@ pub fn set_flag(rule: &mut Value, flag: Option<&Flag>) -> bool {
                     None => source.remove(key),
                 };
             }
+            match f.twin {
+                Some(_) => source.insert("paired".into(), json!(PAIRING)),
+                None => source.remove("paired"),
+            };
+            match f.only {
+                true => source.insert("twinOnly".into(), json!(true)),
+                false => source.remove("twinOnly"),
+            };
         }
         None => {
             for key in TOLD {
@@ -427,8 +593,16 @@ pub fn follow(rule: &mut Value, copy: &Copy) -> bool {
     rule["source"] != before
 }
 /// The one of two copies kept: it no longer says an earlier copy is still
-/// there.
+/// there, in what it leaves out or in the name 0.6.49 gave it
+/// ("... (updated)").
 pub fn keep_copy(rule: &mut Value) {
+    if has_gap(rule, "earlier") {
+        let name = rule["name"].as_str().unwrap_or_default();
+        let plain = without_mark(name).to_owned();
+        if plain != name {
+            rule["name"] = json!(plain);
+        }
+    }
     let Some(source) = rule.get_mut("source").and_then(Value::as_object_mut) else {
         return;
     };
