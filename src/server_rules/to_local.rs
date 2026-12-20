@@ -1434,18 +1434,7 @@ fn sieve_part(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
             // mail the server holds it back from.
             match found {
                 Some((found, true)) => d.exceptions.extend(found),
-                "redirect"
-                if plain
-                    && o.tags.iter().all(|t| t == ":copy")
-                    && o.lists.len() == 1
-                    && o.lists[0].len() == 1 =>
-            {
-                match crate::junk::normalize_address(&o.lists[0][0]) {
-                    Some(addr) => d.actions.push(json!({"type": "redirect", "value": addr})),
-                    None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
-                }
-            }
-            _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
+                _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
             }
         }
         _ => match sieve_leaf(ast, n, vars) {

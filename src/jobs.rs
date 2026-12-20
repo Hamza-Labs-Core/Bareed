@@ -3827,6 +3827,18 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "run" => {
             let folder = required(b, "/folder")?;
             let confirm_sends = b["confirmSends"] == true;
+            if !confirm_sends {
+                let send_count = s.count_rule_sends(account, &folder)?;
+                if send_count > 0 {
+                    return Ok(json!({
+                        "needsConfirm": true,
+                        "folder": folder,
+                        "sendCount": send_count,
+                        "matched": 0,
+                        "sent": 0,
+                    }));
+                }
+            }
             let ids = if confirm_sends {
                 s.folder_message_ids(account, &folder)?
             } else {
@@ -3966,20 +3978,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // were when the question was asked: one may have changed since,
             // or one that stops the others may have been added or turned on.
             let fresh = fresh_server_rules(s, &config, &req)?;
-            let Some(now) = fresh["rules"].as_array() else {
+            let Some(fresh_now) = fresh["rules"].as_array() else {
                 let detail = val(&fresh, "/detail");
                 return Err(match detail.trim() {
                     "" => crate::i18n::tr("Couldn't read the rules on the server.").into(),
                     said => said.to_owned().into(),
                 });
             };
-            let (rules, names, gone) = to_local::refreshed(&picked, &picked_names, now);
+            let active_since = now.timestamp();
+            let (rules, names, gone) = to_local::refreshed(&picked, &picked_names, fresh_now);
             let mut existing = s.rules(account)?;
             // Each copy is stored after the one before it, so they list in the server's order.
             let mut last = String::new();
             let mut save = |rule: &Value| -> Result<String> {
                 let mut stamped = rule.clone();
-                stamped["activeSince"] = json!(now.timestamp());
+                stamped["activeSince"] = json!(active_since);
                 for _ in 0..50 {
                     let id = s.save_item(account, "Rules", stamped.clone())?;
                     if id > last {
@@ -3990,7 +4003,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 Err(crate::i18n::tr("Couldn't save the rule in order.").into())
             };
-            let mut outcome = to_local::copy_all(&rules, &names, now, &cx, &mut existing, &mut save);
+            let mut outcome = to_local::copy_all(&rules, &names, fresh_now, &cx, &mut existing, &mut save);
             if let Some(failed) = outcome.report["failed"].as_array_mut() {
                 for label in gone {
                     failed.push(json!({"label": label, "problem": crate::i18n::tr("The rule is no longer on the server.")}));
@@ -4009,7 +4022,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .filter_map(|id| id.as_str().map(str::to_owned))
                 .collect();
             let whole = if req["turnOff"] == true {
-                to_local::counted(&rules, now, &outcome.whole, &asked)
+                to_local::counted(&rules, fresh_now, &outcome.whole, &asked)
             } else {
                 vec![]
             };
@@ -5413,7 +5426,7 @@ mod rule_send_tests {
         assert_eq!(fwd["attachments"][0]["name"], "bill.pdf");
         assert!(!val(fwd, "/html").contains("tracker.evil"), "remote tracker must be stripped");
 
-        // Unconfirmed manual folder run must NOT send old-bill.
+        // Unconfirmed manual folder run must NOT send; returns needsConfirm + count.
         let unconfirmed = run_at(
             &s,
             "sample",
@@ -5421,6 +5434,8 @@ mod rule_send_tests {
             t0 + chrono::Duration::seconds(180),
         )
         .unwrap();
+        assert_eq!(unconfirmed["needsConfirm"], true);
+        assert_eq!(unconfirmed["sendCount"], 2);
         assert_eq!(unconfirmed["sent"], 0);
 
         // Count preview reports both matching bills; confirmed manual run sends old-bill too.

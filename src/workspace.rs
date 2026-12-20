@@ -6451,13 +6451,12 @@ impl Workspace {
     }
     fn rule_template_pairs(&self) -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = self
-            .store
-            .templates(&self.current().id)
-            .unwrap_or_default()
-            .into_iter()
+            .current()
+            .templates
+            .iter()
             .filter_map(|t| {
-                let id = val(&t, "/id");
-                let name = val(&t, "/name");
+                let id = val(t, "/id");
+                let name = val(t, "/name");
                 (!id.is_empty() && !name.is_empty()).then_some((id, name))
             })
             .collect();
@@ -6466,6 +6465,36 @@ impl Workspace {
             crate::i18n::tr("Create new template…").to_owned(),
         ));
         pairs
+    }
+    /// Opens the confirmation dialog showing how many outbound messages running
+    /// rules on `folder` will send (forward, redirect, or reply).
+    pub fn confirm_rule_sends(&mut self, folder: &str, send_count: usize, ui: &Desktop) {
+        let folder_label = self
+            .current()
+            .folders
+            .iter()
+            .find(|f| f.0 == folder)
+            .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
+            .unwrap_or_else(|| folder.to_owned());
+        self.draft_base = json!({"folder": folder});
+        self.dialog(
+            ui,
+            "Confirm rule sends",
+            vec![],
+            None,
+            &["Cancel", "Run rules"],
+        );
+        ui.set_form_title(crate::i18n::tr("Confirm automatic sends").into());
+        ui.set_form_message(
+            crate::i18n::tr_n_fmt(
+                "Running your rules on {0} will send {1} message (forward, redirect, or reply).",
+                "Running your rules on {0} will send {1} messages (forward, redirect, or reply).",
+                send_count as i64,
+                &[&folder_label, &send_count],
+            )
+            .into(),
+        );
+        ui.set_form_height(260.0);
     }
     fn own_account_addresses(&self) -> Vec<String> {
         let acct = self.current();
@@ -7701,36 +7730,6 @@ impl Workspace {
                 if form == "Move" {
                     let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                     return Ok(Some(row.job(&self.folder, move_action(self.current(), &target))));
-                }
-                let send_count = self.store.count_rule_sends(&self.current().id, &target)?;
-                if send_count > 0 {
-                    let folder_label = self
-                        .current()
-                        .folders
-                        .iter()
-                        .find(|f| f.0 == target)
-                        .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
-                        .unwrap_or_else(|| target.clone());
-                    self.draft_base = json!({"folder": target});
-                    self.dialog(
-                        ui,
-                        "Confirm rule sends",
-                        vec![],
-                        None,
-                        &["Cancel", "Run rules"],
-                    );
-                    ui.set_form_title(crate::i18n::tr("Confirm automatic sends").into());
-                    ui.set_form_message(
-                        crate::i18n::tr_n_fmt(
-                            "Running your rules on {0} will send {1} message (forward, redirect, or reply).",
-                            "Running your rules on {0} will send {1} messages (forward, redirect, or reply).",
-                            send_count as i64,
-                            &[&folder_label, &send_count],
-                        )
-                        .into(),
-                    );
-                    ui.set_form_height(260.0);
-                    return Ok(None);
                 }
                 return Ok(Some(
                     json!({"op":"run","body":{"folder":target,"apply":true}}),
@@ -30252,8 +30251,17 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.run(Lane::Detail);
         v.command("Run on folder").unwrap();
         assert_eq!(v.ui.get_form(), "Run on folder");
-        // First submit opens confirmation dialog showing exact send count.
-        assert!(v.w.submit("Apply", &v.ui).unwrap().is_none());
+        // First submit asks the worker to run; worker detects outbound sends and asks to confirm.
+        let probe = v.w.submit("Apply", &v.ui).unwrap().unwrap();
+        assert_eq!(probe["op"], "run");
+        let answer = crate::jobs::execute(&v.store, "a", probe).unwrap();
+        assert_eq!(answer["needsConfirm"], true);
+        assert_eq!(answer["sendCount"], 1);
+        v.w.confirm_rule_sends(
+            &val(&answer, "/folder"),
+            answer["sendCount"].as_u64().unwrap() as usize,
+            &v.ui,
+        );
         assert_eq!(v.ui.get_form(), "Confirm rule sends");
         assert!(
             v.ui.get_form_message().contains("1 message"),

@@ -577,6 +577,8 @@ pub struct Account {
     /// (see `autoreply`); null when never read.
     pub auto_replies: Value,
     pub quick_steps: Vec<Value>,
+    /// Saved reply templates for Bareed rules (see `rules`).
+    pub templates: Vec<Value>,
     /// Blocked and safe senders (see `junk`).
     pub junk: crate::junk::Senders,
     /// Monotonic version of `junk`, bumped on every save or block/trust.
@@ -2774,6 +2776,7 @@ impl Store {
                 google: v["google"] == true,
                 connection: connection_settings(&v),
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
+                templates: self.templates_in(&snapshot, &id)?,
                 id,
                 email: email_str,
                 provider: prov_str,
@@ -10950,8 +10953,19 @@ impl Store {
             .collect()
     }
     pub fn templates(&self, account: &str) -> Result<Vec<Value>> {
-        self.rows(key(&["record", account, "Templates"]))
-            .map(|r| self.unpack(&r?.1))
+        self.templates_in(&self.db.snapshot(), account)
+    }
+    fn templates_in(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, TransactionDB>,
+        account: &str,
+    ) -> Result<Vec<Value>> {
+        let prefix = key(&["record", account, "Templates"]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        snapshot
+            .iterator_opt(IteratorMode::Start, bounds)
+            .map(|row| self.unpack(&row?.1))
             .collect()
     }
     /// All normalized email addresses belonging to `account` (primary address,

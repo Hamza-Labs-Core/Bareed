@@ -1251,6 +1251,13 @@ fn workers(
                                 let _ = w.refresh(&ui);
                             }
                         }
+                        Ok(v) if op == "run" && v["needsConfirm"] == true => {
+                            w.confirm_rule_sends(
+                                &store::val(&v, "/folder"),
+                                v["sendCount"].as_u64().unwrap_or(0) as usize,
+                                &ui,
+                            );
+                        }
                         Ok(v) => {
                             if v["continuing"] == true {
                                 w.close_category_dialog(&ui);
