@@ -4122,7 +4122,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         // this, and is turned off when the rule no longer copies in full.
         "update-rule-copy" => {
             use crate::server_rules::{linked, to_local};
-            let rule = s.record(account, "Rules", &id)?;
+            let mut rule = s.record(account, "Rules", &id)?;
+            rule["id"] = json!(id);
             if !linked::linked(&rule) {
                 return Err(crate::i18n::tr("This rule isn't linked to a server rule.").into());
             }

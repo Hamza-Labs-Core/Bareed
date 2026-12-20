@@ -1072,13 +1072,14 @@ fn a_copy_made_before_a_rule_began_to_stop_the_others_is_not_the_same_copy() {
     assert!(!turn_off_ok(&b, &planned[1], &stored));
     let second = copy_all(&all, &names, &[], &cx, &mut stored, &mut save);
     assert!(second.whole.is_empty(), "{:?}", second.whole);
-    assert_eq!(stored.len(), 3);
-    assert_eq!(stored[2]["name"], "B (updated)");
-    assert_eq!(stored[2]["enabled"], false);
-    // The copy made before is still on and holds nothing back: it is told.
-    assert_eq!(second.report["outdated"], json!([{"label": "B"}]));
+    // A is copied, and B's copy is brought up to date in place: no second
+    // copy of B is made, and it passes over A's mail now.
+    assert_eq!(stored.len(), 2);
+    assert_eq!(second.report["updated"], 1, "{:?}", second.report);
+    assert_eq!(second.report["outdated"], json!([]));
+    assert_eq!(stored[0]["name"], "B");
     assert_eq!(
-        stored[2]["exceptions"],
+        stored[0]["exceptions"],
         json!([{"field": "subject", "op": "contains", "value": "boss"}])
     );
 }
@@ -1284,16 +1285,17 @@ fn a_block_that_moved_in_its_script_is_not_copied_again() {
     assert_eq!(stored[2]["name"], "Filters (1)");
     assert_eq!(stored[2]["enabled"], true);
     assert!(stored.iter().all(|r| r["source"]["serverId"] == "s1"));
-    // A block rewritten is a new copy, made turned off beside the old one.
+    // A block rewritten has its copy brought up to date in place.
     let third = copy_into(
         &[sieve(&grown.replace("\"b\"", "\"bb\""))],
         &names,
         &mut stored,
     );
     assert_eq!(third.report["already"], 2, "{:?}", third.report);
-    assert_eq!(third.report["partial"], 1);
-    assert_eq!(stored[3]["name"], "Filters (3) (updated)");
-    assert_eq!(stored[3]["enabled"], false);
+    assert_eq!(third.report["updated"], 1);
+    assert_eq!(third.report["copied"], 0);
+    assert_eq!(stored.len(), 3);
+    assert!(stored.iter().all(|r| !val(r, "/name").contains("(updated)")));
 }
 
 #[test]
