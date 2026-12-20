@@ -545,6 +545,7 @@ impl Workspace {
             });
         }
         ui.set_status(crate::i18n::tr("Changing the rules…").into());
+        self.supersede_rule_lists(&account);
         Ok(Some(
             json!({"op":"server-rules-batch","account":account,"changes":changes,"labels":labels}),
         ))
@@ -561,6 +562,8 @@ impl Workspace {
             Ok(v) => v,
             Err(e) => {
                 ui.set_status(crate::i18n::tr1("Couldn't change the rules. {}", &e).into());
+                // The rules may have changed anyway: a list past fresh loads again.
+                self.queue_rule_load(account, false);
                 let _ = self.refresh(ui);
                 return;
             }

@@ -739,6 +739,7 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
     pending
 }
 mod evaluate;
+pub mod linked;
 pub mod to_local;
 pub use evaluate::Evaluator;
 #[cfg(test)]
