@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 pub mod child;
 pub mod engines;
+pub mod msg;
+pub mod text;
 
 /// The largest file Bareed shows.
 pub const MAX_BYTES: u64 = 32 << 20;
@@ -51,6 +53,8 @@ pub enum Kind {
     Pdf,
     Drawing,
     Picture,
+    /// Plain text, a web page or a saved message: shown as pages of text.
+    Text,
 }
 
 /// The extensions Bareed shows. Macro-enabled and legacy Office files are
@@ -74,6 +78,11 @@ const EXTENSIONS: &[(&str, Kind)] = &[
     ("jpeg", Kind::Picture),
     ("gif", Kind::Picture),
     ("webp", Kind::Picture),
+    ("txt", Kind::Text),
+    ("html", Kind::Text),
+    ("htm", Kind::Text),
+    ("eml", Kind::Text),
+    ("msg", Kind::Text),
 ];
 
 impl Kind {
@@ -143,7 +152,8 @@ impl Refusal {
 
 /// The kind of a file, from its name and its first bytes. The name chooses
 /// the kind and the contents must agree with it: a ZIP for the Office and
-/// OpenDocument formats, a PDF header for a PDF, text or XML for the rest.
+/// OpenDocument formats, a PDF header for a PDF, a compound file for a
+/// message saved by Outlook, text or XML for the rest.
 /// An OpenDocument file says what it is in its `mimetype` entry, and that
 /// is believed over the extension. Anything else is refused, never guessed.
 pub fn detect(name: &str, bytes: &[u8]) -> Result<Kind, Refusal> {
@@ -157,7 +167,8 @@ pub fn detect(name: &str, bytes: &[u8]) -> Result<Kind, Refusal> {
     let agrees = match ext.as_str() {
         "pdf" => pdf,
         "docx" | "xlsx" | "pptx" | "vsdx" | "odt" | "ods" | "odp" | "odg" => zip,
-        "csv" | "tsv" => !zip && !pdf && text_like(bytes),
+        "csv" | "tsv" | "txt" | "html" | "htm" | "eml" => !zip && !pdf && text_like(bytes),
+        "msg" => msg::looks_like(bytes),
         "drawio" | "svg" => !zip && markup_like(bytes),
         "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),

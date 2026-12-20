@@ -147,6 +147,7 @@ fn kind_code(kind: Kind) -> u8 {
         Kind::Pdf => 3,
         Kind::Drawing => 4,
         Kind::Picture => 5,
+        Kind::Text => 6,
     }
 }
 
@@ -158,6 +159,7 @@ fn kind_of(code: u8) -> Option<Kind> {
         3 => Kind::Pdf,
         4 => Kind::Drawing,
         5 => Kind::Picture,
+        6 => Kind::Text,
         _ => return None,
     })
 }
@@ -562,7 +564,8 @@ impl Pipes {
 #[cfg(not(test))]
 fn command(_mode: &str) -> std::io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
-    command.arg("--viewer");
+    // The language, for the few words a saved message is shown with.
+    command.arg("--viewer").env("BAREED_LANG", crate::i18n::current_lang().code());
     Ok(command)
 }
 

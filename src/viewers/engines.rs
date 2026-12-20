@@ -23,6 +23,10 @@ pub fn open(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, R
         Kind::Pdf => Box::new(Pdf::open(bytes)?),
         Kind::Drawing => Box::new(Drawing::open(&bytes)?),
         Kind::Picture => Box::new(Picture::open(&bytes)?),
+        Kind::Text => {
+            let (document, partial) = super::text::open(name, &bytes)?;
+            Box::new(Document::laid_out(&document, partial)?)
+        }
     })
 }
 
@@ -161,7 +165,8 @@ fn find(file: &dyn Text, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, b
     (hits, false)
 }
 
-/// Nosos: DOCX and ODT, laid out into pages.
+/// Nosos: DOCX and ODT, laid out into pages; and text, web pages and saved
+/// messages written out as documents by [`super::text`].
 struct Document {
     pages: Vec<nosos_core::Page>,
     partial: bool,
@@ -170,11 +175,17 @@ struct Document {
 impl Document {
     fn open(bytes: &[u8]) -> Result<Self, Refusal> {
         let document = nosos_core::parse(bytes).map_err(|e| unreadable("Nosos", e))?;
-        let pages = nosos_core::layout(&document).map_err(|e| unreadable("Nosos", e))?;
+        Self::laid_out(&document, false)
+    }
+
+    /// A document laid out into pages. `partial` says part of the file was
+    /// left out before this.
+    fn laid_out(document: &nosos_core::Document, partial: bool) -> Result<Self, Refusal> {
+        let pages = nosos_core::layout(document).map_err(|e| unreadable("Nosos", e))?;
         if pages.is_empty() {
             return Err(unreadable("Nosos", "no pages"));
         }
-        Ok(Self { partial: document.truncated || pages.iter().any(|p| p.truncated), pages })
+        Ok(Self { partial: partial || document.truncated || pages.iter().any(|p| p.truncated), pages })
     }
 }
 

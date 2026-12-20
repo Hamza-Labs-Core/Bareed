@@ -363,7 +363,13 @@ fn the_attachment_menu_lists_outlooks_items_in_outlooks_order() {
     };
     assert_eq!(menu("a.pdf", false), ["Preview", "Open", "Quick print", "Print", "Save as", "Save all", "Copy"]);
     // A file Bareed does not show: nothing that needs its pages.
-    assert_eq!(menu("notes.txt", false), ["Open", "Save as", "Save all", "Copy"]);
+    assert_eq!(menu("song.mp3", false), ["Open", "Save as", "Save all", "Copy"]);
+    // Text, a web page and a saved message are shown too.
+    for name in ["notes.txt", "mail.eml", "mail.msg"] {
+        assert_eq!(menu(name, false), ["Preview", "Open", "Quick print", "Print", "Save as", "Save all", "Copy"]);
+    }
+    // A web page is shown here, cleaned, but never handed to another program.
+    assert_eq!(menu("page.html", true), ["Preview", "Quick print", "Print", "Save as", "Save all"]);
     // A program: saved on purpose or not at all.
     assert_eq!(menu("run.exe", true), ["Save as", "Save all"]);
     assert_eq!(menu("", false), ["Open", "Save as", "Save all", "Copy"]);

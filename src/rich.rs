@@ -655,7 +655,7 @@ fn bare_target(s: &str) -> String {
         .to_owned()
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(amp) = rest.find('&') {

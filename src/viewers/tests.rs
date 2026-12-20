@@ -48,12 +48,17 @@ fn a_name_chooses_the_kind() {
         ("photo.JPEG", Kind::Picture),
         ("photo.gif", Kind::Picture),
         ("photo.webp", Kind::Picture),
+        ("notes.txt", Kind::Text),
+        ("page.html", Kind::Text),
+        ("page.HTM", Kind::Text),
+        ("mail.eml", Kind::Text),
+        ("mail.msg", Kind::Text),
     ] {
         assert_eq!(Kind::of_name(name), Some(kind), "{name}");
         assert!(viewable(name), "{name}");
     }
     // Macro-enabled and legacy Office files, programs and everything else stay save-only.
-    for name in ["old.doc", "old.xls", "old.ppt", "macro.docm", "macro.xlsm", "run.exe", "page.html", "notes.txt", "pdf", ""] {
+    for name in ["old.doc", "old.xls", "old.ppt", "macro.docm", "macro.xlsm", "run.exe", "song.mp3", "notes.rtf", "pdf", ""] {
         assert_eq!(Kind::of_name(name), None, "{name}");
         assert!(!viewable(name), "{name}");
         assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::NotViewable), "{name}");
@@ -72,6 +77,18 @@ fn the_contents_must_agree_with_the_name() {
     assert_eq!(detect("a.xlsx", b"PK\x03\x04rest"), Ok(Kind::Sheet));
     assert_eq!(detect("a.pptx", b"PK\x03\x04rest"), Ok(Kind::Slides));
     assert_eq!(detect("a.vsdx", b"PK\x03\x04rest"), Ok(Kind::Drawing));
+    // Text, a web page and a saved message are text; a message saved by
+    // Outlook is a compound file. None of them is a ZIP, a PDF or a program.
+    for name in ["a.txt", "a.html", "a.htm", "a.eml"] {
+        assert_eq!(detect(name, b"<html>hello</html>"), Ok(Kind::Text), "{name}");
+        assert_eq!(detect(name, b""), Ok(Kind::Text), "{name}");
+        assert_eq!(detect(name, b"PK\x03\x04rest"), Err(Refusal::Mismatch), "{name}");
+        assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::Mismatch), "{name}");
+        assert_eq!(detect(name, b"MZ\x90\x00"), Err(Refusal::Mismatch), "{name}");
+    }
+    assert_eq!(detect("a.msg", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest"), Ok(Kind::Text));
+    assert_eq!(detect("a.msg", b"From: someone"), Err(Refusal::Mismatch));
+    assert_eq!(detect("a.txt", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00rest"), Err(Refusal::Mismatch));
     for name in ["a.docx", "a.xlsx", "a.pptx", "a.vsdx", "a.odt", "a.ods", "a.odp", "a.odg"] {
         assert_eq!(detect(name, b"<html>hello</html>"), Err(Refusal::Mismatch), "{name}");
         assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::Mismatch), "{name}");
@@ -1012,7 +1029,7 @@ fn every_family_is_read_and_drawn_in_a_process_of_its_own() {
         };
         assert_eq!(frame.rgba.len() as u64, frame.width as u64 * frame.height as u64 * 4, "{name}");
         assert_eq!((frame.page, frame.serial), (0, 7), "{name}");
-        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio") {
+        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio" | "a.txt" | "a.html" | "a.eml" | "a.msg") {
             let first = &frame.rgba[..4];
             assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
         }
@@ -1294,6 +1311,14 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
             br#"<mxfile><diagram name="One"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="Hello" style="rounded=1" vertex="1" parent="1"><mxGeometry x="20" y="20" width="120" height="60" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>"#
                 .to_vec(),
         ),
+        ("a.txt", "Hello from Bareed\nA second line\n".as_bytes().to_vec()),
+        ("a.html", b"<html><body><h1>Hello</h1><p>From <b>Bareed</b></p></body></html>".to_vec()),
+        (
+            "a.eml",
+            b"From: Ann Example <ann@example.test>\r\nTo: bob@example.test\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello from Bareed\r\n"
+                .to_vec(),
+        ),
+        ("a.msg", super::msg::tests::sample("Hello from Bareed")),
     ]
 }
 
@@ -1309,7 +1334,7 @@ fn a_small_valid_file_of_every_family_opens_and_is_drawn() {
         };
         assert!(facts.pages >= 1, "{name}");
         // Pages read one under another come with their sizes; text can be read where the engine gives it.
-        let scrolled = matches!(kind, Kind::Document | Kind::Pdf);
+        let scrolled = matches!(kind, Kind::Document | Kind::Pdf | Kind::Text);
         assert_eq!(facts.sizes.len(), if scrolled { facts.pages } else { 0 }, "{name}");
         assert_eq!(facts.text, scrolled, "{name}");
         assert_eq!(facts.grid, kind == Kind::Sheet, "{name}");
@@ -1323,7 +1348,7 @@ fn a_small_valid_file_of_every_family_opens_and_is_drawn() {
         assert!(frame.width as u64 * frame.height as u64 <= MAX_PIXELS, "{name}");
         assert_eq!((frame.page, frame.serial), (0, 7), "{name}");
         // Something was drawn: text, a grid or a shape, not one flat colour.
-        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio") {
+        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio" | "a.txt" | "a.html" | "a.eml" | "a.msg") {
             let first = &frame.rgba[..4];
             assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
         }
@@ -1353,6 +1378,91 @@ fn text_in_a_real_document_is_found_and_selected() {
     assert_eq!(selection.serial, 5);
     assert!(selection.text.contains("Hello from Bareed"), "{:?}", selection.text);
     assert!(!selection.marks.is_empty());
+}
+
+#[test]
+fn text_in_a_web_page_and_a_saved_message_is_found_and_selected() {
+    for (name, bytes) in samples() {
+        if !matches!(name, "a.txt" | "a.html" | "a.eml" | "a.msg") {
+            continue;
+        }
+        let (session, heard) = real(Kind::Text, name, &bytes);
+        let Event::Opened(facts) = heard.recv_timeout(WAIT).unwrap() else { panic!("{name} did not open") };
+        assert!(facts.text && facts.pages == 1, "{name}");
+        session.find("Bareed".into(), 3);
+        let Event::Found(found) = next(&heard) else { panic!("expected what was found") };
+        assert_eq!((found.serial, found.hits.len(), found.more), (3, 1, false), "{name}");
+        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 5);
+        let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
+        assert!(selection.text.contains("Bareed"), "{name}: {:?}", selection.text);
+    }
+}
+
+#[test]
+fn a_web_page_or_a_saved_message_never_asks_the_network_or_runs_a_script() {
+    use std::io::Read;
+    // A server of our own on this computer: anything that asked it would be seen.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let page = format!(
+        r#"<html><head><link rel="stylesheet" href="http://127.0.0.1:{port}/a.css"><script src="http://127.0.0.1:{port}/a.js"></script>
+        <meta http-equiv="refresh" content="0; url=http://127.0.0.1:{port}/go"></head>
+        <body background="http://127.0.0.1:{port}/b.png" onload="fetch('http://127.0.0.1:{port}/on')">
+        <img src="http://127.0.0.1:{port}/tracker.png"><iframe src="http://127.0.0.1:{port}/frame"></iframe>
+        <p style="background:url(http://127.0.0.1:{port}/s.png)">Hello from Bareed</p>
+        <script>fetch('http://127.0.0.1:{port}/script')</script></body></html>"#
+    );
+    let mail = format!("From: a@example.test\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{page}");
+    for (name, bytes) in [("a.html", page.as_bytes()), ("a.eml", mail.as_bytes())] {
+        let (session, heard) = real(Kind::Text, name, bytes);
+        let Event::Opened(_) = heard.recv_timeout(WAIT).unwrap() else { panic!("{name} did not open") };
+        session.show(view(0));
+        let frame = picture(&heard);
+        assert!(frame.width > 0, "{name}");
+        // What a script would have written or fetched is not on the page.
+        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 5);
+        let selection = loop {
+            if let Event::Selected(selection) = next(&heard) {
+                break selection;
+            }
+        };
+        assert!(selection.text.contains("Hello from Bareed"), "{name}: {:?}", selection.text);
+        assert!(!selection.text.contains("fetch(") && !selection.text.contains("127.0.0.1"), "{name}: {:?}", selection.text);
+        drop(session);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    match server.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok((mut asked, _)) => {
+            let mut said = [0u8; 64];
+            let n = asked.read(&mut said).unwrap_or(0);
+            panic!("a page asked the network: {:?}", String::from_utf8_lossy(&said[..n]));
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn the_text_and_message_readers_touch_no_file_network_or_program() {
+    for (file, source) in [("text.rs", include_str!("text.rs")), ("msg.rs", include_str!("msg.rs"))] {
+        for banned in [
+            "std::net", "std::fs", "std::process", "std::env", "TcpStream", "UdpSocket", "Command", "open_browser", "open_link",
+            "reqwest", "File::", "handoff", "unsafe",
+        ] {
+            assert!(!source.contains(banned), "src/viewers/{file} uses {banned}");
+        }
+        for statement in grouped_imports(source) {
+            let words: Vec<&str> = statement.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+            for word in ["fs", "net", "process", "env"] {
+                assert!(!words.contains(&word), "{statement}");
+            }
+        }
+        // Of the mail code, only the cleaner the reading pane uses.
+        assert_eq!(source.matches("provider::").count(), source.matches("crate::provider::mime::safe_html(").count(), "{file}");
+    }
+    assert_eq!(include_str!("text.rs").matches("crate::provider::mime::safe_html(").count(), 1);
+    assert_eq!(include_str!("msg.rs").matches("crate::").count(), 0);
 }
 
 #[test]
