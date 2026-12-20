@@ -6358,3 +6358,71 @@ msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخاد
 
 msgid "The copy changed while Bareed was checking the server. Check it and try again."
 msgstr "تغيّرت النسخة بينما كان بريد يفحص الخادم. راجعها وحاول مرة أخرى."
+
+# --- Windows uninstaller (BareedUninstall.exe) ---
+
+msgid "Uninstall Bareed"
+msgstr "إلغاء تثبيت بريد"
+
+msgid "Removes Bareed from this computer for your account."
+msgstr "يزيل بريد من هذا الكمبيوتر لحسابك."
+
+msgid "Also delete my mail data"
+msgstr "حذف بيانات بريدي أيضًا"
+
+msgid "Your messages, accounts and settings stay in {0} unless you tick this. Deleting them can't be undone."
+msgstr "تبقى رسائلك وحساباتك وإعداداتك في {0} ما لم تحدد هذا الخيار. لا يمكن التراجع عن حذفها."
+
+msgid "Uninstall"
+msgstr "إلغاء التثبيت"
+
+msgid "Close Bareed and uninstall"
+msgstr "إغلاق بريد وإلغاء التثبيت"
+
+msgid "Bareed is open. Uninstall will close it, so save your work in Bareed first."
+msgstr "بريد مفتوح. سيغلقه إلغاء التثبيت، لذا احفظ عملك في بريد أولًا."
+
+msgid "Closing Bareed. If an editor is open in Bareed, save or cancel it."
+msgstr "جارٍ إغلاق بريد. إذا كان هناك محرر مفتوح في بريد، فاحفظه أو ألغِه."
+
+msgid "Removing Bareed..."
+msgstr "جارٍ إزالة بريد..."
+
+msgid "Bareed was removed. Your mail data was left in {0}."
+msgstr "تمت إزالة بريد. بقيت بيانات بريدك في {0}."
+
+msgid "Bareed and your mail data were removed."
+msgstr "تمت إزالة بريد وبيانات بريدك."
+
+msgid "Some items could not be removed: {0}"
+msgstr "تعذّرت إزالة بعض العناصر: {0}"
+
+msgid "Uninstall didn't finish. {0}"
+msgstr "لم يكتمل إلغاء التثبيت. {0}"
+
+msgid "Some files could not be removed: {0}"
+msgstr "تعذّرت إزالة بعض الملفات: {0}"
+
+msgid "another program is using it"
+msgstr "يستخدمه برنامج آخر"
+
+msgid "access was denied"
+msgstr "رُفض الوصول"
+
+msgid "Unable to delete the attachment viewer's container. {0}"
+msgstr "تعذّر حذف الحاوية المعزولة لعارض المرفقات. {0}"
+
+msgid "Windows answered {0}."
+msgstr "كان رد Windows هو {0}."
+
+msgid "Bareed could not be taken off the list of installed apps. {0}"
+msgstr "تعذّرت إزالة بريد من قائمة التطبيقات المثبّتة. {0}"
+
+msgid "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it."
+msgstr "الوصول إلى هذا المجلد يتم عبر رابط، وقد يحتوي المجلد على ملفات أخرى. احذفه بنفسك إذا لم تكن بحاجة إليه."
+
+msgid "Windows could not show the uninstall window ({0})."
+msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({0})."
+
+msgid "Missing {0} directory"
+msgstr "المجلد {0} غير موجود"

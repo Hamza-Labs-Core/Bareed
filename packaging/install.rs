@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::path::PathBuf;
-use crate::{paths::*, Result, VERSION};
+use crate::{closing::{close, settle, Hold}, paths::*, Result, VERSION};
 use flate2::read::GzDecoder;
 use std::{
     fs,
@@ -29,42 +29,6 @@ pub fn recover(dir:&Path) -> Result<()> {
 
 pub use crate::paths::managed_version as version;
 
-/// Windows keeps a folder busy for a moment after Bareed, its helper
-/// processes or a virus scan let go of a file in it. Retry sharing and
-/// access errors for a while before giving up. `hold` hears about each retry
-/// with whether stopping is still safe there, and returns true to stop.
-type Hold<'a> = &'a mut dyn FnMut(&Path, bool, u32) -> bool;
-fn settle(
-    path: &Path,
-    stoppable: bool,
-    hold: Hold,
-    mut step: impl FnMut() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let mut tries = 0;
-    loop {
-        match step() {
-            Err(e) if tries < SETTLE_RETRIES && busy(&e) => {
-                tries += 1;
-                thread::sleep(SETTLE_DELAY);
-                // Asked right before the next try, so a Cancel during the
-                // pause is never followed by a rename that goes ahead.
-                if hold(path, stoppable, tries) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Installation cancelled",
-                    ));
-                }
-            }
-            // Name the folder, so a copied error says what was in the way.
-            Err(e) => return Err(std::io::Error::new(e.kind(), format!("{e} ({})", path.display()))),
-            ok => return ok,
-        }
-    }
-}
-fn busy(e: &std::io::Error) -> bool {
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
-    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
-}
 fn switch(
     current: &Path,
     next: &Path,
@@ -152,53 +116,10 @@ pub fn run_bounded(
     limit: Option<Duration>,
     mut notify: impl FnMut(&str, bool),
 ) -> Result<Option<String>> {
-    let started = std::time::Instant::now();
     let base = dir.parent().unwrap();
     fs::create_dir_all(base)?;
-    let lock = lock(dir)?;
-    // While waiting, hold an exclusive lock on the request file: Bareed
-    // closes only while some setup holds it, and the system drops it when
-    // setup exits in any way, so a crashed or cancelled setup leaves no
-    // request. Bareed probes with a shared lock, which never contends with
-    // another probe. A second setup takes the request over if the first goes.
+    let _lock = close(dir, cancel, wait, limit, &mut notify)?;
     let cancelled = || cancel.load(Ordering::Acquire);
-    let mut asking = None;
-    while let Err(e) = lock.try_lock() {
-        if let fs::TryLockError::Error(err) = e {
-            return Err(err.into());
-        }
-        if limit.is_some_and(|d| started.elapsed() >= d) {
-            return Err("Timed out waiting for Bareed to close.".into());
-        }
-        if !wait {
-            return Err("Close Bareed before installing.".into());
-        }
-        if cancelled() {
-            return Err("Installation cancelled".into());
-        }
-        if asking.is_none() {
-            let request = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(quit_request(dir))?;
-            match request.try_lock() {
-                Ok(()) => asking = Some(request),
-                Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
-            }
-        }
-        notify("Closing Bareed. If an editor is open in Bareed, save or cancel it.", true);
-        // Short steps, so Cancel lets go of the request at once.
-        for _ in 0..14 {
-            if cancelled() {
-                return Err("Installation cancelled".into());
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-    drop(asking);
     // Only the lock owner can have a live stage. Ignore other names and
     // redirects, including directory junctions on Windows.
     for entry in fs::read_dir(base)?.flatten() {
@@ -241,8 +162,15 @@ pub fn run_bounded(
         stoppable && cancelled()
     };
     switch(dir, &next, || Ok(()), &mut hold)?;
-    // Bareed is installed and runs without the menu entry; only report it.
-    let notice = register(dir).err().map(|e| e.to_string());
+    // Bareed is installed and runs without the menu entry or its line in
+    // Settings > Apps; only report them.
+    #[allow(unused_mut)]
+    let mut notice = register(dir).err().map(|e| e.to_string());
+    #[cfg(windows)]
+    if let Err(e) = crate::uninstall::register(dir, &crate::uninstall::Scope::system()) {
+        let e = format!("Unable to list Bareed in Settings > Apps. {e}");
+        notice = Some(notice.map_or(e.clone(), |n| format!("{n} {e}")));
+    }
     #[cfg(windows)]
     refresh_icons(dir);
     Ok(notice)

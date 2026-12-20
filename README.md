@@ -14,6 +14,12 @@ Run Bareed Setup for your platform, choose **Install**, then **Launch Bareed**. 
 
 Installed copies check the Bareed website for a signed preview release at startup. Open **Settings** (the gear, bottom left) to check manually. Choose **Install** for the offered version, save your work and close Bareed. Setup waits for installed copies to exit before replacing files. Select **Launch Bareed** when complete. No mail content or credentials are required for update checks. The app verifies the signed version, platform, length and SHA-256 digest before starting the same per-user installer. Failed registration restores the previous application. Setup refuses downgrades and unmanaged destination folders. For unattended installation run the setup binary with `--quiet` while Bareed is closed.
 
+### Uninstall
+
+On Windows, uninstall Bareed from **Settings → Apps → Installed apps** or from **Programs and Features**, like any other app. Settings runs the small uninstaller in the app's folder, which closes Bareed if it is running. Uninstalling removes the program, its Start menu shortcut, downloaded updates and the attachment viewer's sandbox, and keeps your mail profile (`%LOCALAPPDATA%\Bareed\Desktop`) unless you tick **Also delete my mail data**. For unattended removal run `"%LOCALAPPDATA%\Programs\Bareed\current\BareedUninstall.exe" --quiet`, which never deletes mail data.
+
+On macOS, quit Bareed and drag **Bareed** from the Applications folder in your home folder to the Trash. On Linux, quit Bareed and delete `~/.local/opt/Bareed` and `~/.local/share/applications/dev.hamzalabs.bareed.desktop`. Your mail profile stays on your computer until you delete it.
+
 Bareed starts with no account. Calendar, People and Tasks work on this computer until you add one. Bareed is a single Rust program with nothing else to install.
 
 Upgrading from 0.4 or earlier: on Windows, Outlook accounts keep their Microsoft sign-in; Bareed moves it from the old token cache into the encrypted profile the first time it starts. On macOS and Linux, and whenever Bareed reports that Microsoft sign-in expired, choose **Add account** and enter the same address; the mailbox, its local mail and its rules stay as they were. The old Python provider environment is no longer used and can be deleted: the `providers` folder next to `current` in `%LOCALAPPDATA%\Programs\Bareed` on Windows, and the `providers` folder in the profile directory on macOS and Linux.
