@@ -6429,3 +6429,9 @@ msgstr "المجلد {0} غير موجود"
 
 msgid "Windows could not finish this step."
 msgstr "تعذّر على Windows إكمال هذه الخطوة."
+
+msgid "An update is ready to download. Choose Check for updates to get it."
+msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه."
+
+msgid "The check stopped unexpectedly. Try again."
+msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."

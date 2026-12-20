@@ -147,7 +147,7 @@ pub fn register(dir: &Path, scope: &Scope) -> Result<()> {
 /// Python providers 0.4 and earlier installed. Not the install lock, which
 /// goes last, and nothing setup did not put there.
 pub fn program_files(base: &Path) -> Vec<PathBuf> {
-    let fixed = ["current", ".bareed-previous", ".bareed-quit", ".bareed-update-failed", ".bareed-recover", "providers"];
+    let fixed = ["current", ".bareed-previous", ".bareed-unfinished-uninstall", ".bareed-quit", ".bareed-update-failed", ".bareed-recover", "providers"];
     let Ok(entries) = fs::read_dir(base) else { return Vec::new() };
     let mut found: Vec<_> = entries
         .flatten()
@@ -607,13 +607,16 @@ fn park(path: &Path, worker: &Path) -> io::Result<PathBuf> {
         return Ok(beside);
     }
     // <programs>/Bareed/current/BareedUninstall.exe. When Bareed is a link to
-    // another drive, the folder it points to and the one around that are on
-    // the uninstaller's drive.
+    // another drive, the top of that drive is on the uninstaller's drive. The
+    // folder the link points to and the one around it are not used: a folder
+    // left there would keep them, and the link, from going.
     let base = path.ancestors().nth(2).ok_or(io::ErrorKind::NotFound)?;
     let mut places: Vec<PathBuf> = base.parent().map(Path::to_owned).into_iter().collect();
     if let Ok(real) = fs::canonicalize(base) {
-        places.extend(real.parent().map(Path::to_owned));
-        places.push(real);
+        let top = real.ancestors().last().unwrap_or(&real);
+        if top != real && Some(top) != real.parent() {
+            places.push(top.to_owned());
+        }
     }
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     for place in places {
@@ -1227,7 +1230,8 @@ mod tests {
         let other = tempfile::tempdir_in(build).unwrap();
         let sandbox = Sandbox::new();
         let base = sandbox.plan.dir.parent().unwrap();
-        let moved = other.path().join("Bareed");
+        let moved = other.path().join("Apps/Bareed");
+        fs::create_dir(other.path().join("Apps")).unwrap();
         fs::rename(base, &moved).or_else(|_| {
             // Across drives, copy what the sandbox put there.
             fixture(&moved.join("current"));
@@ -1238,9 +1242,14 @@ mod tests {
         let running = sandbox.start_uninstaller();
         let done = sandbox.run().unwrap();
         let parked = done.parked.unwrap();
-        assert!(parked.starts_with(other.path().canonicalize().unwrap()), "{parked:?}");
-        assert!(sandbox.gone() && !moved.exists());
+        let folder = parked.parent().unwrap().to_owned();
+        let top = other.path().canonicalize().unwrap().ancestors().last().unwrap().to_owned();
+        assert_eq!(folder.parent(), Some(top.as_path()), "{parked:?}");
+        // The folder the link pointed to and the link are gone.
+        assert!(sandbox.gone() && !moved.exists() && !base.is_symlink());
         drop(running);
+        assert!(cleanup(&system_folder().unwrap(), &[folder.clone()]).unwrap().status().unwrap().success());
+        assert!(!folder.exists());
     }
 
     #[cfg(windows)]
