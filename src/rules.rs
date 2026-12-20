@@ -110,7 +110,230 @@ fn glob(pattern: &str, value: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
-fn matches(c: &Value, m: &Value) -> bool {
+/// Validates a regular expression for local rules (case-insensitive, bounded
+/// compiled size so untrusted patterns cannot exhaust memory).
+pub fn validate_regex(pattern: &str) -> crate::Result<regex::Regex> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(crate::i18n::tr("Enter a regular expression pattern.").into());
+    }
+    regex::RegexBuilder::new(trimmed)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .map_err(|_| crate::i18n::tr("That regular expression isn't valid.").into())
+}
+
+/// Formats a folder's full hierarchy path (e.g. `Inbox › Projects › 2026`, or
+/// RTL `2026 ‹ Projects ‹ البريد الوارد`), localizing known system root folders.
+pub fn format_folder_path(id: &str, name: &str, role: &str) -> String {
+    let raw = if name.trim().is_empty() { id } else { name };
+    let parts: Vec<&str> = if raw.contains('/') {
+        raw.split('/').filter(|s| !s.is_empty()).collect()
+    } else if raw.contains('.') && raw.to_ascii_lowercase().starts_with("inbox.") {
+        raw.split('.').filter(|s| !s.is_empty()).collect()
+    } else {
+        vec![raw]
+    };
+    if parts.len() <= 1 {
+        return crate::i18n::format_folder_name(id, name, role);
+    }
+    let formatted: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            if i == 0 {
+                let seg_role = match seg.to_ascii_lowercase().as_str() {
+                    "inbox" => "inbox",
+                    "trash" | "deleted items" => "trash",
+                    "archive" => "archive",
+                    "sent" | "sent items" => "sent",
+                    "drafts" => "drafts",
+                    "junk" | "junk email" | "spam" => "junk",
+                    _ => "",
+                };
+                if !seg_role.is_empty() {
+                    crate::i18n::format_folder_name(seg, seg, seg_role)
+                } else {
+                    crate::bidi::strip_bidi_controls(seg)
+                }
+            } else {
+                crate::bidi::strip_bidi_controls(seg)
+            }
+        })
+        .collect();
+    let sep = if crate::i18n::is_rtl() { " ‹ " } else { " › " };
+    formatted.join(sep)
+}
+
+/// Resolves `folder_id` and, when `include_subfolders` is true, every physical
+/// descendant folder whose path starts with `<base>/` or `<base>.`.
+pub fn resolve_folder_with_subfolders(
+    config: &Value,
+    folder_id: &str,
+    include_subfolders: bool,
+) -> Vec<String> {
+    let Some(folders) = config["folders"].as_array() else {
+        return if folder_id.is_empty() { vec![] } else { vec![folder_id.to_owned()] };
+    };
+    let Some(base) = folders.iter().find(|f| f["id"] == folder_id) else {
+        return vec![];
+    };
+    if !crate::store::physical_folder(
+        base["role"].as_str().unwrap_or(""),
+        base["virtual"] == true,
+    ) {
+        return vec![];
+    }
+    let mut out = vec![folder_id.to_owned()];
+    if !include_subfolders {
+        return out;
+    }
+    let base_name = base["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(folder_id)
+        .to_ascii_lowercase();
+    let base_id = folder_id.to_ascii_lowercase();
+    for f in folders {
+        let fid = f["id"].as_str().unwrap_or("");
+        if fid.is_empty() || fid == folder_id {
+            continue;
+        }
+        if !crate::store::physical_folder(f["role"].as_str().unwrap_or(""), f["virtual"] == true) {
+            continue;
+        }
+        let fname = f["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let fid_lower = fid.to_ascii_lowercase();
+        let is_child = fname.starts_with(&format!("{base_name}/"))
+            || fname.starts_with(&format!("{base_name}."))
+            || fid_lower.starts_with(&format!("{base_id}/"))
+            || fid_lower.starts_with(&format!("{base_id}."));
+        if is_child {
+            out.push(fid.to_owned());
+        }
+    }
+    out
+}
+
+/// Human-readable description of which folder(s) `rule` applies to:
+/// Inbox by default, `"All folders"` for `"*"`, or the chosen folder path
+/// (with `"(including subfolders)"` when `includeSubfolders` is true).
+pub fn format_rule_folder_scope(
+    rule: &Value,
+    folders: &[(String, String, String, bool)],
+) -> String {
+    let scope = rule_folder_scope(rule);
+    if scope == "*" {
+        return crate::i18n::tr("All folders").to_owned();
+    }
+    let include_sub = rule["includeSubfolders"] == true;
+    let label = if scope.is_empty() {
+        folders
+            .iter()
+            .find(|f| f.2 == "inbox")
+            .map(|f| format_folder_path(&f.0, &f.1, &f.2))
+            .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
+    } else if let Some(f) = folders.iter().find(|f| f.0 == scope) {
+        format_folder_path(&f.0, &f.1, &f.2)
+    } else {
+        crate::bidi::strip_bidi_controls(&scope)
+    };
+    if include_sub {
+        crate::i18n::tr1("{} (including subfolders)", &crate::bidi::safe_identity(&label))
+    } else {
+        label
+    }
+}
+
+/// Filters searchable dropdown choices by `query`, matching both localized
+/// display labels and canonical keys in English and Arabic using normalized
+/// text search. Returns matching 0-based indices into `choices`.
+pub fn filter_combo_choices(choices: &[String], keys: &[String], query: &str) -> Vec<usize> {
+    let needle = crate::search::normalize(query.trim());
+    if needle.is_empty() {
+        return (0..choices.len()).collect();
+    }
+    let tokens: Vec<&str> = needle.split_whitespace().collect();
+    choices
+        .iter()
+        .enumerate()
+        .filter(|(i, label)| {
+            let norm_label = crate::search::normalize(label);
+            let norm_key = keys
+                .get(*i)
+                .map(|k| crate::search::normalize(k))
+                .unwrap_or_default();
+            tokens
+                .iter()
+                .all(|tok| norm_label.contains(tok) || norm_key.contains(tok))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Plain-language inline help shown below the Pattern input in the local rule
+/// editor, explaining case-insensitivity, wildcards/patterns, and examples.
+pub fn pattern_help(field: &str, op: &str) -> &'static str {
+    if field == "attachments" {
+        return crate::i18n::tr(
+            "Case-insensitive. Enter \"yes\" for messages with attachments or \"no\" for messages without them.",
+        );
+    }
+    match op {
+        "equals" => crate::i18n::tr(
+            "Case-insensitive exact match for the full value. Example: \"news@example.com\".",
+        ),
+        "starts with" => crate::i18n::tr(
+            "Case-insensitive. Matches values beginning with this text. Example: \"Re:\" or \"alerts@\".",
+        ),
+        "ends with" => crate::i18n::tr(
+            "Case-insensitive. Matches values ending with this text. Example: \"@example.com\".",
+        ),
+        "wildcard" => crate::i18n::tr(
+            "Case-insensitive. Use * for any text and ? for one character. Example: \"*invoice*\" or \"order-????\".",
+        ),
+        "domain" => crate::i18n::tr(
+            "Case-insensitive exact sender domain (with or without @). Example: \"example.com\" matches anyone@example.com.",
+        ),
+        "regex" => crate::i18n::tr(
+            "Case-insensitive regular expression. Use | for several terms (e.g. \"invoice|receipt\" or \"order #\\d+\"). Click Test rule to see matching messages.",
+        ),
+        _ => crate::i18n::tr(
+            "Case-insensitive. Matches anywhere in the text. Example: \"invoice\" matches \"Monthly Invoice #42\". Use regex with | to match several values.",
+        ),
+    }
+}
+
+/// Extracts the normalized lowercase domain part of an email address.
+pub fn sender_domain(address: &str) -> Option<String> {
+    let trimmed = address.trim().trim_start_matches('@');
+    let domain = match trimmed.rsplit_once('@') {
+        Some((_, d)) => d,
+        None => trimmed,
+    };
+    let domain = domain.trim().to_ascii_lowercase();
+    (!domain.is_empty() && domain.contains('.') && !domain.contains(char::is_whitespace))
+        .then_some(domain)
+}
+
+/// True if `address` belongs to `domain` (exact domain match, case-insensitive,
+/// ignoring an optional leading `@` on `domain`).
+pub fn address_matches_domain(address: &str, domain: &str) -> bool {
+    let target = domain.trim().trim_start_matches('@');
+    if target.is_empty() {
+        return false;
+    }
+    let Some((_, addr_domain)) = address.trim().rsplit_once('@') else {
+        return false;
+    };
+    let a: String = addr_domain.trim().case_fold().collect();
+    let d: String = target.case_fold().collect();
+    !a.is_empty() && a == d
+}
+
+fn matches_at(c: &Value, m: &Value, now_micros: i64) -> bool {
     let pattern: String = c["value"]
         .as_str()
         .unwrap_or("")
@@ -125,10 +348,33 @@ fn matches(c: &Value, m: &Value) -> bool {
             Some("starts with") => s.starts_with(&pattern),
             Some("ends with") => s.ends_with(&pattern),
             Some("contains") => s.contains(&pattern),
+            Some("domain") => address_matches_domain(&s, &pattern),
+            Some("regex") => validate_regex(c["value"].as_str().unwrap_or(""))
+                .is_ok_and(|re| re.is_match(&s)),
             _ => false,
         }
     };
     match c["field"].as_str() {
+        Some("age") => {
+            let days = c["value"]
+                .as_str()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| c["value"].as_u64())
+                .filter(|&d| d > 0);
+            let Some(days) = days else {
+                return false;
+            };
+            let Some(received) = m["receivedDateTime"]
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp_micros())
+            else {
+                return false;
+            };
+            let cutoff = now_micros.saturating_sub((days as i64).saturating_mul(86_400_000_000));
+            received < cutoff
+        }
+        Some("keepLatest") => true,
         Some("conversationId") => m["conversationId"].is_string() && m["conversationId"] == c["value"],
         Some("reference") => ["references", "inReplyTo"].iter().any(|key| {
             crate::store::message_ids(m[*key].as_str().unwrap_or("")).iter().any(|id| id == &pattern)
@@ -169,6 +415,268 @@ fn matches(c: &Value, m: &Value) -> bool {
     }
 }
 
+/// Returns the N in a `keepLatest` condition (or legacy Sweep `"Keep latest"`),
+/// when this rule keeps the N newest matching messages.
+pub fn keep_latest_count(rule: &Value) -> Option<usize> {
+    if let Some(arr) = rule["conditions"].as_array() {
+        for c in arr {
+            if c["field"] == "keepLatest" {
+                let n = c["value"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .or_else(|| c["value"].as_u64().and_then(|n| usize::try_from(n).ok()))
+                    .filter(|&n| n > 0);
+                if n.is_some() {
+                    return n;
+                }
+            }
+        }
+    }
+    if rule["sweep"].is_object() && rule["sweep"]["scope"] == "Keep latest" {
+        return Some(1);
+    }
+    None
+}
+
+/// Returns the N days in an `age` (`older than`) condition (or legacy Sweep
+/// `"Older than 10 days"`).
+pub fn older_than_days(rule: &Value) -> Option<u64> {
+    if let Some(arr) = rule["conditions"].as_array() {
+        for c in arr {
+            if c["field"] == "age" {
+                let n = c["value"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .or_else(|| c["value"].as_u64())
+                    .filter(|&n| n > 0);
+                if n.is_some() {
+                    return n;
+                }
+            }
+        }
+    }
+    if rule["sweep"].is_object() && rule["sweep"]["scope"] == "Older than 10 days" {
+        return Some(10);
+    }
+    None
+}
+
+/// Optional folder scope of a local rule (`""` = any folder / incoming,
+/// `"*"` = every physical folder, otherwise a specific folder ID).
+pub fn rule_folder_scope(rule: &Value) -> String {
+    let f = rule["folder"].as_str().unwrap_or("").trim();
+    if !f.is_empty() {
+        return f.to_owned();
+    }
+    rule["sweep"]["folder"].as_str().unwrap_or("").trim().to_owned()
+}
+
+/// True if this rule needs folder-level sweep evaluation after sync (legacy
+/// Sweep rules, migrated Sweep rules, `keepLatest` rules, or `age` rules).
+pub fn needs_sweep_pass(rule: &Value) -> bool {
+    rule["sweep"].is_object()
+        || rule["sweepRule"] == true
+        || keep_latest_count(rule).is_some()
+        || older_than_days(rule).is_some()
+}
+
+/// True if `rule` is a legacy unmigrated Sweep rule with the old `sweep` object.
+pub fn is_legacy_sweep_rule(rule: &Value) -> bool {
+    rule["sweep"].is_object()
+}
+
+/// Migrates a legacy saved `sweep` rule (using the old `scope` strings
+/// `"All messages"`, `"Keep latest"`, `"Older than 10 days"`) into the
+/// unified editable local rule format without losing any fields.
+/// Idempotent: already-migrated or ordinary rules are returned unchanged.
+pub fn migrate_sweep_rule(rule: &Value) -> Value {
+    if !rule["sweep"].is_object() {
+        return rule.clone();
+    }
+    let sweep = &rule["sweep"];
+    let sender = sweep["sender"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .or_else(|| {
+            rule["conditions"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|c| c["value"].as_str())
+                .map(|s| s.trim().to_lowercase())
+        })
+        .unwrap_or_default();
+    let folder = sweep["folder"].as_str().unwrap_or("").trim().to_owned();
+    let dest = sweep["destination"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            rule["actions"]
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["type"] == "move"))
+                .and_then(|x| x["value"].as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let scope = sweep["scope"].as_str().unwrap_or("All messages");
+    let mut conditions = vec![json!({
+        "field": "sender",
+        "op": "equals",
+        "value": sender,
+    })];
+    match scope {
+        "Keep latest" => conditions.push(json!({
+            "field": "keepLatest",
+            "op": "keep",
+            "value": "1",
+        })),
+        "Older than 10 days" => conditions.push(json!({
+            "field": "age",
+            "op": "older than",
+            "value": "10",
+        })),
+        _ => {}
+    }
+    let actions = if rule["actions"].as_array().is_some_and(|a| !a.is_empty()) {
+        rule["actions"].clone()
+    } else if !dest.is_empty() {
+        json!([{"type": "move", "value": dest}])
+    } else {
+        json!([])
+    };
+    let mut out = rule.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("sweep");
+        obj.insert("sweepRule".into(), json!(true));
+        if !sender.is_empty() {
+            obj.insert("sweepSender".into(), json!(sender));
+        }
+        if !folder.is_empty() {
+            obj.insert("folder".into(), json!(folder));
+        }
+        obj.insert("conditions".into(), Value::Array(conditions));
+        obj.insert("actions".into(), actions);
+        if obj.get("mode").is_none() {
+            obj.insert("mode".into(), json!("all"));
+        }
+        if obj.get("exceptions").is_none() {
+            obj.insert("exceptions".into(), json!([]));
+        }
+        if obj.get("stop").is_none() {
+            obj.insert("stop".into(), json!(false));
+        }
+    }
+    out
+}
+
+/// Evaluates all message-level conditions and exceptions of `rule` (ignoring
+/// `keepLatest`, which is applied over the whole matched set) at `now_micros`.
+pub fn matches_rule_for_sweep(rule: &Value, msg: &Value, now_micros: i64) -> bool {
+    let normalized = if rule["sweep"].is_object() {
+        std::borrow::Cow::Owned(migrate_sweep_rule(rule))
+    } else {
+        std::borrow::Cow::Borrowed(rule)
+    };
+    let r = normalized.as_ref();
+    let Some(conds) = r["conditions"].as_array() else {
+        return false;
+    };
+    let non_keep: Vec<&Value> = conds.iter().filter(|c| c["field"] != "keepLatest").collect();
+    if non_keep.is_empty() {
+        return false;
+    }
+    let pass = if r["mode"] == "any" {
+        non_keep.iter().any(|c| matches_at(c, msg, now_micros))
+    } else {
+        non_keep.iter().all(|c| matches_at(c, msg, now_micros))
+    };
+    if !pass {
+        return false;
+    }
+    !r["exceptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| matches_at(e, msg, now_micros))
+}
+
+/// Finds an existing local Sweep rule matching `sender` (or its domain when
+/// `match_domain` is true) so Sweeping the same sender again can offer to
+/// update the existing rule instead of creating a duplicate.
+pub fn find_existing_sweep_rule<'a>(
+    rules: &'a [Value],
+    sender: &str,
+    match_domain: bool,
+) -> Option<&'a Value> {
+    let target = if match_domain {
+        sender_domain(sender)?
+    } else {
+        sender.trim().to_lowercase()
+    };
+    if target.is_empty() {
+        return None;
+    }
+    rules.iter().find(|raw| {
+        let is_sweep = raw["sweep"].is_object()
+            || raw["sweepRule"] == true
+            || raw["name"].as_str().is_some_and(|n| n.starts_with("Sweep:"));
+        if !is_sweep {
+            return false;
+        }
+        let rule = migrate_sweep_rule(raw);
+        let conds = rule["conditions"].as_array();
+        conds.into_iter().flatten().any(|c| {
+            if c["field"] != "sender" {
+                return false;
+            }
+            let op = c["op"].as_str().unwrap_or("");
+            let val = c["value"].as_str().unwrap_or("").trim().to_lowercase();
+            if match_domain {
+                op == "domain" && val.trim_start_matches('@') == target
+            } else {
+                op == "equals" && val == target
+            }
+        })
+    })
+}
+
+/// Human-readable summary of one Bareed rule condition for the reading pane
+/// (`local_when_do`) and rules list preview (`rule_line`).
+pub fn format_condition_summary(cond: &Value) -> String {
+    let field = cond["field"].as_str().unwrap_or("");
+    let op = cond["op"].as_str().unwrap_or("");
+    let value = cond["value"].as_str().unwrap_or("").trim();
+    match field {
+        "keepLatest" => {
+            let n = value.parse::<i64>().unwrap_or(1).max(1);
+            crate::i18n::tr_n(
+                "Keep latest {} message",
+                "Keep latest {} messages",
+                n,
+            )
+        }
+        "age" => {
+            let n = value.parse::<i64>().unwrap_or(10).max(1);
+            crate::i18n::tr_n(
+                "Older than {} day",
+                "Older than {} days",
+                n,
+            )
+        }
+        "sender" if op == "domain" => {
+            crate::i18n::tr1("From domain {}", &crate::bidi::safe_identity(value.trim_start_matches('@')))
+        }
+        _ => ["field", "op", "value"]
+            .iter()
+            .filter_map(|k| cond[*k].as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
 /// True if `action` sends mail (`forward`, `redirect`, or `reply`).
 pub fn is_send_action(action: &Value) -> bool {
     matches!(
@@ -184,15 +692,36 @@ pub fn rule_has_send_action(rule: &Value) -> bool {
         .is_some_and(|list| list.iter().any(is_send_action))
 }
 
-/// Returns every enabled rule that matches `message`, stopping at the first
-/// matching rule with `stop: true`. A paused rule still matches and honours
-/// `stop: true` (and runs non-send actions), with only its send actions dropped.
-pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule<'a>> {
+/// Returns every enabled rule that matches `message` at `now_micros`, stopping
+/// at the first matching rule with `stop: true`. A paused rule still matches
+/// and honours `stop: true` (and runs non-send actions), with only its send
+/// actions dropped.
+pub fn matched_rules_at<'a>(
+    rules: &'a [Value],
+    message: &Value,
+    now_micros: i64,
+) -> Vec<MatchedRule<'a>> {
     let mut out = vec![];
     for r in rules {
-        // Sweep needs the whole folder after sync to determine the newest message.
-        if r["enabled"] != true || r["sweep"].is_object() {
+        // Sweep / keepLatest needs the whole folder after sync to determine the newest messages.
+        if r["enabled"] != true || r["sweep"].is_object() || keep_latest_count(r).is_some() {
             continue;
+        }
+        let folder = rule_folder_scope(r);
+        if !folder.is_empty() && folder != "*" {
+            let msg_folder = message["folder"].as_str().unwrap_or("");
+            if !msg_folder.is_empty() && msg_folder != folder {
+                let sub_ok = r["includeSubfolders"] == true
+                    && (msg_folder
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}/", folder.to_ascii_lowercase()))
+                        || msg_folder
+                            .to_ascii_lowercase()
+                            .starts_with(&format!("{}.", folder.to_ascii_lowercase())));
+                if !sub_ok {
+                    continue;
+                }
+            }
         }
         let Some(c) = r["conditions"].as_array() else {
             continue;
@@ -201,16 +730,16 @@ pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule
             continue;
         }
         let pass = if r["mode"] == "any" {
-            c.iter().any(|v| matches(v, message))
+            c.iter().any(|v| matches_at(v, message, now_micros))
         } else {
-            c.iter().all(|v| matches(v, message))
+            c.iter().all(|v| matches_at(v, message, now_micros))
         };
         if pass
             && !r["exceptions"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|v| matches(v, message))
+                .any(|v| matches_at(v, message, now_micros))
         {
             let paused = r["paused"] == true;
             let actions = r["actions"]
@@ -227,6 +756,11 @@ pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule
         }
     }
     out
+}
+
+/// Returns every enabled rule that matches `message` at the current time.
+pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule<'a>> {
+    matched_rules_at(rules, message, Utc::now().timestamp_micros())
 }
 
 pub fn actions(rules: &[Value], message: &Value) -> Vec<Value> {

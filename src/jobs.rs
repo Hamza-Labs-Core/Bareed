@@ -3635,8 +3635,230 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "sweep" => {
             let count = s.sweep(account, b, false, now.timestamp_micros())?;
-            return Ok(json!({"ok":true,"undoable":count > 0 || b["always"] == true,
-                "note":crate::i18n::tr_n("Sweep moved {} message.", "Sweep moved {} messages.", count as i64)}));
+            let action = b["action"].as_str().unwrap_or("move");
+            let note = match action {
+                "delete" => crate::i18n::tr_n(
+                    "Sweep deleted {} message.",
+                    "Sweep deleted {} messages.",
+                    count as i64,
+                ),
+                "archive" => crate::i18n::tr_n(
+                    "Sweep archived {} message.",
+                    "Sweep archived {} messages.",
+                    count as i64,
+                ),
+                _ => crate::i18n::tr_n(
+                    "Sweep moved {} message.",
+                    "Sweep moved {} messages.",
+                    count as i64,
+                ),
+            };
+            return Ok(json!({
+                "ok": true,
+                "undoable": count > 0 || b["always"] == true,
+                "count": count,
+                "note": note,
+            }));
+        }
+        "sweep-preview" => {
+            let mut out = s.preview_sweep(account, b, now.timestamp_micros())?;
+            if req["revision"].is_u64() {
+                out["revision"] = req["revision"].clone();
+            }
+            return Ok(out);
+        }
+        "sweep-tab" => {
+            let tab = val(b, "/tab");
+            s.set_sweep_tab(account, &tab)?;
+            return Ok(json!({"ok": true}));
+        }
+        "sweep-server" => {
+            let config = s.config(account)?;
+            let change = &req["change"];
+            let mut server_res = match call(s, &config, json!({"op": "server-rules", "change": change})) {
+                Ok(v) => v,
+                Err(e) => {
+                    if crate::provider::oauth::is_consent_required(e.as_ref()) {
+                        return Ok(json!({
+                            "ok": false,
+                            "needsConsent": true,
+                            "detail": e.to_string(),
+                        }));
+                    }
+                    return Err(e);
+                }
+            };
+            if server_res["needsConsent"] == true
+                || server_res["notApplied"] == true
+                || server_res["outcomeUnknown"] == true
+                || server_res["conflict"] == true
+                || server_res["unsupported"] == true
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "needsConsent": server_res["needsConsent"] == true,
+                    "detail": val(&server_res, "/detail"),
+                    "serverRules": server_res,
+                }));
+            }
+            if req["activateAfterCreate"] == true && server_res["created"] == true {
+                let created_id = val(&server_res, "/createdId");
+                if !created_id.is_empty() {
+                    if let Some(created_rule) = server_res["rules"]
+                        .as_array()
+                        .and_then(|rs| rs.iter().find(|r| r["id"] == created_id))
+                        .cloned()
+                    {
+                        if let Ok(activated) = call(
+                            s,
+                            &config,
+                            json!({
+                                "op": "server-rules",
+                                "change": {
+                                    "kind": "toggle",
+                                    "enabled": true,
+                                    "before": created_rule,
+                                    "expectedActive": "",
+                                }
+                            }),
+                        ) {
+                            if activated["rules"].is_array() {
+                                server_res = activated;
+                            }
+                        }
+                    }
+                }
+            }
+            if server_res["rules"].is_array() {
+                let people = s.items(account, "people", "", 0, &|| false)?;
+                server_res["contacts"] = json!(people
+                    .iter()
+                    .map(|e| &e.subtitle)
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>());
+                let _ = link_server_rules(s, account, &mut server_res, None);
+            }
+            let mut move_spec = b.clone();
+            move_spec["always"] = json!(false);
+            let count = s.sweep(account, &move_spec, false, now.timestamp_micros())?;
+            let note = crate::i18n::tr_n(
+                "Sweep moved {} message and saved the server rule.",
+                "Sweep moved {} messages and saved the server rule.",
+                count as i64,
+            );
+            return Ok(json!({
+                "ok": true,
+                "undoable": count > 0,
+                "count": count,
+                "serverRules": server_res,
+                "note": note,
+            }));
+        }
+        "local-rule-preview" => {
+            let folder_ov = req["folder"].as_str().filter(|s| !s.is_empty());
+            let sub_ov = req["includeSubfolders"].as_bool();
+            let read_filter = req["readFilter"].as_str().filter(|s| !s.is_empty());
+            let rule_val = if let Some(rid) = req["ruleId"].as_str().filter(|s| !s.is_empty()) {
+                s.record(account, "Rules", rid)?
+            } else {
+                b.clone()
+            };
+            let mut out = s.preview_local_rule_details(
+                account,
+                &rule_val,
+                folder_ov,
+                sub_ov,
+                read_filter,
+                now.timestamp_micros(),
+            )?;
+            if req["revision"].is_u64() {
+                out["revision"] = req["revision"].clone();
+            }
+            return Ok(out);
+        }
+        "run-rule-now" => {
+            let rule_id = required(b, "/ruleId")?;
+            let folder = val(b, "/folder");
+            let include_sub = b["includeSubfolders"] == true;
+            let read_filter = b["readFilter"].as_str().unwrap_or("all");
+            let confirm_sends = b["confirmSends"] == true;
+            let skip_sends = b["skipSends"] == true;
+            let resend = b["resend"] == true;
+            let rule = s.record(account, "Rules", &rule_id)?;
+            let config = s.config(account)?;
+            let has_send = crate::rules::rule_has_send_action(&rule);
+            let target_folders = if folder == "*" {
+                config["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| crate::store::physical_folder(&val(f, "/role"), f["virtual"] == true))
+                    .map(|f| val(f, "/id"))
+                    .collect::<Vec<_>>()
+            } else if !folder.is_empty() {
+                crate::rules::resolve_folder_with_subfolders(&config, &folder, include_sub)
+            } else if let Some(inbox) = config["folders"]
+                .as_array()
+                .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
+                .map(|f| val(f, "/id"))
+            {
+                crate::rules::resolve_folder_with_subfolders(&config, &inbox, include_sub)
+            } else {
+                vec![]
+            };
+            if has_send && !confirm_sends && !skip_sends {
+                let mut total_new = 0usize;
+                let mut total_already = 0usize;
+                for f in &target_folders {
+                    let preview = s.count_rule_sends_detail(account, f)?;
+                    total_new += preview.new_sends;
+                    total_already += preview.already_sent;
+                }
+                if total_new > 0 || total_already > 0 {
+                    return Ok(json!({
+                        "confirmSends": true,
+                        "ruleId": rule_id,
+                        "folder": folder,
+                        "includeSubfolders": include_sub,
+                        "readFilter": read_filter,
+                        "sendCount": total_new,
+                        "alreadySent": total_already,
+                    }));
+                }
+            }
+            let matched = s.run_rule_now(
+                account,
+                &rule,
+                (!folder.is_empty()).then_some(folder.as_str()),
+                Some(include_sub),
+                Some(read_filter),
+                now.timestamp_micros(),
+            )?;
+            let mut sent = 0usize;
+            if has_send && confirm_sends && !skip_sends {
+                let mut ids = Vec::new();
+                for f in &target_folders {
+                    ids.extend(s.folder_message_ids(account, f)?);
+                }
+                let report = execute_rule_sends(s, account, &ids, now, true, resend)?;
+                sent = report.sent;
+            }
+            return Ok(json!({
+                "ok": true,
+                "undoable": matched > 0,
+                "matched": matched,
+                "sent": sent,
+                "note": crate::i18n::tr_n(
+                    "Rule ran on {} message.",
+                    "Rule ran on {} messages.",
+                    matched as i64,
+                ),
+            }));
+        }
+        "reorder-rule" => {
+            let delta = req["delta"].as_i64().unwrap_or(0) as isize;
+            let changed = s.reorder_rule(account, &id, delta)?;
+            return Ok(json!({"ok": true, "changed": changed}));
         }
         "ignore-conversation" => {
             let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
@@ -4079,24 +4301,109 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // back.
             // The stored rule is held from the read to the write, so
             // what a listing or another save wrote meanwhile is kept.
-            let mut rule = b.clone();
+            let mut rule = crate::rules::migrate_sweep_rule(b);
+            if let Some(conds) = rule["conditions"].as_array() {
+                for c in conds {
+                    if c["op"] == "regex" {
+                        crate::rules::validate_regex(c["value"].as_str().unwrap_or(""))?;
+                    }
+                }
+            }
             validate_and_prepare_rule(s, account, &mut rule, now)?;
             let at = now.timestamp();
-            let changed = match rule["id"].as_str() {
-                Some(id) => s.change_rule(account, id, |old| {
-                    let mut new = rule.clone();
-                    if old["source"].is_object() {
-                        new["source"] = old["source"].clone();
+            let saved_id = match rule["id"].as_str().map(str::to_owned) {
+                Some(id) => {
+                    let changed = s.change_rule(account, &id, |old| {
+                        let mut new = rule.clone();
+                        if old["order"].is_u64() && !new["order"].is_u64() {
+                            new["order"] = old["order"].clone();
+                        }
+                        if old["source"].is_object() {
+                            new["source"] = old["source"].clone();
+                        }
+                        crate::server_rules::linked::record(old, &mut new, "edit", at);
+                        *old = new;
+                        Ok(true)
+                    })?;
+                    if changed.is_some() {
+                        id
+                    } else {
+                        if !rule["order"].is_u64() {
+                            let existing = s.rules(account)?;
+                            let next = existing
+                                .iter()
+                                .filter_map(|r| r["order"].as_u64())
+                                .max()
+                                .unwrap_or(existing.len() as u64)
+                                + 1;
+                            rule["order"] = json!(next);
+                        }
+                        crate::server_rules::linked::made(&mut rule, "new", at);
+                        save_rule_with_versions(s, account, rule.clone())?
                     }
-                    crate::server_rules::linked::record(old, &mut new, "edit", at);
-                    *old = new;
-                    Ok(true)
-                })?,
-                None => None,
+                }
+                None => {
+                    if !rule["order"].is_u64() {
+                        let existing = s.rules(account)?;
+                        let next = existing
+                            .iter()
+                            .filter_map(|r| r["order"].as_u64())
+                            .max()
+                            .unwrap_or(existing.len() as u64)
+                            + 1;
+                        rule["order"] = json!(next);
+                    }
+                    crate::server_rules::linked::made(&mut rule, "new", at);
+                    save_rule_with_versions(s, account, rule.clone())?
+                }
             };
-            if changed.is_none() {
-                crate::server_rules::linked::made(&mut rule, "new", at);
-                save_rule_with_versions(s, account, rule)?;
+            if req["runNow"] == true {
+                let saved = s.record(account, "Rules", &saved_id)?;
+                if crate::rules::rule_has_send_action(&saved) {
+                    let scope = crate::rules::rule_folder_scope(&saved);
+                    let config = s.config(account)?;
+                    let target = if scope.is_empty() {
+                        config["folders"]
+                            .as_array()
+                            .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
+                            .map(|f| val(f, "/id"))
+                            .unwrap_or_default()
+                    } else {
+                        scope
+                    };
+                    if !target.is_empty() && target != "*" {
+                        let preview = s.count_rule_sends_detail(account, &target)?;
+                        if preview.new_sends > 0 || preview.already_sent > 0 {
+                            return Ok(json!({
+                                "ok": true,
+                                "confirmSends": true,
+                                "ruleId": saved_id,
+                                "folder": target,
+                                "includeSubfolders": saved["includeSubfolders"] == true,
+                                "sendCount": preview.new_sends,
+                                "alreadySent": preview.already_sent,
+                            }));
+                        }
+                    }
+                }
+                let matched = s.run_rule_now(
+                    account,
+                    &saved,
+                    None,
+                    None,
+                    Some("all"),
+                    now.timestamp_micros(),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "undoable": matched > 0,
+                    "matched": matched,
+                    "note": crate::i18n::tr_n(
+                        "Rule saved and ran on {} message.",
+                        "Rule saved and ran on {} messages.",
+                        matched as i64,
+                    ),
+                }));
             }
         }
         "resume-rule" => {

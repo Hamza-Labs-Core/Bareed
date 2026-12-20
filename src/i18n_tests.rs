@@ -4599,10 +4599,11 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
 
     // Sweep dialog shows localized Trash and submits canonical folder ID.
     w.command("Sweep", &ui).unwrap();
-    let sw_choices: Vec<String> = w.fields[1].choices.iter().map(|s| s.to_string()).collect();
-    assert!(sw_choices.contains(&i18n::tr("Trash").to_owned()));
-    assert!(sw_choices.contains(&"Archive".to_owned()));
-    workspace::change_field(&mut w.fields, 1, "archive-id".into(), ui.get_fields());
+    let sw_choices: Vec<String> = ui.get_sweep_destinations().iter().map(|s| s.to_string()).collect();
+    assert!(sw_choices.contains(&i18n::tr("Trash").to_owned()), "Sweep destinations must show localized Trash: {sw_choices:?}");
+    assert!(sw_choices.contains(&"Archive".to_owned()), "Sweep destinations must show custom Archive: {sw_choices:?}");
+    w.sweep_change("server-dest", "archive-id", &ui);
+    w.sweep_change("local-dest", "archive-id", &ui);
     let sw_job = w.submit("Sweep", &ui).unwrap().unwrap();
     assert_eq!(sw_job["body"]["destination"], "archive-id");
     w.close_form(&ui);

@@ -271,30 +271,33 @@ pub fn terminal_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
 /// A Bareed rule on one line, for its row in the rules list: what it
 /// matches, then what it does.
 pub fn rule_line(v: &Value) -> String {
-    let side = |key: &str, parts: &[&str]| {
+    let side = |key: &str| {
         v[key]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|row| parts.iter().filter_map(|k| row[*k].as_str()).collect::<Vec<_>>().join(" "))
+            .map(crate::rules::format_condition_summary)
             .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let mut when = side("conditions", &["field", "op", "value"]);
-    let except = side("exceptions", &["field", "op", "value"]);
+    let mut when = side("conditions");
+    let except = side("exceptions");
     if !except.is_empty() {
         let except = format!("{} {except}", crate::i18n::tr("Exceptions"));
         when = if when.is_empty() { except } else { format!("{when}; {except}") };
     }
-    let then = v["actions"]
+    let mut then_parts: Vec<String> = v["actions"]
         .as_array()
         .into_iter()
         .flatten()
         .map(crate::rules::format_action_summary)
         .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect();
+    if v["stop"] == true {
+        then_parts.push(crate::i18n::tr("Stop processing more rules").to_owned());
+    }
+    let then = then_parts.join(", ");
     let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
     [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
 }
@@ -879,6 +882,7 @@ struct UndoGroup {
     order: u64,
     edits: Vec<UndoEdit>,
     rule: Option<Value>,
+    previous_rule: Option<Value>,
 }
 impl UndoGroup {
     fn record(self, stack: &mut std::collections::VecDeque<Self>) {
@@ -1644,6 +1648,7 @@ impl Store {
         store.index_queue()?;
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
+        store.migrate_all_sweep_rules()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -5888,7 +5893,7 @@ impl Store {
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            UndoGroup { order, edits: changes, rule }.record(&mut stack);
+            UndoGroup { order, edits: changes, rule, previous_rule: None }.record(&mut stack);
         }
         Ok((count, recorded))
     }
@@ -5923,7 +5928,11 @@ impl Store {
                 let key = Self::record_key(account, "Rules", &val(rule, "/id"));
                 if let Some(bytes) = tx.get_for_update(&key, true)? {
                     if self.unpack(&bytes)? != *rule { return Ok(false); }
-                    tx.delete(key)?;
+                    if let Some(prev) = &group.previous_rule {
+                        tx.put(&key, self.pack(prev))?;
+                    } else {
+                        tx.delete(&key)?;
+                    }
                 }
             }
             let mut ctx = WriteBatchCtx::default();
@@ -8612,11 +8621,37 @@ impl Store {
         let query = crate::search::normalize(query);
         let scheduled = kind == "scheduled";
         let kind = if scheduled { "drafts" } else { kind };
-        for hit in self.rows(key(&["record", account, kind])) {
+        let rule_folders: Vec<(String, String, String, bool)> = if kind == "Rules" {
+            self.try_config(account)?
+                .and_then(|c| c["folders"].as_array().cloned())
+                .into_iter()
+                .flatten()
+                .map(|f| (val(&f, "/id"), val(&f, "/name"), val(&f, "/role"), f["virtual"] == true))
+                .collect()
+        } else {
+            vec![]
+        };
+        let rule_email = if kind == "Rules" {
+            self.try_config(account)?.map(|c| val(&c, "/email")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let rows: Vec<Value> = if kind == "Rules" {
+            self.rules(account)?
+        } else {
+            let mut list = vec![];
+            for hit in self.rows(key(&["record", account, kind])) {
+                if cancelled() {
+                    break;
+                }
+                list.push(self.unpack(&hit?.1)?);
+            }
+            list
+        };
+        for v in rows {
             if cancelled() {
                 break;
             }
-            let v = self.unpack(&hit?.1)?;
             if kind == "drafts" && (v["sendAt"].is_number() || crate::timed::checking(&v)) != scheduled {
                 continue;
             }
@@ -8624,23 +8659,35 @@ impl Store {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 // A copy whose server rule changed, is gone or has another
                 // copy says that first: it waits for the reader's choice.
-                "Rules" => (
-                    display_rule_name(&v),
-                    match rule_drift_label(&v) {
-                        Some(drift) => drift.to_owned(),
-                        None => format!(
-                            "{} · {}",
-                            if v["paused"] == true {
-                                crate::i18n::tr("Paused")
-                            } else if v["enabled"] == true {
-                                crate::i18n::tr("Enabled")
-                            } else {
-                                crate::i18n::tr("Disabled")
-                            },
-                            val(&v, "/conditions/0/value")
-                        ),
-                    },
-                ),
+                "Rules" => {
+                    let applies = crate::rules::format_rule_folder_scope(&v, &rule_folders);
+                    let scope_text = if rule_email.is_empty() {
+                        crate::i18n::tr1("Applies to: {}", &crate::bidi::safe_identity(&applies))
+                    } else {
+                        crate::i18n::tr2(
+                            "{} · Applies to: {}",
+                            &crate::bidi::safe_address(&rule_email),
+                            &crate::bidi::safe_identity(&applies),
+                        )
+                    };
+                    (
+                        display_rule_name(&v),
+                        match rule_drift_label(&v) {
+                            Some(drift) => format!("{drift} · {scope_text}"),
+                            None => format!(
+                                "{} · {}",
+                                if v["paused"] == true {
+                                    crate::i18n::tr("Paused")
+                                } else if v["enabled"] == true {
+                                    crate::i18n::tr("Enabled")
+                                } else {
+                                    crate::i18n::tr("Disabled")
+                                },
+                                scope_text
+                            ),
+                        },
+                    )
+                }
                 "people" => (
                     val(&v, "/displayName"),
                     val(&v, "/emailAddresses/0/address"),
@@ -11127,10 +11174,116 @@ impl Store {
             Ok(true)
         })
     }
+    pub fn sweep_tab(&self, account: &str) -> Result<Option<String>> {
+        let Some(raw) = self.db.get(key(&["sweep-tab", account]))? else {
+            return Ok(None);
+        };
+        let v = self.unpack(&raw)?;
+        Ok(v.as_str().map(str::to_owned))
+    }
+    pub fn set_sweep_tab(&self, account: &str, tab: &str) -> Result<()> {
+        if !matches!(tab, "local" | "server") {
+            return Ok(());
+        }
+        self.put_account_setting("sweep-tab", account, &json!(tab))
+    }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
-        self.rows(key(&["record", account, "Rules"]))
+        let mut list: Vec<Value> = self
+            .rows(key(&["record", account, "Rules"]))
             .map(|r| self.unpack(&r?.1))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        list.sort_by(|a, b| {
+            let oa = a["order"].as_u64().unwrap_or(u64::MAX);
+            let ob = b["order"].as_u64().unwrap_or(u64::MAX);
+            oa.cmp(&ob).then_with(|| val(a, "/id").cmp(&val(b, "/id")))
+        });
+        Ok(list)
+    }
+    /// Moves a local rule up (`delta < 0`) or down (`delta > 0`) in run order.
+    pub fn reorder_rule(&self, account: &str, id: &str, delta: isize) -> Result<bool> {
+        if delta == 0 {
+            return Ok(false);
+        }
+        let changed = self.retrying(|| {
+            let tx = self.tx();
+            let prefix = key(&["record", account, "Rules"]);
+            let keys = self.tx_keys(&tx, prefix)?;
+            let mut rules: Vec<(Vec<u8>, Value)> = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(raw) = tx.get_for_update(&k, true)? {
+                    rules.push((k.to_vec(), self.unpack(&raw)?));
+                }
+            }
+            rules.sort_by(|a, b| {
+                let oa = a.1["order"].as_u64().unwrap_or(u64::MAX);
+                let ob = b.1["order"].as_u64().unwrap_or(u64::MAX);
+                oa.cmp(&ob).then_with(|| val(&a.1, "/id").cmp(&val(&b.1, "/id")))
+            });
+            let Some(pos) = rules.iter().position(|(_, r)| val(r, "/id") == id) else {
+                return Ok(false);
+            };
+            let target = pos as isize + delta;
+            if target < 0 || target as usize >= rules.len() {
+                return Ok(false);
+            }
+            let target = target as usize;
+            let item = rules.remove(pos);
+            rules.insert(target, item);
+            for (idx, (k, mut rule)) in rules.into_iter().enumerate() {
+                rule["order"] = json!((idx + 1) as u64);
+                tx.put(&k, self.pack(&rule))?;
+            }
+            self.commit(tx)?;
+            Ok(true)
+        })?;
+        if changed {
+            self.changed("Rules");
+        }
+        Ok(changed)
+    }
+    /// Migrates all legacy saved `sweep` rules for `account` into the unified
+    /// editable local rule format without losing any rule or setting.
+    pub fn migrate_sweep_rules(&self, account: &str) -> Result<usize> {
+        let migrated = self.retrying(|| {
+            let tx = self.tx();
+            let prefix = key(&["record", account, "Rules"]);
+            let keys = self.tx_keys(&tx, prefix)?;
+            let mut count = 0usize;
+            for k in keys {
+                let Some(raw) = tx.get_for_update(&k, true)? else {
+                    continue;
+                };
+                let rule = self.unpack(&raw)?;
+                if !crate::rules::is_legacy_sweep_rule(&rule) {
+                    continue;
+                }
+                let updated = crate::rules::migrate_sweep_rule(&rule);
+                tx.put(&k, self.pack(&updated))?;
+                count += 1;
+            }
+            if count > 0 {
+                self.commit(tx)?;
+            }
+            Ok(count)
+        })?;
+        if migrated > 0 {
+            self.changed("Rules");
+        }
+        Ok(migrated)
+    }
+    fn migrate_all_sweep_rules(&self) -> Result<()> {
+        let mut accounts = Vec::new();
+        for row in self.rows(key(&["account"])) {
+            let v = self.unpack(&row?.1)?;
+            let id = val(&v, "/id");
+            if !id.is_empty() {
+                accounts.push(id);
+            }
+        }
+        for account in accounts {
+            let _ = self.migrate_sweep_rules(&account)?;
+        }
+        Ok(())
     }
     pub fn templates(&self, account: &str) -> Result<Vec<Value>> {
         self.templates_in(&self.db.snapshot(), account)
@@ -11537,6 +11690,12 @@ impl Store {
             let id = val(&self.unpack(&brief)?, "/id");
             if self.retrying(|| self.run_rules_on(account, folder, &rules, &safe, &id))? {
                 matched += 1;
+            }
+        }
+        let now = Utc::now().timestamp_micros();
+        for rule in &rules {
+            if rule["enabled"] == true && crate::rules::keep_latest_count(rule).is_some() {
+                matched += self.run_folder_rule(account, rule, Some(folder), now)?;
             }
         }
         Ok(matched)

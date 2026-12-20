@@ -64,7 +64,7 @@ pub(super) struct State {
     loading_accounts: std::collections::HashSet<String>,
     /// The last failed list per account, and whether it needs a reconnect
     /// (consent). Cleared by a list that works, a reconnect or removal.
-    last_errors: HashMap<String, (String, bool)>,
+    pub(super) last_errors: HashMap<String, (String, bool)>,
     /// Background list requests waiting for the app to send them (see
     /// `take_pending_server_rule_loads`).
     pending_auto_loads: Vec<Value>,
@@ -217,6 +217,11 @@ pub(super) fn duplicate_draft(before: &Value, a: &Account, ui: &Desktop) -> Valu
 pub(super) fn graph_label(key: &str) -> String {
     crate::i18n::tr_str(&editor::friendly(key))
 }
+/// Appends a Sieve rule block to an existing script cleanly (before any
+/// top-level `stop;`), updating required extensions.
+pub(super) fn append_sieve_rule(existing: &str, addition: &str, caps: &str) -> Result<String> {
+    editor::append_sieve_rule(existing, addition, caps)
+}
 /// A server's error about one rule, as Bareed says it.
 pub(super) fn friendly_rule_error(raw: &str, ui: &Desktop) -> String {
     editor::friendly_server_error(raw, ui).0
@@ -247,10 +252,20 @@ pub(crate) fn group_digits(n: usize) -> String {
     }
     out
 }
-/// A source of rules in the Rules list: Bareed rules, or one account's
-/// server rules. Every other row there is a rule of the source above it.
+/// A source of rules in the Rules list: Bareed rules (per account when
+/// multiple accounts exist), or one account's server rules. Every other row
+/// there is a rule of the source above it.
 pub(super) fn rule_source(e: &Entry) -> bool {
-    e.id == "@rules/" || (e.id.starts_with("@rules/") && e.tab != "rule")
+    e.id == "@rules/"
+        || e.id.starts_with("@local/")
+        || (e.id.starts_with("@rules/") && e.tab != "rule")
+}
+pub(super) fn local_header(account: &str, current: &str) -> String {
+    if account == current || account.is_empty() {
+        "@rules/".into()
+    } else {
+        format!("@local/{account}")
+    }
 }
 pub(super) fn rid(r: &Value) -> &str {
     r["id"]
@@ -279,29 +294,83 @@ impl Workspace {
         self.server
             .loading_accounts
             .retain(|id| accounts.iter().any(|a| &a.id == id));
-        // A source folded shut lists none of its rules, so the keys pass
-        // over them; it still says how many it has.
-        let local_total = rows.len();
-        // How many Bareed rules there are, from the last list read unsearched.
-        if query.is_empty() {
-            self.server.local_total = local_total;
-        }
-        let local_count = rule_count(local_total, self.server.local_total.max(local_total), !query.is_empty());
-        if self.server.collapsed.contains("@rules/") {
-            rows.clear();
-        }
-        rows.insert(
-            0,
-            Entry {
+        // Group local Bareed rules by account when several accounts exist,
+        // keeping the single `@rules/` header for one-account setups.
+        let incoming_local = std::mem::take(rows);
+        let current_id = self.current().id.clone();
+        if self.accounts.len() <= 1 {
+            let local_total = incoming_local.len();
+            if query.is_empty() {
+                self.server.local_total = local_total;
+            }
+            let local_count =
+                rule_count(local_total, self.server.local_total.max(local_total), !query.is_empty());
+            let subtitle = if let Some(a) = self.accounts.first() {
+                crate::i18n::tr1(
+                    "Run in Bareed while it's open, on {}.",
+                    &crate::bidi::safe_address(&a.email),
+                )
+            } else {
+                tr(ui, "Run in Bareed while it's open, on this account.")
+            };
+            rows.push(Entry {
                 id: "@rules/".into(),
+                folder: current_id,
                 count: local_total,
                 meta: local_count,
                 title: tr(ui, "Bareed rules"),
-                subtitle: tr(ui, "Run in Bareed while it's open, on this account."),
+                subtitle,
                 rule_state: "local".into(),
                 ..Default::default()
-            },
-        );
+            });
+            if !self.server.collapsed.contains("@rules/") {
+                rows.extend(incoming_local);
+            }
+        } else {
+            // Order: current account first under `@rules/`, then every other account under `@local/<id>`.
+            let mut ordered: Vec<&Account> = self
+                .accounts
+                .iter()
+                .filter(|a| a.id == current_id)
+                .collect();
+            ordered.extend(self.accounts.iter().filter(|a| a.id != current_id));
+            for a in ordered {
+                let hdr_id = local_header(&a.id, &current_id);
+                let mut group: Vec<Entry> = incoming_local
+                    .iter()
+                    .filter(|e| e.folder == a.id || (e.folder.is_empty() && a.id == current_id))
+                    .cloned()
+                    .collect();
+                let count = group.len();
+                let count_label = rule_count(count, count, !query.is_empty());
+                let folded = self.server.collapsed.contains(&hdr_id);
+                rows.push(Entry {
+                    id: hdr_id,
+                    folder: a.id.clone(),
+                    count,
+                    meta: count_label,
+                    title: format!(
+                        "{} – {}",
+                        tr(ui, "Bareed rules"),
+                        crate::bidi::safe_address(&a.email)
+                    ),
+                    subtitle: crate::i18n::tr1(
+                        "Run in Bareed while it's open, on {}.",
+                        &crate::bidi::safe_address(&a.email),
+                    ),
+                    rule_state: "local".into(),
+                    ..Default::default()
+                });
+                if !folded {
+                    for e in &mut group {
+                        if e.folder.is_empty() {
+                            e.folder = a.id.clone();
+                        }
+                    }
+                    rows.extend(group);
+                }
+            }
+        }
         for a in &self.accounts {
             let data = self
                 .server
@@ -527,7 +596,12 @@ impl Workspace {
         ui.set_sender(row.subtitle.as_str().into());
         ui.set_body_rtl(crate::i18n::is_rtl());
         super::rules_view::show_rule_parts(ui, &row.rule_state, vec![], vec![]);
-        if row.folder.is_empty() {
+        if row.id == "@rules/" || row.id.starts_with("@local/") {
+            if !row.folder.is_empty() {
+                if let Some(pos) = self.accounts.iter().position(|a| a.id == row.folder) {
+                    self.account = pos;
+                }
+            }
             ui.set_body(
                 tr(
                     ui,
@@ -1995,6 +2069,8 @@ impl Workspace {
                     } else if list_reply && self.section == "Rules" && ui.get_form().is_empty() {
                         let _ = self.refresh(ui);
                         self.rerender_rule_header(account, ui);
+                    } else if list_reply {
+                        self.refresh_sweep_after_server_list(account, ui);
                     }
                     return None;
                 }
@@ -2721,6 +2797,7 @@ impl Workspace {
                     return None;
                 }
                 self.repair_deleted_rule_selection(account);
+                self.refresh_sweep_after_server_list(account, ui);
                 if self.section == "Rules" && ui.get_form().is_empty() {
                     let _ = self.refresh(ui);
                     if was_created && !same_context {
@@ -2729,6 +2806,7 @@ impl Workspace {
                 }
             } else if data["unsupported"] == true {
                 self.cache_rules(account, data);
+                self.refresh_sweep_after_server_list(account, ui);
                 if self.section == "Rules" && ui.get_form().is_empty() {
                     let _ = self.refresh(ui);
                 }
@@ -2822,6 +2900,7 @@ impl Workspace {
             }
         }
         self.cache_rules(account, data);
+        self.refresh_sweep_after_server_list(account, ui);
         if let Some(new_id) = created_in_list {
             self.row_id = format!("{}/{new_id}", header(account));
         }

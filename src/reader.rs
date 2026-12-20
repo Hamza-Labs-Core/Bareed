@@ -644,6 +644,27 @@ fn read_selected(
                     &cancelled,
                 )?,
                 "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
+                "Rules" => {
+                    let mut all_rules = Vec::new();
+                    for a in &accounts {
+                        if cancelled() {
+                            break;
+                        }
+                        let mut acct_rules = store.items(&a.id, "Rules", &query, 0, &cancelled)?;
+                        for entry in &mut acct_rules {
+                            entry.folder = a.id.clone();
+                        }
+                        all_rules.extend(acct_rules);
+                    }
+                    if accounts.is_empty() {
+                        let mut acct_rules = store.items(&account, "Rules", &query, page, &cancelled)?;
+                        for entry in &mut acct_rules {
+                            entry.folder = account.clone();
+                        }
+                        all_rules.extend(acct_rules);
+                    }
+                    all_rules
+                }
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
             let unread = match inbox_folder.as_deref() {
