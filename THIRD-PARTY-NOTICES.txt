@@ -305,8 +305,8 @@ inout 0.1.4 (MIT OR Apache-2.0)
 inout 0.2.6 (MIT OR Apache-2.0)
 itertools 0.15.0 (MIT OR Apache-2.0)
 itoa 1.0.19 (MIT OR Apache-2.0)
-jadawel-core 0.1.4 (MPL-2.0)
-jadawel-render 0.1.4 (MPL-2.0)
+jadawel-core 0.1.5 (MPL-2.0)
+jadawel-render 0.1.5 (MPL-2.0)
 javascriptcore-rs 2.1.0 (MIT)
 javascriptcore-rs-sys 2.1.0 (MIT)
 jiff 1.1.1 (Unlicense OR MIT)
@@ -345,7 +345,6 @@ mail-parser 0.11.9 (Apache-2.0 OR MIT)
 maktab-kit 0.5.0 (MPL-2.0)
 maplit 1.0.2 (MIT/Apache-2.0)
 markup5ever 0.40.0 (MIT OR Apache-2.0)
-matchers 0.2.0 (MIT)
 md-5 0.11.0 (MIT OR Apache-2.0)
 memchr 2.8.4 (Unlicense OR MIT)
 memmap2 0.9.12 (MIT OR Apache-2.0)
@@ -364,7 +363,6 @@ nosos-core 0.1.0 (MPL-2.0)
 nosos-render 0.1.0 (MPL-2.0)
 nosos-text 0.1.0 (MPL-2.0)
 notify-rust 4.19.0 (MIT OR Apache-2.0)
-nu-ansi-term 0.50.3 (MIT)
 num 0.4.3 (MIT OR Apache-2.0)
 num-bigint 0.4.8 (MIT OR Apache-2.0)
 num-complex 0.4.6 (MIT OR Apache-2.0)
@@ -488,7 +486,6 @@ sha3 0.12.0 (MIT OR Apache-2.0)
 shake 0.1.0 (MIT OR Apache-2.0)
 shara2e7-core 0.1.5 (MPL-2.0)
 shara2e7-render 0.1.5 (MPL-2.0)
-sharded-slab 0.1.7 (MIT)
 signal-hook-registry 1.4.9 (MIT OR Apache-2.0)
 signature 3.0.0 (Apache-2.0 OR MIT)
 simd-adler32 0.3.10 (MIT)
@@ -519,7 +516,6 @@ strum 0.28.0 (MIT)
 subtle 2.6.1 (BSD-3-Clause)
 svgtypes 0.16.2 (Apache-2.0 OR MIT)
 swash 0.2.10 (Apache-2.0 OR MIT)
-symlink 0.1.0 (MIT/Apache-2.0)
 syn 3.0.10 (MIT OR Apache-2.0)
 sys-locale 0.3.2 (MIT OR Apache-2.0)
 taffy 0.15.1 (MIT)
@@ -529,7 +525,6 @@ tempfile 3.27.0 (MIT OR Apache-2.0)
 tendril 0.5.1 (MIT OR Apache-2.0)
 thiserror 1.0.69 (MIT OR Apache-2.0)
 thiserror 2.0.21 (MIT OR Apache-2.0)
-thread_local 1.1.10 (MIT OR Apache-2.0)
 time 0.3.55 (MIT OR Apache-2.0)
 time-core 0.1.9 (MIT OR Apache-2.0)
 tiny-skia 0.11.4 (BSD-3-Clause)
@@ -540,10 +535,7 @@ tiny-xlib 0.2.5 (MIT OR Apache-2.0 OR Zlib)
 tinystr 0.8.5 (Unicode-3.0)
 tinyvec 1.13.3 (Zlib OR Apache-2.0 OR MIT)
 tracing 0.1.44 (MIT)
-tracing-appender 0.2.6 (MIT)
 tracing-core 0.1.36 (MIT)
-tracing-log 0.2.0 (MIT)
-tracing-subscriber 0.3.24 (MIT)
 tray-icon 0.28.0 (MIT OR Apache-2.0)
 ttf-parser 0.25.1 (MIT OR Apache-2.0)
 twofish 0.8.0 (MIT OR Apache-2.0)
@@ -604,7 +596,6 @@ windows-numerics 0.3.1 (MIT OR Apache-2.0)
 windows-result 0.4.1 (MIT OR Apache-2.0)
 windows-strings 0.5.1 (MIT OR Apache-2.0)
 windows-sys 0.52.0 (MIT OR Apache-2.0)
-windows-sys 0.59.0 (MIT OR Apache-2.0)
 windows-sys 0.61.2 (MIT OR Apache-2.0)
 windows-targets 0.52.6 (MIT OR Apache-2.0)
 windows-threading 0.2.1 (MIT OR Apache-2.0)
@@ -15070,7 +15061,7 @@ LICENSE-MIT: the same text as adler2 2.0.1 above.
 
 
 ================================================================
-jadawel-core 0.1.4
+jadawel-core 0.1.5
 License: MPL-2.0
 Source: https://github.com/Hamza-Labs-Core/Jadawel
 ================================================================
@@ -15081,7 +15072,7 @@ packages in this file, and the copyright notice is in its source repository.
 
 
 ================================================================
-jadawel-render 0.1.4
+jadawel-render 0.1.5
 License: MPL-2.0
 Source: https://github.com/Hamza-Labs-Core/Jadawel
 ================================================================
@@ -17231,35 +17222,6 @@ LICENSE-MIT: the same text as html5ever 0.40.1 above.
 
 
 ================================================================
-matchers 0.2.0
-License: MIT
-Source: https://github.com/hawkw/matchers
-================================================================
-
---- LICENSE ---
-
-Copyright (c) 2019 Eliza Weisman
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================
 md-5 0.11.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/hashes
@@ -18184,38 +18146,6 @@ LICENSE-Apache: the same text as ammonia 4.2.6 above.
 MIT License
 
 Copyright (c) 2017 Hendrik Sollich
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================
-nu-ansi-term 0.50.3
-License: MIT
-Source: https://github.com/nushell/nu-ansi-term
-================================================================
-
---- LICENSE ---
-
-The MIT License (MIT)
-
-Copyright (c) 2014 Benjamin Sago
-Copyright (c) 2021-2022 The Nushell Project Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -21317,35 +21247,6 @@ packages in this file, and the copyright notice is in its source repository.
 
 
 ================================================================
-sharded-slab 0.1.7
-License: MIT
-Source: https://github.com/hawkw/sharded-slab
-================================================================
-
---- LICENSE ---
-
-Copyright (c) 2019 Eliza Weisman
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-
-================================================================
 signal-hook-registry 1.4.9
 License: MIT OR Apache-2.0
 Source: https://github.com/vorner/signal-hook
@@ -22438,49 +22339,6 @@ DEALINGS IN THE SOFTWARE.
 
 
 ================================================================
-symlink 0.1.0
-License: MIT/Apache-2.0
-Source: https://gitlab.com/chris-morgan/symlink
-================================================================
-
---- COPYRIGHT ---
-
-This project is dual-licensed under the terms of the MIT and Apache (version 2.0) licenses.
-
-Copyright (c) 2014 Chris Morgan and the Teepee project developers
-
-LICENSE-APACHE: the same text as ahash 0.8.17 above.
-
---- LICENSE-MIT ---
-
-Copyright (c) 2014 Chris Morgan and the Teepee project developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-================================================================
 syn 3.0.10
 License: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/syn
@@ -22699,17 +22557,6 @@ LICENSE-MIT: the same text as adler2 2.0.1 above.
 
 
 ================================================================
-thread_local 1.1.10
-License: MIT OR Apache-2.0
-Source: https://github.com/Amanieu/thread_local-rs
-================================================================
-
-LICENSE-APACHE: the same text as ahash 0.8.17 above.
-
-LICENSE-MIT: the same text as lock_api 0.4.14 above.
-
-
-================================================================
 time 0.3.55
 License: MIT OR Apache-2.0
 Source: https://github.com/time-rs/time
@@ -22923,34 +22770,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 ================================================================
-tracing-appender 0.2.6
-License: MIT
-Source: https://github.com/tokio-rs/tracing
-================================================================
-
-LICENSE: the same text as tracing 0.1.44 above.
-
-
-================================================================
 tracing-core 0.1.36
-License: MIT
-Source: https://github.com/tokio-rs/tracing
-================================================================
-
-LICENSE: the same text as tracing 0.1.44 above.
-
-
-================================================================
-tracing-log 0.2.0
-License: MIT
-Source: https://github.com/tokio-rs/tracing
-================================================================
-
-LICENSE: the same text as tracing 0.1.44 above.
-
-
-================================================================
-tracing-subscriber 0.3.24
 License: MIT
 Source: https://github.com/tokio-rs/tracing
 ================================================================
@@ -25024,17 +24844,6 @@ license-mit: the same text as windows 0.62.2 above.
 
 ================================================================
 windows-sys 0.52.0
-License: MIT OR Apache-2.0
-Source: https://github.com/microsoft/windows-rs
-================================================================
-
-license-apache-2.0: the same text as windows 0.62.2 above.
-
-license-mit: the same text as windows 0.62.2 above.
-
-
-================================================================
-windows-sys 0.59.0
 License: MIT OR Apache-2.0
 Source: https://github.com/microsoft/windows-rs
 ================================================================
