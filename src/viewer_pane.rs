@@ -10,7 +10,7 @@
 //! The browser is reached in one place only: after the reader was shown
 //! where a link goes, and its whole address, and chose to open it.
 use crate::viewers::{self, Event, Facts, Frame, Kind, Leaf, Mark, Refusal, Session, View};
-use crate::{attachments, i18n, spool, store, Desktop, FileMark, FilePage, FileView, FileWindow, WorkQueues};
+use crate::{attachments, i18n, spool, store, Desktop, FileMark, FilePage, FileView, FileWindow, SaveChoice, WorkQueues};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
@@ -123,6 +123,8 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// Kept alive: on X11 a copied file is offered by whoever copied it.
     static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+    /// The files "Save all attachments" offers, and whether each is ticked.
+    static CHOICE: RefCell<Vec<(Source, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One file is printed at a time.
@@ -157,6 +159,15 @@ pub(crate) fn install(ui: &Desktop, send: WorkQueues) {
     ui.on_file_viewport(|top, height| viewport(PANE, top, height));
     ui.on_file_find(|text| find(PANE, text.as_str()));
     ui.on_file_resized(|w, h| resized(PANE, w, h));
+    ui.on_save_all_toggle(|i| {
+        CHOICE.with(|c| tick(&mut c.borrow_mut(), i));
+        show_choice();
+    });
+    ui.on_save_all_every(|picked| {
+        CHOICE.with(|c| tick_every(&mut c.borrow_mut(), picked));
+        show_choice();
+    });
+    ui.on_save_all_done(save_all_done);
 }
 
 /// Shows a file in the reading pane, in place of the message.
@@ -1084,10 +1095,57 @@ fn save(id: u32) {
 
 /// Save all attachments: one folder for every file of the message. A file
 /// already there is never replaced; the new one gets a number.
+/// Save all attachments: first the reader chooses which, every file ticked
+/// to begin with; then where.
 pub(crate) fn save_all(sources: Vec<Source>) {
     let Some((ui, _)) = main_window() else { return };
-    let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
     if sources.is_empty() {
+        return;
+    }
+    CHOICE.with(|c| *c.borrow_mut() = sources.into_iter().map(|source| (source, true)).collect());
+    show_choice();
+    ui.set_save_all_open(true);
+}
+
+/// Ticks or unticks one of the files offered.
+fn tick(files: &mut [(Source, bool)], i: i32) {
+    if let Some((_, picked)) = usize::try_from(i).ok().and_then(|i| files.get_mut(i)) {
+        *picked = !*picked;
+    }
+}
+
+fn tick_every(files: &mut [(Source, bool)], picked: bool) {
+    for file in files {
+        file.1 = picked;
+    }
+}
+
+/// The dialog's rows, and how many are ticked.
+fn choice_rows(files: &[(Source, bool)]) -> (Vec<SaveChoice>, i32) {
+    let rows = files.iter().map(|(source, picked)| SaveChoice { name: source.name.as_str().into(), picked: *picked });
+    (rows.collect(), files.iter().filter(|(_, picked)| *picked).count() as i32)
+}
+
+/// The ticked files, in the order they were offered.
+fn ticked(files: Vec<(Source, bool)>) -> Vec<Source> {
+    files.into_iter().filter(|(_, picked)| *picked).map(|(source, _)| source).collect()
+}
+
+fn show_choice() {
+    let Some((ui, _)) = main_window() else { return };
+    let (rows, picked) = CHOICE.with(|c| choice_rows(&c.borrow()));
+    ui.set_save_all_files(ModelRc::new(VecModel::from(rows)));
+    ui.set_save_all_picked(picked);
+}
+
+/// The dialog is closed: with Save, the ticked files go where the reader says.
+fn save_all_done(save: bool) {
+    let Some((ui, _)) = main_window() else { return };
+    let sources = ticked(CHOICE.with(|c| std::mem::take(&mut *c.borrow_mut())));
+    ui.set_save_all_open(false);
+    show_choice();
+    let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
+    if !save || sources.is_empty() {
         return;
     }
     let dialog = rfd::AsyncFileDialog::new()

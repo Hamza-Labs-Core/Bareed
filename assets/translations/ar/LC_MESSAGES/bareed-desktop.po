@@ -5917,3 +5917,27 @@ msgstr "طباعة…"
 
 msgid "Show {} here"
 msgstr "عرض {} هنا"
+
+msgid "Choose the files to save."
+msgstr "اختر الملفات التي تريد حفظها."
+
+msgid "Files to save"
+msgstr "الملفات المراد حفظها"
+
+msgid "Select all"
+msgstr "تحديد الكل"
+
+msgid "Tick every file"
+msgstr "تحديد كل الملفات"
+
+msgid "Clear all"
+msgstr "إلغاء تحديد الكل"
+
+msgid "Untick every file"
+msgstr "إلغاء تحديد كل الملفات"
+
+msgid "Close without saving"
+msgstr "إغلاق بدون حفظ"
+
+msgid "Save the ticked files"
+msgstr "حفظ الملفات المحددة"

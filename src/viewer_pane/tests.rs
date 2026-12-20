@@ -405,6 +405,74 @@ fn saving_all_goes_on_past_a_file_that_fails_and_says_which() {
 }
 
 #[test]
+fn save_all_offers_every_file_ticked_and_saves_only_the_ticked_ones() {
+    let mut files: Vec<(Source, bool)> =
+        ["one.pdf", "two.docx", "three.png"].iter().map(|name| (source("a", "m", name), true)).collect();
+    let names = |rows: &[SaveChoice]| rows.iter().map(|row| (row.name.to_string(), row.picked)).collect::<Vec<_>>();
+    let (rows, picked) = choice_rows(&files);
+    assert_eq!(names(&rows), [("one.pdf".to_owned(), true), ("two.docx".to_owned(), true), ("three.png".to_owned(), true)]);
+    assert_eq!(picked, 3);
+    // Unticking one leaves the others; ticking it again brings it back.
+    tick(&mut files, 1);
+    assert_eq!(choice_rows(&files).1, 2);
+    assert_eq!(ticked(files.clone()).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["one.pdf", "three.png"]);
+    tick(&mut files, 1);
+    assert_eq!(choice_rows(&files).1, 3);
+    // A row that is not there changes nothing.
+    tick(&mut files, 3);
+    tick(&mut files, -1);
+    assert_eq!(choice_rows(&files).1, 3);
+    tick_every(&mut files, false);
+    assert_eq!(choice_rows(&files).1, 0);
+    assert!(ticked(files.clone()).is_empty());
+    tick_every(&mut files, true);
+    assert_eq!(ticked(files).len(), 3);
+}
+
+#[test]
+fn the_save_all_dialog_has_a_checkbox_for_every_file() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    let ui = Desktop::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    let files: Vec<(Source, bool)> = vec![(source("a", "m", "one.pdf"), true), (source("a", "m", "two.docx"), false)];
+    let (rows, picked) = choice_rows(&files);
+    ui.set_save_all_files(ModelRc::new(VecModel::from(rows)));
+    ui.set_save_all_picked(picked);
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(RefCell::new(Vec::new()));
+    let (saw_toggle, saw_done) = (toggled.clone(), done.clone());
+    ui.on_save_all_toggle(move |i| saw_toggle.borrow_mut().push(i));
+    ui.on_save_all_done(move |save| saw_done.borrow_mut().push(save));
+    // Closed: nothing of it is there.
+    assert!(ElementHandle::find_by_accessible_label(&ui, "one.pdf").next().is_none());
+    ui.set_save_all_open(true);
+    let one = ElementHandle::find_by_accessible_label(&ui, "one.pdf").next().expect("the first file's checkbox");
+    let two = ElementHandle::find_by_accessible_label(&ui, "two.docx").next().expect("the second file's checkbox");
+    assert_eq!((one.accessible_checked(), two.accessible_checked()), (Some(true), Some(false)));
+    two.invoke_accessible_default_action();
+    assert_eq!(*toggled.borrow(), [1]);
+    // Save says which files it means, and Cancel saves nothing.
+    let save = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Save the ticked files")).next().expect("Save");
+    assert_eq!(save.accessible_enabled(), Some(true));
+    save.invoke_accessible_default_action();
+    let cancel = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Close without saving")).next().expect("Cancel");
+    cancel.invoke_accessible_default_action();
+    assert_eq!(*done.borrow(), [true, false]);
+    // With nothing ticked there is nothing to save.
+    ui.set_save_all_picked(0);
+    let save = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Save the ticked files")).next().expect("Save");
+    assert_eq!(save.accessible_enabled(), Some(false));
+}
+
+#[test]
 fn a_copied_file_keeps_its_name_and_a_program_is_never_copied() {
     let file = source("a", "m", "Quarterly report.pdf");
     let copied = copy_file(
