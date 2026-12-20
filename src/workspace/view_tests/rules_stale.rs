@@ -10,7 +10,7 @@ fn source(v: &View, account: &str) -> Entry {
         .iter()
         .find(|e| e.id == format!("@rules/{account}"))
         .cloned()
-        .unwrap_or_else(|| panic!("no source for {account}: {:?}", v.rows()))
+        .unwrap_or_else(|| panic!("no such source: {:?}", v.rows()))
 }
 fn queued(v: &mut View) -> Vec<Value> {
     v.w.take_pending_server_rule_loads()
