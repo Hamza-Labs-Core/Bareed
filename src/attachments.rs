@@ -103,7 +103,7 @@ fn split(name: &str) -> (&str, &str) {
 }
 
 /// The lowercase extension Windows would use to decide how to open a file.
-fn extension(name: &str) -> String {
+pub(crate) fn extension(name: &str) -> String {
     let safe = safe_name(name);
     split(&safe).1.to_ascii_lowercase()
 }
@@ -329,6 +329,34 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     // Not every file system keeps the mark (FAT, network shares); a saved file is still saved.
     let _ = mark_downloaded(path);
     Ok(())
+}
+
+/// Writes a file into a folder the user chose, under its own name. A file
+/// already there is never replaced: the new one gets a number, as a browser
+/// download does.
+pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    let name = safe_name(name);
+    let (stem, ext) = split(&name);
+    for copy in 1..1000 {
+        let file = match (copy, ext.is_empty()) {
+            (1, _) => name.clone(),
+            (_, true) => format!("{stem} ({copy})"),
+            (_, false) => format!("{stem} ({copy}).{ext}"),
+        };
+        let path = folder.join(file);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut created) => {
+                created.write_all(bytes)?;
+                drop(created);
+                let _ = mark_downloaded(&path);
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
 }
 
 /// Marks a file as downloaded from the internet: the Mark of the Web on
