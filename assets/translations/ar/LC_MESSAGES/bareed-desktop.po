@@ -6703,6 +6703,9 @@ msgstr "تم التراجع عن الإجراء، وأُزيلت القاعدة 
 msgid "The messages are back, but the rule on the server stays on. Delete it in Rules."
 msgstr "عادت الرسائل إلى مكانها، لكن القاعدة ما زالت تعمل على الخادم. احذفها من القواعد."
 
+msgid "The messages are back, but the rule on the server stays on. Delete it in Rules. {0}"
+msgstr "عادت الرسائل إلى مكانها، لكن القاعدة ما زالت تعمل على الخادم. احذفها من القواعد. {0}"
+
 msgid "The rule on the server stays on. You can delete it in Rules."
 msgstr "ما زالت القاعدة تعمل على الخادم. يمكنك حذفها من القواعد."
 

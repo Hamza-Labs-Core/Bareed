@@ -1243,7 +1243,7 @@ fn workers(
                                 w.undo_server_rule_done(&account, &v["serverRules"], &ui);
                                 ui.set_status(store::val(&v, "/note").into());
                             }
-                            Err(e) => ui.set_status(format!("{} {e}", i18n::tr(SERVER_RULE_STAYS)).into()),
+                            Err(e) => ui.set_status(i18n::tr_fmt("The messages are back, but the rule on the server stays on. Delete it in Rules. {0}", &[&e]).into()),
                         }
                         return;
                     }

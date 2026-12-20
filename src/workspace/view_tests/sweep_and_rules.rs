@@ -497,7 +497,7 @@ fn saving_a_rule_unchanged_changes_nothing_and_says_what_the_form_leaves_out() {
                 {"field":"keepLatest","op":"keep","value":"3"}],
             "actions":[{"type":"move","value":"was-there"}]}),
         json!({"id":"3","name":"Everywhere","enabled":true,"mode":"all","stop":false,"exceptions":[],"folder":"*","includeSubfolders":true,
-            "conditions":[{"field":"conversationId","op":"equals","value":"c"}],"actions":[{"type":"mark read"},{"type":"move","value":"Trash"}]}),
+            "conditions":[{"field":"from a later version","op":"equals","value":"c"}],"actions":[{"type":"mark read"},{"type":"move","value":"Trash"}]}),
     ] {
         let mut v = setup_account_view("imap", false, false, false);
         edit_rule(&mut v, rule.clone());

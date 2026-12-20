@@ -830,7 +830,7 @@ fn imap_connect_lists_folders_with_roles() {
     let folders = &events[0]["account"]["folders"];
     assert_eq!(
         folders,
-        &json!([{"id":"INBOX","name":"INBOX","role":"inbox","roleSource":"server"},{"id":"Archive","name":"Archive","role":"archive","roleSource":"server"},
+        &json!([{"id":"INBOX","name":"INBOX","role":"inbox","roleSource":"server","parentFolderId":""},{"id":"Archive","name":"Archive","role":"archive","roleSource":"server","parentFolderId":""},
                 {"id":"Junk","name":"Junk","role":"junk","roleSource":"name","synthetic":true}])
     );
 }
@@ -1561,7 +1561,7 @@ fn imap_junk_folder_is_the_special_use_one_else_a_top_level_one_named_junk_or_sp
     let named = connect(&[r#"(\HasNoChildren) "/" "Projects/Spam""#, r#"(\HasNoChildren) "/" "INBOX/Spam""#, r#"(\HasNoChildren) "/" "Junk""#], None);
     assert_eq!(role(&named, "Projects/Spam"), "");
     assert_eq!(role(&named, "INBOX/Spam"), "");
-    assert_eq!(junk(&named), [json!({"id":"Junk","name":"Junk","role":"junk","roleSource":"name"})]);
+    assert_eq!(junk(&named), [json!({"id":"Junk","name":"Junk","role":"junk","roleSource":"name","parentFolderId":""})]);
     // Only nested ones: none is Junk; Bareed names one to create when needed.
     let nested = connect(&[r#"(\HasNoChildren) "/" "Projects/Spam""#], None);
     assert_eq!(role(&nested, "Projects/Spam"), "");
