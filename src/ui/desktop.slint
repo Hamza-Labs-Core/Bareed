@@ -2498,7 +2498,7 @@ export component Desktop inherits Window {
                                         Rectangle {
                                             width: r.child ? 28px : 36px;
                                             height: r.child ? 28px : 36px;
-                                            if root.mode == "Mail" && r.has-logo: SenderAvatar {
+                                            if root.mode == "Mail" && r.has-logo && !r.has-avatar-photo: SenderAvatar {
                                                 x: 0px;
                                                 y: 1px;
                                                 width: r.child ? 26px : 34px;
@@ -2508,7 +2508,7 @@ export component Desktop inherits Window {
                                                 logo: r.logo;
                                                 has-logo: true;
                                             }
-                                            if !(root.mode == "Mail" && r.has-logo) && r.show-avatar: Avatar {
+                                            if !(root.mode == "Mail" && r.has-logo && !r.has-avatar-photo) && r.show-avatar: Avatar {
                                                 size: r.child ? 28px : 36px;
                                                 photo: r.avatar-photo;
                                                 has-photo: r.has-avatar-photo;
@@ -2517,7 +2517,7 @@ export component Desktop inherits Window {
                                                 bg: r.avatar-bg;
                                                 fg: r.avatar-fg;
                                             }
-                                            if !(root.mode == "Mail" && r.has-logo) && !r.show-avatar && root.mode == "Mail": SenderAvatar {
+                                            if !(root.mode == "Mail" && r.has-logo && !r.has-avatar-photo) && !r.show-avatar && root.mode == "Mail": SenderAvatar {
                                                 x: 0px;
                                                 y: 1px;
                                                 width: r.child ? 26px : 34px;
@@ -2581,7 +2581,7 @@ export component Desktop inherits Window {
                                         Rectangle {
                                             width: r.child ? 28px : 36px;
                                             height: r.child ? 28px : 36px;
-                                            if root.mode == "Mail" && r.has-logo: SenderAvatar {
+                                            if root.mode == "Mail" && r.has-logo && !r.has-avatar-photo: SenderAvatar {
                                                 x: 2px;
                                                 y: 1px;
                                                 width: r.child ? 26px : 34px;
@@ -2591,7 +2591,7 @@ export component Desktop inherits Window {
                                                 logo: r.logo;
                                                 has-logo: true;
                                             }
-                                            if !(root.mode == "Mail" && r.has-logo) && r.show-avatar: Avatar {
+                                            if !(root.mode == "Mail" && r.has-logo && !r.has-avatar-photo) && r.show-avatar: Avatar {
                                                 size: r.child ? 28px : 36px;
                                                 photo: r.avatar-photo;
                                                 has-photo: r.has-avatar-photo;
@@ -2600,7 +2600,7 @@ export component Desktop inherits Window {
                                                 bg: r.avatar-bg;
                                                 fg: r.avatar-fg;
                                             }
-                                            if !(root.mode == "Mail" && r.has-logo) && !r.show-avatar && root.mode == "Mail": SenderAvatar {
+                                            if !(root.mode == "Mail" && r.has-logo && !r.has-avatar-photo) && !r.show-avatar && root.mode == "Mail": SenderAvatar {
                                                 x: 2px;
                                                 y: 1px;
                                                 width: r.child ? 26px : 34px;
@@ -3547,7 +3547,7 @@ export component Desktop inherits Window {
                                         Rectangle {
                                             width: 40px;
                                             height: 40px;
-                                            if root.mode == "Mail" && root.sender-has-logo: SenderAvatar {
+                                            if root.mode == "Mail" && root.sender-has-logo && !root.reading-has-avatar-photo: SenderAvatar {
                                                 x: 0px;
                                                 y: 2px;
                                                 width: 36px;
@@ -3558,7 +3558,7 @@ export component Desktop inherits Window {
                                                 has-logo: true;
                                                 logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
                                             }
-                                            if !(root.mode == "Mail" && root.sender-has-logo) && root.show-reading-avatar: Avatar {
+                                            if !(root.mode == "Mail" && root.sender-has-logo && !root.reading-has-avatar-photo) && root.show-reading-avatar: Avatar {
                                                 size: 40px;
                                                 photo: root.reading-avatar-photo;
                                                 has-photo: root.reading-has-avatar-photo;
@@ -3567,7 +3567,7 @@ export component Desktop inherits Window {
                                                 bg: root.reading-avatar-bg;
                                                 fg: root.reading-avatar-fg;
                                             }
-                                            if !(root.mode == "Mail" && root.sender-has-logo) && !root.show-reading-avatar && root.mode == "Mail": SenderAvatar {
+                                            if !(root.mode == "Mail" && root.sender-has-logo && !root.reading-has-avatar-photo) && !root.show-reading-avatar && root.mode == "Mail": SenderAvatar {
                                                 x: 0px;
                                                 y: 2px;
                                                 width: 36px;
@@ -3631,7 +3631,7 @@ export component Desktop inherits Window {
                                         Rectangle {
                                             width: 40px;
                                             height: 40px;
-                                            if root.mode == "Mail" && root.sender-has-logo: SenderAvatar {
+                                            if root.mode == "Mail" && root.sender-has-logo && !root.reading-has-avatar-photo: SenderAvatar {
                                                 x: 4px;
                                                 y: 2px;
                                                 width: 36px;
@@ -3642,7 +3642,7 @@ export component Desktop inherits Window {
                                                 has-logo: true;
                                                 logo-label: root.sender-verified-org != "" ? @tr("Logo of {}", root.sender-verified-org) : @tr("Logo of {}", root.sender);
                                             }
-                                            if !(root.mode == "Mail" && root.sender-has-logo) && root.show-reading-avatar: Avatar {
+                                            if !(root.mode == "Mail" && root.sender-has-logo && !root.reading-has-avatar-photo) && root.show-reading-avatar: Avatar {
                                                 size: 40px;
                                                 photo: root.reading-avatar-photo;
                                                 has-photo: root.reading-has-avatar-photo;
@@ -3651,7 +3651,7 @@ export component Desktop inherits Window {
                                                 bg: root.reading-avatar-bg;
                                                 fg: root.reading-avatar-fg;
                                             }
-                                            if !(root.mode == "Mail" && root.sender-has-logo) && !root.show-reading-avatar && root.mode == "Mail": SenderAvatar {
+                                            if !(root.mode == "Mail" && root.sender-has-logo && !root.reading-has-avatar-photo) && !root.show-reading-avatar && root.mode == "Mail": SenderAvatar {
                                                 x: 4px;
                                                 y: 2px;
                                                 width: 36px;

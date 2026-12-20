@@ -2254,7 +2254,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let avatars = Arc::new(avatar::AvatarLoader::with_brand_logo_stamped(
                     store.clone(),
                     show_contact_photos,
-                    None,
+                    Some(avatar::bimi_brand_logo_lookup(bimi_worker.clone())),
                     move |acct, addr, resolved, fetched_at, gen, purge_ver, policy_rev, evict_cache| {
                         let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
                             with_state(|w| {

@@ -1127,6 +1127,24 @@ impl Workspace {
         }
         ResolvedAvatar::initials_only(name, address)
     }
+    /// [`Self::resolve_ui_avatar`] for the slots that also carry the per-message BIMI logo:
+    /// Mail list rows and the Mail reading header. There the order is contact photo, then
+    /// the per-message verified logo, then initials, so a domain brand logo from the avatar
+    /// loader is left out and the slot never swaps between two copies of the same logo.
+    fn resolve_mail_slot_avatar(
+        &self,
+        account: &str,
+        name: &str,
+        address: &str,
+        policy: &avatar::AvatarPolicy,
+    ) -> ResolvedAvatar {
+        let av = self.resolve_ui_avatar(account, name, address, policy);
+        if self.section == "Mail" {
+            av.without_brand_logo()
+        } else {
+            av
+        }
+    }
     fn record_authorship(&self, v: &Value) -> avatar::AuthorshipVerdict {
         let Some(map) = v.as_object() else {
             return avatar::AuthorshipVerdict::Unknown;
@@ -2119,6 +2137,14 @@ impl Workspace {
         let has_photo = resolved.photo.is_some();
         let bg = resolved.slint_bg();
         let fg = resolved.slint_fg();
+        // Mail rows and the Mail reading header take their brand logo from the per-message
+        // BIMI pipeline, so a domain brand logo leaves those slots as they are.
+        let (slot_photo, slot_has_photo) =
+            if self.section == "Mail" && resolved.source == avatar::AvatarSource::BrandLogo {
+                (slint::Image::default(), false)
+            } else {
+                (photo.clone(), has_photo)
+            };
         // 1. Patch matching rows in-place via VecModel::set_row_data (no scroll jump, no flicker),
         // strictly gating each row on its OWN authorship & picture policy.
         if let Some(vec_model) = ui.get_rows().as_any().downcast_ref::<VecModel<Row>>() {
@@ -2129,8 +2155,8 @@ impl Workspace {
                             && self.entry_avatar_policy(account, e).allows_photo();
                         if let Some(mut row) = vec_model.row_data(idx) {
                             if allowed {
-                                row.avatar_photo = photo.clone();
-                                row.has_avatar_photo = has_photo;
+                                row.avatar_photo = slot_photo.clone();
+                                row.has_avatar_photo = slot_has_photo;
                                 row.avatar_initials = avatar::initials(&name, &addr).into();
                                 row.avatar_bg = bg;
                                 row.avatar_fg = fg;
@@ -2156,12 +2182,12 @@ impl Workspace {
                 self.reading_avatar_raw_addr.as_str()
             };
             if avatar::address_photo_eligible(raw_addr) && self.reading_avatar_policy.allows_photo() {
-                ui.set_reading_avatar_photo(photo.clone());
-                ui.set_reading_has_avatar_photo(has_photo);
+                ui.set_reading_avatar_photo(slot_photo.clone());
+                ui.set_reading_has_avatar_photo(slot_has_photo);
                 ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
                 ui.set_reading_avatar_bg(bg);
                 ui.set_reading_avatar_fg(fg);
-                ui.set_reading_avatar_label(self.reading_avatar_label(has_photo).into());
+                ui.set_reading_avatar_label(self.reading_avatar_label(slot_has_photo).into());
             } else {
                 let init = ResolvedAvatar::initials_only(&self.reading_avatar_name, &norm);
                 ui.set_reading_avatar_photo(slint::Image::default());
@@ -2300,7 +2326,7 @@ impl Workspace {
             for (idx, e) in self.entries.iter().enumerate() {
                 if let Some((name, addr)) = self.entry_avatar_target(e) {
                     let pol = self.entry_avatar_policy(&acct, e);
-                    let av = self.resolve_ui_avatar(&acct, &name, &addr, &pol);
+                    let av = self.resolve_mail_slot_avatar(&acct, &name, &addr, &pol);
                     if let Some(mut row) = vec_model.row_data(idx) {
                         row.avatar_photo = av.slint_image();
                         row.has_avatar_photo = av.photo.is_some();
@@ -2318,7 +2344,7 @@ impl Workspace {
             } else {
                 self.reading_avatar_raw_addr.as_str()
             };
-            let av = self.resolve_ui_avatar(
+            let av = self.resolve_mail_slot_avatar(
                 &acct,
                 &self.reading_avatar_name,
                 raw_addr,
@@ -4547,7 +4573,7 @@ impl Workspace {
                     let (show_avatar, av) = match self.entry_avatar_target(e) {
                         Some((name, addr)) => {
                             let pol = self.entry_avatar_policy(&acct_id, e);
-                            (true, self.resolve_ui_avatar(&acct_id, &name, &addr, &pol))
+                            (true, self.resolve_mail_slot_avatar(&acct_id, &name, &addr, &pol))
                         }
                         None => (false, ResolvedAvatar::initials_only("", "")),
                     };
@@ -5926,7 +5952,7 @@ impl Workspace {
             avatar::AvatarPolicy::trusted_surface()
         };
         if show_reading_avatar {
-            let av = self.resolve_ui_avatar(&acct, &detail_name, &detail_addr, &self.reading_avatar_policy);
+            let av = self.resolve_mail_slot_avatar(&acct, &detail_name, &detail_addr, &self.reading_avatar_policy);
             ui.set_show_reading_avatar(true);
             ui.set_reading_avatar_photo(av.slint_image());
             ui.set_reading_has_avatar_photo(av.photo.is_some());
@@ -8793,6 +8819,21 @@ impl Workspace {
         self.entries = entries;
     }
     #[cfg(test)]
+    pub fn test_resolve_ui_avatar(
+        &self,
+        name: &str,
+        address: &str,
+        policy: &avatar::AvatarPolicy,
+    ) -> ResolvedAvatar {
+        let acct = self.current().id.clone();
+        self.resolve_ui_avatar(&acct, name, address, policy)
+    }
+    #[cfg(test)]
+    pub fn set_test_people(&mut self, entries: Vec<Entry>) {
+        self.section = "People".into();
+        self.entries = entries;
+    }
+    #[cfg(test)]
     pub fn set_test_folder(&mut self, folder: &str) {
         self.folder = folder.to_owned();
     }
@@ -8806,6 +8847,17 @@ impl Workspace {
             self.clear_visible_bimi_badges(ui);
         } else if self.section == "Mail" {
             self.enqueue_visible_bimi(ui);
+        }
+        // Verified brand logos also fill contact avatars (People, compose recipients):
+        // forget them, and the "no photo" answers a logo could now replace, then redraw
+        // from what is left and ask again for the visible slots.
+        self.avatar_cache.drop_brand_logos();
+        if let Some(loader) = &self.avatars {
+            loader.drop_brand_logos();
+        }
+        if self.show_contact_photos {
+            self.refresh_all_visible_avatars(ui);
+            self.request_visible_avatars();
         }
     }
     pub fn on_ask_before_pictures_changed(&mut self, ask: bool, ui: &Desktop) {
