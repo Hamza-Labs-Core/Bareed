@@ -212,10 +212,18 @@ fn port(config: &Value) -> Result<u16> {
         .map(|n| n as u16)
         .ok_or_else(|| "Check the incoming and outgoing TLS settings and ports.".into())
 }
-/// Sends a draft through the account's SMTP server.
+/// Sends a draft through the account's SMTP server. When `rawMime` is set
+/// (base64 RFC 5322 bytes for a `Resent-*` redirect), submits those exact bytes
+/// unchanged so original headers, DKIM-Signature, and ARC-* remain intact.
 pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
     let from = val(config, "/email");
-    let data = mime::build(&from, draft)?;
+    let data = if let Some(encoded) = draft["rawMime"].as_str().filter(|s| !s.is_empty()) {
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "Redirected message payload is damaged.")?
+    } else {
+        mime::build(&from, draft)?
+    };
     let mut to: Vec<String> = vec![];
     for k in ["to", "cc", "bcc"] {
         to.extend(mime::recipients(draft[k].as_str().unwrap_or(""))?.into_iter().map(|(_, a)| a));

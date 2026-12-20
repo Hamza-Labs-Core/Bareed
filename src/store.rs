@@ -206,6 +206,9 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "unindexable",
     "reminded",
     "remote",
+    "rule-rate",
+    "rule-replied",
+    "rule-sent",
     "search",
     "search2",
     "sequence",
@@ -284,7 +287,14 @@ pub fn rule_line(v: &Value) -> String {
         let except = format!("{} {except}", crate::i18n::tr("Exceptions"));
         when = if when.is_empty() { except } else { format!("{when}; {except}") };
     }
-    let then = side("actions", &["type", "value"]);
+    let then = v["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(crate::rules::format_action_summary)
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
     let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
     [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
 }
@@ -553,9 +563,17 @@ impl<'a> From<&'a Cursor> for Start<'a> {
         Start::After(cursor)
     }
 }
+/// Dry-run counts for a manual folder rule run: messages not yet sent by the
+/// matching rule (`new_sends`) and messages already claimed (`already_sent`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleSendPreview {
+    pub new_sends: usize,
+    pub already_sent: usize,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub gmail: bool,
+    pub bridge: bool,
     pub id: String,
     pub email: String,
     pub provider: String,
@@ -583,6 +601,8 @@ pub struct Account {
     /// (see `autoreply`); null when never read.
     pub auto_replies: Value,
     pub quick_steps: Vec<Value>,
+    /// Saved reply templates for Bareed rules (see `rules`).
+    pub templates: Vec<Value>,
     /// Blocked and safe senders (see `junk`).
     pub junk: crate::junk::Senders,
     /// Monotonic version of `junk`, bumped on every save or block/trust.
@@ -2642,7 +2662,7 @@ impl Store {
                 .join("\n\n");
             let msg = json!({"id":id,"folder":"Inbox","subject":row["subject"],"isRead":row["unread"]==false,"flagged":row["liked"],"categories":[],
                            "from":{"emailAddress":{"name":sender,"address":format!("{}@example.com",sender.to_lowercase().replace(' ',"."))}},
-                           "body":{"content":body},"receivedDateTime":(Utc::now()-chrono::Duration::hours(row["id"].as_i64().unwrap_or(1))).to_rfc3339()});
+                           "body":{"content":body},"loopHeaders":crate::rules::LOOP_HEADERS_VERSION,"receivedDateTime":(Utc::now()-chrono::Duration::hours(row["id"].as_i64().unwrap_or(1))).to_rfc3339()});
             self.write_mail_with(&tx, "sample", &id, None, &msg, &mut ctx)?;
         }
         self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -2775,6 +2795,7 @@ impl Store {
             }
             out.push(Account {
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
+                bridge: crate::rules::is_proton_bridge_config(&v),
                 signature,
                 auto_replies,
                 junk,
@@ -2784,6 +2805,7 @@ impl Store {
                 google: v["google"] == true,
                 connection: connection_settings(&v),
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
+                templates: self.templates_in(&snapshot, &id)?,
                 id,
                 email: email_str,
                 provider: prov_str,
@@ -8608,7 +8630,9 @@ impl Store {
                         Some(drift) => drift.to_owned(),
                         None => format!(
                             "{} · {}",
-                            if v["enabled"] == true {
+                            if v["paused"] == true {
+                                crate::i18n::tr("Paused")
+                            } else if v["enabled"] == true {
                                 crate::i18n::tr("Enabled")
                             } else {
                                 crate::i18n::tr("Disabled")
@@ -8650,13 +8674,21 @@ impl Store {
                 rule_on: (kind == "Rules").then(|| v["enabled"] == true),
                 rule_enabled: kind == "Rules" && v["enabled"] == true,
                 // A copy of a server rule that left part of it out, until
-                // it has been looked at and turned on; and a linked copy
-                // whose server rule changed, is gone or has another copy,
-                // until the reader chooses what becomes of it.
+                // it has been looked at and turned on; a linked copy whose
+                // server rule changed, is gone or has another copy; or a rule
+                // paused by its send rate limit.
                 rule_problem: kind == "Rules"
-                    && ((v["enabled"] != true
-                        && v["source"]["gaps"].as_array().is_some_and(|g| !g.is_empty()))
+                    && (v["paused"] == true
+                        || (v["enabled"] != true
+                            && v["source"]["gaps"]
+                                .as_array()
+                                .is_some_and(|g| !g.is_empty()))
                         || rule_drift_label(&v).is_some()),
+                rule_state: if kind == "Rules" && v["paused"] == true {
+                    "warn".to_owned()
+                } else {
+                    String::new()
+                },
                 meta: if kind == "Rules" {
                     rule_drift_label(&v).unwrap_or_default().to_owned()
                 } else {
@@ -10389,7 +10421,10 @@ impl Store {
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
                 "bimiSelectorDkimSignatures",
-            ] {
+            ]
+            .into_iter()
+            .chain(crate::rules::LOOP_HEADER_FIELDS)
+            {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -10421,7 +10456,11 @@ impl Store {
                 return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
-            for field in crate::pictures::POLICY_EVIDENCE_FIELDS {
+            for field in crate::pictures::POLICY_EVIDENCE_FIELDS
+                .iter()
+                .copied()
+                .chain(crate::rules::LOOP_HEADER_FIELDS)
+            {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -10566,7 +10605,10 @@ impl Store {
         let mut msg = msg;
         msg["id"] = json!(id);
         let mut ctx = WriteBatchCtx::default();
-        for action in crate::rules::actions(rules, &msg) {
+        for action in crate::rules::actions(rules, &msg)
+            .into_iter()
+            .filter(|a| !crate::rules::is_send_action(a))
+        {
             self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?;
         }
         self.write_mail_with(&tx, account, id, None, &msg, &mut ctx)?;
@@ -11090,6 +11132,398 @@ impl Store {
             .map(|r| self.unpack(&r?.1))
             .collect()
     }
+    pub fn templates(&self, account: &str) -> Result<Vec<Value>> {
+        self.templates_in(&self.db.snapshot(), account)
+    }
+    fn templates_in(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, TransactionDB>,
+        account: &str,
+    ) -> Result<Vec<Value>> {
+        let prefix = key(&["record", account, "Templates"]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        snapshot
+            .iterator_opt(IteratorMode::Start, bounds)
+            .map(|row| self.unpack(&row?.1))
+            .collect()
+    }
+    /// All normalized email addresses belonging to `account` (primary address,
+    /// user-configured aliases, and provider-synced aliases).
+    pub fn own_addresses(&self, account: &str) -> Result<Vec<String>> {
+        let cfg = self.config(account)?;
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            if let Some(norm) = crate::junk::normalize_address(raw) {
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        };
+        push(&val(&cfg, "/email"));
+        for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
+            for item in cfg[field].as_array().into_iter().flatten() {
+                let raw = if let Some(s) = item.as_str() {
+                    Some(s)
+                } else if item.is_object() {
+                    ["address", "email", "Email"]
+                        .into_iter()
+                        .find_map(|k| item.get(k).and_then(Value::as_str))
+                } else {
+                    None
+                };
+                if let Some(s) = raw {
+                    push(s);
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn rule_has_replied(&self, account: &str, rule_id: &str, conv_key: &str) -> Result<bool> {
+        let tag = self.keyed_tag(b"rule-replied", conv_key);
+        Ok(self
+            .db
+            .get(key(&["rule-replied", account, rule_id, &tag]))?
+            .is_some())
+    }
+    /// True if `rule_id` already sent an automatic template reply to `sender`
+    /// within the per-sender cooldown window (~4 days).
+    pub fn rule_has_replied_sender(
+        &self,
+        account: &str,
+        rule_id: &str,
+        sender: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let Some(norm) = crate::junk::normalize_address(sender) else {
+            return Ok(false);
+        };
+        let tag = format!("sender:{}", self.keyed_tag(b"rule-replied-sender", &norm));
+        let Some(raw) = self.db.get(key(&["rule-replied", account, rule_id, &tag]))? else {
+            return Ok(false);
+        };
+        if raw.len() == 8 {
+            let last = i64::from_be_bytes(raw[..8].try_into().unwrap());
+            return Ok(now.saturating_sub(last) < crate::rules::REPLY_SENDER_COOLDOWN_SECS);
+        }
+        Ok(true)
+    }
+    /// Atomically claims once-per-conversation and per-sender (~4-day cooldown)
+    /// reply rights for `(rule_id, conv_key, sender)`.
+    /// Returns `Ok(true)` the first time, `Ok(false)` if either limit blocks.
+    pub fn try_claim_rule_reply(
+        &self,
+        account: &str,
+        rule_id: &str,
+        conv_key: &str,
+        sender: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let conv_tag = self.keyed_tag(b"rule-replied", conv_key);
+        let conv_k = key(&["rule-replied", account, rule_id, &conv_tag]);
+        let sender_k = crate::junk::normalize_address(sender).map(|norm| {
+            let tag = format!("sender:{}", self.keyed_tag(b"rule-replied-sender", &norm));
+            key(&["rule-replied", account, rule_id, &tag])
+        });
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(&conv_k, true)?.is_some() {
+                return Ok(false);
+            }
+            if let Some(ref sk) = sender_k {
+                if let Some(raw) = tx.get_for_update(sk, true)? {
+                    if raw.len() == 8 {
+                        let last = i64::from_be_bytes(raw[..8].try_into().unwrap());
+                        if now.saturating_sub(last) < crate::rules::REPLY_SENDER_COOLDOWN_SECS {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+            }
+            tx.put(&conv_k, now.to_be_bytes())?;
+            if let Some(ref sk) = sender_k {
+                tx.put(sk, now.to_be_bytes())?;
+            }
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    /// True if `rule_id` already automatically sent for `msg_key` (survives IMAP
+    /// UIDVALIDITY resets, cache rebuilds, and re-added messages).
+    pub fn rule_has_sent(&self, account: &str, rule_id: &str, msg_key: &str) -> Result<bool> {
+        let tag = self.keyed_tag(b"rule-sent", msg_key);
+        Ok(self
+            .db
+            .get(key(&["rule-sent", account, rule_id, &tag]))?
+            .is_some())
+    }
+    /// Atomically claims automatic send rights for `(rule_id, msg_key)` so a
+    /// message is never re-sent after UIDVALIDITY resets or cache rebuilds.
+    pub fn try_claim_rule_send(
+        &self,
+        account: &str,
+        rule_id: &str,
+        msg_key: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let tag = self.keyed_tag(b"rule-sent", msg_key);
+        let k = key(&["rule-sent", account, rule_id, &tag]);
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(&k, true)?.is_some() {
+                return Ok(false);
+            }
+            tx.put(&k, now.to_be_bytes())?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    /// Unconditionally records (or refreshes) the send claim for
+    /// `(rule_id, msg_key)`, used when the user explicitly opts into re-sending.
+    pub fn record_rule_send(
+        &self,
+        account: &str,
+        rule_id: &str,
+        msg_key: &str,
+        now: i64,
+    ) -> Result<()> {
+        let tag = self.keyed_tag(b"rule-sent", msg_key);
+        let k = key(&["rule-sent", account, rule_id, &tag]);
+        self.db.put(k, now.to_be_bytes())?;
+        Ok(())
+    }
+    /// Deletes all persisted per-rule deduplication and rate-limit keys for
+    /// `rule_id` when the rule is removed.
+    pub fn clear_rule_send_state(&self, account: &str, rule_id: &str) -> Result<usize> {
+        let mut gone = 0;
+        for prefix in [
+            key(&["rule-sent", account, rule_id]),
+            key(&["rule-replied", account, rule_id]),
+        ] {
+            for row in self.rows(prefix) {
+                let (k, _) = row?;
+                self.db.delete(k)?;
+                gone += 1;
+            }
+        }
+        let rate_key = key(&["rule-rate", account, "rule", rule_id]);
+        if self.db.get(&rate_key)?.is_some() {
+            self.db.delete(&rate_key)?;
+            gone += 1;
+        }
+        Ok(gone)
+    }
+    /// Prunes `rule-sent` and `rule-replied` per-message keys older than
+    /// `cutoff` (Unix seconds) so the store stays bounded.
+    pub fn prune_rule_send_state(&self, account: &str, cutoff: i64) -> Result<usize> {
+        let mut gone = 0;
+        for prefix in [
+            key(&["rule-sent", account]),
+            key(&["rule-replied", account]),
+        ] {
+            for row in self.rows(prefix) {
+                let (k, v) = row?;
+                let at = <[u8; 8]>::try_from(v.as_ref())
+                    .map(i64::from_be_bytes)
+                    .unwrap_or(i64::MIN);
+                if at < cutoff {
+                    self.db.delete(k)?;
+                    gone += 1;
+                }
+            }
+        }
+        Ok(gone)
+    }
+    /// Checks and records one automatic rule send against the per-rule and
+    /// global hourly limits. When a limit is reached, marks the rule `paused`
+    /// with a visible reason and returns the limit variant without recording.
+    pub fn check_and_record_rule_send(
+        &self,
+        account: &str,
+        rule_id: &str,
+        now: i64,
+    ) -> Result<crate::rules::RateDecision> {
+        let rule_key = key(&["rule-rate", account, "rule", rule_id]);
+        let global_key = key(&["rule-rate", account, "global"]);
+        let cutoff = now.saturating_sub(crate::rules::RATE_WINDOW_SECS);
+        let decision = self.retrying(|| {
+            let tx = self.tx();
+            let mut rule_stamps: Vec<i64> = match tx.get_for_update(&rule_key, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?).unwrap_or_default(),
+                None => vec![],
+            };
+            let mut global_stamps: Vec<i64> = match tx.get_for_update(&global_key, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?).unwrap_or_default(),
+                None => vec![],
+            };
+            rule_stamps.retain(|&t| t > cutoff && t <= now + 60);
+            global_stamps.retain(|&t| t > cutoff && t <= now + 60);
+            let decision = crate::rules::check_rate_limit(&rule_stamps, &global_stamps, now);
+            match decision {
+                crate::rules::RateDecision::Allow => {
+                    rule_stamps.push(now);
+                    global_stamps.push(now);
+                    tx.put(&rule_key, self.pack(&json!(rule_stamps)))?;
+                    tx.put(&global_key, self.pack(&json!(global_stamps)))?;
+                    self.commit(tx)?;
+                    Ok(decision)
+                }
+                crate::rules::RateDecision::RuleLimitReached
+                | crate::rules::RateDecision::GlobalLimitReached => {
+                    let reason = if decision == crate::rules::RateDecision::GlobalLimitReached {
+                        "global-limit"
+                    } else {
+                        "rule-limit"
+                    };
+                    let rk = Self::record_key(account, "Rules", rule_id);
+                    if let Some(raw) = tx.get_for_update(&rk, true)? {
+                        let mut rule = self.unpack(&raw)?;
+                        rule["paused"] = json!(true);
+                        rule["pausedAt"] = json!(now);
+                        rule["pausedReason"] = json!(reason);
+                        tx.put(&rk, self.pack(&rule))?;
+                    }
+                    self.commit(tx)?;
+                    Ok(decision)
+                }
+            }
+        })?;
+        if decision != crate::rules::RateDecision::Allow {
+            self.changed("Rules");
+        }
+        Ok(decision)
+    }
+    /// Clears a rate-limit pause on `rule_id`, re-enables it, and advances
+    /// `activeSince` to `now` so resuming never floods older mail.
+    pub fn resume_rule(&self, account: &str, rule_id: &str, now: i64) -> Result<()> {
+        let rk = Self::record_key(account, "Rules", rule_id);
+        self.retrying(|| {
+            let tx = self.tx();
+            let raw = tx
+                .get_for_update(&rk, true)?
+                .ok_or(crate::i18n::tr("Item no longer exists"))?;
+            let mut rule = self.unpack(&raw)?;
+            rule["enabled"] = json!(true);
+            rule["activeSince"] = json!(now);
+            if let Some(obj) = rule.as_object_mut() {
+                obj.remove("paused");
+                obj.remove("pausedAt");
+                obj.remove("pausedReason");
+            }
+            tx.put(&rk, self.pack(&rule))?;
+            self.commit(tx)
+        })?;
+        self.changed("Rules");
+        Ok(())
+    }
+    /// Lists every cached message ID currently in `folder`.
+    pub fn folder_message_ids(&self, account: &str, folder: &str) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for row in self.rows(key(&["list", account, folder])) {
+            let ptr = row?.1;
+            let Some(brief) = self.db.get(ptr)? else {
+                continue;
+            };
+            let id = val(&self.unpack(&brief)?, "/id");
+            if !id.is_empty() {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+    /// Dry-run count of automatic outbound messages (`forward`, `redirect`,
+    /// `reply`) that running rules on `folder` would send (excluding already
+    /// claimed messages).
+    pub fn count_rule_sends(&self, account: &str, folder: &str) -> Result<usize> {
+        Ok(self.count_rule_sends_detail(account, folder)?.new_sends)
+    }
+    /// Detailed dry-run count of outbound rule sends in `folder`, splitting
+    /// messages not yet claimed (`new_sends`) from those already sent by the
+    /// same rule (`already_sent`).
+    pub fn count_rule_sends_detail(
+        &self,
+        account: &str,
+        folder: &str,
+    ) -> Result<RuleSendPreview> {
+        let mut preview = RuleSendPreview::default();
+        let rules = self.rules(account)?;
+        if !rules.iter().any(|r| {
+            r["enabled"] == true
+                && r["paused"] != true
+                && !r["sweep"].is_object()
+                && crate::rules::rule_has_send_action(r)
+        }) {
+            return Ok(preview);
+        }
+        let config = self.config(account)?;
+        let senders = self.junk_senders(account)?;
+        let own = self.own_addresses(account)?;
+        let templates = self.templates(account)?;
+        let now = chrono::Utc::now().timestamp();
+        let mut replied_preview: std::collections::HashSet<(String, String)> = Default::default();
+        let mut sender_preview: std::collections::HashSet<(String, String)> = Default::default();
+        let mut sent_preview: std::collections::HashSet<(String, String)> = Default::default();
+        for id in self.folder_message_ids(account, folder)? {
+            let Some(msg) = self.record_if_present(account, "Mail", &id)? else {
+                continue;
+            };
+            if msg["folder"] != folder || msg["pendingPurge"].is_string() {
+                continue;
+            }
+            let msg_dedupe = crate::rules::message_dedupe_key(&msg);
+            for matched in crate::rules::matched_rules(&rules, &msg) {
+                let rule_id = val(matched.rule, "/id");
+                let already = self.rule_has_sent(account, &rule_id, &msg_dedupe)?
+                    || sent_preview.contains(&(rule_id.clone(), msg_dedupe.clone()));
+                let mut rule_counted_new = false;
+                for action in matched
+                    .actions
+                    .iter()
+                    .filter(|a| crate::rules::is_send_action(a))
+                {
+                    match crate::rules::check_send_safety(
+                        action,
+                        matched.rule,
+                        &msg,
+                        &config,
+                        &senders,
+                        &own,
+                        true,
+                    ) {
+                        Ok(()) | Err(crate::rules::SkipReason::MissingLoopHeaders) => {}
+                        Err(_) => continue,
+                    }
+                    if action["type"] == "reply" {
+                        let tmpl_id = val(action, "/value");
+                        if !templates.iter().any(|t| val(t, "/id") == tmpl_id) {
+                            continue;
+                        }
+                        let conv = crate::rules::conversation_key(&msg);
+                        let sender = crate::rules::reply_recipient(&msg).unwrap_or_default();
+                        if self.rule_has_replied(account, &rule_id, &conv)?
+                            || self.rule_has_replied_sender(account, &rule_id, &sender, now)?
+                            || !replied_preview.insert((rule_id.clone(), conv))
+                            || (!sender.is_empty() && !sender_preview.insert((rule_id.clone(), sender)))
+                        {
+                            continue;
+                        }
+                    }
+                    if already {
+                        preview.already_sent += 1;
+                    } else {
+                        preview.new_sends += 1;
+                        rule_counted_new = true;
+                    }
+                }
+                if rule_counted_new {
+                    sent_preview.insert((rule_id, msg_dedupe.clone()));
+                }
+            }
+        }
+        Ok(preview)
+    }
     pub fn run_rules(&self, account: &str, folder: &str) -> Result<usize> {
         let rules = self.rules(account)?;
         // Rules never move a safe sender's mail to Junk either.
@@ -11126,7 +11560,10 @@ impl Store {
             return Ok(false);
         }
         let mut msg = old.clone();
-        let mut actions = crate::rules::actions(rules, &msg);
+        let mut actions: Vec<Value> = crate::rules::actions(rules, &msg)
+            .into_iter()
+            .filter(|a| !crate::rules::is_send_action(a))
+            .collect();
         if actions.is_empty() {
             return Ok(false);
         }
@@ -13140,7 +13577,10 @@ impl Store {
                     tx.put(key(&["focused-reindex", account, &id]), b"")?;
                 }
             }
-            let mut actions = crate::rules::actions(rules, &msg);
+            let mut actions: Vec<Value> = crate::rules::actions(rules, &msg)
+                .into_iter()
+                .filter(|a| !crate::rules::is_send_action(a))
+                .collect();
             if let Some(folder) = junk {
                 let senders: crate::junk::Senders = match tx.get_for_update(key(&["junk-senders", account]), false)? {
                     Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
@@ -13491,17 +13931,23 @@ impl Store {
         match result {
             "ok" => {
                 tx.delete(k)?;
-                if account == "sample" {
+                if account == "sample" || sent["folder"] == "Sent" {
                     sent["id"] = json!(id);
                     self.write_mail(&tx, account, id, None, &sent)?;
                 }
             }
             "permanent" => {
                 draft["deliveryNote"] = sent["error"].clone();
+                if sent["neverSent"] == true {
+                    draft["deliveryNeverSent"] = json!(true);
+                } else {
+                    draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                }
                 tx.put(k, self.pack(&draft))?;
             }
             "uncertain" => {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
+                draft.as_object_mut().unwrap().remove("deliveryNeverSent");
                 tx.put(k, self.pack(&draft))?;
             }
             _ => tx.put(k, self.pack(&draft))?,

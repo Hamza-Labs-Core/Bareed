@@ -1105,9 +1105,18 @@ fn workers(
                             // the line is free; it's told again otherwise.
                             let quiet_view = view == u64::MAX && w.current().id == account && ui.get_form().is_empty();
                             if view != u64::MAX || quiet_view {
-                                let line = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
-                                if let Some(line) = line.filter(|_| quiet_view) {
-                                    ui.set_status(line.into());
+                                let unplaced = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
+                                if quiet_view {
+                                    let rule_note = workspace::rule_sync_notice(v);
+                                    let combined = match (unplaced, rule_note) {
+                                        (Some(u), Some(r)) => Some(format!("{u} {r}")),
+                                        (Some(u), None) => Some(u),
+                                        (None, Some(r)) => Some(r),
+                                        (None, None) => None,
+                                    };
+                                    if let Some(line) = combined {
+                                        ui.set_status(line.into());
+                                    }
                                 }
                             }
                         }
@@ -1264,6 +1273,14 @@ fn workers(
                                 let _ = w.refresh(&ui);
                             }
                         }
+                        Ok(v) if op == "run" && v["needsConfirm"] == true => {
+                            w.confirm_rule_sends(
+                                &store::val(&v, "/folder"),
+                                v["sendCount"].as_u64().unwrap_or(0) as usize,
+                                v["alreadySent"].as_u64().unwrap_or(0) as usize,
+                                &ui,
+                            );
+                        }
                         Ok(v) => {
                             if v["continuing"] == true {
                                 w.close_category_dialog(&ui);
@@ -1302,11 +1319,50 @@ fn workers(
                                         format!("{base} {note}").trim_end().to_owned()
                                     }
                                     "proton-purge" => i18n::tr("Deleted permanently from Proton Mail.").to_owned(),
-                                    "run" => i18n::tr_n(
-                                        "{} message matched.",
-                                        "{} messages matched.",
-                                        v["matched"].as_i64().unwrap_or(0),
-                                    ),
+                                    "run" => {
+                                        let matched = v["matched"].as_i64().unwrap_or(0);
+                                        let sent = v["sent"].as_i64().unwrap_or(0);
+                                        let paused = v["paused"].as_u64().unwrap_or(0);
+                                        let skipped = v["skipped"].as_u64().unwrap_or(0);
+                                        let retrying = v["retrying"].as_u64().unwrap_or(0);
+                                        let mut line = i18n::tr_n(
+                                            "{} message matched.",
+                                            "{} messages matched.",
+                                            matched,
+                                        );
+                                        if sent > 0 {
+                                            line.push(' ');
+                                            line.push_str(&i18n::tr_n(
+                                                "Sent {} message.",
+                                                "Sent {} messages.",
+                                                sent,
+                                            ));
+                                        }
+                                        if paused > 0 {
+                                            line.push(' ');
+                                            line.push_str(i18n::tr(
+                                                "A rule was paused after reaching the hourly send limit.",
+                                            ));
+                                        }
+                                        if skipped > 0 {
+                                            line.push(' ');
+                                            line.push_str(&i18n::tr_n(
+                                                "{} rule send was skipped.",
+                                                "{} rule sends were skipped.",
+                                                skipped as i64,
+                                            ));
+                                        }
+                                        if retrying > 0 {
+                                            line.push(' ');
+                                            line.push_str(&i18n::tr_n(
+                                                "{} rule send is waiting to retry.",
+                                                "{} rule sends are waiting to retry.",
+                                                retrying as i64,
+                                            ));
+                                        }
+                                        line
+                                    }
+                                    "resume-rule" => i18n::tr("Rule resumed.").to_owned(),
                                     "report-phishing" => i18n::tr("Phishing reported to Microsoft.").to_owned(),
                                     "undo-mail" => i18n::tr("Action undone.").to_owned(),
                                     "conversation" if v["undoable"] == true => i18n::tr("Saved.").to_owned(),

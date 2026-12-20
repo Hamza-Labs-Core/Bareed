@@ -90,12 +90,78 @@ impl ServerCertVerifier for Pinned {
             .supported_schemes()
     }
 }
+/// TLS certificate verification or configuration error that cannot recover on
+/// automatic retry and requires user action.
+#[derive(Debug)]
+pub struct CertificateError(pub String);
+impl std::fmt::Display for CertificateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CertificateError {}
+
+fn is_rustls_certificate_error(e: &rustls::Error) -> bool {
+    use rustls::AlertDescription;
+    match e {
+        rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => true,
+        rustls::Error::AlertReceived(alert) => matches!(
+            alert,
+            AlertDescription::BadCertificate
+                | AlertDescription::UnsupportedCertificate
+                | AlertDescription::CertificateRevoked
+                | AlertDescription::CertificateExpired
+                | AlertDescription::CertificateUnknown
+                | AlertDescription::UnknownCA
+        ),
+        rustls::Error::General(msg) => msg.to_ascii_lowercase().contains("certificate"),
+        _ => false,
+    }
+}
+
+/// True when `error` (or any wrapped cause) is a TLS server certificate
+/// verification or certificate configuration failure that should stop delivery
+/// for user action rather than silently retrying forever.
+pub fn is_certificate_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = cur {
+        if err.is::<CertificateError>() {
+            return true;
+        }
+        if let Some(r) = err.downcast_ref::<rustls::Error>() {
+            if is_rustls_certificate_error(r) {
+                return true;
+            }
+        }
+        if let Some(u) = err.downcast_ref::<ureq::Error>() {
+            match u {
+                ureq::Error::Rustls(r) if is_rustls_certificate_error(r) => return true,
+                ureq::Error::Tls(t) if t.to_string().to_ascii_lowercase().contains("certificate") => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(io) = err.downcast_ref::<io::Error>() {
+            if let Some(inner) = io.get_ref() {
+                if is_certificate_error(inner) {
+                    return true;
+                }
+            }
+        }
+        cur = err.source();
+    }
+    false
+}
+
 pub fn pinned_tls(pem: &str) -> Result<Arc<ClientConfig>> {
     let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| "The Bridge certificate is not a valid PEM file.")?;
+        .map_err(|_| CertificateError("The Bridge certificate is not a valid PEM file.".into()))?;
     if certs.is_empty() {
-        return Err("The Bridge certificate file has no certificate.".into());
+        return Err(Box::new(CertificateError(
+            "The Bridge certificate file has no certificate.".into(),
+        )));
     }
     let provider = provider();
     Ok(Arc::new(
@@ -341,7 +407,7 @@ pub fn open_browser(url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_public;
+    use super::{is_certificate_error, is_public, CertificateError};
     #[test]
     fn only_public_addresses_pass() {
         for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "2001:db8::1"] {
@@ -350,5 +416,27 @@ mod tests {
         for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn classifies_tls_certificate_errors_distinct_from_transient_io() {
+        let unknown_issuer = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert!(is_certificate_error(&unknown_issuer));
+        let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, unknown_issuer);
+        assert!(is_certificate_error(&wrapped));
+        let mismatch = rustls::Error::General(
+            "Proton Mail Bridge presented a different certificate. Export it again from Bridge.".into(),
+        );
+        assert!(is_certificate_error(&mismatch));
+        assert!(is_certificate_error(&rustls::Error::NoCertificatesPresented));
+        assert!(is_certificate_error(&rustls::Error::AlertReceived(
+            rustls::AlertDescription::BadCertificate
+        )));
+        assert!(is_certificate_error(&CertificateError("bad pem".into())));
+
+        let transient = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(!is_certificate_error(&transient));
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert!(!is_certificate_error(&reset));
     }
 }
