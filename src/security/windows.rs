@@ -22,6 +22,20 @@ const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
+/// Libraries asked for by name come only from Windows' own folder and
+/// Bareed's, never from the folder Bareed was started in or the PATH, where
+/// someone else may have put one of the same name.
+pub(crate) fn system_libraries_only() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+        SetDllDirectoryW([0u16].as_ptr());
+    }
+}
+
 struct HandleGuard(HANDLE);
 impl Drop for HandleGuard {
     fn drop(&mut self) {
@@ -509,4 +523,36 @@ fn creates_and_repairs_protected_owner_only_directories() {
         std::fs::write(&child, b"test").unwrap();
         assert!(private(&child, false).unwrap());
     }
+}
+
+/// Changes the whole process, so it runs in one of its own.
+#[test]
+fn a_library_in_the_working_folder_or_path_is_not_loaded() {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    const NAME: &str = "bareed-decoy.dll";
+    if std::env::var_os("BAREED_DLL_TEST").is_some() {
+        let load = |name: &str| {
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
+        };
+        system_libraries_only();
+        assert!(!load(NAME), "loaded from the working folder or the PATH");
+        assert!(load("version.dll"), "Windows' own libraries still load");
+        // By its whole path, as Windows loads file dialogs and the browser view.
+        assert!(load(std::env::current_dir().unwrap().join(NAME).to_str().unwrap()));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    std::fs::copy(windows.join("System32").join("version.dll"), dir.path().join(NAME)).unwrap();
+    let path = std::env::join_paths([dir.path().to_owned(), windows.join("System32")]).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "security::windows::tests::a_library_in_the_working_folder_or_path_is_not_loaded"])
+        .env("BAREED_DLL_TEST", "1")
+        .env("PATH", path)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && shown.contains("1 passed"), "{shown}");
 }
