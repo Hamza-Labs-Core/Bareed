@@ -1024,6 +1024,15 @@ fn child_entry() {
                 if std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg("--help").output().is_ok() {
                     done |= 32;
                 }
+                // Where the system says it may keep things of its own: on
+                // Windows the app container's own folder, made read only.
+                for place in ["LOCALAPPDATA", "TEMP", "TMP", "HOME", "TMPDIR"] {
+                    if let Some(folder) = std::env::var_os(place) {
+                        if std::fs::write(std::path::Path::new(&folder).join("kept.txt"), b"x").is_ok() {
+                            done |= 64;
+                        }
+                    }
+                }
                 Err(Refusal::TooLarge(done))
             }
             "hang.pdf" => loop {

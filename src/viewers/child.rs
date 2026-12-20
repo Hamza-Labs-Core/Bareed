@@ -1032,19 +1032,21 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
 mod jail {
     use super::{Process, CHILD_MEMORY, PIPES};
     use std::ffi::{c_void, OsStr, OsString};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+        SE_REGISTRY_KEY, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         FreeSid, ACL, DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
     };
     use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -1062,7 +1064,24 @@ mod jail {
     #[link(name = "userenv")]
     unsafe extern "system" {
         fn DeriveAppContainerSidFromAppContainerName(name: *const u16, sid: *mut PSID) -> i32;
+        fn CreateAppContainerProfile(
+            name: *const u16,
+            display: *const u16,
+            description: *const u16,
+            capabilities: *const c_void,
+            count: u32,
+            sid: *mut PSID,
+        ) -> i32;
+        fn GetAppContainerFolderPath(sid: *const u16, path: *mut *mut u16) -> i32;
     }
+
+    /// What `CreateAppContainerProfile` says when the container is already
+    /// there: HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
+    const ALREADY_THERE: i32 = 0x8007_00B7_u32 as i32;
+    /// Read and run.
+    const READ: u32 = 0xA000_0000;
+    /// KEY_READ.
+    const READ_KEY: u32 = 0x0002_0019;
 
     /// The container every engine process is started in. Nothing is given
     /// to it but leave to read Bareed's own program and the folder the
@@ -1094,12 +1113,19 @@ mod jail {
     /// Lets the container read, and nothing more, what is at `path`: for a
     /// folder, also what is in it.
     unsafe fn grant(path: &Path, sid: PSID, folder: bool) -> bool {
-        let name = wide(path.as_os_str());
+        unsafe { allow(path.as_os_str(), SE_FILE_OBJECT, sid, READ, GRANT_ACCESS, folder) }
+    }
+
+    /// Gives the container `rights` to the object named `path`, added to
+    /// what it has (`GRANT_ACCESS`) or in place of it (`SET_ACCESS`); for a
+    /// folder or a key, also to what is in it.
+    unsafe fn allow(path: &OsStr, kind: SE_OBJECT_TYPE, sid: PSID, rights: u32, mode: ACCESS_MODE, folder: bool) -> bool {
+        let name = wide(path);
         let (mut list, mut descriptor) = (null_mut::<ACL>(), null_mut::<c_void>());
         unsafe {
             let read = GetNamedSecurityInfoW(
                 name.as_ptr(),
-                SE_FILE_OBJECT,
+                kind,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
                 null_mut(),
@@ -1111,9 +1137,8 @@ mod jail {
                 return false;
             }
             let entry = EXPLICIT_ACCESS_W {
-                // Read and run.
-                grfAccessPermissions: 0xA000_0000,
-                grfAccessMode: GRANT_ACCESS,
+                grfAccessPermissions: rights,
+                grfAccessMode: mode,
                 grfInheritance: if folder { 3 } else { 0 },
                 Trustee: TRUSTEE_W {
                     pMultipleTrustee: null_mut(),
@@ -1127,7 +1152,7 @@ mod jail {
             let done = SetEntriesInAclW(1, &entry, list, &mut merged) == 0
                 && SetNamedSecurityInfoW(
                     name.as_ptr(),
-                    SE_FILE_OBJECT,
+                    kind,
                     DACL_SECURITY_INFORMATION,
                     null_mut(),
                     null_mut(),
@@ -1139,6 +1164,73 @@ mod jail {
             }
             LocalFree(descriptor);
             done
+        }
+    }
+
+    /// The container's SID. Windows starts a process in an app container
+    /// only once the container is registered for this person, so it is,
+    /// the first time. Registering gives the container a folder and a
+    /// registry key of its own that it could write to and find again in
+    /// the next engine process; each is made read only for it here, once
+    /// in every run of Bareed, before any engine process starts.
+    unsafe fn container() -> std::io::Result<Sid> {
+        let name = wide(OsStr::new(CONTAINER));
+        // Once in every run, and one engine process at a time: Windows
+        // refuses to register the same container twice at once.
+        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ready = *READY.get_or_init(|| unsafe {
+            let mut made: PSID = null_mut();
+            let registered = CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut made);
+            if !made.is_null() {
+                FreeSid(made);
+            }
+            (registered >= 0 || registered == ALREADY_THERE) && derive(&name).is_some_and(|sid| seal(sid.0))
+        });
+        if !ready {
+            return Err(std::io::Error::other("no app container"));
+        }
+        derive(&name).ok_or_else(|| std::io::Error::other("no app container"))
+    }
+
+    fn derive(name: &[u16]) -> Option<Sid> {
+        let mut sid: PSID = null_mut();
+        unsafe {
+            if DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) < 0 || sid.is_null() {
+                return None;
+            }
+        }
+        Some(Sid(sid))
+    }
+
+    /// Makes the container's own folder, and its own registry key where
+    /// there is one, read only for it.
+    unsafe fn seal(sid: PSID) -> bool {
+        unsafe {
+            let mut text: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
+                return false;
+            }
+            let mut folder: *mut u16 = null_mut();
+            let found = GetAppContainerFolderPath(text, &mut folder) >= 0 && !folder.is_null();
+            LocalFree(text.cast());
+            if !found {
+                return false;
+            }
+            let length = (0..).take_while(|&at| *folder.add(at) != 0).count();
+            let path = OsString::from_wide(std::slice::from_raw_parts(folder, length));
+            CoTaskMemFree(folder.cast());
+            if !allow(&path, SE_FILE_OBJECT, sid, READ, SET_ACCESS, true) {
+                return false;
+            }
+            // Its registry key, named by its name in lower case, is made by
+            // Windows on some versions only; where there is none, the
+            // container cannot make one, and there is nothing to seal.
+            let key = format!(
+                "CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\{}",
+                CONTAINER.to_lowercase()
+            );
+            allow(OsStr::new(&key), SE_REGISTRY_KEY, sid, READ_KEY, SET_ACCESS, true);
+            true
         }
     }
 
@@ -1214,11 +1306,7 @@ mod jail {
             }
             let nowhere = OwnedHandle::from_raw_handle(nowhere);
 
-            let mut sid: PSID = null_mut();
-            if DeriveAppContainerSidFromAppContainerName(wide(OsStr::new(CONTAINER)).as_ptr(), &mut sid) < 0 || sid.is_null() {
-                return Err(std::io::Error::other("no app container"));
-            }
-            let sid = Sid(sid);
+            let sid = container()?;
             // Bareed's own program, once; where Bareed may not change who
             // reads it, every app container may already.
             static PROGRAM: std::sync::Once = std::sync::Once::new();
@@ -1281,10 +1369,15 @@ mod jail {
             let mut line = wide(&line);
 
             // Nothing of Bareed's own settings: where Windows is, what the
-            // process is told, and which ends are its own.
+            // process is told, and which ends are its own. Windows also
+            // needs where this person's local app data is, to find the
+            // container's own folder from it as the process is made;
+            // without it the process is not started at all.
             let mut told: Vec<(OsString, OsString)> = told.into_iter().map(|(name, value)| (name.into(), value.into())).collect();
-            if let Some(windows) = std::env::var_os("SystemRoot") {
-                told.push(("SystemRoot".into(), windows));
+            for needed in ["SystemRoot", "LOCALAPPDATA"] {
+                if let Some(value) = std::env::var_os(needed) {
+                    told.push((needed.into(), value));
+                }
             }
             let ends = format!("{},{}", reads.as_raw_handle() as usize, writes.as_raw_handle() as usize);
             told.push((PIPES.into(), ends.into()));
