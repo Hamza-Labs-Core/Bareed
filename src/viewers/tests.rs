@@ -1432,9 +1432,15 @@ fn text_in_a_web_page_and_a_saved_message_is_found_and_selected() {
         session.find("Bareed".into(), 3);
         let Event::Found(found) = next(&heard) else { panic!("expected what was found") };
         assert_eq!((found.serial, found.hits.len(), found.more), (3, 1, false), "{name}");
-        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 5);
+        // From the top of the page to the end of the word that was found:
+        // everything up to it, the word included.
+        let word = found.hits[0][found.hits[0].len() - 1];
+        let end = Spot { page: 0, x: (word.x + word.w + 0.02).min(1.0), y: word.y + word.h / 2.0 };
+        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, end, 5);
         let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
-        assert!(selection.text.contains("Bareed"), "{name}: {:?}", selection.text);
+        assert_eq!(selection.serial, 5);
+        assert!(selection.text.trim_end().ends_with("Bareed"), "{name}: {:?}", selection.text);
+        assert!(!selection.marks.is_empty(), "{name}");
     }
 }
 
@@ -1460,15 +1466,23 @@ fn a_web_page_or_a_saved_message_never_asks_the_network_or_runs_a_script() {
         session.show(view(0));
         let frame = picture(&heard);
         assert!(frame.width > 0, "{name}");
-        // What a script would have written or fetched is not on the page.
-        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 5);
-        let selection = loop {
-            if let Event::Selected(selection) = next(&heard) {
-                break selection;
+        // The page's own words are on it; what a script would have
+        // written or fetched, and every address it named, is not.
+        let mut asked = 10;
+        let mut count = |words: &str| -> usize {
+            asked += 1;
+            session.find(words.into(), asked);
+            loop {
+                match next(&heard) {
+                    Event::Found(found) if found.serial == asked => break found.hits.len(),
+                    _ => {}
+                }
             }
         };
-        assert!(selection.text.contains("Hello from Bareed"), "{name}: {:?}", selection.text);
-        assert!(!selection.text.contains("fetch(") && !selection.text.contains("127.0.0.1"), "{name}: {:?}", selection.text);
+        assert_eq!(count("Hello from Bareed"), 1, "{name}");
+        for gone in ["fetch", "127.0.0.1", "tracker", "script", "http"] {
+            assert_eq!(count(gone), 0, "{name}: {gone} is on the page");
+        }
         drop(session);
     }
     std::thread::sleep(Duration::from_millis(300));

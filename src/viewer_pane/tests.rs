@@ -540,7 +540,11 @@ fn back_puts_the_keys_on_the_preview_button_of_the_row_the_file_came_from() {
         viewable: true,
         menu: ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())),
     };
+    // A message is open in the reading pane, with two files.
+    ui.set_profile_loaded(true);
+    ui.set_subject("Two files".into());
     ui.set_attachments(ModelRc::new(VecModel::from(vec![file("one.pdf"), file("two.pdf")])));
+    ui.show().unwrap();
     // What the row asks for, in order: (action, row).
     let asked = Rc::new(RefCell::new(Vec::new()));
     let saw = asked.clone();
