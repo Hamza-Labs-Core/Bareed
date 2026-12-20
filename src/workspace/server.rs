@@ -1905,6 +1905,12 @@ impl Workspace {
         if list_reply && op_ref.is_some_and(|o| self.stale_list(account, o.list_gen)) {
             return None;
         }
+        // A change's reply brings the rules as they are after it. A list
+        // sent while the change ran may have read the server before it
+        // landed: it no longer counts, so it can't undo what this shows.
+        if !list_reply && result.as_ref().is_ok_and(|d| d["rules"].is_array()) {
+            self.supersede_rule_lists(account);
+        }
         if list_reply
             || result
                 .as_ref()

@@ -300,3 +300,49 @@ fn a_list_from_before_leaving_rules_is_still_dropped_after_coming_back() {
     assert!(v.rows().iter().any(|id| id == "@rules/a/n1"), "{:?}", v.rows());
     assert_eq!(source(&v, "a").meta, "1 rule");
 }
+
+#[test]
+fn a_list_sent_while_a_change_runs_never_overwrites_it() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    v.w.expire_server_cache("a", false);
+    let before = cached(&v, "a");
+    let i = v.w.entries.iter().position(|e| e.id == "@rules/a/r0").unwrap();
+    v.w.pick(i, &v.ui).unwrap();
+    v.command("Toggle").unwrap().expect("a toggle request");
+    // While the toggle runs, a search loads the stale list: it may read
+    // the server before the toggle lands.
+    search(&mut v, "FedEx");
+    let loads = queued(&mut v);
+    assert_eq!(accounts(&loads), ["a"]);
+    let mut after = before.clone();
+    after["rules"][0]["isEnabled"] = json!(false);
+    v.w.finish_server_rule("a", None, true, Ok(after), &v.ui);
+    v.run(Lane::List);
+    assert_eq!(cached(&v, "a")["rules"][0]["isEnabled"], false);
+    // That list answers after the toggle, with the rules from before it.
+    v.w.finish_server_rule("a", Some(&list_op(&loads[0])), true, Ok(before), &v.ui);
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(cached(&v, "a")["rules"][0]["isEnabled"], false, "the change stays");
+    let head = source(&v, "a");
+    assert!(!head.meta.contains("Updating"), "{}", head.meta);
+    assert_ne!(head.subtitle, "Loading…");
+}
+
+#[test]
+fn a_failed_batch_or_copy_reloads_a_stale_list() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    v.w.expire_server_cache("a", false);
+    v.w.finish_rule_batch("a", Err("Server unavailable".into()), &v.ui);
+    assert_eq!(accounts(&queued(&mut v)), ["a"]);
+    let mut v = rules_layout_view();
+    v.w.expire_server_cache("a", false);
+    v.w.finish_rule_copy("a", Err("Server unavailable".into()), &v.ui);
+    assert_eq!(accounts(&queued(&mut v)), ["a"]);
+    // A fresh list isn't loaded again.
+    let mut v = rules_layout_view();
+    v.w.finish_rule_batch("a", Err("Server unavailable".into()), &v.ui);
+    assert!(queued(&mut v).is_empty());
+}

@@ -562,6 +562,8 @@ impl Workspace {
             Ok(v) => v,
             Err(e) => {
                 ui.set_status(crate::i18n::tr1("Couldn't change the rules. {}", &e).into());
+                // The rules may have changed anyway: a list past fresh loads again.
+                self.queue_rule_load(account, false);
                 let _ = self.refresh(ui);
                 return;
             }
