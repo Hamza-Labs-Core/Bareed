@@ -11035,11 +11035,23 @@ impl Store {
             let tx = self.tx();
             let k = Self::record_key(account, "Rules", id);
             let ok = Self::record_key(account, "Rules", other);
-            let id_first = k <= ok;
-            let (first, second) = if id_first { (&k, &ok) } else { (&ok, &k) };
-            let one = tx.get_for_update(first, true)?;
-            let two = tx.get_for_update(second, true)?;
-            let (raw, other_raw) = if id_first { (one, two) } else { (two, one) };
+            // Hold every rule of the account, in key order, not just the
+            // two: what `choose` reads of the others (say, that another
+            // copy still has a part) must still be true when this commits,
+            // or two keeps at once could each delete the other's last copy.
+            let mut keys = BTreeSet::new();
+            for row in self.rows(key(&["record", account, "Rules"])) {
+                keys.insert(row?.0.into_vec());
+            }
+            keys.insert(k.clone());
+            keys.insert(ok.clone());
+            let mut held = Vec::with_capacity(keys.len());
+            for key in keys {
+                let value = tx.get_for_update(&key, true)?;
+                held.push((key, value));
+            }
+            let raw = held.iter().find(|(key, _)| *key == k).and_then(|(_, v)| v.clone());
+            let other_raw = held.iter().find(|(key, _)| *key == ok).and_then(|(_, v)| v.clone());
             let Some(raw) = raw else {
                 return Err(crate::i18n::tr("This item is no longer available.").into());
             };
@@ -11051,9 +11063,13 @@ impl Store {
                 stored["id"] = json!(other);
                 twin = Some(stored);
             }
-            // The account's rules as they are with the two held, so what
-            // is decided of the one that goes holds when it goes.
-            let all = self.rules(account)?;
+            // The account's rules as they are with all of them held, so
+            // what is decided of the one that goes holds when it goes.
+            let all = held
+                .iter()
+                .filter_map(|(_, v)| v.as_ref())
+                .map(|v| self.unpack(v))
+                .collect::<Result<Vec<_>>>()?;
             if !choose(&mut rule, twin.as_ref(), &all)? {
                 return Ok(false);
             }
