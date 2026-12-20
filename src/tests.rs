@@ -19669,8 +19669,9 @@ fn a_late_server_sent_copy_takes_the_place_of_bareeds() {
     assert!(s.sent_copies("box", at(121).timestamp()).unwrap().is_empty());
     // A copy the server never doubles is let go after two days, untouched.
     imap.lock().unwrap().sent_copies.clear();
+    s.save_config("box", &config).unwrap();
     let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Alone","body":"Hi"}}), at(200)).unwrap();
-    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["ok"] == true && r["notice"].is_null(), "{r}");
     assert_eq!(s.sent_copies("box", at(201).timestamp()).unwrap().len(), 1);
     assert!(s.sent_copies("box", at(200 + 2 * 86_400 + 1).timestamp()).unwrap().is_empty());
     assert_eq!(imap.lock().unwrap().sent_copies, vec![41]);

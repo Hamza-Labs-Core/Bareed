@@ -1097,7 +1097,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 let redirected = !val(&data["body"], "/rawMime").is_empty();
                 return match imap::append_sent(&config, &bytes, redirected) {
                     Err(e) => io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)})),
-                    Ok(own) => io.emit(&json!({"ok":true,"ownSentCopy":own})),
+                    Ok(None) => io.emit(&json!({"ok":true})),
+                    Ok(Some(own)) => io.emit(&json!({"ok":true,"ownSentCopy":own})),
                 };
             }
             if op == "sent-duplicates" {
