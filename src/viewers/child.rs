@@ -1845,8 +1845,20 @@ mod tests {
         let honest: fn(&mut Out) = |out| put_facts(out, &Tiny.facts());
         assert_eq!(opens(honest), Ok(Tiny.facts()));
         // More pages than any file has.
-        let endless: fn(&mut Out) = |out| put_facts(out, &Facts { pages: usize::MAX, ..Facts::default() });
+        // (Written out by hand: an honest engine process never says so.)
+        let endless: fn(&mut Out) = |out| {
+            out.u64(MOST_PAGES as u64 + 1);
+            out.flag(false);
+            out.flag(false);
+            out.flag(false);
+            out.u32(0);
+            out.u32(0);
+        };
         assert_eq!(opens(endless), Err(Refusal::Unreadable));
+        // The engine process's own side never sends more than are shown.
+        let own: fn(&mut Out) = |out| put_facts(out, &Facts { pages: usize::MAX, ..Facts::default() });
+        let facts = opens(own).unwrap();
+        assert_eq!((facts.pages, facts.partial), (MAX_PAGES, true));
         // More pages than Bareed shows: the first of them, and it says so.
         let long: fn(&mut Out) = |out| {
             out.u64(5000);
