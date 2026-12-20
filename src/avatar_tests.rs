@@ -3828,6 +3828,7 @@ fn r2_q8_loader_lru_eviction_google_warmup_and_odata_apostrophe_filter() {
                 ("a".into(), format!("u{i}@x.test")),
                 MemEntry {
                     expires_at: future,
+                    serve_until: future,
                     source: AvatarSource::Initials,
                     photo: None,
                     transient_backoff: false,
@@ -3843,6 +3844,7 @@ fn r2_q8_loader_lru_eviction_google_warmup_and_odata_apostrophe_filter() {
             ("a".into(), "u_new@x.test".into()),
             MemEntry {
                 expires_at: future,
+                serve_until: future,
                 source: AvatarSource::Initials,
                 photo: None,
                 transient_backoff: false,
