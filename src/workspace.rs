@@ -11259,6 +11259,29 @@ pub fn install_ribbon_menus(ui: &Desktop) {
         *prefix = typed;
         find(prefix, current + 1).map_or(current, |i|i as i32)
     });
+    ui.on_ribbon_shown(|all, hidden| {
+        model(all.iter().filter(|name| !hidden.iter().any(|h| h == ribbon_slot(name))).collect())
+    });
+    ui.on_ribbon_hides(|hidden, name| hidden.iter().any(|h| h == ribbon_slot(&name)));
+    let pin_ui = ui.as_weak();
+    ui.on_ribbon_pin(move |name, pin| {
+        let Some(ui) = pin_ui.upgrade() else { return };
+        let hidden = if name == "Reset ribbon" { String::new() } else {
+            let slot = ribbon_slot(&name);
+            let mut names: Vec<String> = ui.get_ribbon_hidden().iter().filter(|h| h != slot).map(Into::into).collect();
+            if !pin { names.push(slot.into()); }
+            names.join(",")
+        };
+        set_ribbon_hidden(&ui, &hidden);
+    });
+    ui.on_key_tip(|name| key_tip(&name).into());
+    let tips_ui = ui.as_weak();
+    ui.on_key_tip_typed(move |text| {
+        let Some(ui) = tips_ui.upgrade() else { return Default::default() };
+        let typed = latin_key(&text);
+        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
+            .find(|name| key_tip(name) == typed).unwrap_or_default()
+    });
     ui.on_menu_items(move |name| {
         let Some(ui) = weak.upgrade() else { return ModelRc::default() };
         match name.as_str() {
@@ -11286,6 +11309,10 @@ pub fn install_ribbon_menus(ui: &Desktop) {
                 strings(&items)
             }
             "Forward" => strings(&["Forward", "Forward as attachment"]),
+            // The menu of the right button on a ribbon button, and Customize.
+            "Ribbon button" if ui.get_ribbon_target() == "Compose" => strings(&["Customize ribbon"]),
+            "Ribbon button" => strings(&["Unpin from ribbon", "Customize ribbon"]),
+            "Customize ribbon" => model(ui.get_ribbon_all().iter().skip(1).chain(["Reset ribbon".into()]).collect()),
             "Rules" => {
                 let picked = ui.get_tools().row_count() > 0 && ui.get_tools().row_data(0).as_deref() != Some("Compose");
                 let mut items = vec![];
@@ -11301,6 +11328,61 @@ pub fn install_ribbon_menus(ui: &Desktop) {
             _ => ModelRc::default(),
         }
     });
+}
+
+/// The place a ribbon command has, whatever its button reads now.
+fn ribbon_slot(name: &str) -> &str {
+    match name {
+        "Mark unread" => "Mark read",
+        "Unpin" => "Pin",
+        "Unsnooze" => "Snooze",
+        name => name,
+    }
+}
+/// Shows the ribbon without the commands in `hidden`, a comma-separated list
+/// of slots. Names this version does not know are dropped, and New mail, the
+/// ribbon's anchor, always stays.
+pub(crate) fn set_ribbon_hidden(ui: &Desktop, hidden: &str) {
+    let slots = ui.get_ribbon_all();
+    let names = hidden.split(',')
+        .filter(|h| *h != "Compose" && slots.iter().any(|name| ribbon_slot(&name) == *h))
+        .map(Into::into).collect();
+    ui.set_ribbon_hidden(model(names));
+}
+pub(crate) fn ribbon_hidden(ui: &Desktop) -> String {
+    ui.get_ribbon_hidden().iter().map(String::from).collect::<Vec<_>>().join(",")
+}
+/// The key tip of a ribbon command, as Alt or F10 shows it.
+fn key_tip(name: &str) -> &'static str {
+    match ribbon_slot(name) {
+        "Compose" => "N",
+        "Trash" => "D",
+        "Archive" => "E",
+        "Report" => "J",
+        "Sweep" => "W",
+        "Move" => "M",
+        "Reply" => "R",
+        "Reply all" => "A",
+        "Forward" => "F",
+        "Mark read" => "U",
+        "Toggle star" => "G",
+        "Pin" => "I",
+        "Snooze" => "Z",
+        "Categorize" => "C",
+        "Quick steps" => "Q",
+        "Rules" => "L",
+        "Print" => "P",
+        "Undo" => "B",
+        "More" => "Y",
+        _ => "",
+    }
+}
+/// The letter on a typed key, also when the keyboard is set to Arabic.
+fn latin_key(text: &str) -> String {
+    const ARABIC: [(&str, &str); 19] = [("ى", "N"), ("ي", "D"), ("ث", "E"), ("ت", "J"), ("ص", "W"), ("ة", "M"),
+        ("ق", "R"), ("ش", "A"), ("ب", "F"), ("ع", "U"), ("ل", "G"), ("ه", "I"), ("ئ", "Z"), ("ؤ", "C"), ("ض", "Q"),
+        ("م", "L"), ("ح", "P"), ("لا", "B"), ("غ", "Y")];
+    ARABIC.iter().find(|(key, _)| *key == text).map_or_else(|| text.to_uppercase(), |(_, letter)| (*letter).into())
 }
 
 fn sender_actions(items: &mut Vec<&'static str>, virtual_folder: bool) {
@@ -11348,10 +11430,11 @@ fn refresh_open_menu(ui: &Desktop) {
 }
 
 fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
-    // Spilled commands that do not apply are left out, as Outlook leaves them disabled.
+    // What the ribbon does not show, in its order: commands that do not fit
+    // and commands the user unpinned. One that does not apply is dimmed.
     let mut commands: Vec<_> = if overflow {
-        ui.get_ribbon_commands().iter().skip(ui.get_ribbon_count() as usize)
-            .filter(|name| ui.invoke_command_enabled(name.clone())).collect()
+        let shown: Vec<_> = ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).collect();
+        ui.get_ribbon_all().iter().filter(|name| !shown.contains(name)).collect()
     } else { vec![] };
     ui.set_overflow_count(commands.len() as i32);
     let mut items = vec![];
@@ -11384,6 +11467,7 @@ fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
     for item in items {
         if !commands.iter().any(|command| command == item) { commands.push(item.into()); }
     }
+    if overflow { commands.push("Customize ribbon".into()); }
     model(commands)
 }
 
@@ -26989,7 +27073,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.w.selected["unplaced"] = json!({"attempts":1});
         check(&mut v, "Inbox", &[], &[]);
         let items = v.ui.get_flyout().iter().collect::<Vec<_>>();
-        assert_eq!(&items[items.len()-2..], ["Retry placing", "Discard waiting changes"]);
+        assert_eq!(&items[items.len()-3..], ["Retry placing", "Discard waiting changes", "Customize ribbon"]);
         v.w.accounts[0].provider = "proton-native".into();
         v.w.accounts[0].folders.push(("3".into(), "Trash".into(), "trash".into(), false));
         check(&mut v, "3", &["Delete permanently", "Empty folder"], &[]);
@@ -27520,7 +27604,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                     let items = ui.get_flyout();
                     assert!(items.row_count() > 0);
                     if name == "More" && empty {
-                        assert_eq!(items.iter().collect::<Vec<_>>(), ["Junk email options…", "New event"]);
+                        assert_eq!(items.iter().collect::<Vec<_>>(), ["Junk email options…", "New event", "Customize ribbon"]);
                     }
                     for (i, item) in items.iter().enumerate() {
                         let ink = |xs: std::ops::Range<usize>| (94+i*32..110+i*32).any(|y| xs.clone().any(|x| {
@@ -27553,7 +27637,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             "Move", "Move to Other", "Always move to Other", "Junk", "Block sender",
             "Never block sender", "Junk email options…", "Ignore conversation", "Empty folder",
             "Message details", "View message source", "New folder", "Run on folder",
-            "Create rule from this message"]);
+            "Create rule from this message", "Customize ribbon"]);
         let compact = open(900);
         let spilled = ui.get_overflow_count() as usize;
         assert!(spilled >= 2);
@@ -27566,7 +27650,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(open(1500), ["Print", "Mark read", "Categorize", "Toggle star", "Pin", "Move",
             "Junk", "Block sender", "Never block sender", "Junk email options…", "Ignore conversation",
             "Empty folder", "Message details", "View message source", "New folder", "Run on folder",
-            "Create rule from this message"]);
+            "Create rule from this message", "Customize ribbon"]);
         ui.hide().unwrap();
     }
 
@@ -27922,8 +28006,11 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let ui = &v.ui;
         assert_eq!(ribbon_names(ui), OUTLOOK_HOME);
         let mut groups: Vec<Vec<String>> = vec![];
+        let mut last = -1;
         for name in ribbon_names(ui) {
-            if groups.is_empty() || ui.invoke_group_start(name.as_str().into()) { groups.push(vec![]); }
+            let group = ui.invoke_group_of(name.as_str().into());
+            if group != last { groups.push(vec![]); }
+            last = group;
             groups.last_mut().unwrap().push(name);
         }
         assert_eq!(groups, [
@@ -27965,9 +28052,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(&labels[..2], ["Report junk", "Report phishing"]);
         assert_eq!(menu("Forward"), (vec!["Forward".to_owned(), "Forward as attachment".to_owned()],
             vec!["Forward".to_owned(), "Forward as attachment".to_owned()]));
+        ui.set_ribbon_copy(true);
         let (items, labels) = menu("Move");
-        assert_eq!(items.last().unwrap(), "Move");
-        assert_eq!(labels.last().unwrap(), "Other folder...");
+        assert_eq!(items[items.len() - 2..], ["Move", "Copy to"]);
+        assert_eq!(labels[labels.len() - 2..], ["Other folder...", "Copy to..."]);
         let (items, _) = menu("Toggle star");
         assert_eq!(items, ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]);
@@ -28085,14 +28173,151 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             v.ui.set_flyout(ModelRc::default());
         }
         assert!(last < 10, "the narrowest window keeps only the first groups");
-        // With nothing picked, More leaves out the spilled commands that do not apply.
+        // With nothing picked, the spilled commands stay, and only those
+        // that apply can be used.
         sync_tools(&v.ui, &["Compose", "New folder", "Junk email options…"]);
         v.ui.invoke_open_menu("More".into(), 0.);
         let more: Vec<String> = v.ui.get_flyout().iter().map(|s| s.to_string()).collect();
-        let spilled = &more[..v.ui.get_overflow_count() as usize];
-        assert_eq!(spilled, ["Rules", "Undo"]);
+        let spilled = v.ui.get_overflow_count() as usize;
+        assert_eq!(&more[..spilled], &OUTLOOK_HOME[last..]);
+        let usable: Vec<_> = (0..spilled).filter(|&i| v.ui.invoke_menu_enabled(i as i32)).map(|i| more[i].as_str()).collect();
+        assert_eq!(usable, ["Rules", "Undo"]);
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = ran.clone();
+        v.ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        for name in ["Print", "Undo"] {
+            v.ui.invoke_open_menu("More".into(), 0.);
+            slint::platform::update_timers_and_animations();
+            v.ui.set_menu_index(more.iter().position(|m| m == name).unwrap() as i32);
+            press_keys(&v, &[slint::platform::Key::Return.into()]);
+        }
+        assert_eq!(*ran.borrow(), ["Undo"]);
         v.w.refresh(&v.ui).unwrap();
         v.ui.hide().unwrap();
+    }
+
+    fn ribbon_button(ui: &Desktop, label: &str) -> slint::LogicalPosition {
+        let e = i_slint_backend_testing::ElementHandle::find_by_accessible_label(ui, label).find(|e| e.size().width > 0.0)
+            .unwrap_or_else(|| panic!("no {label}"));
+        slint::LogicalPosition::new(e.absolute_position().x + 8., e.absolute_position().y + e.size().height / 2.)
+    }
+
+    #[test]
+    fn ribbon_right_click_unpins_and_customizes() {
+        use slint::{ComponentHandle, platform::{PointerEventButton, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let (ran, saved) = (std::rc::Rc::new(std::cell::RefCell::new(vec![])), std::rc::Rc::new(std::cell::Cell::new(0)));
+        let (log, saves) = (ran.clone(), saved.clone());
+        ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        ui.on_ribbon_hidden_changed(move || saves.set(saves.get() + 1));
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(2240, 680));
+        update_timers_and_animations();
+        let right = |label: &str| {
+            let (position, button) = (ribbon_button(ui, label), PointerEventButton::Right);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            update_timers_and_animations();
+            ui.get_flyout().iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        // The left button still runs the command; the right one never does.
+        click(&v, ribbon_button(ui, "Archive (Backspace)"));
+        assert_eq!(*ran.borrow(), ["Archive"]);
+        assert_eq!(right("Archive (Backspace)"), ["Unpin from ribbon", "Customize ribbon"]);
+        ui.invoke_activate_menu_item("Unpin from ribbon".into());
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        assert_eq!((ran.borrow().len(), saved.get()), (1, 1));
+        let without: Vec<_> = OUTLOOK_HOME.iter().filter(|n| **n != "Archive").copied().collect();
+        assert_eq!(ribbon_names(ui), without);
+        assert_eq!(ribbon_hidden(ui), "Archive");
+        // An unpinned command is first in More, and runs from there.
+        ui.invoke_open_menu("More".into(), 0.);
+        assert_eq!(ui.get_flyout().row_data(0).unwrap(), "Archive");
+        assert_eq!(ui.get_overflow_count(), 1);
+        ui.invoke_activate_menu_item("Archive".into());
+        assert_eq!(ran.borrow().len(), 2);
+        // New mail stays; its menu only opens Customize.
+        update_timers_and_animations();
+        assert_eq!(right("New mail (Ctrl+N)"), ["Customize ribbon"]);
+        ui.invoke_activate_menu_item("Customize ribbon".into());
+        let list: Vec<_> = ui.get_flyout().iter().map(|s| s.to_string()).collect();
+        assert_eq!(list[..17], OUTLOOK_HOME[1..]);
+        assert_eq!(list[17..], ["Reset ribbon"]);
+        // The list stays open while buttons are pinned and unpinned, and a
+        // toggle is one button whatever it reads.
+        ui.invoke_activate_menu_item("Archive".into());
+        assert_eq!(ribbon_names(ui), OUTLOOK_HOME);
+        ui.invoke_activate_menu_item("Mark read".into());
+        ui.set_ribbon_unread(false);
+        assert!(!ribbon_names(ui).iter().any(|n| n.starts_with("Mark ")));
+        assert!(ui.get_flyout().row_count() > 0);
+        ui.invoke_activate_menu_item("Reset ribbon".into());
+        assert_eq!(ribbon_names(ui).len(), OUTLOOK_HOME.len());
+        assert_eq!(ribbon_hidden(ui), "");
+        // A saved list: unknown names and New mail are dropped.
+        set_ribbon_hidden(ui, "Compose,Print,Gone");
+        assert_eq!(ribbon_hidden(ui), "Print");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_unpinned_buttons_survive_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(tmp.path()).unwrap();
+            assert_eq!(store.ribbon_hidden().unwrap(), "");
+            store.set_ribbon_hidden("Archive,Print").unwrap();
+        }
+        assert_eq!(Store::open(tmp.path()).unwrap().ribbon_hidden().unwrap(), "Archive,Print");
+    }
+
+    #[test]
+    fn ribbon_key_tips_press_the_buttons() {
+        use slint::{ComponentHandle, platform::{Key, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let mut tips: Vec<_> = OUTLOOK_HOME.iter().chain(&["More"]).map(|n| key_tip(n)).collect();
+        tips.sort();
+        tips.dedup();
+        assert_eq!(tips.len(), OUTLOOK_HOME.len() + 1, "every button has its own letter");
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = ran.clone();
+        ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(2240, 680));
+        update_timers_and_animations();
+        let press = |text: slint::SharedString| { press_keys(&v, &[text]); update_timers_and_animations(); };
+        // F10, then a letter.
+        press(Key::F10.into());
+        assert!(ui.get_key_tips());
+        press("e".into());
+        assert!(!ui.get_key_tips());
+        assert_eq!(*ran.borrow(), ["Archive"]);
+        // Alt on its own, and the same letter again, on an Arabic keyboard.
+        press(Key::Alt.into());
+        assert!(ui.get_key_tips());
+        press("ث".into());
+        assert_eq!(*ran.borrow(), ["Archive", "Archive"]);
+        // A drop-down button opens its menu.
+        press(Key::F10.into());
+        press("m".into());
+        assert_eq!(ui.get_menu_name(), "Move");
+        assert!(ui.get_flyout().row_count() > 0);
+        press(Key::Escape.into());
+        // Escape leaves the key tips; Alt with another key never shows them.
+        press(Key::F10.into());
+        press(Key::Escape.into());
+        assert!(!ui.get_key_tips());
+        press_keys(&v, &[Key::Alt.into(), "x".into()]);
+        assert!(!ui.get_key_tips());
+        // A button that does not apply does nothing.
+        ui.set_ribbon_snooze("".into());
+        press(Key::F10.into());
+        press("z".into());
+        assert_eq!((ran.borrow().len(), ui.get_flyout().row_count()), (2, 0));
+        ui.hide().unwrap();
     }
 
     #[test]
@@ -28107,6 +28332,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let x = |rtl: bool, label: &str| {
             crate::i18n::apply_ui_lang(ui);
             ui.set_rtl(rtl);
+            ui.global::<crate::Dir>().set_rtl(rtl);
             slint::platform::update_timers_and_animations();
             ElementHandle::find_by_accessible_label(ui, label).find(|e| e.size().width > 0.0)
                 .unwrap_or_else(|| panic!("no {label}")).absolute_position().x

@@ -1975,7 +1975,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
-            let cal_view = store.calendar_view()?;
+            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?);
             let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
@@ -2033,7 +2033,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     sync,
                     conversations,
                     focused,
-                    cal_view,
+                    (cal_view, ribbon_hidden),
                     show_contact_photos,
                     language,
                     hijri,
@@ -2051,6 +2051,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                workspace::set_ribbon_hidden(&ui, &ribbon_hidden);
                 ui.set_show_contact_photos(show_contact_photos);
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
@@ -2204,6 +2205,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_focused_inbox(on == "1")
                                 } else if let Some(v) = mode.strip_prefix("cal-view:") {
                                     settings_store.set_calendar_view(calendar::CalendarView::parse(v))
+                                } else if let Some(v) = mode.strip_prefix("ribbon-hidden:") {
+                                    settings_store.set_ribbon_hidden(v)
                                 } else if let Some(v) = mode.strip_prefix("language:") {
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
@@ -3429,6 +3432,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }
                 },
             );
+        }
+    });
+    ui.on_ribbon_hidden_changed({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let _ = theme_tx.send(format!("ribbon-hidden:{}", workspace::ribbon_hidden(&ui)));
         }
     });
     // Keyboard shortcuts like Outlook's (see shortcuts.rs) and the filter row.

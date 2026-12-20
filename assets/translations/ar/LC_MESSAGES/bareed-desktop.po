@@ -6373,3 +6373,15 @@ msgstr "التراجع عن آخر إجراء"
 
 msgid "Archive the message"
 msgstr "أرشفة الرسالة"
+
+msgid "Unpin from ribbon"
+msgstr "إلغاء التثبيت من الشريط"
+
+msgid "Customize ribbon"
+msgstr "تخصيص الشريط"
+
+msgid "Reset ribbon"
+msgstr "إعادة ضبط الشريط"
+
+msgid "Ribbon options"
+msgstr "خيارات الشريط"
