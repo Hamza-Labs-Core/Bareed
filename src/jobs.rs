@@ -4148,6 +4148,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
         }
         "rule" => {
+            if req["runNow"] == true {
+                // Found out now, not once the rule is saved and the run fails.
+                s.check_destination(account, b)?;
+            }
             required(b, "/name")?;
             let conditions = b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))?;
             // A rule that can't run as written can still be turned off.
@@ -5760,6 +5764,7 @@ fn strip_prepended_resent_headers(raw: &[u8]) -> Vec<u8> {
 fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Result<Value> {
     let rule_id = required(b, "/ruleId")?;
     let rule = s.record(account, "Rules", &rule_id)?;
+    s.check_destination(account, &rule)?;
     let at = now.timestamp_micros();
     let folder = b["folder"].as_str().filter(|f| !f.is_empty());
     let subfolders = b["includeSubfolders"].as_bool();
@@ -6608,6 +6613,30 @@ mod rule_send_tests {
         let mut out: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
         out.sort();
         assert_eq!(out, ["Fwd: Old bill"]);
+    }
+
+    /// Nothing is saved or sent for a rule whose destination is gone: the mail
+    /// would go out and the rest of the rule would then fail.
+    #[test]
+    fn running_a_rule_whose_destination_is_gone_sends_nothing() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
+        let rule = json!({"id":"r","name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"gone"},{"type":"forward","value":"acct@work.test"}]});
+        let before = s.rules("sample").unwrap().len();
+        let mut new = rule.clone();
+        new.as_object_mut().unwrap().remove("id");
+        assert!(run_at(&s, "sample", json!({"op":"rule","runNow":true,"body":new}), t0).is_err());
+        assert_eq!(s.rules("sample").unwrap().len(), before);
+        s.save_item("sample", "Rules", rule).unwrap();
+        for confirm in [false, true] {
+            assert!(run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r","ids":["b1"],"confirmSends":confirm}}), t0).is_err());
+        }
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:")));
+        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Inbox");
     }
 
     /// Save and run now on every folder says what that rule sends, and sends

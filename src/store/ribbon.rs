@@ -606,6 +606,17 @@ impl Store {
         }))
     }
 
+    /// Refuses a rule that moves mail to a folder that is gone, before any of
+    /// it runs.
+    pub(crate) fn check_destination(&self, account: &str, rule: &Value) -> Result<()> {
+        let rule = crate::rules::migrate_sweep_rule(rule);
+        let config = self.config(account)?;
+        if crate::rules::move_destination(&rule).is_some_and(|d| !move_target(&config, d)) {
+            return Err(crate::i18n::tr("Destination folder no longer exists.").into());
+        }
+        Ok(())
+    }
+
     /// Runs a single local rule immediately ("Run rule now") on `folder` (with
     /// optional subfolders and read/unread filter), or only on the `only`
     /// messages there, and records an `UndoGroup` so the user can undo the run.
@@ -620,11 +631,9 @@ impl Store {
         only: Option<std::collections::HashSet<String>>,
         now: i64,
     ) -> Result<usize> {
+        self.check_destination(account, rule)?;
         let config = self.config(account)?;
         let rule = crate::rules::migrate_sweep_rule(rule);
-        if crate::rules::move_destination(&rule).is_some_and(|d| !move_target(&config, d)) {
-            return Err(crate::i18n::tr("Destination folder no longer exists.").into());
-        }
         let pick = Pick {
             folders: Self::rule_folders(&config, &rule, folder_override, include_subfolders_override),
             read: read_filter,
