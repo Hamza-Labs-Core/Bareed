@@ -188,11 +188,10 @@ thread_local! {
 }
 
 fn get(url: &str, seconds: u64) -> Result<impl Read> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent = crate::provider::net::agent(ureq::Agent::config_builder()
         .https_only(!cfg!(test) || !url.starts_with("http://127.0.0.1:"))
         .timeout_global(Some(Duration::from_secs(seconds)))
-        .build()
-        .into();
+        .build());
     Ok(agent.get(url).call()?.into_body().into_reader())
 }
 fn check_from(current: &str, cache: &std::path::Path) -> Result<Option<Update>> {

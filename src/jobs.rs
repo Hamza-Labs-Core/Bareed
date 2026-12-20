@@ -354,7 +354,7 @@ impl<'a> Transport<'a> {
                 {
                     Ok(next) => next,
                     Err(e) => {
-                        self.write(&json!({"error":e.to_string()}))?;
+                        self.write(&json!({"error":e.to_string(),"unreachable":e.is::<Offline>()}))?;
                         continue;
                     }
                 };
@@ -397,6 +397,15 @@ impl<'a> Transport<'a> {
 pub(crate) fn checked_reply(v: Value) -> Result<Value> {
     checked(v)
 }
+/// No server answered: the connection is down.
+#[derive(Debug)]
+pub(crate) struct Offline(String);
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Offline {}
 fn checked(v: Value) -> Result<Value> {
     if v["notApplied"] == true
         || v["outcomeUnknown"] == true
@@ -416,6 +425,9 @@ fn checked(v: Value) -> Result<Value> {
         }
         if e == crate::categories::NEEDS_CONSENT || e == crate::provider::oauth::EXPIRED {
             return Err(crate::store::terminal_err(crate::i18n::tr_str(e)));
+        }
+        if v["unreachable"] == true {
+            return Err(Box::new(Offline(crate::i18n::tr_str(e))));
         }
         return Err(crate::i18n::tr_str(e).into());
     }
@@ -2264,13 +2276,19 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
     Ok(note)
 }
 fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
-    let synced = sync_mail(s, account, now, false)?;
-    // The server answered: the connection is back, so the Outbox goes now
-    // rather than at the end of its backoff.
-    if s.config(account)?["provider"] != "sample" {
-        let _ = s.wake_outbox(account, now.timestamp());
+    let synced = sync_mail(s, account, now, false);
+    let sample = s.config(account)?["provider"] == "sample";
+    match &synced {
+        // The connection is back: waiting mail goes now rather than at the
+        // end of its pause. A sync that works while sending doesn't says
+        // nothing new, so the pauses between tries keep growing.
+        Ok(_) if !sample && s.online.came_back(account) => {
+            let _ = s.wake_outbox(account, now.timestamp());
+        }
+        Err(e) if e.is::<Offline>() => s.online.lost(account),
+        _ => {}
     }
-    Ok(synced)
+    synced
 }
 /// One bounded write buffer. A checkpoint can lag committed mail (replay
 /// is idempotent), but must never precede the membership writes.
@@ -5330,6 +5348,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            // Set until the provider says the message leaves next: cut off
+            // before that, it certainly wasn't sent. Server-side scheduling
+            // keeps its own checkpoint.
+            let steps = op == "send" && !scheduled && config["provider"] != "sample"
+                && !(req["replacement"] == true && config["provider"] == "outlook");
+            if let Some(fields) = draft.as_object_mut() {
+                fields.remove("handover");
+                if steps {
+                    fields.insert("handover".into(), json!(false));
+                }
+            }
             let reply_order = req["replyOrder"].as_u64().unwrap_or_else(crate::store::undo_order);
             if scheduled && draft["afterReply"].is_object() {
                 return Err(crate::i18n::tr("Quick step replies must be sent immediately.").into());
@@ -5376,24 +5405,47 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 match Transport::open(
                     s,
                     &config,
-                    json!({"op":"send","body":outbound,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
+                    json!({"op":"send","body":outbound,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true,"steps":steps}),
                 ) {
-                    Ok(mut t) => t
-                        .read()
-                        .and_then(|event| {
-                            if let Some(remote) = event["prepared"].as_str() {
-                                if config["provider"] == "proton-native" {
-                                    s.checkpoint_proton(account, &id, remote)?;
+                    Ok(mut t) => {
+                        let mut accepted = false;
+                        let mut follow = || -> Result<Value> {
+                            loop {
+                                let event = t.read()?;
+                                if let Some(remote) = event["prepared"].as_str() {
+                                    if config["provider"] == "proton-native" {
+                                        s.checkpoint_proton(account, &id, remote)?;
+                                    } else {
+                                        s.checkpoint_send(account, &id, remote)?;
+                                    }
+                                } else if event["handover"] == true
+                                    || event["serverDraft"].is_string()
+                                    || event["serverDraftRemoved"].is_string()
+                                {
+                                    s.checkpoint_step(account, &id, &event)?;
+                                } else if event["accepted"] == true {
+                                    // Sent, whatever becomes of its Sent copy.
+                                    accepted = true;
+                                    let _ = s.finish_send(account, &id, "ok", json!({}));
+                                    continue;
                                 } else {
-                                    s.checkpoint_send(account, &id, remote)?;
+                                    return Ok(event);
                                 }
                                 t.write(&json!({"continue":true}))?;
-                                t.read()
-                            } else {
-                                Ok(event)
                             }
-                        })
-                        .unwrap_or_else(|e| json!({"error":e.to_string(),"uncertain":true})),
+                        };
+                        let answer = follow();
+                        match answer {
+                            Ok(event) if accepted && event["ok"] != true => {
+                                json!({"ok":true,"notice":crate::i18n::tr1(crate::provider::NO_SENT_COPY, &val(&event, "/error"))})
+                            }
+                            Err(e) if accepted => {
+                                json!({"ok":true,"notice":crate::i18n::tr1(crate::provider::NO_SENT_COPY, &e)})
+                            }
+                            Ok(event) => event,
+                            Err(e) => json!({"error":e.to_string(),"uncertain":true}),
+                        }
+                    }
                     Err(e) => json!({"error":e.to_string()}),
                 }
             };

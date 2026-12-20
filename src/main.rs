@@ -3620,21 +3620,35 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
+                let confirmed = EXIT_CONFIRMED.with(Cell::get);
+                let across = |count: fn(&store::Store, &str) -> usize| {
+                    let mut total = 0;
+                    with_state(|w| {
+                        total = DB.with(|db| {
+                            db.borrow().as_ref().map_or(0, |s| w.accounts.iter().map(|a| count(s, &a.id)).sum::<usize>())
+                        });
+                    });
+                    total
+                };
+                // The message on its way is the one in the open form: say so once.
+                if !ui.get_form().is_empty() && ui.get_busy() && !confirmed {
+                    let sending = across(store::Store::sending_count);
+                    let mut warned = false;
+                    with_state(|w| warned = w.warn_exit_while_sending(sending, &ui));
+                    if warned {
+                        ui.window().set_minimized(false);
+                        return slint::CloseRequestResponse::KeepWindowShown;
+                    }
+                }
                 if !ui.get_form().is_empty() && !ui.get_busy() {
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
                 // Like Outlook: closing with mail still waiting in the Outbox asks first.
-                if !EXIT_CONFIRMED.with(Cell::get) {
+                if !confirmed {
+                    let waiting = across(store::Store::unsent_count);
                     let mut warned = false;
-                    with_state(|w| {
-                        let waiting = DB.with(|db| {
-                            db.borrow().as_ref().map_or(0, |s| {
-                                w.accounts.iter().map(|a| s.outbox_count(&a.id)).sum::<usize>()
-                            })
-                        });
-                        warned = w.confirm_exit_with_outbox(waiting, &ui);
-                    });
+                    with_state(|w| warned = w.confirm_exit_with_outbox(waiting, &ui));
                     if warned {
                         ui.window().set_minimized(false);
                         return slint::CloseRequestResponse::KeepWindowShown;

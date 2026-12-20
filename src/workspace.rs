@@ -669,6 +669,8 @@ pub struct Workspace {
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
+    /// The form (by version) whose send was already pointed out when closing.
+    exit_warned: Option<u64>,
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
     sync_note: std::collections::HashMap<String, SyncNote>,
@@ -941,6 +943,7 @@ impl Workspace {
             compose_bytes: 0,
             attaching: 0,
             writes_pending: 0,
+            exit_warned: None,
             syncing: Default::default(),
             sync_note: Default::default(),
             category_ops: Vec::new(),
@@ -7197,14 +7200,20 @@ impl Workspace {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
                 let email = acc.email.clone();
+                let unsent = acc.outbox_count;
                 self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                ui.set_status(
-                    crate::i18n::tr1(
-                        "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
-                        &crate::bidi::safe_address(&email),
-                    )
-                    .into(),
+                let mut line = crate::i18n::tr1(
+                    "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
+                    &crate::bidi::safe_address(&email),
                 );
+                if unsent > 0 {
+                    line = format!("{} {line}", crate::i18n::tr_n(
+                        "{} message in the Outbox will be deleted without being sent.",
+                        "{} messages in the Outbox will be deleted without being sent.",
+                        unsent as i64,
+                    ));
+                }
+                ui.set_status(line.into());
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -8787,6 +8796,18 @@ impl Workspace {
         ui.set_form_title(crate::i18n::tr1("Signature for {}", &crate::bidi::safe_address(&acc.email)).into());
         ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
         Ok(None)
+    }
+    /// Bareed is closing while the message in the open form is being sent.
+    /// The first time, say what happens; closing again goes ahead.
+    pub fn warn_exit_while_sending(&mut self, sending: usize, ui: &Desktop) -> bool {
+        if sending == 0 || self.exit_warned == Some(self.form_version) {
+            return false;
+        }
+        self.exit_warned = Some(self.form_version);
+        ui.set_status(
+            crate::i18n::tr("Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.").into(),
+        );
+        true
     }
     /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
     /// Outlook does. Returns whether the question is now showing.

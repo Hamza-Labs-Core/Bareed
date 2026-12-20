@@ -965,6 +965,7 @@ pub struct Store {
     folder_events: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     mail_history: Mutex<std::collections::HashMap<String, MailHistory>>,
     pub(crate) mail_retries: crate::timed::Retries,
+    pub(crate) online: crate::timed::Online,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
@@ -1611,6 +1612,7 @@ impl Store {
             folder_events: Default::default(),
             mail_history: Default::default(),
             mail_retries: Default::default(),
+            online: Default::default(),
             auto_reply_versions: Default::default(),
             category_accounts: Default::default(),
             event_locks: Default::default(),
@@ -1822,12 +1824,19 @@ impl Store {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
                 if d["delivery"] == "sending" {
                     let id = val(&d, "/id");
+                    // Bareed was closed mid-send. Scheduled mail and what a
+                    // rule sends keep to their own lists.
+                    let own = d["sendAt"].is_number() || d["ruleSend"] == true;
                     let result = if d["serverSchedule"].is_string() {
                         "recover"
+                    } else if d["handover"] == false && (d["sendAt"].is_number() || !own) {
+                        // It never left, so it goes again by itself.
+                        "retry"
                     } else {
                         "uncertain"
                     };
-                    store.finish_send(&account.id, &id, result, Value::Null)?;
+                    let settled = json!({"outbox":!own,"now":Utc::now().timestamp(),"error":""});
+                    store.finish_send(&account.id, &id, result, settled)?;
                 }
             }
         }
@@ -3248,6 +3257,7 @@ impl Store {
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
+        self.online.lost(account);
         self.mail_history.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         let _config = self.retrying(|| {
             let tx = self.tx();
@@ -10612,6 +10622,12 @@ impl Store {
             item["id"] = json!(id);
             if kind == "drafts" {
                 self.index_send(&tx, account, &id, &item, claim)?;
+                let sending = Self::record_key(account, "submitting", &id);
+                if claim {
+                    tx.put(sending, b"1")?;
+                } else {
+                    tx.delete(sending)?;
+                }
             }
             if claim {
                 item["delivery"] = json!("sending");
@@ -13865,6 +13881,32 @@ impl Store {
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
         self.retrying(|| self.checkpoint_send_once(account, id, remote, "serverSchedule"))
     }
+    /// How far a send has come, on disk before the provider goes on: that the
+    /// message leaves next, or a draft it made on the server that has to be
+    /// removed if the send fails.
+    pub fn checkpoint_step(&self, account: &str, id: &str, event: &Value) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            let k = Self::record_key(account, "drafts", id);
+            let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
+            if d["delivery"] != "sending" {
+                return Err(crate::i18n::tr(STALE_DRAFT).into());
+            }
+            let made = val(event, "/serverDraft");
+            let gone = val(event, "/serverDraftRemoved");
+            let mut left: Vec<String> = d["serverDrafts"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).filter(|x| *x != made && *x != gone).map(str::to_owned).collect();
+            if event["handover"] == true {
+                // The draft it goes from may be the sent message: hands off.
+                d["handover"] = json!(true);
+            } else if !made.is_empty() {
+                left.push(made);
+            }
+            d["serverDrafts"] = json!(left);
+            tx.put(k, self.pack(&d))?;
+            self.commit(tx)
+        })
+    }
     pub fn checkpoint_proton(&self, account: &str, id: &str, remote: &str) -> Result<()> {
         self.retrying(|| self.checkpoint_send_once(account, id, remote, "protonDraft"))
     }
@@ -13948,8 +13990,22 @@ impl Store {
     pub fn outbox_count(&self, account: &str) -> usize {
         self.rows(key(&["record", account, "outboxed"])).filter(|r| r.is_ok()).count()
     }
-    /// The connection is back: messages waiting in the Outbox are due now
-    /// instead of at the end of their backoff. Their attempt count stays.
+    /// How many messages are being sent right now.
+    pub fn sending_count(&self, account: &str) -> usize {
+        self.rows(key(&["record", account, "submitting"])).filter(|r| r.is_ok()).count()
+    }
+    /// How many messages would stay behind if Bareed closed now: those in
+    /// the Outbox and those being sent.
+    pub fn unsent_count(&self, account: &str) -> usize {
+        let ids = |kind: &str| -> HashSet<Vec<u8>> {
+            let prefix = key(&["record", account, kind]);
+            self.rows(prefix.clone()).filter_map(|r| r.ok()).map(|(k, _)| k[prefix.len()..].to_vec()).collect()
+        };
+        ids("outboxed").union(&ids("submitting")).count()
+    }
+    /// The connection is back: messages waiting in the Outbox, and scheduled
+    /// ones whose time came meanwhile, are due now instead of at the end of
+    /// their backoff. Their attempt count stays.
     pub fn wake_outbox(&self, account: &str, now: i64) -> Result<usize> {
         let mut woke = 0;
         for item in self.due(account, "outbox", i64::MAX)? {
@@ -13962,7 +14018,7 @@ impl Store {
                 let k = Self::record_key(account, "drafts", &id);
                 let Some(bytes) = tx.get_for_update(&k, true)? else { return Ok(false) };
                 let mut d = self.unpack(&bytes)?;
-                if !crate::timed::outbox_waiting(&d) || d["revision"] != item["revision"] {
+                if !(crate::timed::outbox_waiting(&d) || crate::timed::overdue(&d, now)) || d["revision"] != item["revision"] {
                     return Ok(false);
                 }
                 d["retryAt"] = json!(now);
@@ -14014,6 +14070,8 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
+        draft.as_object_mut().unwrap().remove("handover");
+        tx.delete(Self::record_key(account, "submitting", id))?;
         let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
         if result == "retry" || recover {
             draft.as_object_mut().unwrap().remove("delivery");

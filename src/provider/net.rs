@@ -271,13 +271,41 @@ fn http_config(seconds: u64, https_only: bool) -> ureq::config::ConfigBuilder<ur
         .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
 }
 pub fn http(seconds: u64, https_only: bool) -> ureq::Agent {
-    http_config(seconds, https_only).build().into()
+    agent(http_config(seconds, https_only).build())
+}
+/// Every web connection is made here, so all of them look names up, and
+/// report a failed lookup, the same way.
+pub fn agent(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SystemResolver::default(),
+    )
+}
+/// Looks names up through the system. With no connection the system answers
+/// with its own error (11001 on Windows, EAI_AGAIN on Linux, EAI_NONAME on
+/// macOS), which looks like any other failure: here it is always
+/// `HostNotFound`, so callers know that nothing was sent.
+#[derive(Debug, Default)]
+pub struct SystemResolver(ureq::unversioned::resolver::DefaultResolver);
+impl ureq::unversioned::resolver::Resolver for SystemResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        self.0.resolve(uri, config, timeout).map_err(|e| match e {
+            ureq::Error::Io(_) => ureq::Error::HostNotFound,
+            other => other,
+        })
+    }
 }
 /// Resolves through the system, then refuses the whole host if any address
 /// is private. The connection uses exactly these addresses, so a second DNS
 /// answer can't swap in a private one.
 #[derive(Debug, Default)]
-struct PublicResolver(ureq::unversioned::resolver::DefaultResolver);
+struct PublicResolver(SystemResolver);
 impl ureq::unversioned::resolver::Resolver for PublicResolver {
     fn resolve(
         &self,

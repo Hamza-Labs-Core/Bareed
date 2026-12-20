@@ -78,6 +78,20 @@ pub fn when(
     Ok(at)
 }
 
+/// Mailboxes whose server answered last time Bareed asked. One that isn't
+/// here is offline, or hasn't been asked since Bareed started.
+#[derive(Default)]
+pub(crate) struct Online(std::sync::Mutex<std::collections::HashSet<String>>);
+impl Online {
+    /// The server answered. True when it hadn't before: the connection is back.
+    pub(crate) fn came_back(&self, account: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(account.to_owned())
+    }
+    pub(crate) fn lost(&self, account: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Retries(std::sync::Mutex<std::collections::HashMap<(String, String), Failure>>);
 
@@ -154,6 +168,17 @@ pub(crate) fn schedule_label(draft: &Value) -> String {
 /// have gone.
 pub(crate) fn outbox_waiting(draft: &Value) -> bool {
     draft["outbox"] == true && !draft["deliveryNote"].is_string() && !draft["sendAt"].is_number()
+}
+
+/// A message whose time came while the server couldn't be reached, waiting
+/// for its next try. What Microsoft or a rule sends keeps its own pace.
+pub(crate) fn overdue(draft: &Value, now: i64) -> bool {
+    draft["sendAt"].as_i64().is_some_and(|at| at <= now)
+        && draft["retryAt"].is_i64()
+        && draft["delivery"].is_null()
+        && draft["serverSchedule"].is_null()
+        && draft["ruleSend"] != true
+        && !checking(draft)
 }
 
 /// What the Outbox list says about a message, as Outlook's status column does.

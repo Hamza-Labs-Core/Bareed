@@ -3533,10 +3533,10 @@ fn imap_sent_copy_uses_the_submitted_mime_as_a_seen_literal() {
     let mut config = proton(&cert, port, 1);
     config["folders"] = json!([{"id":"Sent Mail","role":"sent"}]);
     let data = b"Subject: copy\r\n\r\n.body\r\n";
-    imap::append_copy(&config, imap::open(&config).unwrap(), data).unwrap();
+    imap::append_copy(&config, imap::open(&config).unwrap(), data, 2).unwrap();
     assert!(state.lock().unwrap().logged_out);
     assert_eq!(state.lock().unwrap().appended, data);
-    imap::append_sent(&json!({"smtpHost":"smtp.gmail.com"}), data).unwrap();
+    imap::append_sent(&json!({"smtpHost":"smtp.gmail.com"}), data, false).unwrap();
 }
 
 #[test]

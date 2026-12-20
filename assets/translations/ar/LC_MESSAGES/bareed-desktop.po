@@ -6442,3 +6442,18 @@ msgstr "أُخرجت من صندوق الصادر. لن يرسلها بريد ح
 
 msgid "Sender name and reply-to address for {}"
 msgstr "اسم المرسِل وعنوان الرد لـ {}"
+
+msgid "Message sent, but saving a Sent copy failed. {}"
+msgstr "أُرسلت الرسالة، لكن تعذّر حفظ نسخة في العناصر المرسلة. {}"
+
+msgid "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox."
+msgstr "لا يزال بريد يرسل هذه الرسالة. انتظر قليلًا، أو أغلق مرة أخرى للخروج الآن: ستجدها في صندوق الصادر."
+
+msgid "{} message in the Outbox will be deleted without being sent."
+msgid_plural "{} messages in the Outbox will be deleted without being sent."
+msgstr[0] "لا توجد رسائل في صندوق الصادر."
+msgstr[1] "ستُحذف رسالة واحدة في صندوق الصادر دون إرسالها."
+msgstr[2] "ستُحذف رسالتان في صندوق الصادر دون إرسالهما."
+msgstr[3] "ستُحذف {} رسائل في صندوق الصادر دون إرسالها."
+msgstr[4] "ستُحذف {} رسالة في صندوق الصادر دون إرسالها."
+msgstr[5] "ستُحذف {} رسالة في صندوق الصادر دون إرسالها."
