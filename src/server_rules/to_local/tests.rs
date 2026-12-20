@@ -746,7 +746,7 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
     assert_eq!(c.rule["conditions"][0]["value"], "فاتورة");
     let told = gap_text(&c.gaps[0], &|_| "إعادة التوجيه إلى".to_owned());
     assert_eq!(told, "إعادة التوجيه إلى boss@x.test غير متاح في قواعد بريد");
-    // A changed rule's new copy is named in Arabic too.
+    // A changed rule's copy is brought up to date under its Arabic name.
     let mut stored = vec![json!({"source": {"serverId": "g1", "fingerprint": "old"}})];
     let mut save = |_: &Value| -> crate::Result<String> { Ok("id1".into()) };
     copy_all(
@@ -757,7 +757,8 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
         &mut stored,
         &mut save,
     );
-    assert_eq!(stored[1]["name"], "فواتير المورّدين (محدَّثة)");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["name"], "فواتير المورّدين");
     for template in GAP_TEMPLATES {
         let arabic = crate::i18n::tr_str(template);
         assert_ne!(arabic, template, "no Arabic for {template:?}");

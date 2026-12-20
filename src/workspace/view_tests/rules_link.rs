@@ -236,8 +236,9 @@ fn an_updated_copy_is_turned_off_when_it_leaves_something_out_and_never_turned_o
     assert_eq!(by_id(&v, &motorola).unwrap()["enabled"], true);
     assert_eq!(by_id(&v, &kickstarter).unwrap()["enabled"], false);
     let mut rules = server_rules(&v);
-    // Motorola's rule now marks mail important, which Bareed rules can't.
-    rules[3]["actions"]["markImportance"] = json!("high");
+    // Motorola's rule now files elsewhere and marks mail important, which
+    // Bareed rules can't.
+    rules[3]["actions"] = json!({"moveToFolder": "Family", "markImportance": "high"});
     // Kickstarter's rule was turned on, and files elsewhere.
     rules[4]["isEnabled"] = json!(true);
     rules[4]["actions"] = json!({"moveToFolder": "Family"});
