@@ -44,6 +44,10 @@ pub(super) struct State {
     pub(super) seed: Option<(String, Value)>,
     /// A Bareed rule to open in Edit once its details are shown.
     pub(super) edit_when_shown: Option<String>,
+    /// A copy to Bareed rules waiting for its confirmation.
+    pub(super) copy: Option<super::rules_import::PendingCopy>,
+    /// The account server rules were last copied in.
+    pub(super) copied: Option<String>,
     /// Rule sources (Bareed rules, or an account's server rules) folded
     /// shut, by their row's ID. Kept while Bareed runs.
     pub(super) collapsed: std::collections::HashSet<String>,
@@ -88,7 +92,7 @@ fn supported(a: &Account) -> bool {
                 "imap" | "proton" | "outlook" | "proton-native"
             ))
 }
-fn label(r: &Value) -> String {
+pub(super) fn label(r: &Value) -> String {
     if r["criteria"].is_object() && r["displayName"].is_null() {
         return gmail_label(r);
     }
@@ -147,21 +151,25 @@ fn provider_name(a: &Account) -> String {
             .map_or("IMAP".into(), |(_, s)| s.to_owned()),
     }
 }
-fn enabled(r: &Value) -> bool {
+pub(super) fn enabled(r: &Value) -> bool {
     r["isEnabled"] == true || r["enabled"] == true || r["Status"] == 1
 }
-fn locked(r: &Value) -> bool {
+pub(super) fn locked(r: &Value) -> bool {
     r["isReadOnly"] == true || r["hasError"] == true
 }
 fn job(account: &str, change: Value) -> Value {
     json!({"op":"server-rules","account":account,"change":change})
 }
-fn header(account: &str) -> String {
+pub(super) fn header(account: &str) -> String {
     format!("@rules/{account}")
 }
 /// A copy of a server rule to create, as Duplicate starts one.
 pub(super) fn duplicate_draft(before: &Value, a: &Account, ui: &Desktop) -> Value {
     editor::duplicate_draft(before, a, ui)
+}
+/// A Microsoft rule's condition or action, named as the rule editor names it.
+pub(super) fn graph_label(key: &str) -> String {
+    crate::i18n::tr_str(&editor::friendly(key))
 }
 /// A server's error about one rule, as Bareed says it.
 pub(super) fn friendly_rule_error(raw: &str, ui: &Desktop) -> String {
@@ -198,7 +206,7 @@ pub(crate) fn group_digits(n: usize) -> String {
 pub(super) fn rule_source(e: &Entry) -> bool {
     e.id == "@rules/" || (e.id.starts_with("@rules/") && e.tab != "rule")
 }
-fn rid(r: &Value) -> &str {
+pub(super) fn rid(r: &Value) -> &str {
     r["id"]
         .as_str()
         .or_else(|| r["ID"].as_str())
@@ -241,7 +249,7 @@ impl Workspace {
                 count: local_total,
                 meta: local_count,
                 title: tr(ui, "Bareed rules"),
-                subtitle: tr(ui, "Run in Bareed while it's open, on all accounts."),
+                subtitle: tr(ui, "Run in Bareed while it's open, on this account."),
                 rule_state: "local".into(),
                 ..Default::default()
             },
@@ -466,7 +474,7 @@ impl Workspace {
             ui.set_body(
                 tr(
                     ui,
-                    "Bareed rules run on this computer while Bareed is open, for all your accounts. Choose New to create one.",
+                    "Bareed rules run on this computer while Bareed is open, for this account. Choose New to create one.",
                 )
                 .into(),
             );
@@ -527,13 +535,14 @@ impl Workspace {
                     )
                     .into(),
                 );
+                tools.push(super::rules_import::COPY);
             } else {
                 tools.push("Edit");
                 // Gmail filters can't be turned off, only deleted.
                 if data["capabilities"]["toggle"] != false {
                     tools.push("Toggle");
                 }
-                tools.extend(["Duplicate", "Test rule"]);
+                tools.extend(["Duplicate", "Test rule", super::rules_import::COPY]);
                 if data["capabilities"]["reorder"] == true && self.server.view.sort == "Run order" {
                     tools.extend(["Move up", "Move down"])
                 }
@@ -571,6 +580,9 @@ impl Workspace {
             warn.detail.clone()
         } else if let Some(rules) = loaded {
             tools.extend(["Server rules", "New"]);
+            if !rules.is_empty() {
+                tools.push(super::rules_import::COPY_ALL);
+            }
             if rules.is_empty() {
                 crate::i18n::tr_fmt(
                     "No server rules yet. Choose New to create a rule that runs on {}'s servers even when Bareed is closed.",

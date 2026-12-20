@@ -1119,7 +1119,7 @@ export component Desktop inherits Window {
     callback row-context(int) -> [string];
     callback row-command(int, string);
     function show-row-menu(i: int, px: length, py: length) {
-        if (root.mode != "Mail" || root.modal-open) { return; }
+        if ((root.mode != "Mail" && root.mode != "Rules") || root.modal-open) { return; }
         shortcuts.focus();
         root.mail-menu-show(root.row-context(i), root.rtl ? px - 250px : px, py, true);
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
@@ -1131,6 +1131,8 @@ export component Desktop inherits Window {
         if (item == "Unflag") { return @tr("Unflag"); }
         if (item == "Move") { return @tr("Move to folder"); }
         if (item == "Junk") { return @tr("row" => "Junk"); }
+        if (item == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
+        if (item == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
         return root.caption(item);
     }
     // The item of the menu the keys are on.
@@ -1139,7 +1141,7 @@ export component Desktop inherits Window {
     property <length> mail-menu-x;
     property <length> mail-menu-y;
     // The menu is on screen: in the mail view, with no form and no other menu over it.
-    property <bool> mail-menu-open: root.mail-menu.length > 0 && root.mode == "Mail" && root.form == ""
+    property <bool> mail-menu-open: root.mail-menu.length > 0 && (root.mode == "Mail" || root.mode == "Rules") && root.form == ""
         && root.flyout.length == 0 && !root.cat-menu-open;
     // `pointed`: the right button opened it. The pointer's tip is for where
     // the pointer was, and does not come back when the menu is gone.
@@ -1609,6 +1611,10 @@ export component Desktop inherits Window {
     pure callback highlight-sieve(string) -> styled-text;
     pure callback rule-suggestions([string],string) -> [string];
     in property <string> form-message;
+    // A yes-or-no choice under a confirmation's message, off until ticked;
+    // none when its text is empty.
+    in property <string> form-check-text;
+    in-out property <bool> form-check: false;
     in property <bool> form-lock-dismiss: false;
     in property <string> rule-error;
     in property <string> rule-conflict;
@@ -1631,6 +1637,11 @@ export component Desktop inherits Window {
     in property <[string]> rule-preview-items;
     in property <string> status-details;
     in-out property <bool> status-details-open: false;
+    // The status line an info bar tells (what copying rules did), and the
+    // command of the bar's Show; any other status line is told plainly.
+    in property <string> status-bar-for;
+    in property <string> status-action;
+    property <bool> status-barred: root.status-bar-for != "" && root.status == root.status-bar-for;
     in property <string> rule-reconcile-kind;
     in property <string> rule-reconcile-text;
     in property <string> rule-reconcile-hint;
@@ -1800,6 +1811,7 @@ export component Desktop inherits Window {
         if (action == "Edit") { return Icons.edit; }
         if (action == "Toggle") { return Icons.toggle; }
         if (action == "Duplicate") { return Icons.copy; }
+        if (action == "Copy to Bareed rules" || action == "Copy all to Bareed rules") { return Icons.rules; }
         if (action == "Test rule") { return Icons.run; }
         if (action == "Run on folder") { return Icons.inbox; }
         if (action == "Move up") { return Icons.move-up; }
@@ -1810,6 +1822,8 @@ export component Desktop inherits Window {
     }
     public pure function rule-tip(action: string) -> string {
         if (action == "Edit") { return @tr("Edit") + " (Enter)"; }
+        if (action == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
+        if (action == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
         if (action == "Move up") { return @tr("Move up") + (Toolbar.mac ? " (Option+Up)" : " (Alt+Up)"); }
         if (action == "Move down") { return @tr("Move down") + (Toolbar.mac ? " (Option+Down)" : " (Alt+Down)"); }
         if (action == "First rules page") { return @tr("First page"); }
@@ -1934,6 +1948,9 @@ export component Desktop inherits Window {
         if (id == "Add") { return @tr("Add"); }
         if (id == "Reconnect") { return @tr("Reconnect"); }
         if (id == "Duplicate") { return @tr("Duplicate"); }
+        if (id == "Copy") { return @tr("Copy"); }
+        if (id == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
+        if (id == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
         if (id == "Move up") { return @tr("Move up"); }
         if (id == "Move down") { return @tr("Move down"); }
         // The command keeps its name (shortcuts, tests); the button says what it does.
@@ -4318,7 +4335,19 @@ export component Desktop inherits Window {
                 padding-top: 4px;
                 padding-bottom: 4px;
                 spacing: 4px;
-                FlexboxLayout {
+                // What copying server rules did, with the copies to look at one click away.
+                if root.status-barred: InfoBar {
+                    icon: Icons.rules;
+                    message: root.status;
+                    wrap: true;
+                    rtl: root.rtl;
+                    action1-text: root.status-action != "" ? @tr("Show") : "";
+                    action1-hint: root.status-action != "" ? @tr("Show the copied rules that need a look") : "";
+                    action2-text: root.status-details == "" ? "" : root.status-details-open ? @tr("Hide details") : @tr("Details");
+                    action1 => { root.cmd(root.status-action); }
+                    action2 => { root.status-details-open = !root.status-details-open; }
+                }
+                if !root.status-barred: FlexboxLayout {
                     flex-direction: Dir.row;
                     flex-wrap: no-wrap;
                     alignment: stretch;
@@ -4377,7 +4406,7 @@ export component Desktop inherits Window {
     // screen reader as the selected one, and Escape gives the keys back.
     if root.mail-menu-open: mails := RibbonMenu {
         anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: 250px;
-        title: root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
+        title: root.mode == "Rules" ? @tr("Rule actions") : root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
         current <=> root.mail-menu-at;
         close => { root.mail-menu-close(); }
         activate(i) => { root.mail-menu-take(i); }
@@ -4385,8 +4414,9 @@ export component Desktop inherits Window {
             item-index: at; item-count: mails.count;
             rtl: root.rtl; active: mails.current == at; hover => { mails.current = at; }
             text: root.row-menu-index >= 0 ? root.row-caption(item) : root.mail-caption(item);
-            divider: root.row-menu-index >= 0 && (at == 3 || at == 6);
-            icon: root.row-menu-index >= 0 ? Toolbar.lookup(item == "Flag" || item == "Unflag" ? "Toggle star" : item).icon
+            divider: root.mode == "Mail" && root.row-menu-index >= 0 && (at == 3 || at == 6);
+            icon: root.mode == "Rules" ? Icons.rules
+                : root.row-menu-index >= 0 ? Toolbar.lookup(item == "Flag" || item == "Unflag" ? "Toggle star" : item).icon
                 : item == "Select all message text" ? Icons.accept
                 : (item == "Copy image" || item == "Save image as...") ? Icons.picture
                 : Icons.copy;
@@ -4707,6 +4737,58 @@ export component Desktop inherits Window {
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.form-message!="": formmsg := Text {text:root.form-message;color:Colors.body;font-size:13.5px;wrap:word-wrap;horizontal-alignment:Dir.start;accessible-role:text;accessible-label:root.form-message;}
+                        if root.form-check-text != "": Rectangle {
+                            height: 32px;
+                            border-radius: 6px;
+                            border-width: check-keys.has-focus ? 2px : 0px;
+                            border-color: Colors.accent;
+                            background: check-hit.has-hover ? Colors.hover : transparent;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: root.form-check;
+                            accessible-label: root.form-check-text;
+                            accessible-action-default => { root.form-check = !root.form-check; }
+                            forward-focus: check-keys;
+                            check-keys := FocusScope {
+                                key-pressed(e) => {
+                                    if (e.text == " ") {
+                                        root.form-check = !root.form-check;
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                            Rectangle {
+                                x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                y: 8px;
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 4px;
+                                border-width: 1.5px;
+                                border-color: root.form-check ? Colors.accent : Colors.muted;
+                                background: root.form-check ? Colors.accent : transparent;
+                                if root.form-check: Text {
+                                    text: "✓";
+                                    color: Colors.dark ? #1d1633 : white;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Label {
+                                x: root.rtl ? 10px : 30px;
+                                width: max(0px, parent.width - 40px);
+                                height: parent.height;
+                                text: root.form-check-text;
+                                font-weight: 500;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            check-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { check-keys.focus(); root.form-check = !root.form-check; }
+                            }
+                        }
                         if root.rule-conflict!="": Label {text:root.rule-conflict;color:Colors.accent;wrap:word-wrap;horizontal-alignment:Dir.start;}
                         if root.rule-conflict-server!="": FlexboxLayout {
                             flex-direction: Dir.row;

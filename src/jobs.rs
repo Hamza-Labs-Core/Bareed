@@ -797,6 +797,23 @@ fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
 }
+/// The account's server rules as the server lists them now, for a copy to
+/// Bareed rules.
+#[cfg(not(test))]
+fn fresh_server_rules(s: &Store, config: &Value, _req: &Value) -> Result<Value> {
+    call(s, config, json!({"op":"server-rules","change":{"kind":"list"}}))
+}
+/// There is no server in tests: it lists the rules the request holds.
+#[cfg(test)]
+fn fresh_server_rules(_s: &Store, _config: &Value, req: &Value) -> Result<Value> {
+    let rules = req["all"]
+        .as_array()
+        .filter(|all| !all.is_empty())
+        .or_else(|| req["rules"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(json!({"rules": rules, "capabilities": req["capabilities"]}))
+}
 
 /// Executes a single contact/directory photo fetch through the provider transport
 /// under the account lifecycle lock so concurrent account removal never races.
@@ -3869,6 +3886,132 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
                 .unwrap_or_else(|e| json!({"listError": e.to_string()}));
             result["batch"] = json!({"done":done,"failed":failed});
+            return Ok(result);
+        }
+        // Server rules copied to the same account's Bareed rules, in the
+        // order they run on the server and after the rules already there;
+        // then, when asked, the ones copied whole are turned off there.
+        "import-server-rules" => {
+            use crate::server_rules::to_local;
+            let config = s.config(account)?;
+            let folders = to_local::folders(&config);
+            let cx = to_local::Context {
+                account,
+                imap: config["provider"] == "imap",
+                folders: &folders,
+                labels: &req["labels"],
+            };
+            let picked = req["rules"].as_array().cloned().unwrap_or_default();
+            let picked_names: Vec<String> = req["names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| n.as_str().unwrap_or_default().to_owned())
+                .collect();
+            // The rules are copied as the server has them now, not as they
+            // were when the question was asked: one may have changed since,
+            // or one that stops the others may have been added or turned on.
+            let fresh = fresh_server_rules(s, &config, &req)?;
+            let Some(now) = fresh["rules"].as_array() else {
+                let detail = val(&fresh, "/detail");
+                return Err(match detail.trim() {
+                    "" => crate::i18n::tr("Couldn't read the rules on the server.").into(),
+                    said => said.to_owned().into(),
+                });
+            };
+            let (rules, names, gone) = to_local::refreshed(&picked, &picked_names, now);
+            let mut existing = s.rules(account)?;
+            // Each copy is stored after the one before it, so they list in the server's order.
+            let mut last = String::new();
+            let mut save = |rule: &Value| -> Result<String> {
+                for _ in 0..50 {
+                    let id = s.save_item(account, "Rules", rule.clone())?;
+                    if id > last {
+                        last = id.clone();
+                        return Ok(id);
+                    }
+                    s.remove(account, "Rules", &id)?;
+                }
+                Err(crate::i18n::tr("Couldn't save the rule in order.").into())
+            };
+            let mut outcome = to_local::copy_all(&rules, &names, now, &cx, &mut existing, &mut save);
+            if let Some(failed) = outcome.report["failed"].as_array_mut() {
+                for label in gone {
+                    failed.push(json!({"label": label, "problem": crate::i18n::tr("The rule is no longer on the server.")}));
+                }
+            }
+            let mut result = json!({});
+            let mut turned_off = 0;
+            let mut still_on = vec![];
+            let label = |k: usize| names.get(k).cloned().unwrap_or_default();
+            // Only rules the question counted are turned off: the server's
+            // rules were read again since it was asked.
+            let asked: Vec<String> = req["turnOffIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            let whole = if req["turnOff"] == true {
+                to_local::counted(&rules, now, &outcome.whole, &asked)
+            } else {
+                vec![]
+            };
+            if req["turnOff"] == true {
+                for &k in &outcome.shadowed {
+                    if asked.iter().any(|id| id.as_str() == to_local::rule_id(&rules[k])) {
+                        still_on.push(json!({"label": label(k), "problem": crate::i18n::tr("A Bareed rule before its copy stops the rules after it, so the server rule stays on.")}));
+                    }
+                }
+            }
+            if !whole.is_empty() {
+                // What the server can do is what it said just now, not what
+                // the question took it to be: where a rule can't be turned
+                // off alone, none is.
+                if to_local::can_turn_off(&fresh["capabilities"]) {
+                    // A reply that the change was not made, or that the
+                    // server didn't say, is not a rule turned off.
+                    let mut toggle = |k: usize| -> std::result::Result<(), String> {
+                        let change = json!({"kind":"toggle","enabled":false,"before":rules[k]});
+                        call(s, &config, json!({"op":"server-rules","change":change}))
+                            .map_err(|e| e.to_string())
+                            .and_then(|v| to_local::toggle_problem(&v).map_or(Ok(()), Err))
+                    };
+                    let (off, still) = to_local::turn_off(&rules, &whole, &mut toggle);
+                    turned_off = off;
+                    for (k, problem) in still {
+                        still_on.push(json!({"label": label(k), "problem": problem}));
+                    }
+                } else {
+                    let problem = crate::i18n::tr("This server can't turn off one rule and leave the others on.");
+                    for &k in &whole {
+                        still_on.push(json!({"label": label(k), "problem": problem}));
+                    }
+                }
+                result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
+                    .unwrap_or_else(|e| json!({"listError": e.to_string()}));
+            }
+            if req["turnOff"] == true {
+                // Every rule the question counted is turned off or told.
+                for (k, r) in rules.iter().enumerate() {
+                    let counted = asked.iter().any(|id| id.as_str() == to_local::rule_id(r));
+                    if !counted || !to_local::is_on(r) || whole.contains(&k) || outcome.shadowed.contains(&k) {
+                        continue;
+                    }
+                    let problem = if outcome.edited.contains(&k) {
+                        crate::i18n::tr("Its copy was changed in Bareed, so the server rule stays on.")
+                    } else if outcome.fit.contains(&k) {
+                        crate::i18n::tr("It stops the rules after it, and one of them is still on.")
+                    } else {
+                        crate::i18n::tr("Its copy doesn't stand in for it, so the server rule stays on.")
+                    };
+                    still_on.push(json!({"label": label(k), "problem": problem}));
+                }
+            }
+            let mut report = outcome.report;
+            report["turnedOff"] = json!(turned_off);
+            report["stillOn"] = json!(still_on);
+            result["import"] = report;
             return Ok(result);
         }
         // A rule's row turns it on or off as Toggle does, whether or not

@@ -496,9 +496,17 @@ pub struct Entry {
     pub rule_on: Option<bool>,
     /// A rule's row: whether the rule is on (or active).
     pub rule_enabled: bool,
-    /// A rule's row: the server reported an error with the rule, or a
-    /// change to it is not confirmed.
+    /// A rule's row: the server reported an error with the rule, a change
+    /// to it is not confirmed, or it is a copy of a server rule that left
+    /// part of the rule out and has not been turned on since.
     pub rule_problem: bool,
+    /// A rule's row: where a copy of a server rule came from (its `source`,
+    /// as JSON). Empty for any other rule.
+    pub rule_source: String,
+    /// A rule's row, for a rule that stops the rules after it: the mail it
+    /// stops them for (its `mode`, `conditions` and `exceptions`, as JSON).
+    /// Empty for any other rule.
+    pub rule_stops: String,
     /// A rule's row: the rule can only be changed elsewhere.
     pub rule_locked: bool,
     /// Rules: the state its icon draws, on a source ("local", "server",
@@ -8617,6 +8625,21 @@ impl Store {
                 sender_name,
                 rule_on: (kind == "Rules").then(|| v["enabled"] == true),
                 rule_enabled: kind == "Rules" && v["enabled"] == true,
+                // A copy of a server rule that left part of it out, until
+                // it has been looked at and turned on.
+                rule_problem: kind == "Rules"
+                    && v["enabled"] != true
+                    && v["source"]["gaps"].as_array().is_some_and(|g| !g.is_empty()),
+                rule_source: if kind == "Rules" && v["source"].is_object() {
+                    v["source"].to_string()
+                } else {
+                    String::new()
+                },
+                rule_stops: if kind == "Rules" && v["stop"] == true {
+                    json!({"mode": v["mode"], "conditions": v["conditions"], "exceptions": v["exceptions"]}).to_string()
+                } else {
+                    String::new()
+                },
                 preview: line,
                 ..Default::default()
             });
