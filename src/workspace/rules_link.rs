@@ -21,7 +21,7 @@ pub(crate) const OPEN_COPY: &str = "Open copy";
 /// Delete, as a linked copy's toolbar names it.
 pub(crate) const DELETE_COPY: &str = "Delete copy";
 /// What Keep this copy answers when the other copy was deleted meanwhile.
-pub(crate) const GONE: &str = "The other copy is already gone; the rules are being checked again.";
+pub(crate) const OTHER_COPY_GONE: &str = "The other copy is already gone; the rules are being checked again.";
 /// The form that asks before the other copy is deleted, and its button.
 pub(crate) const KEEP_FORM: &str = "Keep this copy?";
 pub(crate) const DELETE_OTHER: &str = "Delete other copy";
@@ -452,7 +452,7 @@ impl Workspace {
             Err(e) => {
                 // The copy it was to be kept instead of is gone: the rules
                 // are read again, so this one is told how it stands now.
-                if e == crate::i18n::tr(GONE) {
+                if e == crate::i18n::tr(OTHER_COPY_GONE) {
                     self.queue_rule_load(account, true);
                 }
                 let _ = self.refresh(ui);

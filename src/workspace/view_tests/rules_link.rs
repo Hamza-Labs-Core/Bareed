@@ -855,7 +855,7 @@ fn keeping_a_copy_deletes_only_the_copy_that_was_shown_and_only_if_it_is_still_t
     // The other named the same copy, which is gone: nothing is deleted,
     // and it is not said to be the one copy left.
     let before = by_id(&v, &extra[1]).unwrap();
-    assert_eq!(keep(&extra[1], &shared).unwrap_err(), super::super::rules_link::GONE);
+    assert_eq!(keep(&extra[1], &shared).unwrap_err(), super::super::rules_link::OTHER_COPY_GONE);
     assert_eq!(v.store.rules("a").unwrap().len(), 14);
     assert_eq!(by_id(&v, &extra[1]).unwrap(), before);
     assert_eq!(before["source"]["drift"], "duplicate");
