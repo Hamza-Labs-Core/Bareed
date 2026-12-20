@@ -41,6 +41,10 @@ The table at the top of this report is what this run measured. The comparison al
 
 Nothing in the kit or in Bareed's use of it had to be explained away. The parts are the same Slint source under other names, and both builds use the same renderer, fonts, fixture and window size.
 
+### When the comparison runs
+
+The comparison is for a change that moves Bareed onto the kit, so it needs a base that does not use the kit yet. The workflow's first job, `base`, reads only the base's `Cargo.toml`. If the base already depends on Maktab-Kit, as main has since #17, there is nothing to compare against: the job puts up a notice saying so, the render and compare jobs are skipped, and the run passes without building anything. Against a base without the kit it draws and compares all 24 pairs as described above.
+
 ### What a screenshot proves
 
 The harness checks what it is about to draw, so a pair cannot match by both being empty: the reading pane has the expected subject and the list has messages; the More menu lists its commands and every row is made and has a size; and the tooltip is put up by the maximize button itself, after the pointer has rested on it for the button's real 500ms wait, with the expected words, and is on screen.

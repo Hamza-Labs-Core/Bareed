@@ -9,6 +9,10 @@ name: Kit comparison
 # `kit-comparison`: both sets of screenshots, a difference image for each
 # pair, and report.md with the changed-pixel percentages.
 #
+# Once the base already depends on Maktab-Kit there is no build without the
+# kit to compare against: the job `base` says so in a notice and the render
+# and compare jobs are skipped, so the run passes without building anything.
+#
 # No secrets, and a read-only token.
 on:
   workflow_dispatch:
@@ -20,9 +24,34 @@ concurrency:
   group: kit-compare-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  # Does the base already use the kit? Reads only the base's Cargo.toml.
+  base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      uses-kit: ${{ steps.check.outputs.uses-kit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: check
+        run: |
+          set -euo pipefail
+          if grep -q 'maktab' Cargo.toml; then
+            echo "::notice title=Kit comparison skipped::The base ($(git rev-parse --short HEAD)) already depends on Maktab-Kit, so there is no build without the kit to compare against."
+            echo "uses-kit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "uses-kit=false" >> "$GITHUB_OUTPUT"
+          fi
+
   render:
+    needs: base
     # Same-repository branches only: this builds and runs the branch's code.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Skipped when the base already uses the kit.
+    if: needs.base.outputs.uses-kit == 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -61,8 +90,9 @@ jobs:
           fi
           rm -rf branch
           grep -q 'mod kit_shots;' src/workspace.rs
+          # The job `base` checked this already; kept as a guard.
           if grep -q 'maktab' Cargo.toml; then
-            echo "::error::main already depends on Maktab-Kit, so there is nothing to compare against"
+            echo "::error::the base already depends on Maktab-Kit, so there is nothing to compare against"
             exit 1
           fi
       - if: matrix.side == 'with-kit'
