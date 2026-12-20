@@ -7304,6 +7304,11 @@ impl Workspace {
                     json!({"op":"schedule-change","id":id,"revision":v["revision"],"cancel":action!="Send now","edit":action=="Cancel & edit"}),
                 ))
             }
+            // Still waiting: take it out of the Outbox first, or it could go
+            // with the old text while the form is open.
+            "Edit" if self.section == "Drafts" && !v["delivery"].is_string() && crate::timed::outbox_waiting(&v) => {
+                return Ok(Some(json!({"op":"outbox-edit","id":id,"revision":v["revision"]})));
+            }
             "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
                 crate::jobs::outbox_retry_ready(&v)?;
                 ui.set_status(crate::i18n::tr("Sending...").into());
@@ -8792,8 +8797,8 @@ impl Workspace {
         self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
         ui.set_status(
             crate::i18n::tr_n(
-                "{} message is still in the Outbox. If you exit now, Bareed sends it the next time it starts.",
-                "{} messages are still in the Outbox. If you exit now, Bareed sends them the next time it starts.",
+                "{} message is still in the Outbox. Bareed can't send it while it's closed.",
+                "{} messages are still in the Outbox. Bareed can't send them while it's closed.",
                 waiting as i64,
             )
             .into(),

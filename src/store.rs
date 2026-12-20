@@ -2581,10 +2581,19 @@ impl Store {
     /// A transaction that fails at once, rather than waiting out the lock
     /// timeout, when it would deadlock with another.
     fn tx(&self) -> Tx<'_> {
+        self.tx_with(&rocksdb::WriteOptions::default())
+    }
+    /// A transaction whose commit, and every one before it, survives a power cut.
+    fn synced_tx(&self) -> Tx<'_> {
+        let mut write = rocksdb::WriteOptions::default();
+        write.set_sync(true);
+        self.tx_with(&write)
+    }
+    fn tx_with(&self, write: &rocksdb::WriteOptions) -> Tx<'_> {
         let mut options = rocksdb::TransactionOptions::default();
         options.set_deadlock_detect(true);
         Tx {
-            inner: self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options),
+            inner: self.db.transaction_opt(write, &options),
             store: self,
             pending_bimi_stamps: std::cell::RefCell::new(BTreeSet::new()),
             pending_bimi_deletes: std::cell::RefCell::new(BTreeSet::new()),
@@ -3179,6 +3188,12 @@ impl Store {
                             && old_cfg["carddavUrl"].is_string()
                         {
                             next_cfg["carddavUrl"] = old_cfg["carddavUrl"].clone();
+                        }
+                        // The sender name and Reply-To stay unless the sign-in form names them.
+                        for field in ["displayName", "replyTo"] {
+                            if next_cfg.get(field).is_none_or(Value::is_null) && old_cfg[field].is_string() {
+                                next_cfg[field] = old_cfg[field].clone();
+                            }
                         }
                         // Preserve user-configured manual `aliases` and their version across reconnects.
                         if old_cfg["aliases"].is_array() {
@@ -10554,7 +10569,10 @@ impl Store {
                 .map(str::to_owned)
                 .unwrap_or_else(latest_id);
             let k = Self::record_key(account, kind, &id);
-            let tx = self.tx();
+            // The claim that a message is being sent must be on disk before a
+            // byte leaves: after a power cut the draft would otherwise still
+            // look unsent, and go a second time.
+            let tx = if claim { self.synced_tx() } else { self.tx() };
             Self::mark_organizer_edit(&tx, account, kind)?;
             let old_item = if let Some(data) = tx.get_for_update(&k, true)? {
                 let old = self.unpack(&data)?;

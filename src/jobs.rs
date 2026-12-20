@@ -4869,19 +4869,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let saved = s.set_sender_identity(account, &val(b, "/name"), &val(b, "/replyTo"))?;
             return Ok(json!({"ok":true,"identity":saved}));
         }
+        "outbox-edit" => {
+            // Out of the Outbox while it is being edited, as in Outlook: the
+            // timer must not send the old text behind the open form.
+            let _guard = claim_outbox(s, account)?;
+            let mut draft = s.record(account, "drafts", &id)?;
+            if draft["revision"] != req["revision"] || !crate::timed::outbox_waiting(&draft) {
+                return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
+            }
+            crate::timed::clear_schedule(&mut draft);
+            let draft = s.store_item(account, "drafts", draft, false)?;
+            s.mail_retries.reset(account, &id);
+            return Ok(json!({"cancelled":true,"edit":true,"id":id,"revision":draft["revision"]}));
+        }
         "outbox-retry" => {
-            // Same lock as the timer pass, so a message is never sent by both.
-            let started = std::time::Instant::now();
-            let key = format!("timed/{account}");
-            let _guard = loop {
-                if let Ok(guard) = AccountSync::claim(s, &key) {
-                    break guard;
-                }
-                if started.elapsed() >= std::time::Duration::from_secs(3) {
-                    return Err(crate::i18n::tr("The Outbox is busy sending. Try again shortly.").into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            };
+            let _guard = claim_outbox(s, account)?;
             let mut draft = s.record(account, "drafts", &id)?;
             if draft["revision"] != req["revision"] {
                 return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
@@ -5300,6 +5302,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             // A message from the Outbox stays there until it goes or is edited.
             let outbox_item = op == "send" && (draft["outbox"] == true || req["outbox"] == true);
+            // Every automatic attempt and Retry keeps the Message-ID. A message
+            // the user submits again, perhaps edited, is a new one: with the old
+            // ID some servers would drop it unseen.
+            if !due {
+                if let Some(fields) = draft.as_object_mut() {
+                    fields.remove("messageId");
+                }
+            }
             if op == "send" && !draft["messageId"].is_string() && !draft["rawMime"].is_string() {
                 let domain = val(&config, "/email").rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_default();
                 let domain = if domain.is_empty() || domain.contains(['<', '>', '\r', '\n', ' ']) { "bareed.localhost".to_owned() } else { domain };
@@ -5495,6 +5505,22 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         _ => return Err(crate::i18n::tr("Unknown operation.").into()),
     }
     Ok(json!({"ok":true}))
+}
+
+/// Holds the lock the timer pass sends under, so a message is never sent by
+/// the timer and by the user's own action at once.
+fn claim_outbox(s: &Store, account: &str) -> Result<AccountSync> {
+    let started = std::time::Instant::now();
+    let key = format!("timed/{account}");
+    loop {
+        if let Ok(guard) = AccountSync::claim(s, &key) {
+            return Ok(guard);
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(3) {
+            return Err(crate::i18n::tr("The Outbox is busy sending. Try again shortly.").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// Whether Retry may send an Outbox message now. A message that may already

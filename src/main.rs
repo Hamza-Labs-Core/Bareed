@@ -370,7 +370,7 @@ impl WorkQueues {
         }
         let network = match work.request["op"].as_str() {
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "outbox-retry" | "account" | "autoconfig" | "sync" | "refresh-organizer"
+                "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "server-rules" | "server-rules-batch" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
@@ -572,7 +572,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 return;
             }
             let form = w.form_version;
-            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
+            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry"));
             let saving_junk = request["op"] == "junk-senders";
             let saving_aliases = request["op"] == "aliases";
             let account = request["account"]
@@ -1075,7 +1075,7 @@ fn workers(
                     if op == "auto-replies-read" && view == u64::MAX {
                         return;
                     }
-                    if matches!(op.as_str(), "send" | "draft" | "schedule-change") {
+                    if matches!(op.as_str(), "send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
                         // The shown copy of this draft is stale from now on, even
                         // before the refreshed one arrives.
@@ -1227,7 +1227,7 @@ fn workers(
                             resume_check = Some((f, Duration::from_millis(250)));
                         }
                     }
-                    if op == "schedule-change" {
+                    if op == "schedule-change" || op == "outbox-edit" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
                             w.close_form(&ui);
                             let _ = w.refresh(&ui);
@@ -1237,7 +1237,11 @@ fn workers(
                                 w.selected["revision"] = v["revision"].clone();
                                 match w.command("Edit", &ui) {
                                     Ok(_) => {
-                                        ui.set_status(i18n::tr("Schedule cancelled. Choose Send later to reschedule.").into())
+                                        ui.set_status(if op == "outbox-edit" {
+                                            i18n::tr("Moved out of the Outbox. Bareed won't send it until you choose Send.")
+                                        } else {
+                                            i18n::tr("Schedule cancelled. Choose Send later to reschedule.")
+                                        }.into())
                                     }
                                     Err(e) => ui.set_status(e.to_string().into()),
                                 }
@@ -1329,7 +1333,7 @@ fn workers(
                                         }
                                     }
                                     "schedule-change" if v["sent"] == true => i18n::tr("Message already sent. Check Sent.").to_owned(),
-                                    "send" | "schedule-change" => submission_status(&v),
+                                    "send" | "schedule-change" | "outbox-edit" | "outbox-retry" => submission_status(&v),
                                     "draft" => i18n::tr("Draft saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),

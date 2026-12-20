@@ -349,6 +349,8 @@ pub fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
         }
         if let Some(http) = err.downcast_ref::<ureq::Error>() {
             match http {
+                // A timeout once the message itself was handed over is Uncertain, above.
+                ureq::Error::Timeout(_) => return true,
                 ureq::Error::Io(io) if io_kind(io.kind()) => return true,
                 ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
                     return false
@@ -358,7 +360,11 @@ pub fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
             }
         }
         if let Some(status) = err.downcast_ref::<graph::Status>() {
-            return status.0 == 429 || (matches!(status.0, 400 | 403) && throttled(&status.1));
+            // A server error for the message itself is Uncertain; this one came before it.
+            return status.0 == 429 || status.0 >= 500 || (matches!(status.0, 400 | 403) && throttled(&status.1));
+        }
+        if let Some(status) = proton::status_of(err) {
+            return status == 429 || status >= 500;
         }
         next = err.source();
     }

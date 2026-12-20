@@ -5012,6 +5012,12 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
     assert!(boxed(Box::new(smtp::Deferred("451 try later".into()))));
     assert!(boxed(Box::new(graph::Status(429, String::new()))));
     assert!(boxed(Box::new(graph::Status(403, "ErrorExceededMessageLimit".into()))));
+    // Any timeout, or a server error, before the message itself was handed over.
+    assert!(boxed(Box::new(ureq::Error::Timeout(ureq::Timeout::Global))));
+    assert!(boxed(Box::new(graph::Status(503, String::new()))));
+    assert!(boxed(Box::new(proton::HttpStatus(503, "busy".into()))));
+    assert!(boxed(Box::new(proton::HttpStatus(429, "slow down".into()))));
+    assert!(!boxed(Box::new(proton::HttpStatus(413, "too large".into()))));
     // Final refusals, unknown outcomes and anything Bareed can't tell stop.
     assert!(!boxed(Box::new(smtp::Permanent("550 no such user".into()))));
     assert!(!boxed(Box::new(Uncertain("Delivery is uncertain.".into()))));

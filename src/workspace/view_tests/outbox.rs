@@ -33,6 +33,10 @@ fn outbox_folder_shows_its_count_lists_waiting_mail_and_offers_retry() {
     assert_eq!(v.tools(), ["Edit", "Retry", "Delete"]);
     let job = v.command("Retry").unwrap().unwrap();
     assert_eq!((job["op"].clone(), job["id"].clone()), (json!("outbox-retry"), json!(id)));
+    // Edit takes it out of the Outbox before the form opens.
+    let job = v.command("Edit").unwrap().unwrap();
+    assert_eq!((job["op"].clone(), job["id"].clone()), (json!("outbox-edit"), json!(id)));
+    assert!(v.ui.get_form().is_empty());
     // Drafts and Scheduled no longer list it.
     assert!(v.store.items("a", "drafts", "", 0, &|| false).unwrap().is_empty());
 }
@@ -117,8 +121,8 @@ fn outbox_strings_are_in_arabic() {
     }
     assert_eq!(crate::i18n::format_folder_name("@outbox", "Outbox", "draft"), crate::i18n::tr("Outbox"));
     let line = crate::i18n::tr_n(
-        "{} message is still in the Outbox. If you exit now, Bareed sends it the next time it starts.",
-        "{} messages are still in the Outbox. If you exit now, Bareed sends them the next time it starts.",
+        "{} message is still in the Outbox. Bareed can't send it while it's closed.",
+        "{} messages are still in the Outbox. Bareed can't send them while it's closed.",
         3,
     );
     assert!(line.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)), "{line}");

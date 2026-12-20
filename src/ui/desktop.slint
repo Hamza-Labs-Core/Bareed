@@ -2213,6 +2213,9 @@ export component Desktop inherits Window {
         if (id == "Add account") { return @tr("Add account"); }
         if (id == "Enable directory photos") { return @tr("Enable directory photos"); }
         if (id == "Aliases") { return @tr("Aliases"); }
+        if (id == "Sender name") { return @tr("Sender name"); }
+        if (id == "Retry") { return @tr("Retry"); }
+        if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
@@ -4413,6 +4416,7 @@ export component Desktop inherits Window {
                                     Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
                                         Image { width:15px; height:15px; source:Icons.accounts; colorize:Colors.chip-ink; } }
                                     Label { text:name; horizontal-stretch:1; }
+                                    IconAction { command:"Sender name"; hint:@tr("Sender name and reply-to address for {}", name); trigger=>{root.account-setting("Sender name", i);} }
                                     Action { text:@tr("Aliases"); hint:@tr("Aliases for {}", name); height:30px; trigger=>{root.account-setting("Aliases", i);} }
                                     Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
                                     Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }

@@ -15181,7 +15181,7 @@ mod toolbar {
         let toolbar = ui.global::<Toolbar>();
         for name in [
             "New folder", "Categorize", "Archive", "More", "Accept", "Tentative", "Decline",
-            "Add account", "Signature", "Automatic replies", "Remove account", "Edit", "Toggle",
+            "Add account", "Sender name", "Signature", "Automatic replies", "Remove account", "Edit", "Retry", "Toggle",
             "Run on folder", "Edit time", "Cancel & edit", "Send now", "Cancel send", "Complete",
             "Threads", "List", "Filter", "Focused", "All mail", "Junk", "Not junk", "Block sender",
             "Junk email", "Junk email options…", "Junk email options", "Bold", "Italic",
@@ -19084,4 +19084,158 @@ fn rule_scheduled_and_permanent_immediate_sends_keep_their_old_paths() {
     assert_eq!(r["scheduled"], true, "{r}");
     assert_eq!(s.items("box", "scheduled", "", 0, &|| false).unwrap().len(), 1);
     assert_eq!(s.outbox_count("box"), 0);
+}
+
+/// A copy of the profile as it is on disk right now: what Bareed finds after
+/// being killed at this moment.
+fn crash_image(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_image(&entry.path(), &target);
+        } else if entry.file_name() != "LOCK" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Bareed is killed after the server took the message but before Bareed heard
+/// so. Started again, it must say the message may have gone, and never resend
+/// it: not from the timer, a returning connection, or Retry.
+#[test]
+fn closing_mid_send_never_sends_twice() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    // `first`: the very first attempt is cut off. Otherwise an Outbox retry is.
+    for first in [true, false] {
+        let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState {
+            stall_after_data: Some(std::time::Duration::from_secs(8)),
+            ..Default::default()
+        }));
+        let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+        let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tempfile::tempdir().unwrap();
+        let copy = image.path().join("profile");
+        let s = Store::open(tmp.path()).unwrap();
+        let mut config = outbox_mailbox(&s, if first { smtp_port } else { closed_port() }, imap_port, &cert.pem);
+        if !first {
+            send_offline(&s, "Cut off");
+            reconnect_smtp(&s, &mut config, smtp_port);
+            s.wake_outbox("box", at(5).timestamp()).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let sending = scope.spawn(|| {
+                if first {
+                    jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Cut off","body":"Hello"}}), at(5)).unwrap();
+                } else {
+                    Clock::mail_due(&s, "box", at(5)).unwrap();
+                }
+            });
+            let started = std::time::Instant::now();
+            while smtp.lock().unwrap().submissions == 0 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "the server never got the message");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // The server has it and hasn't answered yet.
+            crash_image(tmp.path(), &copy);
+            assert!(!sending.is_finished(), "the copy must be taken mid-send");
+            sending.join().unwrap();
+        });
+        assert_eq!(smtp.lock().unwrap().submissions, 1);
+        smtp.lock().unwrap().stall_after_data = None;
+
+        let again = Store::open(&copy).unwrap();
+        let kind = if first { "drafts" } else { "waiting" };
+        let rows = again.items("box", kind, "", 0, &|| false).unwrap();
+        assert_eq!(rows.len(), 1, "first={first}: the message is still there to check");
+        let draft = again.record("box", "drafts", &rows[0].id).unwrap();
+        assert!(val(&draft, "/deliveryNote").contains("May have been sent"), "{draft}");
+        assert!(draft["delivery"].is_null() && draft["deliveryNeverSent"].is_null());
+        assert!(!crate::timed::outbox_waiting(&draft));
+        assert_eq!(again.outbox_count("box"), usize::from(!first));
+        assert!(again.due("box", "outbox", i64::MAX).unwrap().is_empty(), "nothing is queued to go again");
+        assert_eq!(again.wake_outbox("box", at(10).timestamp()).unwrap(), 0);
+        Clock::mail_due(&again, "box", at(100_000)).unwrap();
+        assert!(jobs::run_at(&again, "box", json!({"op":"outbox-retry","id":draft["id"],"revision":draft["revision"]}), at(100_001)).is_err());
+        // Nor does sending the same draft without having edited it.
+        assert!(jobs::run_at(&again, "box", json!({"op":"send","body":draft}), at(100_002)).is_err());
+        assert_eq!(smtp.lock().unwrap().submissions, 1, "first={first}");
+    }
+}
+
+/// The connection drops after the message was handed over on the first
+/// attempt: it is not queued, as it may already have been delivered.
+#[test]
+fn a_first_send_cut_off_after_the_message_is_not_queued() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState { drop_after_data: true, ..Default::default() }));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    outbox_mailbox(&s, smtp_port, imap_port, &cert.pem);
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Once","body":"Hello"}}), at(0)).unwrap();
+    assert_eq!(r["uncertain"], true, "{r}");
+    assert!(r["queued"].is_null() && r["retry"] == false);
+    smtp.lock().unwrap().drop_after_data = false;
+    assert_eq!(s.wake_outbox("box", at(1).timestamp()).unwrap(), 0);
+    Clock::mail_due(&s, "box", at(100_000)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+}
+
+/// Edit takes a waiting message out of the Outbox, so the old text can't go
+/// while the form is open; sending it again sends the new text, once.
+#[test]
+fn editing_a_waiting_message_holds_it_until_it_is_sent_again() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
+    let id = send_offline(&s, "Old");
+    let queued = s.record("box", "drafts", &id).unwrap();
+    let r = jobs::run_at(&s, "box", json!({"op":"outbox-edit","id":id,"revision":queued["revision"]}), at(1)).unwrap();
+    assert_eq!((r["edit"].clone(), r["id"].clone()), (json!(true), json!(id)));
+    assert_eq!(s.outbox_count("box"), 0);
+    reconnect_smtp(&s, &mut config, smtp_port);
+    Clock::mail_due(&s, "box", at(100_000)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 0, "it waits for the user now");
+    let mut draft = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(draft["revision"], r["revision"]);
+    draft["subject"] = json!("New");
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":draft}), at(100_001)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let state = smtp.lock().unwrap();
+    assert_eq!(state.submissions, 1);
+    let sent = mail_parser::MessageParser::default().parse(&state.message[..]).unwrap();
+    assert_eq!(sent.subject(), Some("New"));
+    assert_ne!(format!("<{}>", sent.message_id().unwrap()), val(&queued, "/messageId"), "an edited message is a new one");
+}
+
+/// Reconnecting a mailbox keeps the name it sends under and its Reply-To,
+/// unless the sign-in form gives another name.
+#[test]
+fn reconnecting_keeps_the_sender_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = json!({"provider":"imap","email":"ann@box.example","username":"ann","imapHost":"mail.box.example","folders":[]});
+    let id = s.connect_account(config.clone()).unwrap();
+    s.set_sender_identity(&id, "Ann Lee", "team@box.example").unwrap();
+    assert_eq!(s.connect_account(config.clone()).unwrap(), id);
+    let kept = s.config(&id).unwrap();
+    assert_eq!((val(&kept, "/displayName"), val(&kept, "/replyTo")), ("Ann Lee".into(), "team@box.example".into()));
+    config["displayName"] = json!("Ann");
+    s.connect_account(config.clone()).unwrap();
+    let kept = s.config(&id).unwrap();
+    assert_eq!((val(&kept, "/displayName"), val(&kept, "/replyTo")), ("Ann".into(), "team@box.example".into()));
 }
